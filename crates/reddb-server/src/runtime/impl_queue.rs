@@ -10,9 +10,12 @@ use crate::runtime::impl_core::{
     clear_current_auth_identity, current_auth_identity, current_connection_id,
     set_current_auth_principal,
 };
+use crate::runtime::lock_order::ThisCollection;
 use crate::runtime::queue_telemetry::NackOutcomeLabel;
 use crate::storage::queue::QueueMode;
 use crate::storage::unified::entity::{QueueMessageData, RowData};
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
+use crate::storage::unified::store::RowPublication;
 use crate::storage::unified::{Metadata, MetadataValue, UnifiedStore};
 use crate::telemetry::operator_event::OperatorEvent;
 use reddb_engine::query::runtime::filter::like_matches;
@@ -498,7 +501,7 @@ impl RedDBRuntime {
     /// What a reader needs when its wait starts and again before each
     /// delivery, because its rights can change while it waits.
     fn check_live_read(&self, queue: &str, group: Option<&str>, consumer: &str) -> RedDBResult<()> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let read =
             reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
                 queue: queue.to_string(),
@@ -1182,7 +1185,7 @@ impl RedDBRuntime {
                 acked: false,
             })),
         );
-        if let Some(xid) = self.current_xid().or(event_xid) {
+        if let Some(xid) = self.write_xid(queue).or(event_xid) {
             entity.set_xmin(xid);
         }
         if let Some(epoch) = self.vcs_writer_epoch(queue)? {
@@ -1197,12 +1200,24 @@ impl RedDBRuntime {
             "enqueue event",
             bytes.saturating_mul(3),
         )?;
+        let metadata = config.ttl_ms.map(queue_message_ttl_metadata);
+        if event_xid.is_none() && self.queue_autocommit(store) {
+            entity.id = store.next_entity_id();
+            let id = entity.id;
+            let stored = self.store_queue_rows(RowPublication {
+                inserts: vec![(queue.to_string(), entity, metadata)],
+                ..Default::default()
+            })?;
+            self.queue_hot_index().invalidate_messages(queue);
+            stored.send()?;
+            return Ok(id);
+        }
         let id = store
             .insert_auto(queue, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(ttl_ms) = config.ttl_ms {
+        if let Some(metadata) = metadata {
             store
-                .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
+                .set_metadata(queue, id, metadata)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.send_stored_messages(queue, &[id])?;
@@ -1275,18 +1290,13 @@ impl RedDBRuntime {
             dedup_window_ms: query.dedup_window_ms,
             lease_durability: query.lease_durability,
         };
-        let meta_id = save_queue_config(store.as_ref(), &query.name, &created_config)?;
+        let saved = self.store_queue_config(store.as_ref(), &query.name, &created_config);
         self.queue_hot_index().invalidate_queue(&query.name);
+        saved?;
         if self.queue_hot_eligible(store.as_ref(), &query.name) {
             self.queue_hot_index()
                 .set_config(&query.name, created_config);
         }
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            QUEUE_META_COLLECTION,
-            meta_id.raw(),
-            "queue_meta",
-        )?;
 
         if let Some(dlq) = &query.dlq {
             if store.get_collection(dlq).is_none()
@@ -1420,18 +1430,13 @@ impl RedDBRuntime {
             summary.push(format!("lease_durability={}", lease_durability.as_str()));
         }
 
-        let meta_id = save_queue_config(store.as_ref(), &query.name, &config)?;
+        let saved = self.store_queue_config(store.as_ref(), &query.name, &config);
         self.queue_hot_index().invalidate_queue(&query.name);
+        saved?;
         if self.queue_hot_eligible(store.as_ref(), &query.name) {
             self.queue_hot_index()
                 .set_config(&query.name, config.clone());
         }
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            QUEUE_META_COLLECTION,
-            meta_id.raw(),
-            "queue_meta",
-        )?;
 
         self.invalidate_result_cache();
         self.inner
@@ -1452,9 +1457,10 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+        let locks = self.locks_to_change(&query.name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
         if super::impl_ddl::is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
@@ -1474,7 +1480,7 @@ impl RedDBRuntime {
         }
         let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
             &query.name,
-            &self.inner.db.snapshot().catalog_model_snapshot(),
+            &self.inner.db.snapshot(),
         )?;
         crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
             crate::catalog::CollectionModel::Queue,
@@ -1508,7 +1514,7 @@ impl RedDBRuntime {
                 collection: query.name.clone(),
             },
         );
-        drop(_publication);
+        drop(_held);
         if self.primary_replication().is_some() && !deleted_meta_ids.is_empty() {
             self.cdc_emit_batch_no_cache_invalidate(
                 crate::replication::cdc::ChangeOperation::Delete,
@@ -1523,6 +1529,58 @@ impl RedDBRuntime {
             &format!("queue '{}' dropped", query.name),
             "drop",
         ))
+    }
+
+    fn create_queue_group(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        group: &str,
+    ) -> RedDBResult<()> {
+        self.store_queue_setting(store, Vec::new(), queue_group_fields(queue, group))
+    }
+
+    fn store_queue_config(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        config: &QueueRuntimeConfig,
+    ) -> RedDBResult<()> {
+        let old = queue_config_rows(store, queue)?;
+        self.store_queue_setting(store, old, queue_config_fields(queue, config))
+    }
+
+    /// Replaces the `old` rows of a setting or a group with a new one.
+    fn store_queue_setting(
+        &self,
+        store: &UnifiedStore,
+        old: Vec<EntityId>,
+        fields: HashMap<String, Value>,
+    ) -> RedDBResult<()> {
+        let insert = crate::replication::cdc::ChangeOperation::Insert;
+        if !self.queue_autocommit(store) {
+            for id in old {
+                let _ = super::vcs_queue::delete_metadata(store, id);
+            }
+            let id = insert_meta_row(store, fields)?;
+            self.cdc_emit(insert, QUEUE_META_COLLECTION, id.raw(), "queue_meta")?;
+            return Ok(());
+        }
+        let row = new_meta_row(store, fields)?;
+        let id = row.id;
+        self.store_queue_rows(RowPublication {
+            inserts: vec![(QUEUE_META_COLLECTION.to_string(), row, None)],
+            deletes: old
+                .into_iter()
+                .map(|id| (QUEUE_META_COLLECTION.to_string(), id))
+                .collect(),
+            ..Default::default()
+        })?
+        .send()?;
+        if self.primary_replication().is_none() {
+            self.cdc_emit(insert, QUEUE_META_COLLECTION, id.raw(), "queue_meta")?;
+        }
+        Ok(())
     }
 
     fn queue_hot_eligible(&self, store: &UnifiedStore, queue: &str) -> bool {
@@ -1588,13 +1646,7 @@ impl RedDBRuntime {
                     return Ok(WORK_DEFAULT_GROUP.to_string());
                 }
                 if !queue_group_exists(store, queue, WORK_DEFAULT_GROUP)? {
-                    let group_id = save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
-                    self.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Insert,
-                        QUEUE_META_COLLECTION,
-                        group_id.raw(),
-                        "queue_meta",
-                    )?;
+                    self.create_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
                 }
                 if eligible {
                     self.queue_hot_index()
@@ -1614,13 +1666,7 @@ impl RedDBRuntime {
                                 .to_string(),
                         ));
                     }
-                    let group_id = save_queue_group(store, queue, &fanout_group)?;
-                    self.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Insert,
-                        QUEUE_META_COLLECTION,
-                        group_id.raw(),
-                        "queue_meta",
-                    )?;
+                    self.create_queue_group(store, queue, &fanout_group)?;
                 }
                 if eligible {
                     self.queue_hot_index()
@@ -1628,6 +1674,88 @@ impl RedDBRuntime {
                 }
                 Ok(fanout_group)
             }
+        }
+    }
+
+    /// Whether `added` more messages fit into the queue.
+    fn check_queue_capacity(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        max_size: usize,
+        added: usize,
+    ) -> RedDBResult<()> {
+        let threshold = max_size.saturating_sub(added).saturating_add(1);
+        // Counting the messages takes longer with every waiting one. It isn't
+        // needed while the queue has fewer rows than that, visible or not.
+        let rows = store.get_collection(queue).map(|rows| rows.count());
+        if added <= max_size && rows.is_some_and(|rows| rows < threshold) {
+            return Ok(());
+        }
+        let full = added > max_size
+            || match super::queue_storage_index::capacity_reached(self, queue, threshold)? {
+                Some(full) => full,
+                None => queue_capacity_reached_by_scan(self, store, queue, threshold)?,
+            };
+        if full {
+            return Err(RedDBError::Query(format!(
+                "queue '{queue}' is full (max_size={max_size})"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The last checks of an autocommit PUSH, for
+    /// [`Self::store_queue_rows_unless`]. Other PUSHes can have stored a
+    /// message since the first checks, or can be stored in the same write.
+    /// Returns the message that has the same key already.
+    ///
+    /// With row policies, only the first checks count: a policy can run a
+    /// query, and this runs while no one else can write.
+    fn refuse_queue_push(
+        &self,
+        queue: &str,
+        this: ThisCollection,
+        dedup_key: Option<&str>,
+        max_size: Option<usize>,
+        added: usize,
+    ) -> impl FnOnce(&UnifiedStore, &[RowPublication]) -> RedDBResult<Option<EntityId>> + Send + 'static
+    {
+        let checks = (dedup_key.is_some() || max_size.is_some()) && !self.is_rls_enabled(queue);
+        let caller = checks.then(|| (self.clone(), super::execution_context::snapshot_bundle()));
+        let queue = queue.to_string();
+        let dedup_key = dedup_key.map(str::to_string);
+        move |store, previous| {
+            if !this.is_still(store, &queue) {
+                return Err(queue_not_found(&queue));
+            }
+            let Some((runtime, caller)) = caller else {
+                return Ok(None);
+            };
+            super::execution_context::with_snapshot_bundle(&caller, || {
+                let waiting = || previous.iter().flat_map(|rows| &rows.inserts);
+                if let Some(dedup_key) = &dedup_key {
+                    let same_key = waiting().find_map(|(collection, entity, _)| {
+                        let row = entity.data.as_row()?;
+                        (collection == QUEUE_META_COLLECTION
+                            && row_text(row, "kind").as_deref() == Some(KIND_QUEUE_PUSH_DEDUP)
+                            && row_text(row, "queue").as_deref() == Some(queue.as_str())
+                            && row_text(row, "dedup_key").as_deref() == Some(dedup_key.as_str()))
+                        .then(|| row_u64(row, "message_id"))?
+                    });
+                    if let Some(message) = same_key {
+                        return Ok(Some(EntityId::new(message)));
+                    }
+                    if let Some(message) = find_queue_dedup(store, &queue, dedup_key, now_ns())? {
+                        return Ok(Some(message));
+                    }
+                }
+                if let Some(max_size) = max_size {
+                    let waiting = waiting().filter(|(name, _, _)| *name == queue).count();
+                    runtime.check_queue_capacity(store, &queue, max_size, added + waiting)?;
+                }
+                Ok(None)
+            })
         }
     }
 
@@ -1643,16 +1771,7 @@ impl RedDBRuntime {
         priority: Option<i32>,
     ) -> RedDBResult<PreparedQueuePush<'_>> {
         if let Some(max_size) = config.max_size {
-            let full = match super::queue_storage_index::capacity_reached(self, queue, max_size)? {
-                Some(full) => full,
-                None => queue_capacity_reached_by_scan(self, store, queue, max_size)?,
-            };
-            if full {
-                return Err(RedDBError::Query(format!(
-                    "queue '{}' is full (max_size={max_size})",
-                    queue
-                )));
-            }
+            self.check_queue_capacity(store, queue, max_size, 1)?;
         }
 
         let (positions, push_guard) = self.reserve_queue_positions(store, queue, side, 1)?;
@@ -1674,13 +1793,14 @@ impl RedDBRuntime {
         );
         // Phase 1.1 MVCC universal: stamp xmin so other
         // connections don't see this message until COMMIT.
-        if let Some(xid) = self.current_xid() {
+        if let Some(xid) = self.write_xid(queue) {
             entity.set_xmin(xid);
         }
         super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
         // As for event inserts, reserve resident/WAL payload overlap
         // before publishing either the message or its metadata.
         let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
+        self.check_memory_line(queue, bytes)?;
         let admission = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             "queue push",
@@ -1763,6 +1883,41 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
+        let answer = self.run_queue_command(raw_query, cmd);
+        // "This message is gone", "the queue is empty", "this group exists":
+        // an answer without a write of its own must stay true after a crash.
+        let may_rest_on_others = match (&answer, cmd) {
+            (Err(_), _) => true,
+            (
+                _,
+                QueueCommand::Purge { .. }
+                | QueueCommand::Move { .. }
+                | QueueCommand::GroupCreate { .. },
+            ) => true,
+            (
+                Ok(answer),
+                QueueCommand::Pop { .. }
+                | QueueCommand::GroupRead { .. }
+                | QueueCommand::Claim { .. },
+            ) => answer.result.records.is_empty(),
+            _ => false,
+        };
+        if may_rest_on_others {
+            self.wait_for_queued_log()?;
+        }
+        answer
+    }
+
+    fn wait_for_queued_log(&self) -> RedDBResult<()> {
+        (self.db().store().wait_for_queued_log())
+            .map_err(|error| RedDBError::Internal(error.to_string()))
+    }
+
+    fn run_queue_command(
+        &self,
+        raw_query: &str,
+        cmd: &QueueCommand,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let queues = match cmd {
             QueueCommand::Move {
                 source,
@@ -1826,7 +1981,19 @@ impl RedDBRuntime {
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
         );
         if !is_read_only {
-            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            // The others take messages out, also on an almost full disk.
+            let puts_in = matches!(
+                cmd,
+                QueueCommand::Push { .. }
+                    | QueueCommand::PushBatch { .. }
+                    | QueueCommand::GroupCreate { .. }
+                    | QueueCommand::Move { .. }
+            );
+            self.check_write(if puts_in {
+                crate::runtime::write_gate::WriteKind::Dml
+            } else {
+                crate::runtime::write_gate::WriteKind::Delete
+            })?;
         }
         let pushed = match cmd {
             QueueCommand::Push { value, .. } => std::slice::from_ref(value),
@@ -1859,7 +2026,7 @@ impl RedDBRuntime {
                 dedup_key,
             } => {
                 let store = self.inner.db.snapshot().store();
-                ensure_queue_exists(store.as_ref(), queue)?;
+                let this = ensure_queue_exists(store.as_ref(), queue)?;
                 let config = self.cached_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
                     return Err(RedDBError::Query(format!(
@@ -1885,34 +2052,8 @@ impl RedDBRuntime {
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
-                        let mut result = UnifiedResult::with_columns(vec![
-                            "message_id".into(),
-                            "side".into(),
-                            "queue".into(),
-                        ]);
-                        let mut record = UnifiedRecord::new();
-                        record.set("message_id", Value::text(message_id_string(existing_id)));
-                        record.set(
-                            "side",
-                            Value::text(match side {
-                                QueueSide::Left => "left".to_string(),
-                                QueueSide::Right => "right".to_string(),
-                            }),
-                        );
-                        record.set("queue", Value::text(queue.clone()));
-                        result.push(record);
-
-                        return Ok(RuntimeQueryResult {
-                            query: raw_query.to_string(),
-                            mode: QueryMode::Sql,
-                            statement: "queue_push",
-                            engine: "runtime-queue",
-                            result,
-                            affected_rows: 1,
-                            statement_type: "insert",
-                            bookmark: None,
-                            notice: None,
-                        });
+                        self.wait_for_queued_log()?;
+                        return Ok(queue_push_answer(raw_query, queue, *side, existing_id));
                     }
                 }
                 let PreparedQueuePush {
@@ -1928,56 +2069,6 @@ impl RedDBRuntime {
                     value.clone(),
                     *priority,
                 )?;
-                let id = if self.current_xid().is_none()
-                    && !UnifiedStore::deferred_store_wal_capture_active()
-                    && dedup_key.is_none()
-                    && available.is_none()
-                    && key.is_none()
-                    && config.ttl_ms.is_none()
-                    && config.max_size.is_none()
-                {
-                    entity.id = store.next_entity_id();
-                    let id = entity.id;
-                    store
-                        .publish_rows(crate::storage::unified::store::RowPublication {
-                            versioned_update: None,
-                            replacements: Vec::new(),
-                            inserts: vec![(queue.clone(), entity, None)],
-                            deletes: Vec::new(),
-                        })
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    id
-                } else {
-                    store
-                        .insert_auto(queue, entity)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?
-                };
-                let mut remembered = None;
-                if let Some(dedup_key) = dedup_key.as_deref() {
-                    let window_ms = config
-                        .dedup_window_ms
-                        .unwrap_or(reddb_rql::ast::DEFAULT_QUEUE_DEDUP_WINDOW_MS);
-                    let expires_at_ns =
-                        now_ns().saturating_add(window_ms.saturating_mul(1_000_000));
-                    let metadata_id = record_queue_dedup(
-                        store.as_ref(),
-                        queue,
-                        dedup_key,
-                        id,
-                        expires_at_ns,
-                        self.queue_dedup_tenant(queue).as_deref(),
-                    )?;
-                    remembered = Some(metadata_id);
-                    self.stamp_xmin_if_in_txn(QUEUE_META_COLLECTION, metadata_id);
-                    if self.current_xid().is_some() {
-                        self.record_pending_queue_dedup(
-                            current_connection_id(),
-                            queue,
-                            dedup_key,
-                            metadata_id,
-                        );
-                    }
-                }
                 // Resolve per-message availability (issue #722): DELAY is
                 // relative to the push instant, AVAILABLE AT carries an
                 // absolute unix-ms. Both collapse to a unix-ns timestamp
@@ -1988,17 +2079,115 @@ impl RedDBRuntime {
                     }
                     reddb_rql::ast::QueueAvailability::AtUnixMs(ms) => ms.saturating_mul(1_000_000),
                 });
-                let has_meta =
-                    config.ttl_ms.is_some() || available_at_ns.is_some() || key.is_some();
-                if has_meta {
-                    store
-                        .set_metadata(
-                            queue,
-                            id,
-                            queue_message_metadata(config.ttl_ms, available_at_ns, key.as_deref()),
-                        )
+                let metadata = (config.ttl_ms.is_some()
+                    || available_at_ns.is_some()
+                    || key.is_some())
+                .then(|| queue_message_metadata(config.ttl_ms, available_at_ns, key.as_deref()));
+                let window_ms = config
+                    .dedup_window_ms
+                    .unwrap_or(reddb_rql::ast::DEFAULT_QUEUE_DEDUP_WINDOW_MS);
+                let expires_at_ns = now_ns().saturating_add(window_ms.saturating_mul(1_000_000));
+                let tenant = dedup_key
+                    .as_ref()
+                    .and_then(|_| self.queue_dedup_tenant(queue));
+                let mut stored = None;
+                let mut remembered = None;
+                let id = if self.queue_autocommit(store.as_ref()) {
+                    entity.id = store.next_entity_id();
+                    let id = entity.id;
+                    let mut rows = RowPublication {
+                        inserts: vec![(queue.clone(), entity, metadata)],
+                        ..Default::default()
+                    };
+                    if let Some(dedup_key) = dedup_key.as_deref() {
+                        let row = new_meta_row(
+                            store.as_ref(),
+                            queue_dedup_fields(
+                                queue,
+                                dedup_key,
+                                id,
+                                expires_at_ns,
+                                tenant.as_deref(),
+                            ),
+                        )?;
+                        rows.inserts
+                            .push((QUEUE_META_COLLECTION.to_string(), row, None));
+                    }
+                    let refuse = self.refuse_queue_push(
+                        queue,
+                        this,
+                        dedup_key.as_deref(),
+                        config.max_size,
+                        1,
+                    );
+                    // An open transaction with a push of the same key learns of
+                    // this one at its COMMIT.
+                    let pushed = dedup_key
+                        .clone()
+                        .map(|key| (self.snapshot_manager(), queue.clone(), tenant.clone(), key));
+                    let refuse = move |store: &UnifiedStore, previous: &[RowPublication]| {
+                        let refused = refuse(store, previous)?;
+                        if let (None, Some((manager, queue, tenant, key))) = (&refused, &pushed) {
+                            manager.note_committed_keys(
+                                manager.allocate_committed_xid(),
+                                QUEUE_META_COLLECTION,
+                                [(queue.as_str(), tenant.as_deref(), key.as_str())],
+                            );
+                        }
+                        Ok(refused)
+                    };
+                    match self.store_queue_rows_unless(rows, dedup_key.is_some(), refuse)? {
+                        Ok(rows) => stored = Some(rows),
+                        Err(existing_id) => {
+                            return Ok(queue_push_answer(raw_query, queue, *side, existing_id))
+                        }
+                    }
+                    id
+                } else {
+                    let _publication = hold_queue(store.as_ref(), queue, &this)?;
+                    let id = store
+                        .insert_auto(queue, entity)
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                }
+                    if let Some(dedup_key) = dedup_key.as_deref() {
+                        let metadata_id = record_queue_dedup(
+                            store.as_ref(),
+                            queue,
+                            dedup_key,
+                            id,
+                            expires_at_ns,
+                            tenant.as_deref(),
+                        )?;
+                        remembered = Some(metadata_id);
+                        self.stamp_xmin_if_in_txn(QUEUE_META_COLLECTION, metadata_id);
+                        if self.current_xid().is_some() {
+                            self.record_pending_queue_dedup(
+                                current_connection_id(),
+                                queue,
+                                tenant.as_deref(),
+                                dedup_key,
+                                metadata_id,
+                            );
+                        } else {
+                            // A versioned queue: a transaction of this one
+                            // command, which holds the publication lock.
+                            let manager = self.snapshot_manager();
+                            let writer = self
+                                .graph_insert_xid()
+                                .unwrap_or_else(|| manager.allocate_committed_xid());
+                            manager.note_committed_keys(
+                                writer,
+                                QUEUE_META_COLLECTION,
+                                [(queue.as_str(), tenant.as_deref(), dedup_key)],
+                            );
+                        }
+                    }
+                    if let Some(metadata) = metadata {
+                        store
+                            .set_metadata(queue, id, metadata)
+                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    }
+                    id
+                };
                 if self.queue_hot_eligible(store.as_ref(), queue) {
                     self.queue_hot_index().record_pushed(
                         queue,
@@ -2008,12 +2197,15 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                let sent = self
-                    .send_stored_messages(queue, &[id])
-                    .and(self.send_queue_meta(
-                        crate::replication::cdc::ChangeOperation::Insert,
-                        remembered.as_slice(),
-                    ));
+                let sent = match stored {
+                    Some(rows) => rows.send(),
+                    None => self
+                        .send_stored_messages(queue, &[id])
+                        .and(self.send_queue_meta(
+                            crate::replication::cdc::ChangeOperation::Insert,
+                            remembered.as_slice(),
+                        )),
+                };
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
@@ -2022,34 +2214,7 @@ impl RedDBRuntime {
                 self.invalidate_queue_result_cache(queue);
                 sent?;
 
-                let mut result = UnifiedResult::with_columns(vec![
-                    "message_id".into(),
-                    "side".into(),
-                    "queue".into(),
-                ]);
-                let mut record = UnifiedRecord::new();
-                record.set("message_id", Value::text(message_id_string(id)));
-                record.set(
-                    "side",
-                    Value::text(match side {
-                        QueueSide::Left => "left".to_string(),
-                        QueueSide::Right => "right".to_string(),
-                    }),
-                );
-                record.set("queue", Value::text(queue.clone()));
-                result.push(record);
-
-                Ok(RuntimeQueryResult {
-                    query: raw_query.to_string(),
-                    mode: QueryMode::Sql,
-                    statement: "queue_push",
-                    engine: "runtime-queue",
-                    result,
-                    affected_rows: 1,
-                    statement_type: "insert",
-                    bookmark: None,
-                    notice: None,
-                })
+                Ok(queue_push_answer(raw_query, queue, *side, id))
             }
             QueueCommand::PushBatch {
                 queue,
@@ -2065,7 +2230,7 @@ impl RedDBRuntime {
                     ));
                 }
                 let store = self.inner.db.snapshot().store();
-                ensure_queue_exists(store.as_ref(), queue)?;
+                let this = ensure_queue_exists(store.as_ref(), queue)?;
                 let config = self.cached_queue_config(store.as_ref(), queue);
                 if key.is_some() && config.priority {
                     return Err(RedDBError::Query(format!(
@@ -2085,27 +2250,7 @@ impl RedDBRuntime {
                     config.max_attempts,
                 )?;
                 if let Some(max_size) = config.max_size {
-                    let threshold = max_size.saturating_sub(values.len()).saturating_add(1);
-                    let full = if values.len() > max_size {
-                        true
-                    } else {
-                        match super::queue_storage_index::capacity_reached(self, queue, threshold)?
-                        {
-                            Some(full) => full,
-                            None => queue_capacity_reached_by_scan(
-                                self,
-                                store.as_ref(),
-                                queue,
-                                threshold,
-                            )?,
-                        }
-                    };
-                    if full {
-                        return Err(RedDBError::Query(format!(
-                            "queue '{}' is full (max_size={max_size})",
-                            queue
-                        )));
-                    }
+                    self.check_queue_capacity(store.as_ref(), queue, max_size, values.len())?;
                 }
 
                 let (positions, push_guard) =
@@ -2128,7 +2273,7 @@ impl RedDBRuntime {
                         None
                     };
 
-                let xid = self.current_xid();
+                let xid = self.write_xid(queue);
                 let mut entities = Vec::with_capacity(values.len());
                 let mut total_bytes: u64 = 0;
                 for (value, &position) in values.iter().zip(&positions) {
@@ -2157,6 +2302,7 @@ impl RedDBRuntime {
                     entities.push(entity);
                 }
 
+                self.check_memory_line(queue, total_bytes)?;
                 let _admission = self.admit_non_evictable_growth(
                     crate::storage::memory_pools::MemoryPool::SegmentArena,
                     "queue push batch",
@@ -2165,10 +2311,8 @@ impl RedDBRuntime {
 
                 let mut pushed_ids = Vec::with_capacity(entities.len());
                 let mut pushed_pairs = Vec::with_capacity(entities.len());
-                if xid.is_none()
-                    && !UnifiedStore::deferred_store_wal_capture_active()
-                    && config.max_size.is_none()
-                {
+                let mut stored = None;
+                if self.queue_autocommit(store.as_ref()) {
                     let mut inserts = Vec::with_capacity(entities.len());
                     for (mut entity, &position) in entities.into_iter().zip(&positions) {
                         let id = store.next_entity_id();
@@ -2177,16 +2321,16 @@ impl RedDBRuntime {
                         pushed_pairs.push((position, id.raw()));
                         inserts.push((queue.clone(), entity, shared_meta.clone()));
                     }
-                    store
-                        .publish_rows(crate::storage::unified::store::RowPublication {
-                            versioned_update: None,
-                            replacements: Vec::new(),
-                            inserts,
-                            deletes: Vec::new(),
-                        })
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    let rows = RowPublication {
+                        inserts,
+                        ..Default::default()
+                    };
+                    let refuse =
+                        self.refuse_queue_push(queue, this, None, config.max_size, values.len());
+                    stored = self.store_queue_rows_unless(rows, false, refuse)?.ok();
                 } else {
                     for (entity, &position) in entities.into_iter().zip(&positions) {
+                        let _publication = hold_queue(store.as_ref(), queue, &this)?;
                         let id = store
                             .insert_auto(queue, entity)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -2209,7 +2353,10 @@ impl RedDBRuntime {
                     );
                 }
                 drop(push_guard);
-                let sent = self.send_stored_messages(queue, &pushed_ids);
+                let sent = match stored {
+                    Some(rows) => rows.send(),
+                    None => self.send_stored_messages(queue, &pushed_ids),
+                };
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
                 sent?;
@@ -2366,13 +2513,7 @@ impl RedDBRuntime {
                         "create",
                     ));
                 }
-                let group_id = save_queue_group(store.as_ref(), queue, group)?;
-                self.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Insert,
-                    QUEUE_META_COLLECTION,
-                    group_id.raw(),
-                    "queue_meta",
-                )?;
+                self.create_queue_group(store.as_ref(), queue, group)?;
                 if self.queue_hot_eligible(store.as_ref(), queue) {
                     self.queue_hot_index().record_known_group(queue, group);
                 }
@@ -3493,7 +3634,7 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), source)?;
-        ensure_queue_exists(store.as_ref(), destination)?;
+        let this = ensure_queue_exists(store.as_ref(), destination)?;
         let source_config = load_queue_config(store.as_ref(), source);
         let destination_config = load_queue_config(store.as_ref(), destination);
         let source_dlq = queue_is_dead_letter_target(store.as_ref(), source);
@@ -3567,49 +3708,31 @@ impl RedDBRuntime {
             }
         }
 
-        let xid = self.current_xid();
-        let (positions, _push) = self.reserve_queue_positions(
-            store.as_ref(),
-            destination,
-            QueueSide::Right,
-            selected.len(),
-        )?;
-        let mut inserted = Vec::new();
-        for (message, &position) in selected.iter().zip(&positions) {
-            match insert_moved_queue_message(
-                store.as_ref(),
-                destination,
-                position,
+        let moved = if self.queue_autocommit(store.as_ref()) {
+            self.move_queue_messages(
+                &store,
+                source,
+                (destination, &this),
                 &destination_config,
-                message,
-                xid,
-            ) {
-                Ok(id) => inserted.push(id),
-                Err(err) => {
-                    for id in inserted {
-                        let _ = store.delete(destination, id);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        // The replicas get the messages before they lose them in the source
-        // queue: after an error they can be in both queues, but not in none.
-        self.send_stored_messages(destination, &inserted)?;
-
-        let (move_lifecycle, _move_ps, move_txn) = runtime_lifecycle(self, source);
-        for message in &selected {
-            move_lifecycle
-                .delete_with_state(source, message.id.raw(), &move_txn)
-                .map_err(map_qse)?;
-        }
+                &selected,
+            )
+        } else {
+            self.move_queue_messages_in_transaction(
+                &store,
+                source,
+                (destination, &this),
+                &destination_config,
+                &selected,
+            )
+        };
+        // Also after an error: some of the messages can have moved.
         if !selected.is_empty() {
             self.queue_hot_index().invalidate_queue(source);
             self.queue_hot_index().invalidate_queue(destination);
             self.invalidate_queue_result_cache(source);
             self.invalidate_queue_result_cache(destination);
         }
+        moved?;
 
         let selected_count = selected.len() as u64;
         self.audit_log().record_event(
@@ -3650,6 +3773,124 @@ impl RedDBRuntime {
             bookmark: None,
             notice: None,
         })
+    }
+
+    /// Moves messages in writes that each store some of them in the destination
+    /// and remove the same ones from the source, also for the replicas: after a
+    /// crash, every message is in one of the two queues, on every server.
+    fn move_queue_messages(
+        &self,
+        store: &UnifiedStore,
+        source: &str,
+        (destination, this): (&str, &ThisCollection),
+        config: &QueueRuntimeConfig,
+        messages: &[QueueMessageView],
+    ) -> RedDBResult<()> {
+        /// Together with the deliveries, far below the limits for one
+        /// transaction on the way to a replica.
+        const MESSAGES: usize = 1_024;
+        const BYTES: usize = 512 * 1024;
+
+        let mut rest = messages;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let count = rest
+                .iter()
+                .take(MESSAGES)
+                .take_while(|message| {
+                    let fits = bytes < BYTES;
+                    bytes +=
+                        crate::storage::unified::memory_size::value_heap_bytes(&message.payload);
+                    fits
+                })
+                .count();
+            let (now, later) = rest.split_at(count);
+            rest = later;
+
+            let (positions, positions_guard) =
+                self.reserve_queue_positions(store, destination, QueueSide::Right, count)?;
+            let mut rows = RowPublication::default();
+            for (message, position) in now.iter().zip(positions) {
+                let (mut entity, metadata) =
+                    moved_queue_message(store, destination, config, message, position, None)?;
+                entity.id = store.next_entity_id();
+                rows.inserts
+                    .push((destination.to_string(), entity, metadata));
+                rows.deletes.push((source.to_string(), message.id));
+                let state =
+                    super::primary_queue_store::message_state_rows(store, source, message.id.raw());
+                rows.deletes.extend(
+                    state
+                        .into_iter()
+                        .map(|id| (QUEUE_META_COLLECTION.to_string(), id)),
+                );
+            }
+            let too_many =
+                self.refuse_queue_push(destination, this.clone(), None, config.max_size, count);
+            let taken: Vec<EntityId> = now.iter().map(|message| message.id).collect();
+            let from = source.to_string();
+            let stored = self.store_queue_rows_unless(rows, true, move |store, previous| {
+                for id in taken {
+                    if super::queue_records::taken_before(previous, &from, id)
+                        || store.try_get(&from, id, usize::MAX)?.is_none()
+                    {
+                        return Err(RedDBError::Query(format!(
+                            "message '{}' is no longer available on queue '{from}'",
+                            id.raw()
+                        )));
+                    }
+                }
+                too_many(store, previous)
+            })?;
+            drop(positions_guard);
+            for message in now {
+                forget_queue_message_lock(self, source, message.id);
+            }
+            if let Ok(stored) = stored {
+                stored.send()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// MOVE inside a transaction or a versioned operation, which makes all of
+    /// its changes visible together.
+    fn move_queue_messages_in_transaction(
+        &self,
+        store: &UnifiedStore,
+        source: &str,
+        (destination, this): (&str, &ThisCollection),
+        config: &QueueRuntimeConfig,
+        messages: &[QueueMessageView],
+    ) -> RedDBResult<()> {
+        let xid = self.write_xid(destination);
+        let (positions, _push) =
+            self.reserve_queue_positions(store, destination, QueueSide::Right, messages.len())?;
+        let mut inserted = Vec::new();
+        for (message, &position) in messages.iter().zip(&positions) {
+            let stored = hold_queue(store, destination, this).and_then(|_publication| {
+                insert_moved_queue_message(store, destination, position, config, message, xid)
+            });
+            match stored {
+                Ok(id) => inserted.push(id),
+                Err(err) => {
+                    for id in inserted {
+                        let _ = store.delete(destination, id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        // The replicas get the messages before they lose them in the source
+        // queue: after an error they can be in both queues, but not in none.
+        self.send_stored_messages(destination, &inserted)?;
+        let (lifecycle, _store, txn) = runtime_lifecycle(self, source);
+        for message in messages {
+            lifecycle
+                .delete_with_state(source, message.id.raw(), &txn)
+                .map_err(map_qse)?;
+        }
+        Ok(())
     }
 
     /// Issue #723: routine retries are observable through metrics
@@ -3773,6 +4014,8 @@ impl RedDBRuntime {
         let affected_rows = delivered.len() as u64;
         if affected_rows > 0 {
             self.invalidate_result_cache();
+        } else {
+            self.wait_for_queued_log()?;
         }
 
         Ok(RuntimeQueryResult {
@@ -3817,11 +4060,30 @@ fn validate_queue_claim_shape(query: &UpdateQuery) -> RedDBResult<()> {
     Ok(())
 }
 
-fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<()> {
-    if store.get_collection(queue).is_some() {
-        Ok(())
+fn ensure_queue_exists(store: &UnifiedStore, queue: &str) -> RedDBResult<ThisCollection> {
+    ThisCollection::named(store, queue).ok_or_else(|| queue_not_found(queue))
+}
+
+fn queue_not_found(queue: &str) -> RedDBError {
+    RedDBError::NotFound(format!("queue '{queue}' not found"))
+}
+
+/// Keeps `queue` from being dropped until a message of a transaction or of a
+/// versioned operation is stored. Storing it would make a queue without a
+/// definition if it is gone already. All other writers wait for this lock, so
+/// it is taken for each message, as storing one does anyway.
+fn hold_queue<'a>(
+    store: &'a UnifiedStore,
+    queue: &str,
+    this: &ThisCollection,
+) -> RedDBResult<PublicationFenceGuard<'a>> {
+    #[cfg(test)]
+    super::lock_order::before_storing();
+    let publication = store.vault_publication_lock.lock();
+    if this.is_still(store, queue) {
+        Ok(publication)
     } else {
-        Err(RedDBError::NotFound(format!("queue '{}' not found", queue)))
+        Err(queue_not_found(queue))
     }
 }
 
@@ -3898,26 +4160,19 @@ pub(super) fn queue_mode_str(store: &UnifiedStore, queue: &str) -> &'static str 
     load_queue_config(store, queue).mode.as_str()
 }
 
-fn save_queue_config(
-    store: &UnifiedStore,
-    queue: &str,
-    config: &QueueRuntimeConfig,
-) -> RedDBResult<EntityId> {
-    match super::queue_storage_index::subject_rows_store(store, "queue_config", queue, None, None)?
-    {
-        Some(rows) => {
-            for (id, _) in rows {
-                let _ = super::vcs_queue::delete_metadata(store, id);
-            }
-        }
-        None => {
-            let _ = remove_meta_rows(store, |row| {
-                row_text(row, "kind").as_deref() == Some("queue_config")
-                    && row_text(row, "queue").as_deref() == Some(queue)
-            });
-        }
-    }
+fn queue_config_rows(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<EntityId>> {
+    let rows =
+        super::queue_storage_index::subject_rows_store(store, "queue_config", queue, None, None)?;
+    Ok(match rows {
+        Some(rows) => rows.into_iter().map(|(id, _)| id).collect(),
+        None => meta_row_ids(store, |row| {
+            row_text(row, "kind").as_deref() == Some("queue_config")
+                && row_text(row, "queue").as_deref() == Some(queue)
+        }),
+    })
+}
 
+fn queue_config_fields(queue: &str, config: &QueueRuntimeConfig) -> HashMap<String, Value> {
     let mut fields = HashMap::new();
     fields.insert("kind".to_string(), Value::text("queue_config".to_string()));
     fields.insert("queue".to_string(), Value::text(queue.to_string()));
@@ -3974,7 +4229,7 @@ fn save_queue_config(
         "lease_durability".to_string(),
         Value::text(config.lease_durability.as_str().to_string()),
     );
-    insert_meta_row(store, fields)
+    fields
 }
 
 impl RedDBRuntime {
@@ -4001,7 +4256,7 @@ impl RedDBRuntime {
             return;
         };
         // The primary wrote a new row for the changed settings and deleted the
-        // old one, which is not in the log.
+        // old one. Inside a transaction, that removal is not in the log.
         if let Some(meta) = store.get_collection(QUEUE_META_COLLECTION) {
             let old = meta.query_all(|other| {
                 other.id != entity.id
@@ -4149,6 +4404,10 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
 }
 
 fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<EntityId> {
+    insert_meta_row(store, queue_group_fields(queue, group))
+}
+
+fn queue_group_fields(queue: &str, group: &str) -> HashMap<String, Value> {
     let mut fields = HashMap::new();
     fields.insert("kind".to_string(), Value::text("queue_group".to_string()));
     fields.insert("queue".to_string(), Value::text(queue.to_string()));
@@ -4157,7 +4416,7 @@ fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResu
         "created_at_ns".to_string(),
         Value::UnsignedInteger(now_ns()),
     );
-    insert_meta_row(store, fields)
+    fields
 }
 
 pub(super) fn load_pending_entries(
@@ -4605,6 +4864,27 @@ fn insert_moved_queue_message(
     message: &QueueMessageView,
     xid: Option<u64>,
 ) -> RedDBResult<EntityId> {
+    let (entity, metadata) = moved_queue_message(store, queue, config, message, position, xid)?;
+    let id = store
+        .insert_auto(queue, entity)
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    if let Some(metadata) = metadata {
+        store
+            .set_metadata(queue, id, metadata)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    }
+    Ok(id)
+}
+
+/// The row for `message` in the queue that it moves to.
+fn moved_queue_message(
+    store: &UnifiedStore,
+    queue: &str,
+    config: &QueueRuntimeConfig,
+    message: &QueueMessageView,
+    position: u64,
+    xid: Option<u64>,
+) -> RedDBResult<(UnifiedEntity, Option<Metadata>)> {
     let mut entity = UnifiedEntity::new(
         EntityId::new(0),
         EntityKind::QueueMessage {
@@ -4613,11 +4893,7 @@ fn insert_moved_queue_message(
         },
         EntityData::QueueMessage(Box::new(QueueMessageData {
             payload: message.payload.clone(),
-            priority: if config.priority {
-                Some(message.priority)
-            } else {
-                None
-            },
+            priority: config.priority.then_some(message.priority),
             enqueued_at_ns: message.enqueued_at_ns,
             attempts: 0,
             max_attempts: config.max_attempts,
@@ -4628,19 +4904,42 @@ fn insert_moved_queue_message(
         entity.set_xmin(xid);
     }
     super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
-    let id = store
-        .insert_auto(queue, entity)
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-    if config.ttl_ms.is_some() || message.ordering_key.is_some() {
-        store
-            .set_metadata(
-                queue,
-                id,
-                queue_message_metadata(config.ttl_ms, None, message.ordering_key.as_deref()),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    let metadata = (config.ttl_ms.is_some() || message.ordering_key.is_some())
+        .then(|| queue_message_metadata(config.ttl_ms, None, message.ordering_key.as_deref()));
+    Ok((entity, metadata))
+}
+
+fn queue_push_answer(
+    raw_query: &str,
+    queue: &str,
+    side: QueueSide,
+    message: EntityId,
+) -> RuntimeQueryResult {
+    let mut result =
+        UnifiedResult::with_columns(vec!["message_id".into(), "side".into(), "queue".into()]);
+    let mut record = UnifiedRecord::new();
+    record.set("message_id", Value::text(message_id_string(message)));
+    record.set(
+        "side",
+        Value::text(match side {
+            QueueSide::Left => "left".to_string(),
+            QueueSide::Right => "right".to_string(),
+        }),
+    );
+    record.set("queue", Value::text(queue.to_string()));
+    result.push(record);
+
+    RuntimeQueryResult {
+        query: raw_query.to_string(),
+        mode: QueryMode::Sql,
+        statement: "queue_push",
+        engine: "runtime-queue",
+        result,
+        affected_rows: 1,
+        statement_type: "insert",
+        bookmark: None,
+        notice: None,
     }
-    Ok(id)
 }
 
 fn queue_projection_default_columns() -> Vec<String> {
@@ -5073,23 +5372,7 @@ pub(super) fn insert_meta_row(
     store: &UnifiedStore,
     fields: HashMap<String, Value>,
 ) -> RedDBResult<EntityId> {
-    let created = store.get_collection(QUEUE_META_COLLECTION).is_none();
-    let _ = store.get_or_create_collection(QUEUE_META_COLLECTION);
-    if created {
-        super::queue_storage_index::prepare_meta_store(store)?;
-    }
-    let mut entity = UnifiedEntity::new(
-        EntityId::new(0),
-        EntityKind::TableRow {
-            table: Arc::from(QUEUE_META_COLLECTION),
-            row_id: 0,
-        },
-        EntityData::Row(RowData {
-            columns: Vec::new(),
-            named: Some(Box::new(fields)),
-            schema: None,
-        }),
-    );
+    let mut entity = new_meta_row(store, fields)?;
     super::queue_transactions::stamp(store, &mut entity);
     super::vcs_queue::stamp_entity(store, QUEUE_META_COLLECTION, &mut entity)?;
     // The commands that change settings and groups send those rows themselves.
@@ -5110,24 +5393,50 @@ pub(super) fn insert_meta_row(
     Ok(id)
 }
 
+/// A row for `red.queue.meta` that is not stored yet.
+pub(super) fn new_meta_row(
+    store: &UnifiedStore,
+    fields: HashMap<String, Value>,
+) -> RedDBResult<UnifiedEntity> {
+    let created = store.get_collection(QUEUE_META_COLLECTION).is_none();
+    let _ = store.get_or_create_collection(QUEUE_META_COLLECTION);
+    if created {
+        super::queue_storage_index::prepare_meta_store(store)?;
+    }
+    Ok(UnifiedEntity::new(
+        store.next_entity_id(),
+        EntityKind::TableRow {
+            table: Arc::from(QUEUE_META_COLLECTION),
+            row_id: 0,
+        },
+        EntityData::Row(RowData {
+            columns: Vec::new(),
+            named: Some(Box::new(fields)),
+            schema: None,
+        }),
+    ))
+}
+
 pub(super) fn remove_meta_rows(
     store: &UnifiedStore,
     predicate: impl Fn(&RowData) -> bool + Sync,
 ) -> Vec<EntityId> {
-    let rows = match super::vcs_queue::metadata_rows(store, predicate) {
-        Ok(rows) => rows,
+    let mut rows = meta_row_ids(store, predicate);
+    rows.retain(|&id| super::vcs_queue::delete_metadata(store, id).is_ok());
+    rows
+}
+
+pub(super) fn meta_row_ids(
+    store: &UnifiedStore,
+    predicate: impl Fn(&RowData) -> bool + Sync,
+) -> Vec<EntityId> {
+    match super::vcs_queue::metadata_rows(store, predicate) {
+        Ok(rows) => rows.into_iter().map(|(id, _)| id).collect(),
         Err(error) => {
             super::vcs_queue::record_error(error);
-            return Vec::new();
-        }
-    };
-    let mut deleted = Vec::with_capacity(rows.len());
-    for (id, _) in rows {
-        if super::vcs_queue::delete_metadata(store, id).is_ok() {
-            deleted.push(id);
+            Vec::new()
         }
     }
-    deleted
 }
 
 pub(super) fn reclaim_expired_queue_dedup(
@@ -5168,6 +5477,17 @@ pub(super) fn record_queue_dedup(
     expires_at_ns: u64,
     tenant: Option<&str>,
 ) -> RedDBResult<EntityId> {
+    let fields = queue_dedup_fields(queue, dedup_key, message_id, expires_at_ns, tenant);
+    insert_meta_row(store, fields)
+}
+
+fn queue_dedup_fields(
+    queue: &str,
+    dedup_key: &str,
+    message_id: EntityId,
+    expires_at_ns: u64,
+    tenant: Option<&str>,
+) -> HashMap<String, Value> {
     let mut fields = HashMap::new();
     if let Some(tenant) = tenant {
         fields.insert("tenant".to_string(), Value::text(tenant.to_string()));
@@ -5186,7 +5506,7 @@ pub(super) fn record_queue_dedup(
         "expires_at_ns".to_string(),
         Value::UnsignedInteger(expires_at_ns),
     );
-    insert_meta_row(store, fields)
+    fields
 }
 
 pub(super) fn delete_meta_entity(store: &UnifiedStore, entity_id: EntityId) {

@@ -71,6 +71,8 @@ runs it, not those of whoever registered the aggregate.
 
 - `CA_REGISTER`, `CA_REFRESH`, `CA_QUERY` and `CA_STATE` need `SELECT` on the
   source table, including the aggregated column.
+- `CA_LIST` leaves out the aggregates whose source table the user can't
+  `SELECT`.
 - `CA_DROP` needs the right to drop the aggregate, as `DROP VIEW` does for a
   view. So does `CA_REGISTER` with a name that is already taken, unless the
   aggregate has the same definition and no buckets yet. An application can

@@ -313,6 +313,8 @@ pub struct RedDBServer {
     execution_admission: ExecutionAdmission,
     /// Shared by all listeners and clones using this execution limit.
     buffered_pool: Arc<axum_edge::BufferedPool>,
+    /// The last `/metrics` page, for all listeners.
+    kept_metrics: Arc<handlers_admin_metrics::KeptMetrics>,
     /// Small, independently bounded admission reserve for Kubernetes health
     /// probes. A saturated query pool must not make a healthy process fail
     /// readiness and disappear from its EndpointSlice. Only the four exact
@@ -469,6 +471,7 @@ impl RedDBServer {
             http_limiter: HttpConnectionLimiter::new(http_limits.max_handlers),
             execution_admission,
             buffered_pool: Arc::default(),
+            kept_metrics: Arc::default(),
             rest_meter: Arc::default(),
             rest_publications: Arc::default(),
             health_limiter: HttpConnectionLimiter::new(HEALTH_HANDLER_CAP),

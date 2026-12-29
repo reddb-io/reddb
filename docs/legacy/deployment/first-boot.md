@@ -235,9 +235,7 @@ Initial config comes from three layers:
   `/etc/reddb/config.json`. It replaces the defaults on the first start. Later it is written
   only when a key is absent.
 
-**Up to v1.62.26, the file doesn't set most settings.** Don't use it for backups or the log
-there: [see what to use instead](../reference/limitations.md#known-issues). The durability is
-set with `REDDB_DURABILITY` in every version.
+The file can't set the durability: use `REDDB_DURABILITY`.
 
 ## Policy-First Bootstrap
 

@@ -191,8 +191,7 @@ POST /admin/policies/simulate
 
 ## Changing Passwords
 
-Over HTTP, send the old and the new password. In v1.62.23, this request needs a
-token with the `write` or `admin` role:
+Every user can change their own password over HTTP. Send the old and the new one:
 
 ```bash
 curl -X POST http://127.0.0.1:5000/auth/change-password \

@@ -327,6 +327,35 @@ pub(crate) fn load(
     Ok(saved.find(|view| view.name == name))
 }
 
+/// The ID of the newest row saved for the view `name`, and the second it was
+/// saved in.
+pub(crate) fn definition_saved_at(
+    store: &crate::storage::unified::UnifiedStore,
+    name: &str,
+) -> RedDBResult<Option<(EntityId, u64)>> {
+    let Some(manager) = store.get_collection(CATALOG_COLLECTION) else {
+        return Ok(None);
+    };
+    let schema = manager.column_schema();
+    let mut newest: Option<(EntityId, u64)> = None;
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            if let EntityData::Row(row) = &entity.data {
+                let saved = field(row, schema.as_deref(), "name");
+                if matches!(saved, Some(Value::Text(saved)) if saved.as_ref() == name)
+                    && newest.is_none_or(|(id, _)| id.raw() < entity.id.raw())
+                {
+                    newest = Some((entity.id, entity.created_at));
+                }
+            }
+            true
+        })
+        .map_err(|err| {
+            RedDBError::Internal(format!("load materialized-view descriptors: {err}"))
+        })?;
+    Ok(newest)
+}
+
 /// Whether `view` is the one definition saved under its name.
 fn is_saved(
     store: &crate::storage::unified::UnifiedStore,

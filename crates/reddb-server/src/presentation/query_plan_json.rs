@@ -2,6 +2,14 @@ use crate::json::{Map, Value as JsonValue};
 use crate::runtime::RuntimeQueryExplain;
 use crate::storage::query::planner::CanonicalLogicalNode;
 
+/// An estimate, or `null` when it was left out for the caller.
+fn estimate_json(estimate: f64) -> JsonValue {
+    if estimate.is_nan() {
+        return JsonValue::Null;
+    }
+    JsonValue::Number(estimate)
+}
+
 pub(crate) fn query_explain_json(
     result: &RuntimeQueryExplain,
     mode: &str,
@@ -35,32 +43,26 @@ pub(crate) fn query_explain_json(
     );
 
     let mut cost = Map::new();
-    cost.insert("cpu".to_string(), JsonValue::Number(result.plan_cost.cpu));
-    cost.insert("io".to_string(), JsonValue::Number(result.plan_cost.io));
+    cost.insert("cpu".to_string(), estimate_json(result.plan_cost.cpu));
+    cost.insert("io".to_string(), estimate_json(result.plan_cost.io));
     cost.insert(
         "network".to_string(),
-        JsonValue::Number(result.plan_cost.network),
+        estimate_json(result.plan_cost.network),
     );
-    cost.insert(
-        "memory".to_string(),
-        JsonValue::Number(result.plan_cost.memory),
-    );
-    cost.insert(
-        "total".to_string(),
-        JsonValue::Number(result.plan_cost.total),
-    );
+    cost.insert("memory".to_string(), estimate_json(result.plan_cost.memory));
+    cost.insert("total".to_string(), estimate_json(result.plan_cost.total));
     object.insert("cost".to_string(), JsonValue::Object(cost));
     object.insert(
         "estimated_rows".to_string(),
-        JsonValue::Number(result.estimated_rows),
+        estimate_json(result.estimated_rows),
     );
     object.insert(
         "estimated_selectivity".to_string(),
-        JsonValue::Number(result.estimated_selectivity),
+        estimate_json(result.estimated_selectivity),
     );
     object.insert(
         "estimated_confidence".to_string(),
-        JsonValue::Number(result.estimated_confidence),
+        estimate_json(result.estimated_confidence),
     );
     object.insert(
         "passes_applied".to_string(),
@@ -108,19 +110,19 @@ pub(crate) fn logical_plan_json(node: &CanonicalLogicalNode) -> JsonValue {
     );
     object.insert(
         "estimated_rows".to_string(),
-        JsonValue::Number(node.estimated_rows),
+        estimate_json(node.estimated_rows),
     );
     object.insert(
         "estimated_selectivity".to_string(),
-        JsonValue::Number(node.estimated_selectivity),
+        estimate_json(node.estimated_selectivity),
     );
     object.insert(
         "estimated_confidence".to_string(),
-        JsonValue::Number(node.estimated_confidence),
+        estimate_json(node.estimated_confidence),
     );
     object.insert(
         "operator_cost".to_string(),
-        JsonValue::Number(node.operator_cost),
+        estimate_json(node.operator_cost),
     );
     object.insert(
         "children".to_string(),

@@ -35,6 +35,67 @@ CREATE TABLE files ("path" TEXT, "level" INT);
 INSERT INTO files ("path", "level") VALUES ('/a', 1);
 ```
 
+### Converting a value before a write
+
+RedDB applies a constant `CAST` before converting the result to the column
+type. The example discards the fractional part first, then stores the
+integer as text.
+
+```sql
+CREATE TABLE c (id INT, v TEXT);
+INSERT INTO c (id, v) VALUES (1, CAST(2.9 AS INTEGER));
+SELECT v FROM c;
+```
+
+The result is `'2'`. An `INT` column would store the number `2`.
+The same conversion applies to `UPDATE` and `ON CONFLICT DO UPDATE`.
+A failed conversion such as `CAST('x' AS INTEGER)` rejects the write even
+when the destination is `TEXT`.
+
+You can also bind a number. With `$1` bound to the number `3.9`, the following
+statement changes the value in the example table to `'3'`.
+
+```sql
+UPDATE c SET v = CAST($1 AS INTEGER)
+```
+
+### Copying a decimal into another column
+
+When you copy a `DECIMAL` to a `FLOAT` column, RedDB converts the numeric
+value. A `TEXT` column keeps all four decimal places.
+
+```sql
+CREATE TABLE src (id INT, d DECIMAL, v FLOAT);
+INSERT INTO src (id, d) VALUES (1, '1.5');
+CREATE TABLE dst (id INT, v FLOAT, t TEXT);
+INSERT INTO dst (id, v, t) SELECT id, d AS v, d AS t FROM src;
+UPDATE src SET v = d;
+SELECT v, t FROM dst;
+SELECT v FROM src;
+```
+
+Both `v` columns hold `1.5`. The text in `dst.t` is `'1.5000'`. Keep the
+original `DECIMAL` when you need exact decimal arithmetic. A `FLOAT` can
+round other values. A direct copy to an `INT` column accepts `20.0000`
+and rejects `1.5000`.
+
+### Copying the rows of a table
+
+`INSERT INTO ... SELECT` gives the values to the target by position. `SELECT *`
+from a table stands for its declared columns, in the order of `CREATE TABLE`:
+
+```sql
+CREATE TABLE people (name TEXT, city TEXT);
+INSERT INTO people (name, city) VALUES ('Ada', 'London');
+CREATE TABLE people_copy (name TEXT, city TEXT, note TEXT);
+INSERT INTO people_copy SELECT * FROM people;
+```
+
+Columns of the target that the `SELECT` has no value for, such as `note`, get
+their default. Name the columns in the `SELECT` when the source is a `JOIN`, a
+`UNION` or a collection without declared columns, such as documents, and when
+rows have fields that the table does not declare.
+
 ### Multiple Rows
 
 ```sql
@@ -43,17 +104,9 @@ INSERT INTO users (name, email, age) VALUES
   ($4, $5, $6)
 ```
 
-**Send about 100 rows in one `INSERT`.** A statement with too many rows is refused with
-`parser token limit exceeded`, and stores nothing. Split it into several. How many rows fit depends
-on the number of columns:
-
-| Columns | Rows that fit, with parameters | Rows that fit, values written in the statement |
-|--:|--:|--:|
-| 2 | 1,023 | 1,364 |
-| 5 | 481 | 681 |
-| 10 | 253 | 371 |
-| 20 | 131 | 194 |
-| 50 | 53 | 79 |
+**Send up to 1,000 rows in one `INSERT`.** A statement can have at most 1 MiB of text and 65,536
+values in all its rows together. A longer one is refused and stores nothing. Split it into
+several.
 
 For more rows at once, use [bulk insert](#bulk-insert). For vectors, see
 [Insert vectors in batches](../data-models/vectors.md#insert-vectors-in-batches).
@@ -197,12 +250,12 @@ curl -X POST http://127.0.0.1:5000/collections/embeddings/bulk/vectors \
 
 ### Large imports
 
-- **Use [bulk requests](#bulk-insert) with 10,000 rows or fewer.** One `INSERT` can hold
-  [far fewer](#multiple-rows).
+- **Use [bulk requests](#bulk-insert) with 10,000 rows or fewer.** One `INSERT` has
+  [a limit for its text](#multiple-rows).
 - **During a large import, run `POST /checkpoint` now and then, and once at the end.** Otherwise
   the server may stop saving in the background: memory, log and files grow, and the start after
   a crash takes long. Do this while no other client updates data.
-- **Don't use `COPY ... FROM '<file>'` for now:** it [can store wrong values](../reference/limitations.md#known-issues).
+- **A CSV file on the server's disk** can be loaded with [`COPY`](./maintenance.md#csv-import--copy).
 
 **For a large file, use `/bulk/rows`.** Scripts for a [file with JSON lines](../api/ingest.md#large-files)
 and a [CSV file](../api/ingest.md#a-csv-file).
@@ -315,7 +368,7 @@ INSERT INTO logs (message) VALUES ($1)
 ```
 
 > [!TIP]
-> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields.
+> Prefer `WITH TTL` and `WITH EXPIRES AT` over setting `_ttl` or `_ttl_ms` as column values. The `WITH` syntax is clearer, validated at parse time, and keeps expiration concerns separate from your data fields. If the table declares a column with one of these names, the value is stored in that column and sets no lifetime.
 
 ## Response
 

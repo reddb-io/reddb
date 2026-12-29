@@ -21,10 +21,12 @@ impl GrpcRuntime {
 
     /// Same rule as the HTTP `/physical/*` routes.
     fn require_platform_admin(&self) -> Result<(), Status> {
-        if self.runtime.caller_is_platform_admin() {
+        if self.runtime.caller_may_see_layout() {
             Ok(())
         } else {
-            Err(Status::permission_denied("platform admin required"))
+            Err(Status::permission_denied(
+                "platform admin required, with the right to read every collection",
+            ))
         }
     }
 
@@ -950,7 +952,10 @@ impl RedDb for GrpcRuntime {
                     as u64,
             }));
         }
-        let report = self.native_use_cases().health();
+        let runtime = self.runtime.clone();
+        let report = tokio::task::spawn_blocking(move || runtime.probe_status().health)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(HealthReply {
             healthy: report.is_healthy(),
             state: match report.state {
@@ -1053,7 +1058,10 @@ impl RedDb for GrpcRuntime {
     }
 
     async fn ready(&self, _request: Request<Empty>) -> Result<Response<HealthReply>, Status> {
-        let report = self.native_use_cases().health();
+        let runtime = self.runtime.clone();
+        let report = tokio::task::spawn_blocking(move || runtime.probe_status().health)
+            .await
+            .map_err(|error| Status::internal(error.to_string()))?;
         Ok(Response::new(HealthReply {
             healthy: report.is_healthy(),
             state: match report.state {
@@ -1115,12 +1123,17 @@ impl RedDb for GrpcRuntime {
     }
 
     async fn stats(&self, _request: Request<Empty>) -> Result<Response<StatsReply>, Status> {
-        let stats = self.runtime.stats();
+        let stats = self.runtime.stats_for_caller();
+        // The message has no value for "left out", so such a count is 0.
+        let count = |count: usize| match count {
+            crate::catalog::COUNT_LEFT_OUT => 0,
+            count => count as u64,
+        };
         Ok(Response::new(StatsReply {
             collection_count: stats.store.collection_count as u64,
-            total_entities: stats.store.total_entities as u64,
+            total_entities: count(stats.store.total_entities),
             total_memory_bytes: stats.store.total_memory_bytes as u64,
-            cross_ref_count: stats.store.cross_ref_count as u64,
+            cross_ref_count: count(stats.store.cross_ref_count),
             active_connections: stats.active_connections as u64,
             idle_connections: stats.idle_connections as u64,
             total_checkouts: stats.total_checkouts,
@@ -1937,6 +1950,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1953,6 +1967,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.declared_indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -1969,6 +1984,7 @@ impl RedDb for GrpcRuntime {
             None => self.runtime.indexes(),
         };
         self.retain_selectable(&mut indexes, |index| index.collection.as_deref());
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -2124,10 +2140,11 @@ impl RedDb for GrpcRuntime {
         self.runtime
             .authorize_index_maintenance(none_if_empty(&request.collection))
             .map_err(collection_access_status)?;
-        let indexes = self
+        let mut indexes = self
             .admin_use_cases()
             .rebuild_indexes(none_if_empty(&request.collection))
             .map_err(to_status)?;
+        self.runtime.leave_out_index_counts(&mut indexes);
         Ok(Response::new(json_payload_reply(
             crate::presentation::admin_json::indexes_json(&indexes),
         )))
@@ -2571,11 +2588,13 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<PrepareQueryRequest>,
     ) -> Result<Response<PrepareQueryReply>, Status> {
+        // The users of this listener share one registry.
+        let owner = grpc_request_identity(&request).map(|(user, _)| user);
         let sql = request.into_inner().query;
         let runtime = self.runtime.clone();
         let prepared_registry = Arc::clone(&self.prepared_registry);
         let prepared = grpc_spawn_blocking(&self.runtime, move || {
-            prepared_registry.prepare_auto_parameterized(&runtime, &sql)
+            prepared_registry.prepare_for(&runtime, &sql, owner)
         })
         .await?
         .map_err(grpc_query_request_error)?;
@@ -2597,8 +2616,11 @@ impl RedDb for GrpcRuntime {
             .iter()
             .map(|value| grpc_json_bind_to_param_value(value))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut request =
-            RuntimeQueryRequest::prepared(PreparedId::from_raw(inner.prepared_id), params);
+        let id = PreparedId::from_raw(inner.prepared_id);
+        self.prepared_registry
+            .check_owner(id, identity.as_ref().map(|(user, _)| user))
+            .map_err(grpc_query_request_error)?;
+        let mut request = RuntimeQueryRequest::prepared(id, params);
         if let Some(commit_policy) = commit_policy {
             request = request.with_commit_policy(commit_policy);
         }
@@ -3870,47 +3892,14 @@ impl RedDb for GrpcRuntime {
                 if !inline_ack_allowed {
                     continue;
                 }
-                primary.ack_replica_lsn_from_rpc(
+                runtime.ack_primary_replica_lsn_from_rpc(
+                    &primary,
                     &replica_id,
                     ack.applied_lsn,
                     ack.durable_lsn,
                     ack.apply_errors_total,
                     ack.divergence_total,
                 );
-                runtime.refresh_replication_flow_control();
-                let current_lsn = runtime
-                    .primary_logical_head_lsn()
-                    .max(runtime.replication_commit_lsn())
-                    .max(ack.applied_lsn)
-                    .max(ack.durable_lsn);
-                let needs_wal_prune = primary.wal_segment_bytes().is_some_and(|segment_bytes| {
-                    primary.should_check_wal_segment_prune(current_lsn, segment_bytes)
-                });
-                let needs_spool_prune = primary.spool_prune_candidate();
-                if needs_wal_prune || needs_spool_prune {
-                    // B-39: Offload WAL segment / `logical.wal` spool pruning
-                    // fire-and-forget behind a single-flight atomic gate so
-                    // 30–60 ms spool rewrites NEVER block inline binary ACKs on
-                    // the `StreamWalBidi` HTTP/2 reader task.
-                    if let Some(prune_guard) = primary.try_begin_background_prune() {
-                        let rt_prune = runtime.clone();
-                        let rid_prune = replica_id.clone();
-                        let applied_lsn = ack.applied_lsn;
-                        let durable_lsn = ack.durable_lsn;
-                        let apply_errors_total = ack.apply_errors_total;
-                        let divergence_total = ack.divergence_total;
-                        tokio::task::spawn_blocking(move || {
-                            let _guard = prune_guard;
-                            let _ = rt_prune.ack_primary_replica_lsn_from_rpc(
-                                &rid_prune,
-                                applied_lsn,
-                                durable_lsn,
-                                apply_errors_total,
-                                divergence_total,
-                            );
-                        });
-                    }
-                }
             }
         });
         Ok(Response::new(catalog_dispatch::account_stream(account, rx)))
@@ -3953,11 +3942,8 @@ impl RedDb for GrpcRuntime {
         let max_count = open.max_count;
         let await_data = open.await_data;
         let await_timeout_ms = open.await_timeout_ms.clamp(1, 30_000);
-        let mut current_lsn = repl
-            .logical_wal_spool
-            .as_ref()
-            .map(|spool| spool.current_lsn())
-            .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+        // The records can be ahead of the log file, which is written later.
+        let mut current_lsn = repl.current_logical_lsn();
         let mut oldest_available_lsn = repl
             .logical_wal_spool
             .as_ref()
@@ -4023,11 +4009,7 @@ impl RedDb for GrpcRuntime {
         if await_data && current_lsn <= since_lsn {
             let timeout = std::time::Duration::from_millis(await_timeout_ms);
             repl.await_logical_lsn_after(since_lsn, timeout).await;
-            current_lsn = repl
-                .logical_wal_spool
-                .as_ref()
-                .map(|spool| spool.current_lsn())
-                .unwrap_or_else(|| repl.wal_buffer.current_lsn());
+            current_lsn = repl.current_logical_lsn();
             oldest_available_lsn = repl
                 .logical_wal_spool
                 .as_ref()
@@ -4136,19 +4118,19 @@ impl RedDb for GrpcRuntime {
         let divergence_total = ack.divergence_total;
 
         let runtime = self.runtime.clone();
+        let acked = Arc::clone(&primary);
         let replica_id_for_ack = effective_replica_id.clone();
         grpc_spawn_blocking_admitted(&self.runtime, &primary.wal_read_admission, move || {
-            runtime
-                .ack_primary_replica_lsn_from_rpc(
-                    &replica_id_for_ack,
-                    applied_lsn,
-                    durable_lsn,
-                    apply_errors_total,
-                    divergence_total,
-                )
-                .map_err(to_status)
+            runtime.ack_primary_replica_lsn_from_rpc(
+                &acked,
+                &replica_id_for_ack,
+                applied_lsn,
+                durable_lsn,
+                apply_errors_total,
+                divergence_total,
+            )
         })
-        .await??;
+        .await?;
 
         let reply = reddb_wire::replication::WalStreamAckReply::from_ack(
             &reddb_wire::replication::WalStreamAck {
@@ -4822,22 +4804,17 @@ impl RedDb for GrpcRuntime {
         if !self.auth_store.is_enabled() {
             return Err(Status::failed_precondition("authentication is disabled"));
         }
-        let (actor, _) = grpc_request_identity(&request)
+        let (actor, actor_role) = grpc_request_identity(&request)
             .ok_or_else(|| Status::unauthenticated("authentication required"))?;
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let key = json_string_field(&payload, "key")
             .ok_or_else(|| Status::invalid_argument("missing field: key"))?;
 
-        let owner = self
-            .auth_store
-            .api_key_owner(&key)
-            .ok_or_else(|| Status::not_found("API key not found"))?;
-        if actor.tenant.is_some() && actor.tenant != owner.tenant {
-            return Err(Status::not_found("API key not found"));
-        }
-        self.auth_store
-            .revoke_api_key(&key)
-            .map_err(|e| Status::not_found(e.to_string()))?;
+        let caller = AuthCaller {
+            id: actor,
+            role: actor_role,
+        };
+        revoke_api_key_for(&self.auth_store, &caller, &key).map_err(account_refusal_status)?;
 
         let mut map = Map::new();
         map.insert("revoked".into(), JsonValue::Bool(true));
@@ -4873,16 +4850,14 @@ impl RedDb for GrpcRuntime {
             if !actor_role.can_admin() {
                 return Err(Status::permission_denied("admin role required"));
             }
-            if !self.auth_store.check_user_lifecycle_authz(
-                &actor,
-                actor_role,
-                "user:password:change",
-                &target,
-            ) {
-                return Err(Status::permission_denied(format!(
-                    "policy denied user:password:change on user:{target}"
-                )));
-            }
+            self.auth_store
+                .authorize_account_change(
+                    &actor,
+                    actor_role,
+                    crate::auth::account_changes::AccountChange::PasswordWithOldOne,
+                    &target,
+                )
+                .map_err(Status::permission_denied)?;
         }
 
         self.auth_store

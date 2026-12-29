@@ -101,6 +101,7 @@ pub mod vector_value_codec;
 pub mod vfs;
 pub mod wal_header;
 pub mod wal_record;
+pub mod wal_waves;
 pub mod write_governor;
 pub mod zone_map;
 
@@ -282,10 +283,10 @@ pub use local_backend::{
 pub use logical_wal::{
     build_logical_wal_seek_index, encode_logical_wal_v2_for_compat, encode_logical_wal_v3,
     read_and_repair_logical_wal_entries, read_logical_wal_entries_from,
-    read_logical_wal_entries_from_bounded, rewrite_logical_wal_entries, LogicalWalEntry,
-    LOGICAL_WAL_CRC_LEN, LOGICAL_WAL_SEEK_INDEX_INTERVAL, LOGICAL_WAL_SPOOL_MAGIC,
-    LOGICAL_WAL_SPOOL_VERSION_CURRENT, LOGICAL_WAL_SPOOL_VERSION_V1, LOGICAL_WAL_SPOOL_VERSION_V2,
-    LOGICAL_WAL_SPOOL_VERSION_V3, LOGICAL_WAL_V3_HEADER_LEN,
+    read_logical_wal_entries_from_bounded, repair_and_index_logical_wal, LogicalWalCopy,
+    LogicalWalEntry, LogicalWalSpoolIndex, LOGICAL_WAL_CRC_LEN, LOGICAL_WAL_SEEK_INDEX_INTERVAL,
+    LOGICAL_WAL_SPOOL_MAGIC, LOGICAL_WAL_SPOOL_VERSION_CURRENT, LOGICAL_WAL_SPOOL_VERSION_V1,
+    LOGICAL_WAL_SPOOL_VERSION_V2, LOGICAL_WAL_SPOOL_VERSION_V3, LOGICAL_WAL_V3_HEADER_LEN,
 };
 pub use native_index_artifact::{
     decode_native_doc_pathvalue_frame, decode_native_fulltext_frame,
@@ -497,7 +498,7 @@ pub use spill::{
 pub use store_wal::{
     decode_store_wal_action_frame, decode_store_wal_tx_batch_slices, encode_store_wal_action_frame,
     encode_store_wal_action_frame_ref, encode_store_wal_tx_batch, encode_store_wal_tx_batch_slices,
-    is_store_wal_tx_batch_envelope, store_wal_entity_record_count, visit_store_wal_entity_records,
+    is_store_wal_tx_batch_envelope, store_wal_entity_record_target, visit_store_wal_entity_records,
     write_bulk_upsert_action_header, StoreWalActionFrame, StoreWalActionFrameRef,
     STORE_WAL_ACTION_VERSION, STORE_WAL_TX_BATCH_MAGIC, STORE_WAL_TX_BATCH_VERSION,
 };
@@ -519,10 +520,11 @@ pub use vault_export_envelope::{
     VAULT_LOGICAL_EXPORT_AAD, VAULT_LOGICAL_EXPORT_MAGIC, VAULT_LOGICAL_EXPORT_VERSION,
 };
 pub use wal_header::{
-    decode_wal_file_header, encode_wal_file_header, encode_wal_file_header_v4,
-    next_main_wal_segment_boundary, next_prealloc_wal_size, next_prealloc_wal_size_with_cap,
-    WalFileHeader, MAIN_WAL_SEGMENT_BYTES, PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES,
-    WAL_FILE_MAGIC, WAL_FILE_VERSION, WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
+    decode_wal_file_header, encode_marked_wal_file_header, encode_wal_file_header,
+    encode_wal_file_header_v4, next_main_wal_segment_boundary, next_prealloc_wal_size,
+    next_prealloc_wal_size_with_cap, read_wal_file_header, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
+    PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
+    WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
 };
 pub use wal_record::{
     decode_main_wal_record_frame, decode_main_wal_record_frame_with_authority,
@@ -533,6 +535,7 @@ pub use wal_record::{
     MainWalRecordFrame, MainWalRecordFrameRef, MainWalRecordType, PreframedCommitAction,
     MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
 };
+pub use wal_waves::{complete_wal_wave_mark, is_wal_wave_mark, WalFrames, WAL_WAVE_MARK_BYTES};
 pub use write_governor::{
     compute_dirty_ceiling, global_write_governor, write_governor_disabled_by_env, WriteGovernor,
     WriteGovernorAction, WriteGovernorSnapshot, DEFAULT_KICK_WINDOW_BYTES,

@@ -328,15 +328,26 @@ fn persistent_aggregates(single_file: bool) {
 // A filtered columnar COUNT visits no row entities, even for an empty range.
 fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool) {
     let sql = format!("SELECT COUNT(*) AS n FROM cpu WHERE {predicate}");
-    let (result, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-        rt.execute_query(&sql).expect("count").result
-    });
-    assert_eq!(
-        result.records[0].get("n"),
-        Some(&Value::Integer(expected)),
-        "{sql}"
-    );
-    let scan = metrics.count_scan.expect("observed count");
+    let count = || {
+        let (result, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            rt.execute_query(&sql).expect("count").result
+        });
+        assert_eq!(
+            result.records[0].get("n"),
+            Some(&Value::Integer(expected)),
+            "{sql}"
+        );
+        metrics.count_scan.expect("observed count")
+    };
+    let mut scan = count();
+    // A count beside a save reads the rows instead of waiting for the save.
+    for _ in 0..100 {
+        if !columnar || scan.resident + scan.decoded == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        scan = count();
+    }
     assert_eq!(scan.matched, expected as u64);
     assert_eq!(
         scan.resident + scan.decoded == 0,

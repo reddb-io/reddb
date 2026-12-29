@@ -48,6 +48,13 @@ fn ensure_collection_model_contract(
     if let Some(contract) = db.collection_contract_arc(collection) {
         return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
     }
+    let store = db.store();
+    // Two first rows at once: the later one uses the contract of the other. A
+    // second one would have another time than the record of the creator.
+    let _publication = store.vault_publication_lock.lock();
+    if let Some(contract) = db.collection_contract_arc(collection) {
+        return Ok(CollectionContractEnforcer::new(&contract).ensure_model(requested_model)?);
+    }
 
     let now = implicit_contract_unix_ms();
     db.save_collection_contract(crate::physical::CollectionContract {
@@ -235,6 +242,48 @@ mod write_adapter {
                     exclude_id,
                 )? {
                     return Err(row_uniqueness_error(&conflict.rule, self.collection).into());
+                }
+            }
+            Ok(())
+        }
+
+        /// Refuse an UPDATE that gives two of its own rows the same key. Each
+        /// item is a new row and the fields that it replaces. The rows are not
+        /// stored yet, so [`Self::enforce_updated_row_uniqueness`] can't see it.
+        pub(crate) fn enforce_updated_rows_differ<'r>(
+            &self,
+            rows: impl Iterator<Item = (&'r crate::storage::UnifiedEntity, &'r [(String, Value)])>,
+        ) -> RedDBResult<()> {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(());
+            };
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+                return Ok(());
+            }
+            let mut rules: Vec<_> = resolved_uniqueness_rules(&contract)
+                .into_iter()
+                .map(|rule| (rule, std::collections::HashSet::new()))
+                .collect();
+            for (entity, previous) in rows {
+                let Some(row) = entity.data.as_row() else {
+                    continue;
+                };
+                for (rule, keys) in &mut rules {
+                    // A row that keeps its key takes no key of another row.
+                    let mut kept = true;
+                    let mut key = Vec::with_capacity(rule.columns.len());
+                    for column in &rule.columns {
+                        let value = row.get_field(column);
+                        let previous = previous.iter().find(|(name, _)| name == column);
+                        kept &= value == previous.map(|(_, value)| value);
+                        if let Some(value) = value.filter(|value| **value != Value::Null) {
+                            key.push(value_signature(value));
+                        }
+                    }
+                    let complete = key.len() == rule.columns.len();
+                    if complete && !kept && !keys.insert(key) {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
+                    }
                 }
             }
             Ok(())
@@ -552,6 +601,35 @@ mod write_adapter {
             row: &mut Vec<Value>,
         ) -> RedDBResult<bool> {
             self.normalize_columnar_rows_in_place(schema, std::slice::from_mut(row))
+        }
+
+        /// Bring rows that name only some columns, or name them in another
+        /// order, to the order of the table, with the defaults. Returns the
+        /// columns they have then. `None` when the rows are complete or when the
+        /// named-row path has to decide; then they are unchanged.
+        pub(crate) fn complete_columnar_rows(
+            &self,
+            names: &[String],
+            rows: &mut [Vec<Value>],
+        ) -> RedDBResult<Option<Vec<String>>> {
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(None);
+            };
+            let declared = &contract.declared_columns;
+            if declared.len() == names.len()
+                && declared
+                    .iter()
+                    .zip(names)
+                    .all(|(column, name)| column.name == *name)
+            {
+                return Ok(None);
+            }
+            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+            let now_ms = current_unix_ms_u64();
+            match InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)? {
+                Some(normalizer) => Ok(normalizer.complete_columnar_rows(names, rows)?),
+                None => Ok(None),
+            }
         }
 
         /// Normalize a batch of columnar rows in place against the table
@@ -1014,11 +1092,13 @@ fn current_unix_ms_u64() -> u64 {
 /// reserve keys until their creator/deleter's outcome is known.
 ///
 /// Lock hierarchy (strictly ascending, cycle-free):
-///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates` -> `topology_lock` -> `vault_publication_lock`.
+///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates`, all before the
+///   topology of the collection. `runtime::lock_order` has the whole order.
 ///
 /// Exclusive collection-wide callers (`lock()`) take `serial` -> `stripe_gate.write()` -> `updates.write()`.
 /// Single-PK striped inserts (`lock_pk_stripe(h)`) take `stripe_gate.read()` -> `stripes[h & 63].lock()` -> `updates.read()`,
-/// allowing concurrent single-row inserts on distinct primary keys to execute in parallel while
+/// and a batch (`lock_pk_stripes`) takes several stripes in ascending order,
+/// allowing concurrent inserts on distinct primary keys to execute in parallel while
 /// strictly serializing duplicate-PK races and fencing against batch/composite/DDL operations.
 pub(crate) struct RowConstraintLock {
     serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
@@ -1044,6 +1124,14 @@ pub(crate) struct RowConstraintStripeGuard<'a> {
     _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
+/// The locks of several keys, see [`RowConstraintLock::lock_pk_stripes`].
+pub(crate) struct RowConstraintStripesGuard<'a> {
+    // Dropped top-to-bottom (LIFO inverse of acquisition order).
+    _updates: parking_lot::RwLockReadGuard<'a, ()>,
+    _stripes: Vec<parking_lot::MutexGuard<'a, ()>>,
+    _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
+}
+
 /// Hash a normalized primary-key value into one of `ROW_CONSTRAINT_STRIPES`
 /// buckets using the exact canonical byte encoding of the hash index so any
 /// two colliding keys map to the same stripe.
@@ -1063,11 +1151,20 @@ pub(crate) fn pk_value_stripe(value: &Value) -> usize {
 }
 
 impl RowConstraintLock {
+    /// Whether both lock the same rows.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.serial, &other.serial)
+    }
+
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
         // The outer constraint holder already fences concurrent point
         // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter
         // this lock recursively.
         let outer = !self.serial.is_owned_by_current_thread();
+        if outer {
+            crate::runtime::lock_order::check_first("the row constraint lock");
+            crate::runtime::insert_table_lock::note();
+        }
         let serial = self.serial.lock();
         let stripe_gate = outer.then(|| self.stripe_gate.write());
         let updates = outer.then(|| self.updates.write());
@@ -1082,6 +1179,7 @@ impl RowConstraintLock {
         if self.serial.is_owned_by_current_thread() {
             return None;
         }
+        crate::runtime::lock_order::check_first("the row constraint lock");
         let stripe_gate = self.stripe_gate.read();
         let idx = stripe & (reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES - 1);
         let stripe_guard = self.stripes[idx].lock();
@@ -1093,8 +1191,35 @@ impl RowConstraintLock {
         })
     }
 
+    /// [`Self::lock_pk_stripe`] for all keys of a batch: bit `i` of `stripes`
+    /// stands for stripe `i`. They are taken in ascending order, so two batches
+    /// never wait for each other.
+    pub(crate) fn lock_pk_stripes(&self, stripes: u64) -> Option<RowConstraintStripesGuard<'_>> {
+        const { assert!(reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES == 64) };
+        if self.serial.is_owned_by_current_thread() {
+            return None;
+        }
+        crate::runtime::lock_order::check_first("the row constraint lock");
+        let stripe_gate = self.stripe_gate.read();
+        let stripe_guards = (0..64)
+            .filter(|stripe| stripes & (1 << stripe) != 0)
+            .map(|stripe| self.stripes[stripe].lock())
+            .collect();
+        let updates = self.updates.read();
+        Some(RowConstraintStripesGuard {
+            _updates: updates,
+            _stripes: stripe_guards,
+            _stripe_gate: stripe_gate,
+        })
+    }
+
     pub(crate) fn lock_for_point_update(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
         (!self.serial.is_owned_by_current_thread()).then(|| self.updates.read())
+    }
+
+    /// Then no other thread writes a row of the table until it is given back.
+    pub(crate) fn held_by_this_thread(&self) -> bool {
+        self.serial.is_owned_by_current_thread()
     }
 
     pub(crate) fn protects(&self, gate: &std::sync::Arc<parking_lot::RwLock<()>>) -> bool {

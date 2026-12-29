@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use reddb_file::{
@@ -289,10 +289,14 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
             },
             None => (addr_and_kind, None),
         };
-        let addr = normalize_endpoint_addr(addr_raw.trim());
-        if addr.is_empty() {
+        if addr_raw.trim().is_empty() {
             return Err(format!("supervisor peer `{entry}` has an empty address"));
         }
+        // The peer stays a member, so that the number of votes doesn't change.
+        let addr = reddb_wire::grpc_endpoint(addr_raw).unwrap_or_else(|message| {
+            tracing::error!("supervisor peer `{id}`: {message}; nothing connects to it");
+            String::new()
+        });
         let kind = kind_suffix.or(kind_prefix).unwrap_or(MemberKind::Data);
         if !peers
             .iter()
@@ -308,16 +312,9 @@ pub fn parse_supervisor_peers(raw: &str) -> Result<Vec<SupervisorPeer>, String> 
     Ok(peers)
 }
 
+/// Empty for an address that can't be used, so that nothing connects to it.
 fn normalize_endpoint_addr(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
+    reddb_wire::grpc_endpoint(raw).unwrap_or_default()
 }
 
 fn parse_env_u64(name: &str) -> Result<Option<u64>, String> {
@@ -347,6 +344,30 @@ enum SupervisorProfileInner {
     },
 }
 
+/// A clock that only this process reads. It begins at the time of day, so that
+/// an answer from before a restart never looks like a new one.
+static LEASE_CLOCK: LazyLock<(Instant, u64)> = LazyLock::new(|| {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    (
+        Instant::now(),
+        now.map_or(0, |time| time.as_millis() as u64),
+    )
+});
+
+fn lease_clock_ms() -> u64 {
+    let (start, start_ms) = *LEASE_CLOCK;
+    start_ms + start.elapsed().as_millis() as u64
+}
+
+/// When this node sent the answer with `clock_ms`. `None` if it sent none.
+fn lease_clock_instant(clock_ms: u64) -> Option<Instant> {
+    let (start, start_ms) = *LEASE_CLOCK;
+    if clock_ms > lease_clock_ms() {
+        return None;
+    }
+    Some(start + Duration::from_millis(clock_ms.checked_sub(start_ms)?))
+}
+
 struct SupervisorTracker {
     leader_id: Option<String>,
     leader_addr: Option<String>,
@@ -356,6 +377,8 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
+    /// The newest `lease_clock_ms` in a peer's answers.
+    peer_lease_clock: HashMap<String, u64>,
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
@@ -540,6 +563,43 @@ pub struct SupervisorNode {
 pub(crate) enum ForwardQueryError {
     Connect(String),
     Dispatched(String),
+    /// The request or its answer is larger than one message may be. The peer is
+    /// healthy and would say the same again. `sent` is false if it never got the
+    /// request.
+    TooLarge {
+        message: String,
+        sent: bool,
+    },
+}
+
+/// Every client for calls between servers. Tonic alone refuses an answer above
+/// 4 MiB, while the listeners send up to `grpc_max_message_bytes`.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn supervisor_client<T>(channel: T) -> RedDbSupervisorClient<T>
+where
+    T: tonic::client::GrpcService<tonic::body::Body>,
+    T::Error: Into<tonic::codegen::StdError>,
+    T::ResponseBody: tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
+    <T::ResponseBody as tonic::codegen::Body>::Error: Into<tonic::codegen::StdError> + Send,
+{
+    let max_message = crate::transport::grpc_max_message_bytes();
+    RedDbSupervisorClient::new(channel)
+        .max_decoding_message_size(max_message)
+        .max_encoding_message_size(max_message)
+}
+
+/// Both sides report a message above their limit with this code and text.
+pub(crate) fn is_message_too_large(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::OutOfRange
+        && status.message().contains("message length too large")
+}
+
+pub(crate) fn answer_too_large(status: &tonic::Status) -> String {
+    format!(
+        "the answer of another server is too large for one message ({}); ask for fewer rows or \
+         columns, or raise REDDB_GRPC_MAX_MESSAGE_BYTES on every server of the cluster",
+        status.message().trim_start_matches("Error, ")
+    )
 }
 
 impl SupervisorNode {
@@ -670,6 +730,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: initial_cluster_lease,
                 peers_reachable: 0,
                 peer_last_seen: initial_peer_seen,
+                peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
@@ -746,6 +807,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: None,
                 peers_reachable: 0,
                 peer_last_seen: HashMap::new(),
+                peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
@@ -1617,7 +1679,7 @@ impl SupervisorNode {
                 peer_id: self.config.node_id.clone(),
                 known_leader_id,
                 known_leader_addr,
-                peer_range_watermarks: Vec::new(),
+                ..Default::default()
             };
         }
 
@@ -1740,7 +1802,18 @@ impl SupervisorNode {
                 let deadline = now + Duration::from_millis(req.lease_duration_ms);
                 tracker.lease_deadline = Some(deadline);
                 if self.config.mode == SupervisorMode::ShardedCluster {
-                    tracker.cluster_lease_deadline = Some(deadline);
+                    // The leader counts this node's silence from the last answer
+                    // that it got, so the right to write starts when this node
+                    // sent that answer. The leader returns the answer's number,
+                    // and only this node's clock gives it a time. An age from
+                    // the leader would be too young in a heartbeat that the
+                    // network held back until another node owned the ranges.
+                    let from = match req.lease_clock_ms {
+                        Some(clock_ms) => lease_clock_instant(clock_ms),
+                        None => Some(now),
+                    };
+                    let deadline = from.map(|t| t + Duration::from_millis(req.lease_duration_ms));
+                    tracker.cluster_lease_deadline = tracker.cluster_lease_deadline.max(deadline);
                 }
             }
         }
@@ -1789,6 +1862,7 @@ impl SupervisorNode {
             known_leader_id: req.leader_id,
             known_leader_addr: req.leader_addr,
             peer_range_watermarks,
+            lease_clock_ms: lease_clock_ms(),
         }
     }
 
@@ -2706,6 +2780,7 @@ impl SupervisorNode {
                 }
             };
 
+        let lease_clock_ms = self.tracker.lock().peer_lease_clock.get(peer_id).copied();
         PeerHeartbeatPlan {
             request: SupervisorHeartbeatRequest {
                 leader_id: self.config.node_id.clone(),
@@ -2716,6 +2791,7 @@ impl SupervisorNode {
                 control_plane_commit_index: effective_commit,
                 control_plane_entries: cp_entries,
                 leader_head_lsn: head_lsn,
+                lease_clock_ms: Some(lease_clock_ms.unwrap_or(0)),
             },
             sent_is_delta,
             sent_matched_base,
@@ -2743,12 +2819,14 @@ impl SupervisorNode {
         }) {
             return 0;
         }
-        let lease_duration_ms =
-            if activating || (self.inventory_id.is_some() && !self.has_valid_cluster_lease()) {
-                0
-            } else {
-                self.config.lease_window_ms
-            };
+        // A leader without a majority gives nobody the right to write: the other
+        // members may have a new leader, which can't reach these owners.
+        let in_cluster = self.config.mode == SupervisorMode::ShardedCluster;
+        let lease_duration_ms = if activating || (in_cluster && !self.has_valid_cluster_lease()) {
+            0
+        } else {
+            self.config.lease_window_ms
+        };
 
         let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall leader lease
@@ -2815,6 +2893,11 @@ impl SupervisorNode {
                         } else {
                             reply.peer_id.clone()
                         };
+                        let clock = tracker
+                            .peer_lease_clock
+                            .entry(responder_id.clone())
+                            .or_default();
+                        *clock = reply.lease_clock_ms.max(*clock);
                         tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
                         let seq = tracker.heartbeat_seq;
                         tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
@@ -3026,7 +3109,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorHeartbeatReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.heartbeat(self.decorate_outbound(req))).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
@@ -3066,7 +3149,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorVoteReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.request_vote(self.vote_request(req)?)).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
@@ -3087,7 +3170,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorSwitchoverReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.coordinated_switchover(self.decorate_outbound(req)),
@@ -3113,7 +3196,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<SupervisorControlPlaneReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.propose_control_plane_entry(self.decorate_outbound(req)),
@@ -3141,7 +3224,9 @@ impl SupervisorNode {
         self.forward_query_with_stage(addr, req, timeout)
             .await
             .map_err(|err| match err {
-                ForwardQueryError::Connect(msg) | ForwardQueryError::Dispatched(msg) => msg,
+                ForwardQueryError::Connect(msg)
+                | ForwardQueryError::Dispatched(msg)
+                | ForwardQueryError::TooLarge { message: msg, .. } => msg,
             })
     }
 
@@ -3163,9 +3248,21 @@ impl SupervisorNode {
         reply_budget: impl FnOnce() -> Option<Duration>,
     ) -> Result<ClusterForwardReply, ForwardQueryError> {
         use http_body_util::BodyExt;
+        use prost::Message;
         use tonic::{body::Body, codegen::http};
         use tower::ServiceExt;
 
+        let size = req.encoded_len();
+        let limit = crate::transport::grpc_max_message_bytes();
+        if size > limit {
+            return Err(ForwardQueryError::TooLarge {
+                message: format!(
+                    "the statement is too large for one message to another server \
+                     ({size} bytes, the limit is {limit} bytes)"
+                ),
+                sent: false,
+            });
+        }
         let channel = self
             .peer_channel(addr, connect_timeout)
             .await
@@ -3186,11 +3283,15 @@ impl SupervisorNode {
                 }))
             })
         });
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         let reply =
             tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await;
         match reply {
             Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) if is_message_too_large(&err) => Err(ForwardQueryError::TooLarge {
+                message: answer_too_large(&err),
+                sent: true,
+            }),
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
                 if Arc::try_unwrap(emitted).is_ok_and(|flag| !flag.into_inner()) {
@@ -3214,7 +3315,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterBulkForwardReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.forward_bulk_insert(self.decorate_outbound(req)),
@@ -3240,7 +3341,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterRangeBatchReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_batch(self.decorate_outbound(req)),
@@ -3272,10 +3373,7 @@ impl SupervisorNode {
             .peer_channel(addr, timeout)
             .await
             .map_err(tonic::Status::unavailable)?;
-        let max_message = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_message)
-            .max_encoding_message_size(max_message);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_stream(self.decorate_outbound(outbound)),
@@ -3305,7 +3403,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterRangeWalReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.recover_range_wal(self.decorate_outbound(req)),
@@ -3334,7 +3432,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterDdlSyncReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.replicate_range_ddl(self.decorate_outbound(req)),
@@ -3360,7 +3458,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<(), String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         let response =
             tokio::time::timeout(timeout, client.transfer_range(self.decorate_outbound(req)))
                 .await
@@ -3380,7 +3478,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterBackfillRangeReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(timeout, client.backfill_range(self.decorate_outbound(req)))
             .await
         {
@@ -3403,10 +3501,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardStoreReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.store_archive_shard(self.decorate_outbound(req)),
@@ -3432,10 +3527,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardFetchReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.fetch_archive_shard(self.decorate_outbound(req)),
@@ -3461,7 +3553,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterArchiveShardDeleteReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.delete_archive_shard(self.decorate_outbound(req)),
@@ -3487,10 +3579,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterExportRangeArchiveReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let max_msg = crate::transport::grpc_max_message_bytes();
-        let mut client = RedDbSupervisorClient::new(channel)
-            .max_decoding_message_size(max_msg)
-            .max_encoding_message_size(max_msg);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.export_range_archive(self.decorate_outbound(req)),
@@ -3530,7 +3619,7 @@ impl SupervisorNode {
         let timeout = tests::probe_timeout(timeout);
         let status = async {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let mut request = self.decorate_outbound(Default::default());
             let header = if observe {
                 "x-reddb-observe"
@@ -3556,7 +3645,7 @@ impl SupervisorNode {
         timeout: Duration,
     ) -> Result<ClusterTopologyReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
-        let mut client = RedDbSupervisorClient::new(channel);
+        let mut client = supervisor_client(channel);
         match tokio::time::timeout(
             timeout,
             client.get_cluster_topology(self.decorate_outbound(req)),
@@ -4052,6 +4141,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_supervisor_peer_with_another_scheme_stays_a_member_without_an_address() {
+        let peers = parse_supervisor_peers("a=http://a:5001,b=red://b:5050,c=c:5001").unwrap();
+        let addresses: Vec<_> = peers.iter().map(|peer| peer.addr.as_str()).collect();
+        assert_eq!(addresses, ["http://a:5001", "", "http://c:5001"]);
+        assert!(parse_supervisor_peers("a=http://a:5001,b=").is_err());
+    }
+
     #[tokio::test]
     async fn sharded_heartbeats_do_not_wait_on_standalone_publication() {
         let dir = tempfile::tempdir().unwrap();
@@ -4156,6 +4253,58 @@ mod tests {
             _ = std::future::ready(()) => panic!("placement still blocked after commit"),
         }
         assert!(proposal.await.committed);
+        server.abort();
+    }
+
+    /// Two of five members still reach each other. The other three can elect a
+    /// leader and replace an owner that this leader keeps alive.
+    #[tokio::test]
+    async fn a_leader_without_a_majority_gives_no_right_to_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let nobody = "http://127.0.0.1:1";
+        let node = |id: &str| {
+            let others = ["a", "b", "c", "d", "e"].into_iter().filter(|o| *o != id);
+            let peer = |other: &str| {
+                let addr = if other == "b" { &addr } else { nobody };
+                SupervisorPeer::data(other, addr)
+            };
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                nobody,
+                others.map(peer).collect(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg)
+        };
+        let (leader, owner) = (node("a"), node("b"));
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&owner));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        // Not the leases of the start.
+        owner.tracker.lock().cluster_lease_deadline = None;
+        {
+            let mut tracker = leader.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.cluster_lease_deadline = None;
+        }
+
+        // The first heartbeat brings the answer that a lease starts from.
+        for _ in 0..3 {
+            assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+            assert!(!owner.has_valid_cluster_lease());
+        }
+
+        // While its own lease lasts, the leader had a majority just now.
+        let lease = Instant::now() + Duration::from_secs(60);
+        leader.tracker.lock().cluster_lease_deadline = Some(lease);
+        assert_eq!(leader.broadcast_heartbeat_once().await, 2);
+        assert!(owner.has_valid_cluster_lease());
         server.abort();
     }
 
@@ -4690,6 +4839,46 @@ mod tests {
         assert_eq!(node.tracker.lock().peer_last_seen["node-3"], contact);
     }
 
+    /// The leader counts a node's silence from the last answer that it got.
+    #[test]
+    fn a_heartbeat_that_arrives_late_gives_no_right_to_write() {
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            vec![SupervisorPeer::data("b", "http://b:5001")],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(RedDBRuntime::in_memory().unwrap(), cfg);
+        // Not the lease of the start.
+        node.tracker.lock().cluster_lease_deadline = None;
+        let may_write_after = |lease_clock_ms| {
+            let answer = node.handle_heartbeat(SupervisorHeartbeatRequest {
+                leader_id: "b".into(),
+                term: 1,
+                lease_duration_ms: 2_000,
+                lease_clock_ms,
+                ..Default::default()
+            });
+            assert!(answer.accepted);
+            (node.has_valid_cluster_lease(), answer.lease_clock_ms)
+        };
+
+        let (first, answered) = may_write_after(Some(0));
+        assert!(!first, "the leader has no answer yet");
+        assert!(may_write_after(Some(answered)).0);
+        std::thread::sleep(Duration::from_millis(2_100));
+        let (late, answered) = may_write_after(Some(answered));
+        assert!(!late, "sent before the leader stopped waiting");
+        assert!(!may_write_after(Some(answered + 60_000)).0);
+        assert!(!may_write_after(Some(1)).0, "from before a restart");
+        assert!(may_write_after(Some(answered)).0);
+
+        // A leader that doesn't know the clock yet.
+        node.tracker.lock().cluster_lease_deadline = None;
+        assert!(may_write_after(None).0);
+    }
+
     #[test]
     fn withdrawn_promotion_evidence_survives_late_heartbeat_replies() {
         let cfg = SupervisorConfig::from_failover_profile(
@@ -4909,6 +5098,7 @@ mod tests {
             control_plane_commit_index: 0,
             control_plane_entries: vec![],
             leader_head_lsn: 42,
+            lease_clock_ms: None,
         });
         assert!(hb.accepted);
         assert_eq!(hb.peer_watermark, 42);

@@ -847,6 +847,7 @@ impl ResidentStore {
         for &id in &deleted_ids {
             self.context_index.remove_entity(id);
         }
+        manager.free_replayed_deletes();
         Ok(deleted_ids)
     }
 
@@ -876,10 +877,11 @@ impl ResidentStore {
         format_version: u32,
         manager_config: &ManagerConfig,
     ) -> Result<(Arc<SegmentManager>, Vec<UnifiedEntity>), StoreError> {
-        let new_manager = Arc::new(SegmentManager::with_config(
-            collection,
-            manager_config.clone(),
-        ));
+        let previous = self.get_collection(collection);
+        let new_manager = Arc::new(
+            SegmentManager::with_config(collection, manager_config.clone())
+                .with_locks_of(previous.as_deref()),
+        );
 
         let mut prepared: Vec<UnifiedEntity> = Vec::with_capacity(records.len());
         for record in records {

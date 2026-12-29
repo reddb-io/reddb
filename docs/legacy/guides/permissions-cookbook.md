@@ -50,27 +50,27 @@ flowchart TD
 
 ## 1. Read One Table, Hide PII
 
-Intent: analysts can read `orders`, but not sensitive user columns.
+Intent: analysts can read `users`, but not its sensitive columns.
 
 Status:
 
 | Surface | Status |
 |---|---|
-| `table:orders` | Runtime-enforced for SQL `SELECT`. |
-| `column:users.email` | Simulator/audit vocabulary until the specific query path has column enforcement. Use a safe view or omit fields at the query boundary today. |
+| `table:users` | Runtime-enforced for SQL `SELECT`. |
+| `column:users.email` | Runtime-enforced. See [Column Enforcement Coverage](../security/column-enforcement-coverage.md). |
 
 Create the policy and attach it to the group.
 
 ```sql
-CREATE POLICY 'analyst-orders' AS '{
+CREATE POLICY 'analyst-users' AS '{
   "version": 1,
-  "id": "analyst-orders",
+  "id": "analyst-users",
   "statements": [
     {
-      "sid": "read-orders",
+      "sid": "read-users",
       "effect": "allow",
       "actions": ["select"],
-      "resources": ["table:orders"]
+      "resources": ["table:users"]
     },
     {
       "sid": "deny-pii",
@@ -80,22 +80,23 @@ CREATE POLICY 'analyst-orders' AS '{
     }
   ]
 }';
-ATTACH POLICY 'analyst-orders' TO GROUP analysts;
+ATTACH POLICY 'analyst-users' TO GROUP analysts;
 ALTER USER alice ADD GROUP analysts;
 ```
 
 Prove it:
 
 ```sql
-SIMULATE alice ACTION select ON table:orders;
--- decision=allow, matched_sid=read-orders
+SIMULATE alice ACTION select ON table:users;
+-- decision=allow, matched_sid=read-users
 
 SIMULATE alice ACTION select ON column:users.email;
 -- decision=deny, matched_sid=deny-pii, reason=explicit deny
 ```
 
-Production note: expose `orders_safe` or `users_public` views until the SQL
-projection path enforces `column:*` directly.
+To hide a column, deny it. Allowing only some columns doesn't hide the others.
+`SELECT *` is refused when it contains a denied column, so name the columns:
+`SELECT id, name FROM users`.
 
 ## 2. Multi-Tenant SaaS Reader
 

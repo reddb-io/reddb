@@ -9,52 +9,18 @@ impl RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphNeighborhoodResult> {
-        let graph = materialize_graph_with_projection(self, projection.as_ref())?;
-        let node = resolve_graph_node_id(&graph, node)?;
         let edge_filters = merge_edge_filters(edge_labels, projection.as_ref());
-
-        let mut visited: HashMap<String, usize> = HashMap::new();
-        let mut queue = VecDeque::new();
-        let mut nodes = Vec::new();
-        let mut edges = Vec::new();
-        let mut seen_edges = HashSet::new();
-
-        visited.insert(node.clone(), 0);
-        queue.push_back((node.clone(), 0usize));
-
-        while let Some((current, depth)) = queue.pop_front() {
-            if let Some(stored) = graph.get_node(&current) {
-                nodes.push(RuntimeGraphVisit {
-                    depth,
-                    node: stored_node_to_runtime(stored),
-                });
-            }
-
-            if depth >= max_depth {
-                continue;
-            }
-
-            let mut adjacent =
-                graph_adjacent_edges(&graph, &current, direction, edge_filters.as_ref());
-            adjacent.sort_by(|left, right| left.0.cmp(&right.0));
-
-            for (neighbor, edge) in adjacent {
-                push_runtime_edge(&mut edges, &mut seen_edges, edge);
-                // Single hash lookup: enqueue only on first visit.
-                if let std::collections::hash_map::Entry::Vacant(slot) = visited.entry(neighbor) {
-                    let next_depth = depth + 1;
-                    queue.push_back((slot.key().clone(), next_depth));
-                    slot.insert(next_depth);
-                }
-            }
-        }
-
-        Ok(RuntimeGraphNeighborhoodResult {
-            source: node,
-            direction,
-            max_depth,
-            nodes,
-            edges,
+        self.read_graph(projection.as_ref(), |graph| {
+            let source = graph.resolve(node)?;
+            let (nodes, edges) =
+                graph.breadth_first(source, direction, max_depth, edge_filters.as_ref())?;
+            Ok(RuntimeGraphNeighborhoodResult {
+                source: source.raw().to_string(),
+                direction,
+                max_depth,
+                nodes,
+                edges,
+            })
         })
     }
 
@@ -67,83 +33,46 @@ impl RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphTraversalResult> {
-        let graph = materialize_graph_with_projection(self, projection.as_ref())?;
-        let source = resolve_graph_node_id(&graph, source)?;
         let edge_filters = merge_edge_filters(edge_labels, projection.as_ref());
-
-        let mut visits = Vec::new();
-        let mut edges = Vec::new();
-        let mut seen_nodes = HashSet::new();
-        let mut seen_edges = HashSet::new();
-
-        match strategy {
-            RuntimeGraphTraversalStrategy::Bfs => {
-                let mut queue = VecDeque::new();
-                queue.push_back((source.clone(), 0usize));
-                seen_nodes.insert(source.clone());
-
-                while let Some((current, depth)) = queue.pop_front() {
-                    if let Some(stored) = graph.get_node(&current) {
-                        visits.push(RuntimeGraphVisit {
-                            depth,
-                            node: stored_node_to_runtime(stored),
-                        });
-                    }
-
-                    if depth >= max_depth {
-                        continue;
-                    }
-
-                    let mut adjacent =
-                        graph_adjacent_edges(&graph, &current, direction, edge_filters.as_ref());
-                    adjacent.sort_by(|left, right| left.0.cmp(&right.0));
-                    for (neighbor, edge) in adjacent {
-                        push_runtime_edge(&mut edges, &mut seen_edges, edge);
-                        if seen_nodes.insert(neighbor.clone()) {
-                            queue.push_back((neighbor, depth + 1));
-                        }
-                    }
+        self.read_graph(projection.as_ref(), |graph| {
+            let source = graph.resolve(source)?;
+            let (visits, edges) = match strategy {
+                RuntimeGraphTraversalStrategy::Bfs => {
+                    graph.breadth_first(source, direction, max_depth, edge_filters.as_ref())?
                 }
-            }
-            RuntimeGraphTraversalStrategy::Dfs => {
-                let mut stack = vec![(source.clone(), 0usize)];
-                while let Some((current, depth)) = stack.pop() {
-                    if !seen_nodes.insert(current.clone()) {
-                        continue;
-                    }
-
-                    if let Some(stored) = graph.get_node(&current) {
-                        visits.push(RuntimeGraphVisit {
-                            depth,
-                            node: stored_node_to_runtime(stored),
-                        });
-                    }
-
-                    if depth >= max_depth {
-                        continue;
-                    }
-
-                    let mut adjacent =
-                        graph_adjacent_edges(&graph, &current, direction, edge_filters.as_ref());
-                    adjacent.sort_by(|left, right| right.0.cmp(&left.0));
-                    for (neighbor, edge) in adjacent {
-                        push_runtime_edge(&mut edges, &mut seen_edges, edge);
-                        if !seen_nodes.contains(&neighbor) {
-                            stack.push((neighbor, depth + 1));
-                        }
-                    }
+                RuntimeGraphTraversalStrategy::Dfs => {
+                    graph.depth_first(source, direction, max_depth, edge_filters.as_ref())?
                 }
-            }
-        }
-
-        Ok(RuntimeGraphTraversalResult {
-            source,
-            direction,
-            strategy,
-            max_depth,
-            visits,
-            edges,
+            };
+            Ok(RuntimeGraphTraversalResult {
+                source: source.raw().to_string(),
+                direction,
+                strategy,
+                max_depth,
+                visits,
+                edges,
+            })
         })
+    }
+
+    /// Finds a path with the fewest edges from both ends. The result reports
+    /// the BFS algorithm family through [`RuntimeGraphPathResult::algorithm`].
+    pub fn graph_bidirectional_shortest_path(
+        &self,
+        source: &str,
+        target: &str,
+        direction: RuntimeGraphDirection,
+        edge_labels: Option<Vec<String>>,
+        projection: Option<RuntimeGraphProjection>,
+    ) -> RedDBResult<RuntimeGraphPathResult> {
+        self.graph_shortest_path(
+            source,
+            target,
+            direction,
+            RuntimeGraphPathAlgorithm::Bfs,
+            edge_labels,
+            projection,
+        )
     }
 
     pub fn graph_shortest_path(
@@ -155,75 +84,42 @@ impl RedDBRuntime {
         edge_labels: Option<Vec<String>>,
         projection: Option<RuntimeGraphProjection>,
     ) -> RedDBResult<RuntimeGraphPathResult> {
-        let graph = materialize_graph_with_projection(self, projection.as_ref())?;
-        let source_owned = resolve_graph_node_id(&graph, source)?;
-        let target_owned = resolve_graph_node_id(&graph, target)?;
-        let source = source_owned.as_str();
-        let target = target_owned.as_str();
+        let edge_filters = merge_edge_filters(edge_labels, projection.as_ref());
+        if algorithm != RuntimeGraphPathAlgorithm::BellmanFord {
+            return self.read_graph(projection.as_ref(), |graph| {
+                graph.shortest_path(
+                    self,
+                    source,
+                    target,
+                    direction,
+                    algorithm,
+                    edge_filters.as_ref(),
+                )
+            });
+        }
 
-        let merged_edge_filters = merge_edge_filters(edge_labels, projection.as_ref());
-        let path = match (direction, merged_edge_filters.as_ref()) {
-            (RuntimeGraphDirection::Outgoing, None) => match algorithm {
-                RuntimeGraphPathAlgorithm::Bfs => {
-                    let result = BFS::shortest_path(&graph, source, target);
-                    RuntimeGraphPathResult {
-                        source: source.to_string(),
-                        target: target.to_string(),
-                        direction,
-                        algorithm,
-                        nodes_visited: result.nodes_visited,
-                        negative_cycle_detected: None,
-                        path: result.path.map(|path| path_to_runtime(&graph, &path)),
-                    }
-                }
-                RuntimeGraphPathAlgorithm::Dijkstra => {
-                    let result = Dijkstra::shortest_path(&graph, source, target);
-                    RuntimeGraphPathResult {
-                        source: source.to_string(),
-                        target: target.to_string(),
-                        direction,
-                        algorithm,
-                        nodes_visited: result.nodes_visited,
-                        negative_cycle_detected: None,
-                        path: result.path.map(|path| path_to_runtime(&graph, &path)),
-                    }
-                }
-                RuntimeGraphPathAlgorithm::AStar => {
-                    let result = AStar::shortest_path_no_heuristic(&graph, source, target);
-                    RuntimeGraphPathResult {
-                        source: source.to_string(),
-                        target: target.to_string(),
-                        direction,
-                        algorithm,
-                        nodes_visited: result.nodes_visited,
-                        negative_cycle_detected: None,
-                        path: result.path.map(|path| path_to_runtime(&graph, &path)),
-                    }
-                }
-                RuntimeGraphPathAlgorithm::BellmanFord => {
-                    let result = BellmanFord::shortest_path(&graph, source, target);
-                    RuntimeGraphPathResult {
-                        source: source.to_string(),
-                        target: target.to_string(),
-                        direction,
-                        algorithm,
-                        nodes_visited: result.nodes_visited,
-                        negative_cycle_detected: Some(result.has_negative_cycle),
-                        path: result.path.map(|path| path_to_runtime(&graph, &path)),
-                    }
-                }
-            },
-            _ => shortest_path_runtime(
-                &graph,
+        let graph = materialize_graph_with_projection(self, projection.as_ref())?;
+        let source = resolve_graph_node_id(&graph, source)?;
+        let target = resolve_graph_node_id(&graph, target)?;
+        if direction == RuntimeGraphDirection::Outgoing && edge_filters.is_none() {
+            let result = BellmanFord::shortest_path(&graph, &source, &target);
+            return Ok(RuntimeGraphPathResult {
                 source,
                 target,
                 direction,
                 algorithm,
-                merged_edge_filters.as_ref(),
-            )?,
-        };
-
-        Ok(path)
+                nodes_visited: result.nodes_visited,
+                negative_cycle_detected: Some(result.has_negative_cycle),
+                path: result.path.map(|path| path_to_runtime(&graph, &path)),
+            });
+        }
+        Ok(bellman_ford_runtime(
+            &graph,
+            &source,
+            &target,
+            direction,
+            edge_filters.as_ref(),
+        ))
     }
 
     pub fn graph_components(

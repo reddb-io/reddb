@@ -161,6 +161,70 @@ async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
     }
 }
 
+/// `SERIAL` on a server that was a replica goes on where the old primary was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_former_replica_goes_on_with_the_numbers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = |name: &str, replication| {
+        RedDBOptions::persistent(dir.path().join(name))
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("profile")
+            .with_replication(replication)
+    };
+    let primary = RedDBRuntime::with_options(options("a.rdb", ReplicationConfig::primary()))
+        .expect("primary");
+    let (port, task) = spawn_grpc(primary.clone());
+    wait_for_port(port).await;
+    let mut follow = ReplicationConfig::replica(format!("http://127.0.0.1:{port}"));
+    follow.poll_interval_ms = 20;
+    let follower = options("b.rdb", follow);
+    let replica = tokio::task::spawn_blocking(|| RedDBRuntime::with_options(follower))
+        .await
+        .expect("join")
+        .expect("replica");
+    for sql in [
+        "CREATE TABLE numbers (id SERIAL PRIMARY KEY, x TEXT)",
+        "CREATE TABLE indexed (id SERIAL PRIMARY KEY, x TEXT)",
+        "CREATE INDEX indexed_id ON indexed (id) USING BTREE",
+    ] {
+        primary.execute_query(sql).expect("definition");
+    }
+    let tables = ["numbers", "indexed"];
+    for table in tables {
+        for _ in 0..5 {
+            primary
+                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('before')"))
+                .expect("insert");
+        }
+        let sql = format!("SELECT id FROM {table}");
+        wait_until_count(&replica, &sql, 5, Duration::from_secs(10)).await;
+    }
+    let applied = replica.db().store();
+    let applied = match applied.get_config("replication.last_applied_lsn") {
+        Some(Value::UnsignedInteger(lsn)) => lsn,
+        Some(Value::Integer(lsn)) => lsn as u64,
+        other => panic!("{other:?}"),
+    };
+    task.abort();
+    replica
+        .promote_to_primary_in_process("node-b", 2, applied)
+        .expect("promotion");
+    let expected: Vec<_> = (1..=7).map(Value::Integer).collect();
+    for table in tables {
+        for _ in 0..2 {
+            replica
+                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('after')"))
+                .expect("the number is new");
+        }
+        let rows = replica
+            .execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
+            .expect("rows");
+        let ids = rows.result.records.iter().map(|row| row.get("id"));
+        let ids: Vec<_> = ids.collect();
+        assert_eq!(ids, expected.iter().map(Some).collect::<Vec<_>>());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart() {
     let dir = tempfile::tempdir().expect("tempdir");

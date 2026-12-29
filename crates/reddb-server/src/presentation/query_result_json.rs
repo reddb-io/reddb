@@ -5,6 +5,7 @@ use crate::storage::query::unified::{QueryStats, UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;
 use reddb_rql::modes::QueryMode;
 use reddb_types::types::Value as StorageValue;
+use std::sync::Arc;
 
 pub(crate) fn query_mode_name(mode: QueryMode) -> &'static str {
     match mode {
@@ -118,6 +119,43 @@ pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     capabilities: &Option<Vec<String>>,
     out: &mut W,
 ) -> std::fmt::Result {
+    write_query_json(result, entity_types, capabilities, None, out)
+}
+
+pub(crate) fn write_http_query_json(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    out: &mut dyn std::fmt::Write,
+) -> std::fmt::Result {
+    let schema = shared_row_schema(&result.result.records);
+    write_query_json(result, entity_types, capabilities, schema, out)
+}
+
+fn shared_row_schema(records: &[UnifiedRecord]) -> Option<&[Arc<str>]> {
+    let [first, _, ..] = records else { return None };
+    let schema = first.columnar_schema()?;
+    if schema.is_empty() {
+        return None;
+    }
+    for record in records {
+        if !Arc::ptr_eq(schema, record.columnar_schema()?)
+            || record.schema_values().len() != schema.len()
+            || record.overflow().is_some_and(|fields| !fields.is_empty())
+        {
+            return None;
+        }
+    }
+    Some(schema.as_slice())
+}
+
+fn write_query_json<W: std::fmt::Write + ?Sized>(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    schema: Option<&[Arc<str>]>,
+    out: &mut W,
+) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
 
     let records = crate::presentation::query_view::filter_query_records(
@@ -154,7 +192,7 @@ pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     write_quoted_string(out, query_mode_capability_from_runtime_result(result))?;
 
     out.write_str(",\"descriptor\":")?;
-    write_descriptor_json(&result.result, &records, out)?;
+    write_descriptor_json(&result.result, &records, schema, out)?;
 
     out.write_str(",\"engine\":")?;
     write_quoted_string(out, result.engine)?;
@@ -177,7 +215,7 @@ pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     match rendered_ask(result, &records) {
         Some(ask) => unified_result_json_with_rendered_records(&result.result, vec![ask])
             .write_compact_to(out)?,
-        None => write_unified_result_json(&result.result, &records, out)?,
+        None => write_unified_result_json(&result.result, &records, schema, out)?,
     }
 
     out.write_str(",\"selection\":")?;
@@ -197,6 +235,7 @@ pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
 fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
     result: &UnifiedResult,
     records: &[UnifiedRecord],
+    schema: Option<&[Arc<str>]>,
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
@@ -208,7 +247,7 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
     let mut vector_matches = 0usize;
 
     for record in records {
-        if record.iter_fields().next().is_some() {
+        if schema.is_some() || record.iter_fields().next().is_some() {
             rows += 1;
         }
         nodes += record.nodes.len();
@@ -237,7 +276,13 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         if idx > 0 {
             out.write_str(",")?;
         }
-        let (ty, nullable) = infer_column_type(name, records);
+        let (ty, nullable) = match schema {
+            Some(names) => match names.iter().rposition(|key| key.as_ref() == name) {
+                Some(slot) => infer_values(records.iter().map(|row| row.schema_values().get(slot))),
+                None => ("unknown", true),
+            },
+            None => infer_column_type(name, records),
+        };
         out.write_str("{\"name\":")?;
         write_quoted_string(out, name)?;
         out.write_str(",\"nullable\":")?;
@@ -311,6 +356,7 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
 fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     result: &UnifiedResult,
     records: &[UnifiedRecord],
+    schema: Option<&[Arc<str>]>,
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
@@ -329,6 +375,8 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     let mut sorted_columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     sorted_columns.sort_unstable();
     sorted_columns.dedup();
+    let layout =
+        schema.map(|names| crate::query_payload_render::RecordLayout::new(names, &sorted_columns));
 
     out.write_str("],\"records\":[")?;
     for (idx, record) in records.iter().enumerate() {
@@ -340,6 +388,7 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
             record,
             &result.columns,
             &sorted_columns,
+            layout.as_ref(),
         )?;
     }
 
@@ -620,10 +669,16 @@ fn descriptor_columns_json(columns: &[String], records: &[UnifiedRecord]) -> Vec
 /// column we return `("unknown", true)` — acceptance criterion #3
 /// requires a safe unknown rather than a guess.
 fn infer_column_type(column: &str, records: &[UnifiedRecord]) -> (&'static str, bool) {
+    infer_values(records.iter().map(|record| record.get(column)))
+}
+
+fn infer_values<'a>(
+    values: impl Iterator<Item = Option<&'a StorageValue>>,
+) -> (&'static str, bool) {
     let mut concrete: Option<&'static str> = None;
     let mut nullable = false;
-    for record in records {
-        match record.get(column) {
+    for value in values {
+        match value {
             None => nullable = true,
             Some(StorageValue::Null) => nullable = true,
             Some(value) => {
@@ -822,7 +877,7 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
     );
     store.insert(
         "total_entities".to_string(),
-        JsonValue::Number(stats.store.total_entities as f64),
+        crate::presentation::catalog_json::count_json(stats.store.total_entities),
     );
     store.insert(
         "total_memory_bytes".to_string(),
@@ -830,7 +885,7 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
     );
     store.insert(
         "cross_ref_count".to_string(),
-        JsonValue::Number(stats.store.cross_ref_count as f64),
+        crate::presentation::catalog_json::count_json(stats.store.cross_ref_count),
     );
 
     let mut object = Map::new();
@@ -1373,6 +1428,79 @@ mod descriptor_tests {
         ] {
             assert!(obj.contains_key(key), "missing key {key} in {obj:?}");
         }
+    }
+
+    #[test]
+    fn http_query_json_preserves_columnar_and_irregular_records() {
+        #[derive(Default)]
+        struct Fragments(Vec<String>);
+        impl std::fmt::Write for Fragments {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0.push(text.to_owned());
+                Ok(())
+            }
+        }
+
+        let check = |result: &RuntimeQueryResult, types: Option<Vec<String>>| {
+            let mut expected = Fragments::default();
+            write_runtime_query_json(result, &types, &None, &mut expected).unwrap();
+            let mut actual = Fragments::default();
+            write_http_query_json(result, &types, &None, &mut actual).unwrap();
+            assert_eq!(actual.0, expected.0);
+            assert!(!actual.0.concat().contains("private"));
+        };
+        let schema = arc_schema(&["z\"", "rid", "b", "rid", "b", "red_kind", "secret"]);
+        let mut result = RuntimeQueryResult::ok_records(
+            "SELECT * FROM items".into(),
+            ["z\"", "b", "missing", "b", "secret"]
+                .map(String::from)
+                .into(),
+            vec![],
+            "select",
+        );
+        for (kind, value) in [
+            ("table", StorageValue::Null),
+            ("document", StorageValue::Integer(i64::MAX)),
+        ] {
+            let mut row = UnifiedRecord::with_schema(
+                Arc::clone(&schema),
+                vec![
+                    StorageValue::Password("private".into()),
+                    StorageValue::Integer(1),
+                    StorageValue::text("overwritten"),
+                    StorageValue::UnsignedInteger(u64::MAX),
+                    value,
+                    StorageValue::text(kind),
+                    StorageValue::Secret(b"private".to_vec()),
+                ],
+            );
+            row.vector_results
+                .push(VectorSearchResult::new(7, "items", 0.25));
+            result.result.push(row);
+        }
+        assert!(shared_row_schema(&result.result.records).is_some());
+        check(&result, None);
+        check(&result, Some(vec!["document".into()]));
+        check(&result, Some(vec!["absent".into()]));
+        result.result.columns.clear();
+        check(&result, None);
+        result.result.columns = vec!["b".into(), "rid".into(), "extra".into()];
+        result.result.records[1].set("extra", StorageValue::Boolean(true));
+        assert!(shared_row_schema(&result.result.records).is_none());
+        check(&result, None);
+        result.result.records[1] = UnifiedRecord::with_schema(schema, vec![StorageValue::Null]);
+        check(&result, None);
+        result.result.records[1] = UnifiedRecord::with_schema(
+            arc_schema(&["b", "rid"]),
+            vec![StorageValue::Float(f64::NAN), StorageValue::Integer(7)],
+        );
+        check(&result, None);
+        result.result.columns.clear();
+        let empty = arc_schema(&[]);
+        for row in &mut result.result.records {
+            *row = UnifiedRecord::with_schema(Arc::clone(&empty), Vec::new());
+        }
+        check(&result, None);
     }
 
     #[test]

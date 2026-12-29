@@ -184,7 +184,7 @@ impl Catalog {
             }
         }
         for page in &self.deferred_pages {
-            source.claim(*page)?;
+            source.claim_deferred(*page)?;
         }
         Ok(())
     }

@@ -206,6 +206,65 @@ pub struct ExprSubquery {
 /// Internal expression name for SQL EXISTS. Its first argument is the
 /// subquery; the aggregate planner can attach values from the outer group.
 pub const EXISTS_EXPR: &str = "__SQL_EXISTS";
+/// A value as a column mask shows it. The second argument names the mask.
+pub const MASKED_EXPR: &str = "__SQL_MASKED";
+pub const DOCUMENT_FIELD_EXPR: &str = "__SQL_DOCUMENT_FIELD";
+
+/// Visit an expression and its children in the current query scope.
+pub fn visit_expr<'a, F: FnMut(&'a Expr)>(expr: &'a Expr, visit: &mut F) {
+    visit(expr);
+    match expr {
+        Expr::Literal { .. } | Expr::Column { .. } | Expr::Parameter { .. } => {}
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            visit_expr(lhs, visit);
+            visit_expr(rhs, visit);
+        }
+        Expr::UnaryOp { operand, .. } => visit_expr(operand, visit),
+        Expr::Cast { inner, .. } => visit_expr(inner, visit),
+        Expr::FunctionCall { args, .. } => {
+            for a in args {
+                visit_expr(a, visit);
+            }
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            for (c, v) in branches {
+                visit_expr(c, visit);
+                visit_expr(v, visit);
+            }
+            if let Some(e) = else_ {
+                visit_expr(e, visit);
+            }
+        }
+        Expr::IsNull { operand, .. } => visit_expr(operand, visit),
+        Expr::InList { target, values, .. } => {
+            visit_expr(target, visit);
+            for v in values {
+                visit_expr(v, visit);
+            }
+        }
+        Expr::Between {
+            target, low, high, ..
+        } => {
+            visit_expr(target, visit);
+            visit_expr(low, visit);
+            visit_expr(high, visit);
+        }
+        Expr::Subquery { .. } => {}
+        Expr::WindowFunctionCall { args, window, .. } => {
+            for a in args {
+                visit_expr(a, visit);
+            }
+            for e in &window.partition_by {
+                visit_expr(e, visit);
+            }
+            for o in &window.order_by {
+                visit_expr(&o.expr, visit);
+            }
+        }
+    }
+}
 
 impl PartialEq for ExprSubquery {
     fn eq(&self, other: &Self) -> bool {

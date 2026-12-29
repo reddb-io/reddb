@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use reddb_wire::auth::{bearer_authorization_value, login_payload_json, AUTHORIZATION_HEADER};
+use reddb_wire::grpc_max_message_bytes;
 use tonic::transport::Channel;
 use tonic::Request;
 
@@ -22,28 +23,27 @@ pub struct RedDBClient {
 
 impl RedDBClient {
     pub async fn connect(addr: &str, token: Option<String>) -> Result<Self, Box<dyn Error>> {
-        let endpoint = if addr.starts_with("http") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
+        let endpoint = reddb_wire::grpc_endpoint(addr)?;
+        if endpoint.contains('?') {
+            return Err("a server address takes no options after `?` here".into());
+        }
+        if endpoint.starts_with("https://") {
+            // The transport of this client is built without TLS.
+            return Err("this client can't open an encrypted gRPC connection".into());
+        }
         let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
             .tcp_nodelay(true)
             .connect()
             .await?;
-        let inner = RedDbClient::new(channel);
-        Ok(Self {
-            inner,
-            token,
-            addr: endpoint,
-        })
+        Ok(Self::from_channel(endpoint, token, channel))
     }
 
     /// Build on a caller-configured channel without enabling TLS in the
     /// generated-protocol crate's otherwise transport-neutral feature set.
     pub fn from_channel(addr: String, token: Option<String>, channel: Channel) -> Self {
         Self {
-            inner: RedDbClient::new(channel),
+            // The library's own limit is 4 MiB, less than a server sends.
+            inner: RedDbClient::new(channel).max_decoding_message_size(grpc_max_message_bytes()),
             token,
             addr,
         }
@@ -250,5 +250,31 @@ impl RedDBClient {
             id,
         });
         Ok(self.inner.delete_entity(request).await?.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RedDBClient;
+    use std::future::Future;
+
+    #[test]
+    fn an_address_that_asks_for_encryption_is_refused_before_connecting() {
+        for address in [
+            "https://localhost:1",
+            "HTTPS://localhost:1",
+            "grpcs://localhost:1",
+            "reds://localhost:1",
+            "grpc://localhost:1?tls=true",
+            "localhost:1?tls=true",
+        ] {
+            // Nothing polls a socket here, so it can't have connected.
+            let mut connect = Box::pin(RedDBClient::connect(address, Some("token".into())));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(result) = connect.as_mut().poll(&mut context) else {
+                panic!("{address}: tries to connect");
+            };
+            assert!(result.is_err(), "{address}");
+        }
     }
 }

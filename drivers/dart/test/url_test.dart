@@ -55,9 +55,12 @@ void main() {
       expect(() => parseUri('red://host?auth=garbage'), throwsA(isA<InvalidUri>()));
     });
 
-    test('sslmode=require promotes to TLS', () {
-      final p = parseUri('red://host?sslmode=require');
-      expect(p.kind, 'redwire-tls');
+    test('sslmode promotes to TLS', () {
+      for (final mode in ['require', 'verify-ca', 'verify-full']) {
+        expect(parseUri('red://host?sslmode=$mode').kind, 'redwire-tls');
+      }
+      expect(parseUri('red://host?sslmode=disable').kind, 'redwire');
+      expect(() => parseUri('red://host?sslmode=verify_full'), throwsA(isA<InvalidUri>()));
     });
 
     test('?timeout_ms= integer', () {
@@ -154,6 +157,37 @@ void main() {
     test('deriveLoginUrl falls back to HTTPS for redwire', () {
       final p = parseUri('red://api.example.com');
       expect(deriveLoginUrl(p), 'https://api.example.com/auth/login');
+    });
+
+    test('an address that asks for TLS gets it or is an error', () {
+      expect(parseUri('http://host:1?proto=https').kind, 'https');
+      for (final name in ['ca', 'cert', 'key']) {
+        final query = '$name=/x.pem';
+        expect(
+            () => parseUri('red://host:1?$query'), throwsA(isA<InvalidUri>()));
+        expect(
+            () => parseUri('http://host:1?$query'), throwsA(isA<InvalidUri>()));
+        expect(parseUri('red://host:1?$query&tls=true').kind, 'redwire-tls');
+        expect(parseUri('red://host:1?$query', tls: true).kind, 'redwire-tls');
+        expect(parseUri('http://host:1?$query', tls: true).kind, 'https');
+      }
+      for (final scheme in ['red', 'reds', 'http']) {
+        expect(() => parseUri('$scheme://host:1?proto=redss'),
+            throwsA(isA<UnsupportedScheme>()));
+      }
+    });
+
+    test('tls=true means the TLS scheme', () {
+      for (final value in ['true', 'TRUE', '1']) {
+        expect(parseUri('red://host:1?tls=$value').kind, 'redwire-tls');
+        expect(parseUri('http://host:1?tls=$value').kind, 'https');
+      }
+      expect(parseUri('red://host:1?tls=false').kind, 'redwire');
+      expect(parseUri('reds://host:1?tls=false').kind, 'redwire-tls');
+      for (final value in ['yes', 'ture', '']) {
+        expect(() => parseUri('red://host:1?tls=$value'),
+            throwsA(isA<InvalidUri>()));
+      }
     });
   });
 }

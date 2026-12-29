@@ -20,7 +20,6 @@
 use super::*;
 use crate::catalog::{CollectionModel, SchemaMode};
 use crate::physical::CollectionContract;
-use crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for;
 use crate::runtime::impl_core::{capture_current_snapshot, CurrentSnapshotGuard, SnapshotContext};
 use crate::runtime::index_store::{
     value_to_sorted_key, IndexMethodKind, IndexStore, RegisteredIndex,
@@ -29,6 +28,7 @@ use crate::runtime::record_search::set_source_collection;
 use crate::storage::query::planner::{CanonicalLogicalNode, CanonicalPlanner};
 use crate::storage::unified::hash_index::HashCandidates;
 use reddb_rql::ast::TableSource;
+use reddb_rql::schema_expression::SchemaExpression;
 use reddb_rql::sql_lowering::effective_table_projections;
 use reddb_types::{CanonicalKey, DataType};
 use std::collections::BTreeMap;
@@ -151,12 +151,28 @@ impl<'a> Side<'a> {
         } else {
             None
         };
+        // A policy that needs the row of its own table is a part of its filter.
+        let folded = policy.as_ref().and_then(|policy| {
+            let policy = TableQuery {
+                filter: Some(policy.clone()),
+                where_expr: None,
+                ..table.clone()
+            };
+            bound_table_filter(db, &policy)
+        });
+        let own = bound_table_filter(db, table).and_then(|own| {
+            let of_policy = |part: &Filter| {
+                let mut parts = folded.iter().flat_map(conjuncts);
+                parts.any(|policy| policy == part)
+            };
+            all_of(conjuncts(&own).filter(|part| !of_policy(part)).cloned())
+        });
         let side = Self {
             table,
             contract,
             join_column,
             rows,
-            own: bound_table_filter(db, table),
+            own,
             policy,
         };
         let own_is_plain = side
@@ -172,7 +188,8 @@ impl<'a> Side<'a> {
             .declared_columns
             .iter()
             .find(|declared| declared.name == column)?;
-        if ROW_COLUMNS.contains(&column) {
+        let is_virtual = |expression: &SchemaExpression| expression.is_virtual();
+        if ROW_COLUMNS.contains(&column) || declared.generated.as_ref().is_some_and(is_virtual) {
             return None;
         }
         match reddb_types::knowledge::resolve_type_name(&declared.data_type)? {
@@ -608,7 +625,7 @@ impl Reader<'_> {
         let table = side.table.table.as_str();
         let (indexes, snapshot) = (self.indexes, &self.snapshot);
         if !super::super::runtime_indexes_queryable(table, indexes)
-            || snapshot_requires_index_fallback_for(snapshot, table)
+            || snapshot.index_is_behind(table)
         {
             return Ok(None);
         }
@@ -616,9 +633,7 @@ impl Reader<'_> {
         let current = || {
             !indexes.indexed_mutation_active_for(table)
                 && generation == indexes.indexed_mutation_generation_for(table)
-                && !snapshot
-                    .manager
-                    .real_writer_of_began_after(&snapshot.snapshot, table)
+                && !snapshot.writer_began_after(table)
         };
         if !current() || !indexes.await_insert_publications(table, Some(&snapshot.snapshot)) {
             return Ok(None);

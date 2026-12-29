@@ -38,7 +38,7 @@ struct KeyIndex {
     /// Family seen in this key's metadata values. Mixed families disable range pushdown.
     range_family: Option<CanonicalKeyFamily>,
     has_mixed_families: bool,
-    /// All vector IDs that have this key
+    /// All vector IDs that have a value for this key
     all_ids: HashSet<NodeId>,
 }
 
@@ -48,7 +48,9 @@ impl KeyIndex {
     }
 
     fn insert(&mut self, id: NodeId, value: &MetadataValue) {
-        self.all_ids.insert(id);
+        if *value != MetadataValue::Null {
+            self.all_ids.insert(id);
+        }
         match value {
             MetadataValue::String(s) => {
                 self.string_index.entry(s.clone()).or_default().insert(id);
@@ -279,24 +281,7 @@ impl MetadataStore {
                         .map(|(id, _)| *id)
                         .collect()
                 }),
-            MetadataFilter::Ne(key, value) => {
-                let all: HashSet<_> = self.entries.keys().copied().collect();
-                if let Some(index) = self.indexes.get(key) {
-                    if let Some(exact) = index.exact_match_ids(value) {
-                        return all.difference(&exact).copied().collect();
-                    }
-                }
-                self.entries
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry
-                            .get(key)
-                            .map(|candidate| !candidate.matches_eq(value))
-                            .unwrap_or(true)
-                    })
-                    .map(|(id, _)| *id)
-                    .collect()
-            }
+            MetadataFilter::Ne(key, value) => self.with_other_values(filter, key, [value]),
             MetadataFilter::Gt(key, value) => self
                 .indexes
                 .get(key)
@@ -388,32 +373,7 @@ impl MetadataStore {
                     .map(|(id, _)| *id)
                     .collect()
             }
-            MetadataFilter::NotIn(key, values) => {
-                let all: HashSet<_> = self.entries.keys().copied().collect();
-                if let Some(index) = self.indexes.get(key) {
-                    if let Some(matched) =
-                        values.iter().try_fold(HashSet::new(), |mut acc, value| {
-                            let ids = index.exact_match_ids(value)?;
-                            acc.extend(ids);
-                            Some(acc)
-                        })
-                    {
-                        return all.difference(&matched).copied().collect();
-                    }
-                }
-                self.entries
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry
-                            .get(key)
-                            .map(|candidate| {
-                                !values.iter().any(|value| candidate.matches_eq(value))
-                            })
-                            .unwrap_or(true)
-                    })
-                    .map(|(id, _)| *id)
-                    .collect()
-            }
+            MetadataFilter::NotIn(key, values) => self.with_other_values(filter, key, values),
             MetadataFilter::Exists(key) => self
                 .indexes
                 .get(key)
@@ -437,19 +397,46 @@ impl MetadataStore {
                 }
                 result
             }
-            MetadataFilter::Not(inner) => {
-                let all: HashSet<_> = self.entries.keys().copied().collect();
-                let matched = self.filter_internal(inner);
-                all.difference(&matched).copied().collect()
-            }
             // For complex filters, fall back to scanning
-            _ => self
-                .entries
-                .iter()
-                .filter(|(_, entry)| filter.matches(entry))
-                .map(|(id, _)| *id)
-                .collect(),
+            _ => self.scan(filter),
         }
+    }
+
+    fn scan(&self, filter: &MetadataFilter) -> HashSet<NodeId> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| filter.matches(entry))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The entries that have `key` with none of `values`, for `<>` and `NOT IN`.
+    fn with_other_values<'v>(
+        &self,
+        filter: &MetadataFilter,
+        key: &str,
+        values: impl IntoIterator<Item = &'v MetadataValue>,
+    ) -> HashSet<NodeId> {
+        let Some(index) = self.indexes.get(key) else {
+            return self.scan(filter);
+        };
+        let mut others = index.all_ids.clone();
+        let mut listed = 0;
+        for value in values {
+            let ids = match value {
+                MetadataValue::Null => None,
+                value => index.exact_match_ids(value),
+            };
+            let Some(ids) = ids else {
+                return self.scan(filter);
+            };
+            others.retain(|id| !ids.contains(id));
+            listed += 1;
+        }
+        if listed == 0 {
+            return self.scan(filter);
+        }
+        others
     }
 }
 

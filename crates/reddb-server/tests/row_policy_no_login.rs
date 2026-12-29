@@ -218,6 +218,35 @@ fn a_policy_for_everyone_admits_a_request_without_a_login() {
     assert_eq!(server.stored("t").len(), 3, "{refused}");
 }
 
+/// `TO PUBLIC` is everyone, with and without a login.
+#[test]
+fn a_policy_to_public_is_a_policy_for_everyone() {
+    let setup = |words: &str| {
+        [
+            "CREATE TABLE t (id INT, v TEXT)".to_string(),
+            "INSERT INTO t (id, v) VALUES (1, 'shown'), (9, 'hidden')".to_string(),
+            format!("CREATE POLICY low ON t {words} USING (id < 5)"),
+            "ALTER TABLE t ENABLE ROW LEVEL SECURITY".to_string(),
+        ]
+    };
+    for words in ["", "TO PUBLIC", "TO public"] {
+        let setup = setup(words);
+        let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+        for role in [None, Some(Role::Write), Some(Role::Admin)] {
+            let server = server(true, role, &setup);
+            let scan = server.scan("t");
+            assert!(
+                scan.contains("shown") && !scan.contains("hidden"),
+                "{words}, {role:?}: {scan}"
+            );
+            let refused = server.query("INSERT INTO t (id, v) VALUES (8, 'new')");
+            assert_eq!(server.stored("t").len(), 2, "{words}, {role:?}: {refused}");
+            let admitted = server.query("INSERT INTO t (id, v) VALUES (2, 'new')");
+            assert_eq!(server.stored("t").len(), 3, "{words}, {role:?}: {admitted}");
+        }
+    }
+}
+
 #[test]
 fn a_request_without_a_login_cannot_choose_a_tenant() {
     let setup = [

@@ -7,7 +7,7 @@ use reddb_server::auth::vault::{Vault, VaultState};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_server::runtime::mvcc::{
     clear_current_auth_identity, clear_current_connection_id, clear_current_tenant,
-    set_current_auth_identity, set_current_connection_id, set_current_tenant,
+    set_current_auth_principal, set_current_connection_id, set_current_tenant,
 };
 use reddb_server::storage::{EntityData, StorageDeployPreset};
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -30,6 +30,7 @@ impl Drop for Scope {
     }
 }
 
+/// A login of `tenant`, which works for that tenant.
 fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
     clear_current_auth_identity();
     clear_current_tenant();
@@ -37,7 +38,7 @@ fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
         set_current_tenant(tenant.into());
     }
     if let Some(username) = username {
-        set_current_auth_identity(username.into(), role);
+        set_current_auth_principal(UserId::from_parts(tenant, username), role);
     }
     Scope
 }

@@ -38,6 +38,8 @@ for path in sorted((root / ".github/workflows").glob("*.y*ml")):
         continue
     if any(event in events for event in ["pull_request", "pull_request_target", "merge_group"]):
         raise SystemExit(f"{path}: quality checks must be manually dispatched")
+    if path.name == "changesets.yml" and events.get("push") == {"branches": ["main"]}:
+        continue
     if "push" in events:
         push = events["push"] or {}
         if not isinstance(push, dict) or not push.get("tags") or push.get("branches"):

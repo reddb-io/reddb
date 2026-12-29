@@ -24,6 +24,15 @@ GRAPH SHORTEST_PATH
   FROM 'app' TO 'store'
   ALGORITHM dijkstra;</code></pre>
 
+<h2 id="trees">Trees</h2>
+<p>Use a tree when each node has one parent, as in an organization or a folder structure. A tree is a part of a graph, and the server keeps it in shape. The answer to <code>CREATE TREE</code> has the ID of the root, here 1030.</p>
+<pre><code class="language-sql">CREATE GRAPH org;
+CREATE TREE staff IN org ROOT LABEL 'Ann' MAX_CHILDREN 3;
+
+TREE INSERT INTO org.staff PARENT 1030 LABEL 'Bob';
+TREE VALIDATE org.staff;</code></pre>
+<p><code>TREE MOVE</code> takes a node to another parent, with everything below it. <code>TREE DELETE</code> removes a node and everything below it. Each command is one write: after a stop of the server, the whole change is there or nothing of it. See <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/data-models/graphs.md#trees">all tree commands</a>.</p>
+
 <h2 id="graph-algorithms">Graph algorithms</h2>
 <p>Start with the result you need. A path connects two endpoints. An ordering covers a set of dependencies. Centrality and community detection describe the wider network.</p>
 <h3 id="paths">Find a path</h3>

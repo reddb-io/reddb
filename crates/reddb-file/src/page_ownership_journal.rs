@@ -162,16 +162,31 @@ pub fn recovery_plan(
         }
     }
     for &page in &pending.detached_free_pages {
-        if page < first_allocatable_page || page >= page_count {
+        if page < first_allocatable_page {
             return Err(invalid());
+        }
+        if page >= page_count {
+            // Free since the page count was written, and taken again.
+            if published {
+                return Err(invalid());
+            }
+            continue;
         }
         if !preserve.contains(&page) {
             release.insert(page);
         }
     }
     for &page in &pending.retired_pages {
-        if page < first_allocatable_page || page >= page_count {
+        if page < first_allocatable_page {
             return Err(invalid());
+        }
+        if page >= page_count {
+            // Taken and given back since the page count was written: the file
+            // the recovery returns to never had this page.
+            if published {
+                return Err(invalid());
+            }
+            continue;
         }
         if published {
             release.insert(page);
@@ -374,6 +389,30 @@ mod tests {
             recovery_plan(&published, 7, 67, 100).is_err(),
             "ambiguous live page must not be freed"
         );
+
+        // A page taken and given back before a kill, past the page count.
+        let mut given_back = pending.clone();
+        given_back.retired_pages.insert(120);
+        assert_eq!(
+            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
+            before
+        );
+        given_back.detached_free_pages.insert(121);
+        assert_eq!(
+            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
+            before
+        );
+        published.retired_pages.remove(&70);
+        assert!(recovery_plan(&published, 7, 67, 100).is_ok());
+        let mut retired = published.clone();
+        retired.retired_pages.insert(120);
+        published.detached_free_pages.insert(120);
+        for past in [retired, published] {
+            assert!(
+                recovery_plan(&past, 7, 67, 100).is_err(),
+                "a published epoch names only pages of the file"
+            );
+        }
         assert!(
             recovery_plan(&pending, 8, 67, 100).is_err(),
             "catalog must not outrun the journal"

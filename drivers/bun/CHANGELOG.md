@@ -1,5 +1,83 @@
 # @reddb-io/client-bun
 
+## 1.63.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.63.0
+
+## 1.62.37
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.62.37
+
+## 1.62.36
+
+### Patch Changes
+
+- @reddb-io/client@1.62.36
+
+## 1.62.35
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.62.35
+
+## 1.62.34
+
+### Patch Changes
+
+- @reddb-io/client@1.62.34
+
+## 1.62.33
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.62.33
+
+## 1.62.32
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.62.32
+
+## 1.62.31
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/client@1.62.31
+
+## 1.62.30
+
+### Patch Changes
+
+- @reddb-io/client@1.62.30
+
+## 1.62.29
+
+### Patch Changes
+
+- @reddb-io/client@1.62.29
+
+## 1.62.28
+
+### Patch Changes
+
+- @reddb-io/client@1.62.28
+
+## 1.62.27
+
+### Patch Changes
+
+- @reddb-io/client@1.62.27
+
 ## 1.62.26
 
 ### Patch Changes

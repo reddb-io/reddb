@@ -2,6 +2,7 @@
 
 use super::error::ParseError;
 use super::filter::chain_filters;
+use super::joined_select::{check_joined_selects, JOINED_SELECT};
 use super::Parser;
 use crate::ast::{
     CompareOp, Expr, FieldRef, Filter, GraphQuery, JoinCondition, JoinQuery, JoinType, Projection,
@@ -30,7 +31,8 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(Token::RParen)?;
                 vector.alias = self.parse_join_rhs_alias()?;
-                return self.parse_join_query(QueryExpr::Vector(vector));
+                let join = self.parse_join_query(QueryExpr::Vector(vector))?;
+                return self.with_checked_selects(join);
             }
             if !self.check(&Token::Select) {
                 return Err(ParseError::new(
@@ -41,7 +43,7 @@ impl<'a> Parser<'a> {
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             let alias = if self.consume(&Token::As)?
-                || (self.check(&Token::Ident("".into())) && !self.is_join_keyword())
+                || (self.check(&Token::Ident("".into())) && !self.unaliased_asof_join()?)
             {
                 Some(self.expect_ident()?)
             } else {
@@ -52,7 +54,7 @@ impl<'a> Parser<'a> {
             // Parse table name and alias
             let table = self.parse_table_source()?;
             let alias = if self.consume(&Token::As)?
-                || (self.check(&Token::Ident("".into())) && !self.is_join_keyword())
+                || (self.check(&Token::Ident("".into())) && !self.unaliased_asof_join()?)
             {
                 Some(self.expect_ident()?)
             } else {
@@ -85,8 +87,14 @@ impl<'a> Parser<'a> {
         };
 
         // Check for JOIN
-        if self.is_join_keyword() {
-            return self.parse_join_query(QueryExpr::Table(table_query));
+        let asof = self.at_asof_join()?;
+        if self.is_join_keyword() || asof {
+            let mut join = self.parse_join_query(QueryExpr::Table(table_query))?;
+            if asof {
+                super::joined_select::project_asof_lookup(&mut join)
+                    .map_err(|message| ParseError::new(message, self.position()))?;
+            }
+            return self.with_checked_selects(join);
         }
 
         // Parse optional WHERE clause
@@ -121,6 +129,15 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::Table(table_query))
     }
 
+    /// `join`, unless it uses the columns of a SELECT that it joins in a way
+    /// that has no answer.
+    pub(super) fn with_checked_selects(&self, join: QueryExpr) -> Result<QueryExpr, ParseError> {
+        match check_joined_selects(&join) {
+            Ok(()) => Ok(join),
+            Err(message) => Err(ParseError::new(message, self.position())),
+        }
+    }
+
     /// Check if current token is a join keyword
     pub fn is_join_keyword(&self) -> bool {
         matches!(
@@ -129,10 +146,52 @@ impl<'a> Parser<'a> {
         )
     }
 
+    pub(super) fn at_asof_join(&mut self) -> Result<bool, ParseError> {
+        Ok(
+            matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("asof"))
+                && matches!(self.peek_next()?, Token::Join | Token::Left),
+        )
+    }
+
+    pub(super) fn unaliased_asof_join(&mut self) -> Result<bool, ParseError> {
+        if !self.at_asof_join()? {
+            return Ok(false);
+        }
+        let mut tokens = self.lexer.clone();
+        let mut on = false;
+        loop {
+            match tokens.next_token()?.token {
+                Token::On => on = true,
+                Token::Using | Token::LParen if !on => return Ok(false),
+                Token::Join if on => return Ok(true),
+                Token::Eof
+                | Token::Semi
+                | Token::Where
+                | Token::Order
+                | Token::Group
+                | Token::Limit
+                | Token::Offset
+                | Token::Return
+                | Token::RParen => return Ok(true),
+                Token::Ident(name) | Token::QuotedIdent(name)
+                    if on
+                        && name.eq_ignore_ascii_case("asof")
+                        && matches!(tokens.peek_token()?.token, Token::Dot) =>
+                {
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Parse JOIN query
     pub(crate) fn parse_join_query(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
         self.chained_joins += 1;
         self.check_chained_joins()?;
+        if self.consume_ident_ci("asof")? {
+            return self.parse_asof_join(left);
+        }
 
         // Parse join type
         let join_type = if self.consume(&Token::Inner)? {
@@ -252,7 +311,7 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let lateral =
             matches!(self.peek(), Token::Ident(word) if word.eq_ignore_ascii_case("lateral"));
-        let (source, table) = if lateral {
+        let (source, mut table) = if lateral {
             if !matches!(join_type, JoinType::Cross | JoinType::LeftOuter) {
                 return Err(ParseError::new(
                     "LATERAL requires CROSS JOIN or LEFT JOIN",
@@ -261,6 +320,16 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
             self.expect(Token::LParen)?;
+            let inner = self.parse_select_query()?;
+            self.expect(Token::RParen)?;
+            (Some(inner), String::new())
+        } else if self.consume(&Token::LParen)? {
+            if !self.check(&Token::Select) {
+                return Err(ParseError::new(
+                    "a subquery after JOIN must start with SELECT",
+                    self.position(),
+                ));
+            }
             let inner = self.parse_select_query()?;
             self.expect(Token::RParen)?;
             (Some(inner), String::new())
@@ -276,6 +345,15 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        if source.is_some() && !lateral {
+            let Some(name) = &alias else {
+                return Err(ParseError::new(
+                    "a SELECT after JOIN needs a name: JOIN (SELECT ...) AS name",
+                    self.position(),
+                ));
+            };
+            table = format!("{JOINED_SELECT}{name}");
+        }
 
         // CROSS JOIN has no ON clause — emit a sentinel JoinCondition
         // that the runtime join loops treat as "always matches".
@@ -351,14 +429,18 @@ impl<'a> Parser<'a> {
             }
         };
         let table_query = if let Some(inner) = source {
-            TableQuery::from_subquery(inner, alias)
+            let mut query = TableQuery::from_subquery(inner, alias);
+            if !lateral {
+                query.table = table;
+            }
+            query
         } else {
             let mut query = TableQuery::new(&table);
             query.alias = alias;
             query
         };
 
-        let mut expr = QueryExpr::Join(JoinQuery {
+        let expr = QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(QueryExpr::Table(table_query)),
             join_type,
@@ -377,6 +459,10 @@ impl<'a> Parser<'a> {
             return_: Vec::new(),
         });
 
+        self.finish_table_join(expr)
+    }
+
+    fn finish_table_join(&mut self, mut expr: QueryExpr) -> Result<QueryExpr, ParseError> {
         if self.is_join_keyword() {
             return self.parse_join_query(expr);
         }
@@ -412,6 +498,116 @@ impl<'a> Parser<'a> {
             join.return_ = return_;
         }
         Ok(expr)
+    }
+
+    fn parse_asof_join(&mut self, left: QueryExpr) -> Result<QueryExpr, ParseError> {
+        let QueryExpr::Table(source) = &left else {
+            return Err(ParseError::new(
+                "ASOF JOIN needs two named tables",
+                self.position(),
+            ));
+        };
+        if source.source.is_some()
+            || source.distinct
+            || matches!(source.table.as_str(), "any" | "*" | "all")
+        {
+            return Err(ParseError::new(
+                "ASOF JOIN needs a named table on the left",
+                self.position(),
+            ));
+        }
+        let outer = self.consume(&Token::Left)?;
+        self.expect(Token::Join)?;
+        let table = self.parse_collection_name()?;
+        let alias = self
+            .parse_join_rhs_alias()?
+            .unwrap_or_else(|| table.clone());
+        let left_name = source.alias.as_deref().unwrap_or(&source.table);
+        if alias.eq_ignore_ascii_case(left_name) || matches!(table.as_str(), "any" | "*" | "all") {
+            return Err(ParseError::new(
+                "ASOF JOIN needs distinct input names",
+                self.position(),
+            ));
+        }
+        self.expect(Token::On)?;
+        let mut time = false;
+        let mut key = false;
+        let mut conditions = Vec::new();
+        loop {
+            let mut a = self.parse_join_column()?;
+            let op = self.parse_compare_op()?;
+            let mut b = self.parse_join_column()?;
+            let belongs = |field: &FieldRef, input: &str| {
+                matches!(field, FieldRef::TableColumn { table, column }
+                    if table == input && !column.is_empty() && column != "*" && !column.contains('.'))
+            };
+            let reversed = belongs(&a, &alias) && belongs(&b, left_name);
+            if reversed {
+                std::mem::swap(&mut a, &mut b);
+            } else if !belongs(&a, left_name) || !belongs(&b, &alias) {
+                return Err(ParseError::new(
+                    "ASOF JOIN needs a qualified column from each input",
+                    self.position(),
+                ));
+            }
+            let left_time = a == FieldRef::column(left_name, "timestamp");
+            let right_time = b == FieldRef::column(&alias, "timestamp");
+            let comparison = if left_time
+                && right_time
+                && !time
+                && matches!(
+                    (op, reversed),
+                    (CompareOp::Ge, false) | (CompareOp::Le, true)
+                ) {
+                time = true;
+                CompareOp::Le
+            } else if !left_time && !right_time && !key && op == CompareOp::Eq {
+                key = true;
+                CompareOp::Eq
+            } else {
+                return Err(ParseError::new("ASOF JOIN expects left.timestamp >= right.timestamp and at most one equality key", self.position()));
+            };
+            conditions.push(Filter::IsNotNull(a.clone()));
+            conditions.push(Filter::IsNotNull(b.clone()));
+            conditions.push(Filter::CompareFields {
+                left: b,
+                op: comparison,
+                right: a,
+            });
+            if !self.consume(&Token::And)? {
+                break;
+            }
+        }
+        if !time {
+            return Err(ParseError::new(
+                "ASOF JOIN needs left.timestamp >= right.timestamp",
+                self.position(),
+            ));
+        }
+        if self.is_join_keyword() || self.at_asof_join()? || self.check(&Token::Or) {
+            return Err(ParseError::new(
+                "ASOF JOIN does not support OR or chained joins",
+                self.position(),
+            ));
+        }
+        let mut lookup = TableQuery::new(&table);
+        lookup.alias = Some(alias.clone());
+        lookup.where_expr = chain_filters(conditions, Filter::And)
+            .as_ref()
+            .map(filter_to_expr);
+        lookup.order_by = ["timestamp", "rid"]
+            .map(|column| crate::ast::OrderByClause::desc(FieldRef::column(&alias, column)))
+            .into();
+        lookup.limit = Some(1);
+        let right = TableQuery::from_subquery(QueryExpr::Table(lookup), Some(alias));
+        let mut join = JoinQuery::new(left, QueryExpr::Table(right), cross_join_sentinel());
+        join.join_type = if outer {
+            JoinType::LeftOuter
+        } else {
+            JoinType::Cross
+        };
+        join.lateral = true;
+        self.finish_table_join(QueryExpr::Join(join))
     }
 
     fn parse_vector_join_query(

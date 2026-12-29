@@ -21,6 +21,9 @@ fn metadata_qualification_phase(started: &std::time::Instant, name: &str) {
 impl RedDB {
     /// Physical metadata follows the same WAL and checkpoint boundary as data.
     /// Legacy sidecars are import sources only, never a publication target.
+    ///
+    /// It holds the definitions of every session, so it never waits for the
+    /// `COMMIT` of one. A definition whose rows are not there yet is allowed.
     pub(crate) fn persist_physical_metadata_record(
         &self,
         metadata: &PhysicalMetadataFile,
@@ -28,9 +31,29 @@ impl RedDB {
         if self.options.read_only {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        self.store
-            .try_set_storage_metadata(PHYSICAL_METADATA_KEY, &value)?;
+        self.store_catalog(metadata, |value| {
+            crate::storage::UnifiedStore::outside_deferred_capture(|| {
+                self.store
+                    .try_set_storage_metadata(PHYSICAL_METADATA_KEY, value)
+            })
+            .map(drop)
+        })
+    }
+
+    fn store_catalog(
+        &self,
+        metadata: &PhysicalMetadataFile,
+        store: impl FnOnce(
+            &crate::serde_json::Value,
+        ) -> Result<(), crate::storage::unified::store::StoreError>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoded = self.catalog_copy.encode(metadata)?;
+        let value = crate::serde_json::Value::String(std::mem::take(&mut encoded.text));
+        store(&value)?;
+        if let crate::serde_json::Value::String(text) = value {
+            encoded.text = text;
+            self.catalog_copy.written(metadata, encoded);
+        }
         Ok(())
     }
 
@@ -39,29 +62,52 @@ impl RedDB {
         metadata: &PhysicalMetadataFile,
         rows: crate::storage::unified::store::RowPublication,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let value = crate::serde_json::Value::String(metadata.to_document_json(false)?);
-        self.store
-            .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, &value, rows)?;
-        Ok(())
+        self.store_catalog(metadata, |value| {
+            self.store
+                .publish_storage_metadata_and_rows(PHYSICAL_METADATA_KEY, value, rows)
+        })
     }
 
     fn load_internal_physical_metadata(
         &self,
     ) -> Result<Option<PhysicalMetadataFile>, Box<dyn std::error::Error>> {
-        let Some(value) = self.store.try_get_storage_metadata(PHYSICAL_METADATA_KEY)? else {
-            return Ok(None);
-        };
-        let Value::Text(document) = value else {
-            return Err(std::io::Error::new(
+        self.internal_metadata_document()?
+            .map(|document| self.parse_internal_metadata(&document))
+            .transpose()
+    }
+
+    pub(super) fn internal_metadata_document(
+        &self,
+    ) -> Result<Option<Arc<str>>, Box<dyn std::error::Error>> {
+        match self.store.try_get_storage_metadata(PHYSICAL_METADATA_KEY)? {
+            None => Ok(None),
+            Some(Value::Text(document)) => Ok(Some(document)),
+            Some(_) => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "invalid internal physical metadata record",
             )
-            .into());
-        };
-        Ok(Some(PhysicalMetadataFile::from_document_json(
-            &document,
-            "invalid internal physical metadata record",
-        )?))
+            .into()),
+        }
+    }
+
+    pub(super) fn parse_internal_metadata(
+        &self,
+        document: &str,
+    ) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
+        Ok(self
+            .catalog_copy
+            .decode(document, "invalid internal physical metadata record")?)
+    }
+
+    pub(super) fn native_header_is_ahead(
+        header: Option<PhysicalFileHeader>,
+        metadata: &PhysicalMetadataFile,
+    ) -> bool {
+        header.is_some_and(|header| {
+            Self::repair_policy_for_inspection(&Self::inspect_native_header_against_metadata(
+                header, metadata,
+            )) == NativeHeaderRepairPolicy::NativeAheadOfMetadata
+        })
     }
 
     fn has_legacy_metadata_sidecars(&self) -> std::io::Result<bool> {
@@ -619,7 +665,61 @@ impl RedDB {
         // Pending deliveries retain their persisted lock deadlines on recovery
         // (ADR 0020). The lifecycle lazily reclaims expired locks on delivery;
         // deleting every pending row here would redeliver still-owned work.
+        if let Some(metadata) = &boot_metadata {
+            self.finish_metadata_publication(metadata);
+        }
         Ok(self)
+    }
+
+    /// A checkpoint logs its metadata first and then writes the header with
+    /// the data. After a kill in between, the log brings the metadata back and
+    /// the header is one checkpoint behind it. Nothing is lost, but the store
+    /// reports itself as degraded until the next checkpoint, which may never
+    /// come by itself. Write the header again from the metadata. A header
+    /// that is ahead of the metadata stays as it is. A failure is no reason
+    /// not to start: the store then stays degraded, and says so.
+    fn finish_metadata_publication(&self, metadata: &PhysicalMetadataFile) {
+        if self.options.read_only || !self.paged_mode {
+            return;
+        }
+        let Some(header) = self.store.physical_file_header() else {
+            return;
+        };
+        let inspection = Self::inspect_native_header_against_metadata(header, metadata);
+        if Self::repair_policy_for_inspection(&inspection)
+            != NativeHeaderRepairPolicy::RepairNativeFromMetadata
+        {
+            return;
+        }
+        #[cfg(test)]
+        if FAIL_HEADER_AT_START.take() {
+            let pager = self.store.pager().expect("pager");
+            pager.faults.fail_next_write(None, 0);
+        }
+        if let Err(error) = self.persist_native_physical_header(metadata) {
+            let writes_refused = self.store.ensure_pager_writeback_available().is_err();
+            let _ = self.unwritten_header.set(error.to_string());
+            tracing::warn!(
+                %error,
+                header_sequence = header.sequence,
+                metadata_sequence = metadata.superblock.sequence,
+                "could not write the file header again after an interrupted checkpoint. \
+                 No rows are lost, but /health reports the store as degraded{}",
+                if writes_refused {
+                    ", and writes are refused until the server is started again"
+                } else {
+                    " until the next checkpoint"
+                }
+            );
+            return;
+        }
+        let fields: Vec<&str> = inspection.mismatches.iter().map(|m| m.field).collect();
+        tracing::info!(
+            header_sequence = header.sequence,
+            metadata_sequence = metadata.superblock.sequence,
+            fields = %fields.join(", "),
+            "wrote the file header again from its metadata: the last checkpoint was interrupted"
+        );
     }
 
     pub(crate) fn persist_metadata(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -635,12 +735,7 @@ impl RedDB {
         }
         // Default embedded options can reopen an existing paged file. Its
         // native headers and index artifacts still require publication.
-        if !self.paged_mode
-            && self.options.storage_profile.deploy_profile
-                == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
-        {
+        if self.is_one_file_without_pages() {
             return Ok(());
         }
         let Some(_) = self.path() else {
@@ -846,12 +941,7 @@ impl RedDB {
                 // The internal document is authoritative. Only load all native
                 // summaries when their header proves a newer publication needs
                 // reconciliation; ordinary catalog reads need no artifact I/O.
-                let native_ahead = self.store.physical_file_header().is_some_and(|header| {
-                    Self::repair_policy_for_inspection(
-                        &Self::inspect_native_header_against_metadata(header, &metadata),
-                    ) == NativeHeaderRepairPolicy::NativeAheadOfMetadata
-                });
-                if !native_ahead {
+                if !Self::native_header_is_ahead(self.store.physical_file_header(), &metadata) {
                     return Ok(metadata);
                 }
                 Some(metadata)
@@ -1204,17 +1294,20 @@ impl RedDB {
 
     pub(crate) fn reconcile_index_states_with_native_artifacts(
         &self,
-        mut indexes: Vec<PhysicalIndexState>,
+        indexes: Vec<PhysicalIndexState>,
     ) -> Vec<PhysicalIndexState> {
-        let native_state = self.native_physical_state();
+        Self::reconcile_index_states(indexes, self.native_physical_state().as_ref())
+    }
+
+    pub(super) fn reconcile_index_states(
+        mut indexes: Vec<PhysicalIndexState>,
+        native_state: Option<&NativePhysicalState>,
+    ) -> Vec<PhysicalIndexState> {
         let native_artifacts = native_state
-            .as_ref()
             .and_then(|state| state.registry.as_ref())
             .map(|registry| registry.vector_artifacts.as_slice())
             .unwrap_or_default();
-        let artifact_pages = native_state
-            .as_ref()
-            .and_then(|state| state.vector_artifact_pages.as_ref());
+        let artifact_pages = native_state.and_then(|state| state.vector_artifact_pages.as_ref());
         for index in &mut indexes {
             let Some(collection) = index.collection.as_deref() else {
                 continue;
@@ -1620,19 +1713,53 @@ impl RedDB {
         // the store's reentrant publication lock, which `persist()` already
         // takes, so this adds no lock-order edge.
         let _publication = self.store.vault_publication_lock.lock();
-        let mut metadata = self.load_or_bootstrap_physical_metadata(true)?;
+        let one_file = self.is_one_file_without_pages();
+        let mut metadata = match one_file {
+            true => self.metadata_of_one_file()?,
+            false => self.load_or_bootstrap_physical_metadata(true)?,
+        };
 
-        if metadata.indexes.is_empty() {
-            metadata.indexes = self
-                .native_physical_state()
-                .map(|state| self.physical_index_state_from_native_state(&state, Some(&metadata)))
-                .unwrap_or_else(|| self.physical_index_state());
+        // One file without pages keeps no list of tables and indexes here.
+        if !one_file {
+            if metadata.indexes.is_empty() {
+                metadata.indexes = self
+                    .native_physical_state()
+                    .map(|state| {
+                        self.physical_index_state_from_native_state(&state, Some(&metadata))
+                    })
+                    .unwrap_or_else(|| self.physical_index_state());
+            }
+            metadata.superblock.collection_roots = self.physical_collection_roots();
         }
-        metadata.superblock.collection_roots = self.physical_collection_roots();
 
         let result = mutator(&mut metadata);
         self.persist_native_physical_header(&metadata)?;
         Ok(result)
+    }
+
+    /// A new database of a client library. Its definitions of tables are in
+    /// another record, and no checkpoint writes this one.
+    fn is_one_file_without_pages(&self) -> bool {
+        let profile = &self.options.storage_profile;
+        !self.paged_mode
+            && profile.deploy_profile == crate::storage::DeployProfile::Embedded
+            && profile.packaging == crate::storage::StoragePackaging::SingleFile
+    }
+
+    /// Begins the record if this is the first definition that needs it.
+    fn metadata_of_one_file(&self) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {
+        if self.load_internal_physical_metadata()?.is_some()
+            || self.has_legacy_metadata_sidecars()?
+        {
+            return self.load_or_bootstrap_physical_metadata(true);
+        }
+        Ok(PhysicalMetadataFile::from_state(
+            self.options.clone(),
+            self.catalog_snapshot(),
+            Default::default(),
+            Default::default(),
+            None,
+        ))
     }
 
     pub(crate) fn persist_native_physical_header(
@@ -1855,8 +1982,76 @@ fn current_unix_ms() -> u64 {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// The next start fails to write the header that a kill left behind.
+    static FAIL_HEADER_AT_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 mod catalog_observation_tests {
     use super::*;
+
+    /// B-1056. The start repairs a header that is one checkpoint behind. If it
+    /// cannot write it, the database opens all the same.
+    #[test]
+    #[cfg(unix)]
+    fn a_start_goes_on_when_it_cannot_write_the_header_again() {
+        let live = tempfile::tempdir().unwrap();
+        let killed = tempfile::tempdir().unwrap();
+        let open = |directory: &Path| {
+            crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(directory.join("data.rdb"))
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_storage_profile(crate::StorageDeployPreset::PrimaryReplicaDev.selection())
+                    .expect("paged profile"),
+            )
+            .expect("the database opens")
+        };
+        let rows = |runtime: &crate::RedDBRuntime| {
+            let result = runtime.execute_query("SELECT id FROM kept").expect("read");
+            result.result.records.len()
+        };
+        let runtime = open(live.path());
+        runtime
+            .execute_query("CREATE TABLE kept (id INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("INSERT INTO kept (id) VALUES (1), (2), (3)")
+            .expect("rows");
+        runtime.checkpoint().expect("checkpoint");
+        let store = runtime.db().store();
+        let mut header = store.physical_file_header().expect("header");
+        header.sequence -= 1;
+        store.update_physical_file_header(header).unwrap();
+        store.pager().unwrap().sync().unwrap();
+        for entry in std::fs::read_dir(live.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::copy(&path, killed.path().join(path.file_name().unwrap())).unwrap();
+            }
+        }
+
+        FAIL_HEADER_AT_START.set(true);
+        let degraded = open(killed.path());
+        assert!(!FAIL_HEADER_AT_START.get(), "the header was not behind");
+        let health = degraded.db().health();
+        assert!(!health.is_healthy());
+        assert!(
+            health
+                .issues
+                .iter()
+                .any(|issue| issue.component == "native_header"),
+            "{:?}",
+            health.issues
+        );
+        assert_eq!(rows(&degraded), 3);
+        drop(degraded);
+
+        let repaired = open(killed.path());
+        let health = repaired.db().health();
+        assert!(health.is_healthy(), "{:?}", health.issues);
+        assert_eq!(rows(&repaired), 3);
+    }
 
     /// The version that wrote a database must still open it after this version
     /// refused it, also when a kill left changes only in the log.
@@ -1934,7 +2129,15 @@ mod catalog_observation_tests {
                 if name.to_string_lossy().ends_with(".warmup") {
                     continue;
                 }
-                assert!(after.get(name) == Some(bytes), "{model}: {name:?} changed");
+                let after = after.get(name).expect("a file is gone");
+                // An older version skips the mark that a start adds.
+                let same = if name.to_string_lossy().contains("wal") {
+                    use crate::storage::wal::reader::log_up_to_its_last_record;
+                    log_up_to_its_last_record(after) == log_up_to_its_last_record(bytes)
+                } else {
+                    after == bytes
+                };
+                assert!(same, "{model}: {name:?} changed");
             }
         }
     }

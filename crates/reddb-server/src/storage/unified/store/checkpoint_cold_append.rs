@@ -36,6 +36,49 @@ pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
     classified && entity.branch_version().is_none()
 }
 
+pub(super) fn can_append_point(
+    entity: &UnifiedEntity,
+    base_max_id: Option<u64>,
+    excluded: &std::collections::HashSet<u64>,
+) -> bool {
+    matches!(&entity.data, EntityData::TimeSeries(_))
+        && matches!(&entity.kind, EntityKind::TimeSeriesPoint(_))
+        && base_max_id.is_some_and(|max| entity.id.raw() > max)
+        && !excluded.contains(&entity.xmin)
+        && entity.xmax == 0
+        && entity.branch_version().is_none()
+}
+
+#[test]
+fn point_append_needs_a_known_lower_published_id_and_an_undeleted_point() {
+    use reddb_engine::storage::entity::{TimeSeriesData, TimeSeriesPointKind};
+    let mut point = UnifiedEntity::new(
+        EntityId::new(42),
+        EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+            series: "ticks".into(),
+            metric: "cpu".into(),
+        })),
+        EntityData::TimeSeries(Box::new(TimeSeriesData {
+            metric: "cpu".into(),
+            series_id: None,
+            timestamp_ns: 7,
+            value: 1.0,
+            tags: Default::default(),
+            fields: Default::default(),
+        })),
+    );
+    assert!(!classified_row(&point));
+    let visible = Default::default();
+    assert!(!can_append_point(&point, None, &visible));
+    assert!(!can_append_point(&point, Some(43), &visible));
+    assert!(!can_append_point(&point, Some(42), &visible));
+    assert!(can_append_point(&point, Some(41), &visible));
+    point.xmin = 9;
+    assert!(!can_append_point(&point, Some(41), &[9].into()));
+    point.xmax = 1;
+    assert!(!can_append_point(&point, Some(41), &visible));
+}
+
 /// What a checkpoint publishes for a changed row, as
 /// `apply_sparse_checkpoint_tree` decides it. The postings of the row must be
 /// those of that image.
@@ -63,11 +106,11 @@ struct TreePostingBucket<'a> {
     sorted: bool,
 }
 
-#[derive(Default)]
 pub(super) struct PostingPlan<'a> {
     buckets: Vec<TreePostingBucket<'a>>,
     change_count: usize,
     payload_bytes: usize,
+    limits: super::checkpoint_delta::PostingLimits,
 }
 
 #[derive(Default)]
@@ -105,6 +148,26 @@ fn is_strictly_past_tree_tail<T>(
 }
 
 impl<'a> PostingPlan<'a> {
+    pub(super) fn new(limits: super::checkpoint_delta::PostingLimits) -> Self {
+        Self {
+            buckets: Vec::new(),
+            change_count: 0,
+            payload_bytes: 0,
+            limits,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.change_count
+            .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
+            .saturating_add(self.payload_bytes)
+    }
+
+    /// What one entry of this plan takes, on average.
+    pub(super) fn entry_bytes(&self) -> Option<usize> {
+        self.retained_bytes().checked_div(self.change_count)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.change_count == 0
     }
@@ -139,25 +202,21 @@ impl<'a> PostingPlan<'a> {
         if before == after {
             return Ok(true);
         }
-        if self.change_count >= super::checkpoint_delta::POSTING_CHANGES_MAX {
+        if self.change_count >= self.limits.entries {
             return Ok(super::checkpoint_delta::refused(
-                "more than 131072 index entries changed",
+                "more index entries changed than a delta takes",
             ));
         }
         self.payload_bytes = self
             .payload_bytes
             .saturating_add(before.as_ref().map_or(0, Vec::capacity))
             .saturating_add(after.as_ref().map_or(0, Vec::capacity));
-        let next_changes = self.change_count + 1;
-        let retained = next_changes
-            .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
-            .saturating_add(self.payload_bytes);
-        if retained > 16 * 1024 * 1024 {
+        self.change_count += 1;
+        if self.retained_bytes() > self.limits.bytes {
             return Ok(super::checkpoint_delta::refused(
-                "the changed index entries exceed 16 MiB",
+                "the changed index entries take more memory than a delta may",
             ));
         }
-        self.change_count = next_changes;
         let bucket = self.bucket_mut(tree);
         if let Some(key) = before {
             bucket.removed.push(key);
@@ -372,10 +431,15 @@ impl UnifiedStore {
     fn sparse_delta_trees(&self) -> parking_lot::RwLockReadGuard<'_, HashMap<String, Arc<BTree>>> {
         #[cfg(test)]
         if let Some(ready) = lock_order_tests::AT_TREES.take() {
-            assert!(
-                self.btree_indices.try_read().is_none(),
-                "publisher must own the tree map"
-            );
+            ready.send(()).unwrap();
+            let arrived = std::time::Instant::now();
+            while self.btree_indices.try_read().is_some() {
+                assert!(
+                    arrived.elapsed() < lock_order_tests::LIMIT,
+                    "the publisher never closed the tree map"
+                );
+                std::thread::yield_now();
+            }
             ready.send(()).unwrap();
             // Bound the real lock wait so a regression releases the versions
             // guard on unwind and lets the publishing thread finish.
@@ -446,10 +510,23 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
+            // Before the tree map: a checkpoint waits for whoever holds the map,
+            // and may have locked this base by then. One that replaces the
+            // base after this look finds another highest ID and does without
+            // the preparation.
+            let Some(base_max_id) = manager
+                .backing_source()
+                .and_then(|src| src.max_entity_id())
+                .map(|id| id.raw())
+            else {
+                return Ok(None);
+            };
             // Match publication's lock order. It holds the tree map for writing
-            // while it replaces checkpoint versions.
+            // while it replaces checkpoint versions. It reads the versions
+            // when it asks for the map, so do not queue behind a writer of
+            // them that waits for the checkpoint.
             let trees = self.sparse_delta_trees();
-            let versions = self.checkpoint_versions.read();
+            let versions = self.checkpoint_versions.read_recursive();
             let Some(previous) = versions.get(collection) else {
                 return Ok(None);
             };
@@ -505,13 +582,6 @@ impl UnifiedStore {
                     ));
                 }
             }
-            let Some(base_max_id) = manager
-                .backing_source()
-                .and_then(|src| src.max_entity_id())
-                .map(|id| id.raw())
-            else {
-                return Ok(None);
-            };
             let snapshot_revisions = manager.checkpoint_revisions();
             let Some(mutated) = manager.checkpoint_mutations_since(&previous.segments) else {
                 return Ok(None);
@@ -1353,18 +1423,17 @@ impl UnifiedStore {
                             .collect();
                         // Bound projection work separately from retained memory. Visibility
                         // and equality keys are usually much shorter than the codec maximum.
+                        let limits = self.posting_limits();
                         let posting_count = ids.len().saturating_mul(keys.secondary.len());
                         let max_changes =
                             crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
-                        if ids.len() > max_changes
-                            || posting_count > super::checkpoint_delta::POSTING_CHANGES_MAX
-                        {
+                        if ids.len() > max_changes || posting_count > limits.entries {
                             return super::checkpoint_delta::declined(
                                 "too many changed rows or index entries for a delta",
                             );
                         }
                         let mut data_deletes = Vec::new();
-                        let mut postings = PostingPlan::default();
+                        let mut postings = PostingPlan::new(limits);
                         // `ids` ascend, and so do their keys: one leaf answers
                         // for the rows that follow it. Any append-only insert
                         // strictly above `base_max_id` has no published predecessor.
@@ -1467,7 +1536,17 @@ impl UnifiedStore {
                             let eligible = manager.get_with(*id, |entity| {
                                 changed_xid_high_water_mark =
                                     changed_xid_high_water_mark.max(entity.max_transaction_id());
-                                if !classified_row(entity) || current.pending_vault.contains(id) {
+                                if current.pending_vault.contains(id) {
+                                    return false;
+                                }
+                                if !classified_row(entity)
+                                    && !(can_append_point(
+                                        entity,
+                                        base_max_id,
+                                        &current.excluded_xids,
+                                    ) && removed.is_empty()
+                                        && deferred.is_empty())
+                                {
                                     return false;
                                 }
                                 if current.excluded_xids.contains(&entity.xmin) {
@@ -1596,6 +1675,8 @@ impl UnifiedStore {
                                         | PublishedImage::Row => secondary_after[idx_pos].take(),
                                     };
                                     if !postings.add(&index.tree, before, after)? {
+                                        self.volume_deltas
+                                            .note_entry_bytes(collection, postings.entry_bytes());
                                         return super::checkpoint_delta::declined(
                                             "an index refused the change",
                                         );
@@ -1609,6 +1690,9 @@ impl UnifiedStore {
                                 "an index entry does not match its row",
                             );
                         }
+                        // The entries merged below were not measured.
+                        self.volume_deltas
+                            .note_entry_bytes(collection, postings.entry_bytes());
                         if let Some((mut pre_postings, superseded)) = preverified_postings {
                             let mut slots = pre_postings.drain(..);
                             if let Some(key_slot) = slots.next() {
@@ -1631,6 +1715,31 @@ impl UnifiedStore {
                                     &superseded,
                                 );
                             }
+                        }
+                        #[cfg(test)]
+                        if let Some((table, hook)) = BEFORE_THE_TREES_CHANGE.take() {
+                            if table == collection {
+                                hook();
+                            } else {
+                                BEFORE_THE_TREES_CHANGE.set(Some((table, hook)));
+                            }
+                        }
+                        // A lookup that knew the way to an index tree may have
+                        // come for it since they were counted. No other one can:
+                        // the base has a new revision, and the map of the trees
+                        // is locked.
+                        // Pairs with the fence between `upgrade` and the second look at
+                        // the revision in `RuntimeHashIndex`.
+                        std::sync::atomic::fence(Ordering::SeqCst);
+                        if !super::checkpoint_delta::readers_leave(|| {
+                            keys.secondary.values().any(|index| {
+                                Arc::strong_count(&index.tree) != 1
+                                    || index.tree.has_retirement_readers()
+                            })
+                        }) {
+                            return super::checkpoint_delta::declined_by_reader(
+                                "a reader holds an index tree",
+                            );
                         }
                         let projecting = std::time::Instant::now();
                         let applied = self.apply_sparse_checkpoint_tree_with(
@@ -1768,6 +1877,8 @@ mod lock_order_tests {
 
     pub(super) const LIMIT: Duration = Duration::from_secs(10);
     thread_local! {
+        /// Told when a preparation asks for the tree map, and again when it
+        /// finds the map closed.
         pub(super) static AT_TREES: Cell<Option<mpsc::Sender<()>>> = const { Cell::new(None) };
     }
 
@@ -1815,14 +1926,21 @@ mod lock_order_tests {
                     "preparation skipped the tree map"
                 );
             });
-            // Publication owns the tree map. Let it replace the versions only
-            // once the reader has reached the same map.
+            // The reader reaches the tree map while it is open to reads. Let
+            // publication replace the versions only once it waits for the map.
+            let waiting = std::rc::Rc::new(waiting);
+            let closed = std::rc::Rc::clone(&waiting);
             super::super::set_checkpoint_hook(move || {
                 start.send(()).unwrap();
                 waiting
                     .recv_timeout(LIMIT)
                     .expect("reader never reached the tree map");
             });
+            super::super::impl_pages::TREES_CLOSED_HOOK.set(Some(Box::new(move || {
+                closed
+                    .recv_timeout(LIMIT)
+                    .expect("reader never waited for the tree map");
+            })));
             runtime.checkpoint().unwrap();
             reader.join().unwrap();
         });
@@ -1830,7 +1948,14 @@ mod lock_order_tests {
 }
 
 #[cfg(test)]
+pub(super) type TableHook = (&'static str, Box<dyn FnOnce()>);
+
+#[cfg(test)]
 thread_local! {
+    /// Runs before this thread's next delta of the named collection changes
+    /// the first tree.
+    pub(super) static BEFORE_THE_TREES_CHANGE: std::cell::Cell<Option<TableHook>> =
+        const { std::cell::Cell::new(None) };
     /// Runs before this thread's next preparation writes its first pages.
     pub(super) static BEFORE_OVERFLOW_PAGES: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };

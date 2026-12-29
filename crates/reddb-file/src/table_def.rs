@@ -93,7 +93,11 @@ fn write_column(buf: &mut Vec<u8>, col: &ColumnDef) {
     }
 
     write_varint(buf, col.metadata.len() as u64);
-    for (k, v) in &col.metadata {
+    // A map has another order in each copy. Equal definitions need equal bytes,
+    // they are compared by them.
+    let mut metadata: Vec<_> = col.metadata.iter().collect();
+    metadata.sort_unstable();
+    for (k, v) in metadata {
         write_string(buf, k);
         write_string(buf, v);
     }

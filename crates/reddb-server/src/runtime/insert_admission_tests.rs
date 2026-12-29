@@ -434,11 +434,11 @@ fn columnar_writers_keep_rows_in_the_active_tenant() {
     }
 }
 
-/// The fast UPDATE path does not check permissions, so it is only for calls
-/// without a login. Both kinds of caller must still be refused by a server that
-/// does not accept writes.
+/// The fast UPDATE path asks for the rights of the caller at every execution
+/// and leaves the refusal to the normal path. Every caller must still be refused
+/// by a server that does not accept writes.
 #[test]
-fn a_logged_in_update_takes_the_normal_path() {
+fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     let (_dir, runtime) = runtime_with_tables();
     let refused_when_read_only = |who: &str, call: &dyn Fn(&str, &[Value]) -> bool| {
         runtime.write_gate().set_read_only(true);
@@ -464,13 +464,13 @@ fn a_logged_in_update_takes_the_normal_path() {
         .create_user("updater", "password", Role::Write)
         .expect("user");
     runtime.set_auth_store(Arc::clone(&store));
-    // With a login: never, also before the first grant or policy exists.
+    // The role decides before the first grant or policy exists.
     let updater = caller("updater", Role::Write);
     let no_grant = caller("no_grant", Role::Write);
     for user in [&updater, &no_grant] {
         assert_eq!(
             with_snapshot_bundle(user, || fast_updates(&runtime)),
-            vec![None; 3]
+            vec![Some(true); 3]
         );
     }
     store
@@ -487,10 +487,10 @@ fn a_logged_in_update_takes_the_normal_path() {
             "may_update",
         )
         .expect("attach policy");
-    for user in [&updater, &no_grant] {
+    for (user, answer) in [(&updater, Some(true)), (&no_grant, None)] {
         assert_eq!(
             with_snapshot_bundle(user, || fast_updates(&runtime)),
-            vec![None; 3]
+            vec![answer; 3]
         );
     }
     for (statement, params) in updates().into_iter().take(3) {
@@ -584,6 +584,60 @@ fn a_denied_column_is_denied_on_every_road() {
     assert_eq!(contents(&runtime, "defaulted"), (1, 5));
 }
 
+/// The refusal of a caller who may not insert is the same for a key that is
+/// there and one that isn't.
+#[test]
+fn a_refused_insert_does_not_tell_whether_the_key_exists() {
+    use crate::application::{CreateRowInput, CreateRowsBatchInput};
+
+    let (_dir, runtime) = runtime_with_tables();
+    runtime
+        .execute_query("INSERT INTO keyed (id, n) VALUES (700, 1)")
+        .expect("row");
+    install_users(&runtime);
+    let user = caller("no_grant", Role::Write);
+    let row = |id: i64| CreateRowInput {
+        collection: "keyed".to_string(),
+        fields: vec![
+            ("id".to_string(), Value::Integer(id)),
+            ("n".to_string(), Value::Integer(2)),
+        ],
+        metadata: Vec::new(),
+        node_links: Vec::new(),
+        vector_links: Vec::new(),
+    };
+    let answers = |id: i64| {
+        with_snapshot_bundle(&user, || {
+            [
+                runtime.create_row(row(id)).map(drop),
+                runtime
+                    .create_rows_batch(CreateRowsBatchInput {
+                        collection: "keyed".to_string(),
+                        rows: vec![row(id), row(id + 1)],
+                        suppress_events: false,
+                    })
+                    .map(drop),
+                runtime
+                    .create_rows_batch_columnar(
+                        "keyed".to_string(),
+                        Arc::new(COLUMNS.map(str::to_string).to_vec()),
+                        vec![vec![Value::Integer(id), Value::Integer(2)]],
+                    )
+                    .map(drop),
+            ]
+        })
+        .map(|answer| answer.expect_err("no grant").to_string())
+    };
+    let before = contents(&runtime, "keyed");
+    let there = answers(700);
+    assert!(
+        there.iter().all(|error| error.contains("action=`insert`")),
+        "{there:?}"
+    );
+    assert_eq!(there, answers(800));
+    assert_eq!(contents(&runtime, "keyed"), before);
+}
+
 /// Only SQL `INSERT` seals ledger rows and verifies signatures. A row that
 /// arrives another way would break the chain or be stored without a signature.
 #[test]
@@ -647,11 +701,10 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "application/ports_impls_entity.rs",
         "try_create_rows_batch_columnar_parallel",
     ),
-    ("runtime/mutation.rs", "append_batch"),
     ("runtime/mutation.rs", "append_one"),
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
+    ("runtime/mutation.rs", "store_batch"),
     // Other models, with their own permission and write checks.
-    ("runtime/impl_dml.rs", "insert_timeseries_point_inner"),
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
     ("runtime/impl_queue.rs", "enqueue_event_payload_raw"),
     ("runtime/impl_queue.rs", "execute_queue_command_inner"),
@@ -660,7 +713,10 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_queue.rs",
         "insert_moved_queue_message_payload",
     ),
-    ("server/handlers_metrics.rs", "insert_metrics_samples"),
+    (
+        "server/handlers_metrics.rs",
+        "insert_prepared_metrics_samples",
+    ),
     // Rows that the server writes for itself.
     ("application/topology_collections.rs", "refresh"),
     ("application/topology_collections.rs", "write_meta"),
@@ -687,10 +743,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/function_catalog.rs", "persist"),
     ("runtime/impl_ddl.rs", "install_blockchain_kind"),
     ("runtime/impl_migrations.rs", "insert_meta_row"),
-    (
-        "runtime/impl_physical.rs",
-        "materialize_metrics_rollups_for_retention",
-    ),
+    ("runtime/metrics_sums.rs", "refresh"),
     ("runtime/impl_probabilistic.rs", "write_sketch_state_row"),
     ("runtime/impl_queue.rs", "insert_meta_row"),
     (
@@ -707,7 +760,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "serverless_collection_snapshot_bytes",
     ),
     ("runtime/impl_timeseries.rs", "intern"),
-    ("runtime/impl_timeseries.rs", "intern_timeseries_series"),
+    ("runtime/impl_timeseries.rs", "intern_timeseries_insert"),
     ("runtime/impl_timeseries.rs", "maintain_tag_index"),
     (
         "runtime/impl_timeseries.rs",
@@ -716,7 +769,6 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/impl_timeseries.rs", "save_timeseries_metadata"),
     ("runtime/mvcc_lifecycle.rs", "insert_vcs_state_version"),
     ("runtime/query_audit.rs", "emit"),
-    ("server/handlers_metrics.rs", "materialize_metrics_rollups"),
 ];
 
 /// A fast path once wrote rows straight to the store and skipped every check.

@@ -76,6 +76,13 @@ fn store_config_from_options(
     } else if options.automatic_disk_residency && options.supports_disk_residency() {
         config.automatic_resident_bytes = Some(arena);
     }
+    if options.replication.role != crate::replication::ReplicationRole::Standalone {
+        // All rows stay in memory. Small segments grow and lose their deleted
+        // rows with little memory of their own; to merge them would need a
+        // second copy of the rows.
+        config.manager_config.seal_between_batches = true;
+        config.manager_config.max_sealed_segments = usize::MAX;
+    }
 
     let mut group_commit = config.group_commit;
     if let Ok(value) = std::env::var("REDDB_DURABILITY") {
@@ -434,11 +441,8 @@ impl RedDB {
         replica_id: &str,
         request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
     ) -> Result<Option<u64>, Box<dyn std::error::Error>> {
-        let endpoint = if primary_addr.starts_with("http") {
-            primary_addr.to_string()
-        } else {
-            format!("http://{primary_addr}")
-        };
+        let endpoint = reddb_wire::grpc_endpoint(primary_addr)
+            .map_err(|message| format!("address of the primary: {message}"))?;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1176,6 +1180,8 @@ impl RedDB {
             vector_indexes: RwLock::new(HashMap::new()),
             collection_ttl_defaults_ms: RwLock::new(HashMap::new()),
             collection_contract_cache: super::contract_cache::CollectionContractCache::default(),
+            index_view_cache: super::index_view::IndexViewCache::default(),
+            catalog_copy: Default::default(),
             remote_backend: options.remote_backend.clone(),
             remote_backend_atomic: options.remote_backend_atomic.clone(),
             remote_key,
@@ -1192,6 +1198,7 @@ impl RedDB {
             turbo_rebuild_workers: parking_lot::Mutex::new(Vec::new()),
             _embedded_writer_lock: embedded_writer_lock,
             skip_embedded_drop_snapshot: std::sync::atomic::AtomicBool::new(false),
+            unwritten_header: std::sync::OnceLock::new(),
             _ephemeral_cleanup: ephemeral_cleanup,
         }
         .with_initialized_metadata()
@@ -2007,16 +2014,14 @@ impl RedDB {
         for name in self.store.list_collections() {
             if let Some(manager) = self.store.get_collection(&name) {
                 let manager_stats = manager.stats();
-                let mut cross_refs = 0;
-                manager.for_each_entity(|entity| {
-                    cross_refs += entity.cross_refs().len();
-                    true
-                });
+                let summary = manager.resident_summary();
+                #[cfg(test)]
+                crate::catalog::note_observed_entities_for_test(summary.visited);
                 stats_by_collection.insert(
                     name,
                     CollectionStats {
                         entities: manager_stats.total_entities,
-                        cross_refs,
+                        cross_refs: summary.cross_refs,
                         segments: manager_stats.growing_count
                             + manager_stats.sealed_count
                             + manager_stats.archived_count,

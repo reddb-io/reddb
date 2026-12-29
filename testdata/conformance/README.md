@@ -24,6 +24,8 @@ Current shared fixtures:
 - `redwire/scram/exchanges.json` — recorded SCRAM-SHA-256 exchanges covering
   successful authentication, nonce replay protection, iteration floors,
   malformed salt, and server-signature verification.
+- `results/numbers.json` — a table with large whole numbers, decimals, `NULL` and
+  a document, and the digits that every language driver returns for them.
 
 Rules:
 
@@ -46,6 +48,7 @@ Current authorities:
 | RedWire param/value fixtures | `testdata/conformance/redwire/params/manifest.json` |
 | PGWire and RedWire parameter parity | `testdata/conformance/redwire/params/pgwire.json` |
 | RedWire SCRAM fixtures | `testdata/conformance/redwire/scram/exchanges.json` |
+| Numbers in the answers of the drivers | `testdata/conformance/results/numbers.json` |
 | Topology fixtures | `testdata/conformance/topology/manifest.json` |
 | Replica SQL policy fixtures | `testdata/conformance/topology/sql-policy.json` |
 | RedWire protocol fence | `crates/reddb-wire/tests/protocol_authority.rs` |

@@ -822,6 +822,14 @@ fn attach_env_supervisor(
                     explicit_failover_ms,
                     explicit_election_timeout_ms,
                 );
+            } else {
+                let is_set = |name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+                if !is_set("REDDB_SUPERVISOR_LEASE_WINDOW_MS")
+                    && !is_set("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS")
+                {
+                    end_lease_with_the_election_timeout(&mut sup_cfg);
+                }
+                keep_owners_for_their_lease(&mut cluster_cfg, &sup_cfg);
             }
             let inventory = if managed {
                 Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
@@ -1389,9 +1397,53 @@ fn apply_managed_cluster_default_timings(
         sup_cfg.election_timeout_base_ms = sup_cfg.lease_window_ms;
     }
     if !explicit_failover_ms && cluster_cfg.failover_unreachable_ms <= sup_cfg.lease_window_ms {
-        cluster_cfg.failover_unreachable_ms = sup_cfg
-            .lease_window_ms
-            .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000));
+        cluster_cfg.failover_unreachable_ms = failover_after_lease_ms(sup_cfg);
+    }
+}
+
+/// An owner confirms writes until its lease ends. Only after that may the
+/// leader give its ranges to another node.
+fn failover_after_lease_ms(sup_cfg: &crate::replication::supervisor::SupervisorConfig) -> u64 {
+    sup_cfg
+        .lease_window_ms
+        .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000))
+}
+
+/// Without a leader the members elect a new one after the election timeout. A
+/// longer lease only keeps the ranges of a dead owner closed for longer.
+fn end_lease_with_the_election_timeout(
+    sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
+) {
+    let lease_ms = sup_cfg
+        .election_timeout_base_ms
+        .max(sup_cfg.heartbeat_interval_ms.saturating_mul(5));
+    sup_cfg.lease_window_ms = sup_cfg.lease_window_ms.min(lease_ms);
+    sup_cfg.lease_safety_margin_ms = sup_cfg
+        .lease_safety_margin_ms
+        .min(sup_cfg.lease_window_ms / 2);
+}
+
+/// The same limit for a cluster without `REDDB_CLUSTER_VOTERS`. A lower
+/// `REDDB_CLUSTER_FAILOVER_MS` is raised, because such a cluster has no check
+/// that refuses it.
+fn keep_owners_for_their_lease(
+    cluster_cfg: &mut crate::cluster::ClusterConfig,
+    sup_cfg: &crate::replication::supervisor::SupervisorConfig,
+) {
+    let configured_ms = cluster_cfg.failover_unreachable_ms;
+    if configured_ms > sup_cfg.lease_window_ms {
+        return;
+    }
+    cluster_cfg.repair_after_ms = Some(configured_ms);
+    cluster_cfg.failover_unreachable_ms = failover_after_lease_ms(sup_cfg);
+    if std::env::var("REDDB_CLUSTER_FAILOVER_MS").is_ok_and(|v| !v.trim().is_empty()) {
+        tracing::warn!(
+            target: "reddb::cluster",
+            configured_ms,
+            lease_window_ms = sup_cfg.lease_window_ms,
+            used_ms = cluster_cfg.failover_unreachable_ms,
+            "REDDB_CLUSTER_FAILOVER_MS must be longer than the lease; using the higher value"
+        );
     }
 }
 
@@ -1562,6 +1614,76 @@ mod tests {
                 plaintext_listener_needs_warning(&descriptor, true),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn a_dead_owner_is_replaced_soon_after_the_election_timeout() {
+        use crate::cluster::ClusterConfig;
+        use crate::replication::supervisor::SupervisorConfig;
+        use crate::replication::FailoverProfile;
+
+        for (profile, lease_ms, failover_ms) in [
+            (FailoverProfile::CONSERVATIVE, 30_000, 45_000),
+            (FailoverProfile::BALANCED, 10_000, 15_000),
+            (FailoverProfile::AGGRESSIVE, 5_000, 7_500),
+        ] {
+            let mut sup_cfg = SupervisorConfig::from_failover_profile(
+                "n1",
+                "127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            );
+            let mut cfg = ClusterConfig::new("cluster-1", "n1", "", "", "", Vec::new());
+            end_lease_with_the_election_timeout(&mut sup_cfg);
+            keep_owners_for_their_lease(&mut cfg, &sup_cfg);
+            assert_eq!(sup_cfg.lease_window_ms, lease_ms);
+            assert_eq!(cfg.failover_unreachable_ms, failover_ms);
+            // Copies are repaired as soon as before.
+            assert_eq!(cfg.repair_after_ms, Some(600));
+            assert!(sup_cfg.heartbeat_interval_ms * 2 <= sup_cfg.lease_safety_margin_ms);
+        }
+    }
+
+    #[test]
+    fn an_owner_is_replaced_only_after_its_lease() {
+        use crate::cluster::ClusterConfig;
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+        use crate::replication::FailoverProfile;
+
+        for profile in [
+            FailoverProfile::CONSERVATIVE,
+            FailoverProfile::BALANCED,
+            FailoverProfile::AGGRESSIVE,
+        ] {
+            let sup_cfg = SupervisorConfig::from_failover_profile(
+                "n1",
+                "127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let limit = |configured: Option<u64>| {
+                let mut cfg = ClusterConfig::new(
+                    "cluster-1",
+                    "n1",
+                    "http://127.0.0.1:6101",
+                    "http://127.0.0.1:5001",
+                    "127.0.0.1:5002",
+                    Vec::new(),
+                );
+                if let Some(ms) = configured {
+                    cfg.failover_unreachable_ms = ms;
+                }
+                keep_owners_for_their_lease(&mut cfg, &sup_cfg);
+                cfg.failover_unreachable_ms
+            };
+            let lease = sup_cfg.lease_window_ms;
+            let default = limit(None);
+            assert!(default >= lease + sup_cfg.heartbeat_interval_ms);
+            assert_eq!(limit(Some(lease)), default);
+            // A longer time stays as it was set.
+            assert_eq!(limit(Some(lease + 1)), lease + 1);
         }
     }
 

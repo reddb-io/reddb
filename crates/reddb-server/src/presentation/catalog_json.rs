@@ -6,6 +6,14 @@ use crate::catalog::{
 use crate::json::{Map, Value as JsonValue};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// A count, or `null` when it was left out for the caller.
+pub(crate) fn count_json(count: usize) -> JsonValue {
+    if count == crate::catalog::COUNT_LEFT_OUT {
+        return JsonValue::Null;
+    }
+    JsonValue::Number(count as f64)
+}
+
 pub(crate) fn readiness_json(kind: &str, ready: bool) -> JsonValue {
     let mut object = Map::new();
     object.insert("kind".to_string(), JsonValue::String(kind.to_string()));
@@ -17,14 +25,8 @@ pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> Js
     let mut summary_stats = Map::new();
     for (name, stats) in &snapshot.summary.stats_by_collection {
         let mut object = Map::new();
-        object.insert(
-            "entities".to_string(),
-            JsonValue::Number(stats.entities as f64),
-        );
-        object.insert(
-            "cross_refs".to_string(),
-            JsonValue::Number(stats.cross_refs as f64),
-        );
+        object.insert("entities".to_string(), count_json(stats.entities));
+        object.insert("cross_refs".to_string(), count_json(stats.cross_refs));
         object.insert(
             "segments".to_string(),
             JsonValue::Number(stats.segments as f64),
@@ -45,7 +47,7 @@ pub(crate) fn catalog_model_snapshot_json(snapshot: &CatalogModelSnapshot) -> Js
     );
     summary.insert(
         "total_entities".to_string(),
-        JsonValue::Number(snapshot.summary.total_entities as f64),
+        count_json(snapshot.summary.total_entities),
     );
     summary.insert(
         "total_collections".to_string(),
@@ -733,14 +735,8 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
         "observed_schema_mode".to_string(),
         JsonValue::String(schema_mode_str(descriptor.observed_schema_mode).to_string()),
     );
-    object.insert(
-        "entities".to_string(),
-        JsonValue::Number(descriptor.entities as f64),
-    );
-    object.insert(
-        "cross_refs".to_string(),
-        JsonValue::Number(descriptor.cross_refs as f64),
-    );
+    object.insert("entities".to_string(), count_json(descriptor.entities));
+    object.insert("cross_refs".to_string(), count_json(descriptor.cross_refs));
     object.insert(
         "segments".to_string(),
         JsonValue::Number(descriptor.segments as f64),
@@ -1089,10 +1085,7 @@ pub(crate) fn collection_ui_metadata_json(
     );
     object.insert("tenant_scope".to_string(), JsonValue::Object(tenant_scope));
 
-    object.insert(
-        "entity_count".to_string(),
-        JsonValue::Number(descriptor.entities as f64),
-    );
+    object.insert("entity_count".to_string(), count_json(descriptor.entities));
 
     // Model-specific knobs so the UI can build the right toolbar
     // without re-decoding the catalog snapshot.

@@ -79,6 +79,7 @@ pub fn postgres_text_argument(projection: &Projection) -> Option<&Expr> {
 
 pub fn is_sql_json_function(name: &str) -> bool {
     [
+        crate::ast::MASKED_EXPR,
         "__SQL_JSON_GET",
         "__SQL_JSON_GET_TEXT",
         "__SQL_JSONB_CONTAINS",
@@ -87,6 +88,11 @@ pub fn is_sql_json_function(name: &str) -> bool {
         "__SQL_JSONB_TEXT_PATH",
         "__SQL_JSONB_TEXT",
         "__SQL_JSON_ARRAY_TEXT_VALUES",
+        "JSON_BUILD_ARRAY",
+        "JSON_BUILD_OBJECT",
+        "JSON_EXTRACT_PATH_TEXT",
+        "JSONB_EXTRACT_PATH_TEXT",
+        "JSONB_TYPEOF",
         "JSONB_SET",
     ]
     .iter()
@@ -1253,6 +1259,19 @@ pub fn fold_expr_to_value(expr: Expr) -> Result<Value, String> {
     }
 }
 
+/// [`fold_expr_to_value`] for a caller that only asks whether `expr` is a
+/// constant. The error of the other one prints the whole expression, which
+/// costs more than the rest of a one-row `UPDATE t SET n = n + 1`.
+pub fn constant_value(expr: &Expr) -> Option<Value> {
+    match expr {
+        Expr::Literal { value, .. } => Some(value.clone()),
+        Expr::FunctionCall { .. } | Expr::UnaryOp { .. } | Expr::Cast { .. } => {
+            fold_expr_to_value(expr.clone()).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Why the constant of a `CAST` can't have the type. `None` for everything else.
 pub fn failed_constant_cast(expr: &Expr) -> Option<String> {
     let Expr::Cast { inner, .. } = expr else {
@@ -2237,6 +2256,7 @@ mod tests {
             source: None,
             on_conflict: None,
             returning: None,
+            keyword_names: Vec::new(),
             ttl_ms: None,
             expires_at_ms: None,
             with_metadata: Vec::new(),
@@ -2263,6 +2283,7 @@ mod tests {
             expires_at_ms: None,
             with_metadata: Vec::new(),
             returning: None,
+            keyword_names: Vec::new(),
             order_by: vec![OrderByClause::asc(field("id"))],
             limit: Some(1),
             claim_limit: None,
@@ -2288,6 +2309,7 @@ mod tests {
             }),
             filter: None,
             returning: None,
+            keyword_names: Vec::new(),
             suppress_events: false,
         };
         assert!(matches!(
@@ -2583,6 +2605,7 @@ mod tests {
             source: None,
             on_conflict: None,
             returning: None,
+            keyword_names: Vec::new(),
             ttl_ms: None,
             expires_at_ms: None,
             with_metadata: Vec::new(),

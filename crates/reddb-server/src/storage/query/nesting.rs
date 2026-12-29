@@ -5,14 +5,17 @@
 //! therefore grow into a statement that overflows the stack, or, when every
 //! part names the previous one twice, into one that fills the memory. Measuring
 //! needs neither: the size of a name is worked out once.
+//!
+//! The same walk finds an `AS OF` below the statement. A statement reads one
+//! version of the tables, that of its own `AS OF`, so any other is refused.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use reddb_engine::query::parameters::visit_expr;
 use reddb_rql::ast::{
-    CreateViewQuery, Expr, OnConflictAction, QueryExpr, QueryWithCte, SelectItem, TableQuery,
-    TableSource, VectorSource,
+    AsOfClause, CreateViewQuery, Expr, OnConflictAction, QueryExpr, QueryWithCte, SelectItem,
+    TableQuery, TableSource, VectorSource,
 };
 use reddb_rql::limits::MAX_CHAINED_JOINS;
 
@@ -77,43 +80,62 @@ fn too_deep() -> String {
     )
 }
 
+/// The version of the tables that the statement reads, if it names one.
+fn version(statement: &QueryExpr) -> Option<&AsOfClause> {
+    match statement {
+        QueryExpr::Table(table) => table.as_of.as_ref(),
+        QueryExpr::Explain(explain) => version(&explain.inner),
+        _ => None,
+    }
+}
+
+/// Refuse a statement with an `AS OF` that would have no effect.
+pub(crate) fn check_versions(query: &QueryWithCte) -> Result<(), String> {
+    check_with_parts(query)?;
+    measure(&query.query, &mut |_| Ok(None), version(&query.query)).map(drop)
+}
+
 /// Check a statement that is about to have its `WITH` parts filled in.
 pub(crate) fn check_with_parts(query: &QueryWithCte) -> Result<(), String> {
     let Some(with_clause) = &query.with_clause else {
         return Ok(());
     };
+    let read = version(&query.query);
     // A part sees the parts before it. Its own name still means the table,
     // except in the recursive term, where it means the rows found so far.
     let mut parts: HashMap<&str, Extent> = HashMap::new();
     for part in &with_clause.ctes {
-        let mut extent = measure(&part.query, &mut |name| Ok(parts.get(name).copied()))?;
+        let mut extent = measure(&part.query, &mut |name| Ok(parts.get(name).copied()), read)?;
         if let Some(term) = &part.recursive_term {
-            let term = measure(term, &mut |name| {
-                Ok(parts.get(name).copied().filter(|_| name != part.name))
-            })?;
+            let term = measure(
+                term,
+                &mut |name| Ok(parts.get(name).copied().filter(|_| name != part.name)),
+                read,
+            )?;
             let anchor = std::mem::take(&mut extent);
             extent.add_nested(anchor, 0);
             extent.add_nested(term, 0);
         }
         parts.insert(&part.name, extent.within_limits()?);
     }
-    measure(&query.query, &mut |name| Ok(parts.get(name).copied())).map(drop)
+    measure(&query.query, &mut |name| Ok(parts.get(name).copied()), read).map(drop)
 }
 
 /// Check a statement that is about to have its views filled in.
 pub(crate) fn check_views(statement: &QueryExpr, views: &Views) -> Result<(), String> {
-    let mut sizes = ViewSizes::new(views);
-    measure(statement, &mut |name| sizes.of(name)).map(drop)
+    let read = version(statement);
+    let mut sizes = ViewSizes::new(views, read);
+    measure(statement, &mut |name| sizes.of(name), read).map(drop)
 }
 
 /// Check that a statement may still read `view` once it is defined.
 pub(crate) fn check_new_view(view: &CreateViewQuery, views: &Views) -> Result<(), String> {
-    let mut sizes = ViewSizes::new(views);
+    let mut sizes = ViewSizes::new(views, None);
     // A materialized view is read from its stored rows, so it may read itself.
     if !view.materialized {
         sizes.open.push(&view.name);
     }
-    let body = measure(&view.query, &mut |name| sizes.of(name))?;
+    let body = measure(&view.query, &mut |name| sizes.of(name), None)?;
     let mut reader = Extent::default();
     reader.add_nested(body, 0);
     reader.within_limits().map(drop)
@@ -121,15 +143,18 @@ pub(crate) fn check_new_view(view: &CreateViewQuery, views: &Views) -> Result<()
 
 struct ViewSizes<'v> {
     views: &'v Views,
+    /// The version of the tables that the statement reads.
+    read: Option<&'v AsOfClause>,
     /// The views being measured, each named by the one before it.
     open: Vec<&'v str>,
     known: HashMap<&'v str, Extent>,
 }
 
 impl<'v> ViewSizes<'v> {
-    fn new(views: &'v Views) -> Self {
+    fn new(views: &'v Views, read: Option<&'v AsOfClause>) -> Self {
         Self {
             views,
+            read,
             open: Vec::new(),
             known: HashMap::new(),
         }
@@ -157,16 +182,22 @@ impl<'v> ViewSizes<'v> {
             return Err(too_deep());
         }
         self.open.push(name);
-        let extent = measure(&view.query, &mut |name| self.of(name))?;
+        let read = self.read;
+        let extent = measure(&view.query, &mut |name| self.of(name), read)?;
         self.open.pop();
         self.known.insert(name, extent);
         Ok(Some(extent))
     }
 }
 
-fn measure(statement: &QueryExpr, named: &mut Named<'_>) -> Result<Extent, String> {
+fn measure(
+    statement: &QueryExpr,
+    named: &mut Named<'_>,
+    read: Option<&AsOfClause>,
+) -> Result<Extent, String> {
     let mut walk = Walk {
         named,
+        read,
         extent: Extent::default(),
         above: 0,
     };
@@ -249,6 +280,8 @@ fn selected(item: &SelectItem) -> Option<&Expr> {
 
 struct Walk<'w, 'n> {
     named: &'w mut Named<'n>,
+    /// The version of the tables that the statement reads.
+    read: Option<&'w AsOfClause>,
     extent: Extent,
     /// Joins of this statement above the part being measured.
     above: usize,
@@ -256,7 +289,7 @@ struct Walk<'w, 'n> {
 
 impl Walk<'_, '_> {
     fn nested(&mut self, statement: &QueryExpr) -> Result<(), String> {
-        let nested = measure(statement, self.named)?;
+        let nested = measure(statement, self.named, self.read)?;
         self.extent.add_nested(nested, self.above);
         Ok(())
     }
@@ -293,6 +326,12 @@ impl Walk<'_, '_> {
 
     fn table(&mut self, table: &TableQuery) -> Result<(), String> {
         self.extent.sources = self.extent.sources.saturating_add(1);
+        if table.as_of.is_some() && table.as_of.as_ref() != self.read {
+            return Err(
+                "NOT_YET_SUPPORTED: AS OF works only in a SELECT that reads one table directly, not in a subquery, a WITH part, a view, a UNION or an INSERT ... SELECT; run SELECT ... AS OF ... first, then use the values it returned"
+                    .to_string(),
+            );
+        }
         match &table.source {
             None | Some(TableSource::Name(_)) => self.name(&table.table)?,
             Some(TableSource::Subquery(statement)) => self.nested(statement)?,
@@ -305,13 +344,17 @@ impl Walk<'_, '_> {
             }) => {
                 self.nested(anchor)?;
                 let named = &mut *self.named;
-                let term = measure(term, &mut |reference| {
-                    if reference == name {
-                        Ok(None)
-                    } else {
-                        named(reference)
-                    }
-                })?;
+                let term = measure(
+                    term,
+                    &mut |reference| {
+                        if reference == name {
+                            Ok(None)
+                        } else {
+                            named(reference)
+                        }
+                    },
+                    self.read,
+                )?;
                 self.extent.add_nested(term, self.above);
             }
             Some(TableSource::Values { rows, .. }) => self.expressions(rows.iter().flatten())?,
@@ -351,6 +394,55 @@ mod tests {
 
     fn check(sql: &str, views: &Views) -> Result<(), String> {
         check_views(&reddb_rql::parse(sql).expect(sql).query, views)
+    }
+
+    #[test]
+    fn a_version_below_the_statement_is_refused() {
+        let views = views(&[
+            ("now", "SELECT id FROM t"),
+            ("old", "SELECT id FROM t AS OF TAG 'v1'"),
+        ]);
+        let refused = |sql: &str| {
+            let query = reddb_rql::parse(sql).expect(sql);
+            let error = check_versions(&query)
+                .and_then(|()| check_views(&query.query, &views))
+                .err();
+            assert!(
+                error.iter().all(|e| e.contains("AS OF works only")),
+                "{sql}: {error:?}"
+            );
+            error.is_some()
+        };
+        for sql in [
+            "SELECT id FROM (SELECT id FROM t AS OF TAG 'v1') q",
+            "WITH q AS (SELECT id FROM t AS OF TAG 'v1') SELECT id FROM q",
+            "SELECT id FROM t WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
+            "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS OF TAG 'v1')",
+            "SELECT id, (SELECT id FROM t AS OF TAG 'v1' LIMIT 1) AS x FROM t",
+            "SELECT id FROM t AS OF TAG 'v2' WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
+            "SELECT id FROM t AS OF TAG 'v1' UNION ALL SELECT id FROM t",
+            "SELECT id FROM t UNION ALL SELECT id FROM t AS OF TAG 'v1'",
+            "INSERT INTO o (id) SELECT id FROM t AS OF TAG 'v1'",
+            "DELETE FROM t WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
+            "DELETE FROM t WHERE id NOT IN (SELECT id FROM t AS OF TAG 'v1')",
+            "UPDATE t SET n = 1 WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
+            "SELECT id FROM old",
+            "DELETE FROM t WHERE id IN (SELECT id FROM old)",
+        ] {
+            assert!(refused(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t AS OF TAG 'v1'",
+            "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM t)",
+            // The statement reads this version everywhere.
+            "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
+            "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM old)",
+            "EXPLAIN SELECT id FROM t AS OF TAG 'v1'",
+            "SELECT id FROM now",
+        ] {
+            assert!(!refused(sql), "{sql}");
+        }
+        assert!(check_new_view(&view("w", "SELECT id FROM t AS OF TAG 'v1'"), &views).is_err());
     }
 
     /// `v1` reads `t`, and every later view reads the one before it.

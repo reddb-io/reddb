@@ -67,7 +67,7 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, idx: usize, vector: &[f32]
 
 /// Acceptance test for issue #694.
 ///
-/// Insert N = 2*BLOCK_LANES + 5 = 69 vectors so the on-disk extent
+/// Insert N = 2*BLOCK_LANES + 5 = 69 vectors so the index
 /// has two full blocks + a 5-lane partial tail. Drop the runtime,
 /// reopen, and confirm a vector search returns the same top-k as
 /// against an independently-rebuilt scalar oracle that consumed the
@@ -205,4 +205,40 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     let a = run();
     let b = run();
     assert_eq!(a, b, "two restarts produce identical recovery state");
+}
+
+/// The search codes live in memory only. They used to be written to pages of
+/// their own as well, and the first `INSERT` after every start took at least
+/// 1 MiB of new ones for each collection, which nothing gave back.
+#[test]
+fn a_start_with_an_insert_does_not_grow_the_file_by_a_megabyte() {
+    const COLLECTIONS: usize = 4;
+    let path = db_path("file-size");
+    let mut sizes = Vec::new();
+    for start in 0..6 {
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("runtime opens");
+        for n in 0..COLLECTIONS {
+            let name = format!("codes{n}");
+            if start == 0 {
+                rt.execute_query(&format!(
+                    "CREATE COLLECTION {name} KIND vector.turbo DIM 8 METRIC cosine"
+                ))
+                .expect("create");
+            }
+            insert_vector(&rt, &name, start, &synth_vector(start));
+        }
+        rt.checkpoint().expect("checkpoint");
+        drop(rt);
+        sizes.push(std::fs::metadata(&*path).expect("data file").len());
+    }
+    let grown = sizes[5] - sizes[1];
+    assert!(
+        grown < 1024 * 1024,
+        "four starts with {COLLECTIONS} small INSERTs each: {sizes:?}"
+    );
 }

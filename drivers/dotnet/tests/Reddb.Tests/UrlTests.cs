@@ -163,4 +163,50 @@ public class UrlTests
         const string s = "red://user:pw@host:5050?token=t";
         Assert.Equal(s, RedUrl.Parse(s).Original);
     }
+
+    [Theory]
+    [InlineData("red://host:1?tls=true", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?tls=TRUE", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?tls=1", RedUrl.Kind.RedwireTls)]
+    [InlineData("http://host:1?tls=true", RedUrl.Kind.Https)]
+    [InlineData("red://host:1?proto=redwires", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?proto=https", RedUrl.Kind.Https)]
+    [InlineData("red://host:1?proto=grpc", RedUrl.Kind.Redwire)]
+    [InlineData("red://host:1?proto=grpcs", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?tls=false", RedUrl.Kind.Redwire)]
+    [InlineData("reds://host:1?tls=false", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?sslmode=require", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?sslmode=Verify-Full", RedUrl.Kind.RedwireTls)]
+    [InlineData("http://host:1?sslmode=verify-ca", RedUrl.Kind.Https)]
+    [InlineData("red://host:1?sslmode=disable", RedUrl.Kind.Redwire)]
+    [InlineData("reds://host:1?sslmode=disable", RedUrl.Kind.RedwireTls)]
+    [InlineData("http://host:1?proto=https", RedUrl.Kind.Https)]
+    [InlineData("reds://host:1?ca=/x.pem", RedUrl.Kind.RedwireTls)]
+    [InlineData("red://host:1?cert=/x.pem&tls=true", RedUrl.Kind.RedwireTls)]
+    public void TlsParameterMeansTheTlsScheme(string uri, RedUrl.Kind expected)
+    {
+        Assert.Equal(expected, RedUrl.Parse(uri).Scheme);
+    }
+
+    [Theory]
+    [InlineData("red://host:1?sslmode=verify_full")]
+    [InlineData("red://host:1?proto=redss")]
+    [InlineData("reds://host:1?proto=redss")]
+    [InlineData("http://host:1?proto=redss")]
+    [InlineData("red://host:1?ca=/x.pem")]
+    [InlineData("http://host:1?cert=/x.pem")]
+    [InlineData("red://host:1?key=/x.pem")]
+    public void RefusesAnAddressThatCannotHaveTls(string uri)
+    {
+        Assert.Throws<ArgumentException>(() => RedUrl.Parse(uri));
+    }
+
+    [Theory]
+    [InlineData("yes")]
+    [InlineData("ture")]
+    [InlineData("")]
+    public void RefusesAnUnknownTlsValue(string value)
+    {
+        Assert.ThrowsAny<Exception>(() => RedUrl.Parse("red://host:1?tls=" + value));
+    }
 }

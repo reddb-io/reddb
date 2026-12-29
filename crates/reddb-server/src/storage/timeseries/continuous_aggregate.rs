@@ -220,6 +220,23 @@ impl ContinuousAggregateState {
         self.buckets.len()
     }
 
+    fn replace_window(
+        &mut self,
+        start: u64,
+        end: u64,
+        replacement: BTreeMap<u64, HashMap<String, BucketState>>,
+    ) {
+        let stale_keys: Vec<_> = self
+            .buckets
+            .range(start..end)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in stale_keys {
+            self.buckets.remove(&key);
+        }
+        self.buckets.extend(replacement);
+    }
+
     /// Lookup a single bucket's value for the given alias. Returns
     /// `None` when the bucket has not been materialised yet or the
     /// alias is unknown.
@@ -539,12 +556,29 @@ impl ContinuousAggregateEngine {
         B: FnOnce(&ContinuousAggregateSpec) -> Result<Option<u64>, E>,
         F: FnOnce(&ContinuousAggregateSpec, u64, u64) -> Result<Vec<RefreshPoint>, E>,
     {
+        self.try_refresh_with_lookback(name, now_ns, 0, earliest_ts, source, |_| true)
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn try_refresh_with_lookback<E, B, F>(
+        &self,
+        name: &str,
+        now_ns: u64,
+        lookback_ns: u64,
+        earliest_ts: Option<B>,
+        source: F,
+        can_publish: impl Fn(&ContinuousAggregateSpec) -> bool,
+    ) -> Result<Option<u64>, E>
+    where
+        B: FnOnce(&ContinuousAggregateSpec) -> Result<Option<u64>, E>,
+        F: FnOnce(&ContinuousAggregateSpec, u64, u64) -> Result<Vec<RefreshPoint>, E>,
+    {
         let (lock, cvar) = &*self.inner;
         let (incarnation, spec, captured_watermark, captured_initialized, raw_end) = {
             let mut guard = lock_inner(lock);
             loop {
                 let Some(entry) = guard.entries.get_mut(name) else {
-                    return Ok(0);
+                    return Ok(Some(0));
                 };
                 if entry.in_flight {
                     guard = wait_inner(cvar, guard);
@@ -553,8 +587,8 @@ impl ContinuousAggregateEngine {
                 let latest_safe = now_ns.saturating_sub(entry.spec.refresh_lag_ns);
                 let raw_end = entry.spec.bucket_start(latest_safe);
                 let start_bucket = entry.state.last_refreshed_bucket_ns;
-                if raw_end <= start_bucket {
-                    return Ok(0);
+                if lookback_ns == 0 && raw_end <= start_bucket {
+                    return Ok(Some(0));
                 }
                 entry.in_flight = true;
                 break (
@@ -578,8 +612,24 @@ impl ContinuousAggregateEngine {
         // aggregate with a bootstrap probe, align the first scan to the
         // earliest visible source timestamp so real Unix-epoch data never
         // wastes dozens of empty job intervals stepping from 1970.
-        let max_span = spec.max_interval_per_job_ns;
+        let mut max_span = spec.max_interval_per_job_ns;
         let mut start_bucket = captured_watermark;
+        if lookback_ns > 0 {
+            max_span = spec.bucket_start(max_span);
+            if max_span == 0 || !can_publish(&spec) {
+                return Ok(None);
+            }
+            if raw_end == 0 || raw_end < captured_watermark {
+                return Ok(Some(0));
+            }
+            let overlap_budget = if raw_end > captured_watermark {
+                max_span - spec.bucket_size_ns
+            } else {
+                max_span
+            };
+            start_bucket = spec
+                .bucket_start(captured_watermark.saturating_sub(lookback_ns.min(overlap_budget)));
+        }
         let mut skip_empty_source_scan = false;
         if !captured_initialized && raw_end.saturating_sub(start_bucket) > max_span {
             if let Some(probe) = earliest_ts {
@@ -612,6 +662,9 @@ impl ContinuousAggregateEngine {
             (end_bucket, delta, absorbed)
         };
 
+        if lookback_ns > 0 && !can_publish(&spec) {
+            return Ok(None);
+        }
         let mut guard = lock_inner(lock);
         let applied = match guard.entries.get_mut(name) {
             Some(entry)
@@ -621,12 +674,18 @@ impl ContinuousAggregateEngine {
                     && entry.spec.source == spec.source
                     && entry.spec.bucket_size_ns == spec.bucket_size_ns =>
             {
-                for (bucket_start, cols) in delta_buckets {
-                    let row = entry.state.buckets.entry(bucket_start).or_default();
-                    for (alias, state) in cols {
-                        row.entry(alias)
-                            .and_modify(|existing| existing.merge(&state))
-                            .or_insert(state);
+                if lookback_ns > 0 {
+                    entry
+                        .state
+                        .replace_window(start_bucket, end_bucket, delta_buckets);
+                } else {
+                    for (bucket_start, cols) in delta_buckets {
+                        let row = entry.state.buckets.entry(bucket_start).or_default();
+                        for (alias, state) in cols {
+                            row.entry(alias)
+                                .and_modify(|existing| existing.merge(&state))
+                                .or_insert(state);
+                        }
                     }
                 }
                 entry.state.last_refreshed_bucket_ns = end_bucket;
@@ -642,7 +701,7 @@ impl ContinuousAggregateEngine {
         };
         inflight.disarm();
         cvar.notify_all();
-        Ok(applied)
+        Ok(Some(applied))
     }
 
     /// Explicit late-data bucket recomputation: scans the aligned bucket range
@@ -728,18 +787,9 @@ impl ContinuousAggregateEngine {
                     && entry.spec.source == spec.source
                     && entry.spec.bucket_size_ns == spec.bucket_size_ns =>
             {
-                let stale_keys: Vec<u64> = entry
+                entry
                     .state
-                    .buckets
-                    .range(aligned_start..aligned_end)
-                    .map(|(&k, _)| k)
-                    .collect();
-                for k in stale_keys {
-                    entry.state.buckets.remove(&k);
-                }
-                for (bucket_start, cols) in replacement_buckets {
-                    entry.state.buckets.insert(bucket_start, cols);
-                }
+                    .replace_window(aligned_start, aligned_end, replacement_buckets);
                 entry.state.last_refreshed_bucket_ns =
                     entry.state.last_refreshed_bucket_ns.max(aligned_end);
                 entry.state.initialized = true;
@@ -879,6 +929,33 @@ mod tests {
         let absorbed = engine.refresh("five_min_load", 12 * MINUTE, &source);
         // Points with ts in [0, 0) are all filtered.
         assert_eq!(absorbed, 0);
+    }
+
+    #[test]
+    fn lookback_discards_a_scan_that_loses_its_snapshot() {
+        let engine = ContinuousAggregateEngine::new();
+        let name = "five_min_load";
+        engine.register(spec());
+        let source = points(vec![(MINUTE, 10.0)]);
+        assert_eq!(engine.refresh(name, 5 * MINUTE, &source), 1);
+        let current = std::cell::Cell::new(true);
+        let result = engine.try_refresh_with_lookback(
+            name,
+            10 * MINUTE,
+            5 * MINUTE,
+            None::<fn(&ContinuousAggregateSpec) -> Result<Option<u64>, ()>>,
+            |_, _, _| {
+                current.set(false);
+                Ok(Vec::new())
+            },
+            |_| current.get(),
+        );
+        assert_eq!(result, Ok(None));
+        assert!(!current.get());
+        assert_eq!(engine.summary(name), Some((5 * MINUTE, 1)));
+        assert_eq!(engine.query_bucket(name, 0, "avg_load"), Some(10.0));
+        assert_eq!(engine.refresh(name, 10 * MINUTE, &source), 0);
+        assert_eq!(engine.summary(name), Some((10 * MINUTE, 1)));
     }
 
     #[test]

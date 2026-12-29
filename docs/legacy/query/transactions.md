@@ -54,15 +54,22 @@ If the application crashes or the connection drops before `COMMIT`,
 in-flight transaction state is discarded because the WAL never sees a
 complete commit record.
 
-**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** While a
-transaction is open, even an idle or read-only one, queries on other connections can't
-use indexes and read the whole table. The results stay right.
-[See the measured times](./make-queries-fast.md#keep-transactions-short).
+**Keep transactions short, and end each one with `COMMIT` or `ROLLBACK`.** If an open
+transaction has changed more than about 8,000 rows of a table, queries on other connections
+read the whole table until it ends. The results stay right.
 
-**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
-`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
-transaction only where several changes belong together. Check whether your framework or ORM opens
-a transaction for every request.
+**Queries inside `BEGIN ... COMMIT` use the same indexes as outside,** also for rows that
+the transaction itself has changed. With `BEGIN ISOLATION LEVEL SERIALIZABLE` they read the
+whole table.
+
+## Statements outside a transaction
+
+`TRUNCATE`, `DROP` of a table or another collection, `DROP BRANCH`, `DROP TAG` and
+`ALTER TABLE ... DROP COLUMN` are errors between `BEGIN` and `COMMIT`, because a `ROLLBACK`
+can't undo them. Nothing is removed then. Run them outside the transaction, or use
+`DELETE FROM` to remove the rows.
+
+`TRUNCATE QUEUE` works in a transaction, and a `ROLLBACK` undoes it.
 
 ## Commit-time observable effects
 
@@ -213,19 +220,12 @@ logical identity instead of physically removing the row immediately:
    after no active transaction, snapshot, VCS pin, or retention horizon
    can still need them.
 
-> [!WARNING]
-> **For now, run queue commands outside a transaction.** On a server that isn't a primary,
-> `ROLLBACK` doesn't bring back messages that were stored before the last checkpoint or
-> restart: they are lost. See the [known issue](../reference/limitations.md#known-issues).
-
-Queue `ACK` (via `QUEUE POP`) inside a transaction keeps its existing
-tombstone-based transaction behavior: the message is not made
-permanently unavailable until the transaction commits. That is not the
-same as the table-row history-store guarantee.
+Queue commands belong to the transaction too. `QUEUE POP` removes a message with the `COMMIT`, and
+`ROLLBACK` puts it back. Until then, no other consumer gets it:
 
 ```sql
 BEGIN;
-QUEUE POP jobs;               -- tombstones the message for this session
+QUEUE POP jobs;               -- hides the message from other consumers
 -- business logic fails
 ROLLBACK;
 -- message is visible again for the next consumer

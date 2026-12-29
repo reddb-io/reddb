@@ -25,6 +25,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::application::entity::{CreateRowInput, CreateRowsBatchInput};
 use crate::application::ports::RuntimeEntityPort;
+use crate::application::ttl_payload::LIFETIME_NAMES;
 use crate::json::{self as json, Value};
 use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
@@ -61,7 +62,6 @@ struct RemoteBackend<'a> {
 
 /// Protocol version reported by the `version` method.
 pub const PROTOCOL_VERSION: &str = "1.0";
-const STDIO_BULK_INSERT_CHUNK_ROWS: usize = 500;
 
 /// Remote behavior for one catalogued stdio method.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -768,23 +768,7 @@ fn dispatch_method(
                 .execute_query(sql)
                 .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
 
-            // Extract the column list from the first record. Consistent
-            // with query_result_to_json which uses the first row's keys
-            // as schema.
-            let columns: Vec<String> = qr
-                .result
-                .records
-                .first()
-                .map(|first| {
-                    let mut keys: Vec<String> = first
-                        .column_names()
-                        .into_iter()
-                        .map(|k| k.to_string())
-                        .collect();
-                    keys.sort();
-                    keys
-                })
-                .unwrap_or_default();
+            let columns = UnifiedRecord::names_of_all(&qr.result.records);
 
             let cursor = Cursor::new(columns.clone(), qr.result.records);
             let total = cursor.total();
@@ -1111,29 +1095,23 @@ fn dispatch_method(
                     .map_err(|e| (error_code::QUERY_ERROR, e.to_string()));
             }
 
-            let mut total_affected: u64 = 0;
-            let mut ids = Vec::with_capacity(objects.len());
-            for chunk in objects.chunks(STDIO_BULK_INSERT_CHUNK_ROWS) {
-                let rows = chunk
-                    .iter()
-                    .map(|obj| flat_payload_to_row_input(collection, obj))
-                    .collect();
-                let outputs = runtime
-                    .create_rows_batch(CreateRowsBatchInput {
-                        collection: collection.to_string(),
-                        rows,
-                        suppress_events: false,
-                    })
-                    .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
-                total_affected += outputs.len() as u64;
-                ids.extend(
-                    outputs
-                        .into_iter()
-                        .map(|output| Value::String(output.id.raw().to_string())),
-                );
-            }
+            // One call for all rows, so that a refused row leaves none behind.
+            let outputs = runtime
+                .create_rows_batch(CreateRowsBatchInput {
+                    collection: collection.to_string(),
+                    rows: objects
+                        .iter()
+                        .map(|obj| flat_payload_to_row_input(collection, obj))
+                        .collect(),
+                    suppress_events: false,
+                })
+                .map_err(|e| (error_code::QUERY_ERROR, e.to_string()))?;
+            let ids: Vec<Value> = outputs
+                .into_iter()
+                .map(|output| Value::String(output.id.raw().to_string()))
+                .collect();
             let mut out = json::Map::new();
-            out.insert("affected".to_string(), Value::Number(total_affected as f64));
+            out.insert("affected".to_string(), Value::Number(ids.len() as f64));
             out.insert("ids".to_string(), Value::Array(ids));
             Ok(Value::Object(out))
         }
@@ -1351,14 +1329,6 @@ fn flat_payload_to_row_input(
     }
 }
 
-fn bulk_insert_chunk_count(row_count: usize) -> usize {
-    if row_count == 0 {
-        0
-    } else {
-        ((row_count - 1) / STDIO_BULK_INSERT_CHUNK_ROWS) + 1
-    }
-}
-
 pub(crate) fn should_bulk_insert_graph(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -1391,8 +1361,7 @@ pub(crate) fn bulk_insert_graph(
     use crate::application::entity_payload::{parse_create_edge_input, parse_create_node_input};
     use crate::application::ports::RuntimeEntityPort;
 
-    let mut ids = Vec::with_capacity(payloads.len());
-    for payload in payloads {
+    let create = |payload: &&json::Map<String, Value>| {
         let input_payload = normalize_flat_graph_payload(payload);
         let id = if payload.contains_key("from") || payload.contains_key("to") {
             runtime
@@ -1409,8 +1378,10 @@ pub(crate) fn bulk_insert_graph(
                 )?)?
                 .id
         };
-        ids.push(Value::Number(id.raw() as f64));
-    }
+        Ok::<_, crate::RedDBError>(Value::Number(id.raw() as f64))
+    };
+    let ids: Vec<Value> = runtime
+        .store_whole_entity_list(payloads.len(), || payloads.iter().map(create).collect())??;
 
     let mut out = json::Map::new();
     out.insert("affected".to_string(), Value::Number(ids.len() as f64));
@@ -1456,6 +1427,10 @@ fn normalize_flat_graph_payload(payload: &json::Map<String, Value>) -> Value {
         };
         if !reserved {
             properties.insert(key.clone(), value.clone());
+            // A name for the lifetime counts as both.
+            if !LIFETIME_NAMES.contains(&key.as_str()) {
+                normalized.remove(key);
+            }
         }
     }
     if !properties.is_empty() {
@@ -1862,6 +1837,30 @@ mod tests {
     fn handle(rt: &RedDBRuntime, line: &str) -> String {
         let mut session = Session::new();
         handle_line(&Backend::Local(rt), &mut session, line)
+    }
+
+    #[test]
+    fn a_column_that_one_row_has_is_listed() {
+        let rt = make_runtime();
+        for sql in [
+            "CREATE TABLE rare_columns (id INT)",
+            "INSERT INTO rare_columns (id) VALUES (1), (2)",
+            "INSERT INTO rare_columns (id, rare) VALUES (3, 7)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        for method in ["query", "query.open"] {
+            let answer = handle(
+                &rt,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{"sql":"SELECT * FROM rare_columns ORDER BY id"}}}}"#
+                ),
+            );
+            let answer: serde_json::Value = serde_json::from_str(&answer).expect(&answer);
+            let columns = answer["result"]["columns"].as_array().expect("columns");
+            let times = columns.iter().filter(|name| *name == "rare").count();
+            assert_eq!(times, 1, "{method}: {answer}");
+        }
     }
 
     fn query_request(id: u64, sql: &str) -> String {
@@ -2767,13 +2766,37 @@ mod tests {
     }
 
     #[test]
-    fn bulk_insert_chunks_at_internal_500_row_limit() {
-        assert_eq!(bulk_insert_chunk_count(0), 0);
-        assert_eq!(bulk_insert_chunk_count(1), 1);
-        assert_eq!(bulk_insert_chunk_count(500), 1);
-        assert_eq!(bulk_insert_chunk_count(501), 2);
-        assert_eq!(bulk_insert_chunk_count(1000), 2);
-        assert_eq!(bulk_insert_chunk_count(1001), 3);
+    fn a_refused_row_late_in_a_list_leaves_no_row_behind() {
+        let rt = make_runtime();
+        rt.execute_query("CREATE TABLE people (id INT PRIMARY KEY)")
+            .expect("table");
+        // The last row has the key of the first one.
+        let insert = |keys: &[usize]| {
+            let rows: Vec<_> = keys
+                .iter()
+                .map(|key| format!(r#"{{"id":{key}}}"#))
+                .collect();
+            handle(
+                &rt,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"bulk_insert","params":{{"collection":"people","payloads":[{}]}}}}"#,
+                    rows.join(",")
+                ),
+            )
+        };
+        let count = || {
+            let rows = rt.execute_query("SELECT * FROM people").expect("people");
+            rows.result.records.len()
+        };
+        let mut keys: Vec<usize> = (0..1_200).collect();
+        keys.push(0);
+        let answer = insert(&keys);
+        assert!(answer.contains("error"), "{answer}");
+        assert_eq!(count(), 0);
+        keys.pop();
+        let answer = insert(&keys);
+        assert!(answer.contains(r#""affected":1200"#), "{answer}");
+        assert_eq!(count(), 1_200);
     }
 
     proptest! {
@@ -2881,6 +2904,13 @@ mod tests {
         );
         assert!(query.contains("\"alice\""), "got: {query}");
         assert!(query.contains("\"bob\""), "got: {query}");
+
+        // With `properties` the item is no flat one.
+        let resp = handle(
+            &rt,
+            r#"{"jsonrpc":"2.0","id":4,"method":"bulk_insert","params":{"collection":"social","payloads":[{"label":"User","properties":{"name":"eve"},"age":3}]}}"#,
+        );
+        assert!(resp.contains("unknown name 'age'"), "got: {resp}");
     }
 
     #[test]

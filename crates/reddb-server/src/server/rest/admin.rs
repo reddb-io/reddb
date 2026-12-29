@@ -261,6 +261,7 @@ impl RedDBServer {
                     policies::ResourceRef::new("table", name).with_tenant(tenant.to_owned());
                 let ctx = crate::runtime::authz::policy_columns::runtime_iam_context(
                     Role::Write,
+                    &crate::auth::UserId::scoped(tenant, VISITOR_GROUP),
                     Some(tenant),
                 );
                 let rules: Vec<_> = attached.iter().map(AsRef::as_ref).collect();

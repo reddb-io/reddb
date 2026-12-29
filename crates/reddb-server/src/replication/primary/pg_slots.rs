@@ -95,8 +95,7 @@ impl PrimaryReplication {
             let confirmed = fence.unwrap_or(head);
             if confirmed < head {
                 let first = self
-                    .logical_wal_spool
-                    .as_ref()
+                    .complete_logical_spool()?
                     .ok_or_else(|| io::Error::other("persistent logical WAL required"))?
                     .oldest_lsn()?;
                 if first.is_none_or(|first| first > confirmed.saturating_add(1)) {

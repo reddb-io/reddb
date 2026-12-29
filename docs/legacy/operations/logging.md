@@ -224,8 +224,6 @@ formats from the same process.
 The stored settings `logging.level`, `logging.format`, `logging.keep_days`, `logging.dir` and
 `logging.file_prefix` count from the next start, for example after
 `SET CONFIG logging.format = 'json'`. An option of the start wins over the stored setting.
-Up to v1.62.26, `logging.level`, `logging.format` and `logging.keep_days` have no effect: use
-the options.
 
 ---
 

@@ -38,8 +38,8 @@ use crate::runtime::{
     RuntimeQueryResult, RuntimeQueryWeights, RuntimeStats, ScanPage,
 };
 use crate::server::handlers_auth::{
-    api_key_deadline, create_api_key_for, create_user_for, delete_user_for, AccountCaller,
-    AuthCaller,
+    api_key_deadline, create_api_key_for, create_user_for, delete_user_for, revoke_api_key_for,
+    AccountCaller, AuthCaller,
 };
 use crate::storage::unified::devx::refs::{NodeRef, TableRef};
 use crate::storage::unified::{Metadata, MetadataValue};
@@ -1285,6 +1285,13 @@ mod grpc_query_value_tests {
             .await
             .expect("complete batch");
         assert_eq!(rows(), 2);
+
+        for removal in ["DROP TABLE orders", "TRUNCATE TABLE orders"] {
+            RedDb::batch_query(&service, batch(&["BEGIN", removal, "COMMIT"]))
+                .await
+                .expect_err(removal);
+            assert_eq!(rows(), 2, "{removal}");
+        }
     }
 
     #[tokio::test]
@@ -1324,6 +1331,99 @@ mod grpc_query_value_tests {
             .execute_query("SELECT id FROM patched WHERE name = 'new'")
             .expect("rows");
         assert_eq!(rows.result.records.len(), 1, "the change is stored");
+    }
+
+    /// B-1074: the items before the refused one stayed.
+    #[tokio::test]
+    async fn grpc_bulk_calls_store_a_whole_list_or_nothing() {
+        let runtime =
+            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        for (name, make, good, bad) in [
+            (
+                "people",
+                "CREATE GRAPH people",
+                [r#"{"label":"A"}"#, r#"{"label":"B"}"#],
+                "{}",
+            ),
+            (
+                "ties",
+                "CREATE GRAPH ties",
+                [
+                    r#"{"label":"x","from":1,"to":2}"#,
+                    r#"{"label":"x","from":2,"to":1}"#,
+                ],
+                r#"{"label":"x"}"#,
+            ),
+            (
+                "points",
+                "CREATE VECTOR points DIM 2 METRIC cosine",
+                [r#"{"dense":[1.0,0.0]}"#, r#"{"dense":[0.0,1.0]}"#],
+                r#"{"dense":[1.0,0.0,0.0]}"#,
+            ),
+            (
+                "notes",
+                "CREATE DOCUMENT notes",
+                [r#"{"body":{"a":1}}"#, r#"{"body":{"a":2}}"#],
+                r#"{"body":{"a":3},"b":1}"#,
+            ),
+        ] {
+            runtime.execute_query(make).expect(make);
+            let send = |items: Vec<&str>| {
+                let request = Request::new(JsonBulkCreateRequest {
+                    collection: name.to_string(),
+                    payload_json: items.into_iter().map(str::to_string).collect(),
+                });
+                let service = &service;
+                async move {
+                    match name {
+                        "people" => RedDb::bulk_create_nodes(service, request).await,
+                        "ties" => RedDb::bulk_create_edges(service, request).await,
+                        "points" => RedDb::bulk_create_vectors(service, request).await,
+                        _ => RedDb::bulk_create_documents(service, request).await,
+                    }
+                }
+            };
+            let count = || {
+                let rows = runtime.execute_query(&format!("SELECT * FROM {name}"));
+                rows.expect(name).result.records.len()
+            };
+            let refused = send(vec![good[0], good[1], bad]).await;
+            assert!(refused.is_err(), "{name}");
+            assert_eq!(count(), 0, "{name}");
+            let stored = send(good.to_vec()).await.expect(name).into_inner();
+            assert_eq!(stored.count, 2, "{name}");
+            assert_eq!(count(), 2, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_patch_entity_refuses_what_it_would_drop() {
+        let runtime =
+            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        for sql in [
+            "CREATE TABLE patched (id INTEGER, name TEXT)",
+            "INSERT INTO patched (id, name) VALUES (1, 'old')",
+        ] {
+            runtime.execute_query(sql).expect(sql);
+        }
+        let page = runtime.scan_collection("patched", None, 1).expect("scan");
+        let service = RedDBGrpcServer::new(runtime.clone()).grpc_runtime();
+        let error = RedDb::patch_entity(
+            &service,
+            Request::new(UpdateEntityRequest {
+                collection: "patched".to_string(),
+                id: page.items[0].id.raw(),
+                payload_json: r#"{"name":"new","ttl":"30m"}"#.to_string(),
+            }),
+        )
+        .await
+        .expect_err("the name belongs into `fields`");
+        assert!(error.message().contains("'name'"), "{error:?}");
+        let rows = runtime
+            .execute_query("SELECT id FROM patched WHERE name = 'old'")
+            .expect("rows");
+        assert_eq!(rows.result.records.len(), 1, "nothing has changed");
     }
 
     #[tokio::test]

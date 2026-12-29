@@ -131,6 +131,28 @@ pub struct TelemetryGuard {
     _file_worker: Option<WorkerGuard>,
 }
 
+/// Write the log lines of this thread to stderr until the returned guard is
+/// dropped. The settings of the log are in the database, so [`init`] can only
+/// run once the database is open. Without this, everything that the server says
+/// while it opens the database is lost (B-896).
+#[cfg(not(target_family = "wasm"))]
+pub fn log_while_opening(cfg: &TelemetryConfig) -> Option<tracing::subscriber::DefaultGuard> {
+    if tracing::dispatcher::has_been_set() {
+        // The embedder's own subscriber already gets the lines.
+        return None;
+    }
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level_filter));
+    let lines = fmt::layer().with_writer(std::io::stderr);
+    let base = Registry::default().with(env_filter);
+    Some(match cfg.format {
+        LogFormat::Pretty => base.with(lines).set_default(),
+        LogFormat::Json => base
+            .with(lines.json().with_current_span(true).with_span_list(false))
+            .set_default(),
+    })
+}
+
 /// Install the global `tracing` subscriber. Idempotent: if another
 /// subscriber is already registered (e.g. an embedder set up its own),
 /// we silently return `None` and let the caller proceed.

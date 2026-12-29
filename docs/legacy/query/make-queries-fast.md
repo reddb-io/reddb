@@ -27,6 +27,7 @@ Without an index, the server reads the whole table for each query:
 | `WHERE status = 'refunded'` (1% of the rows) | `CREATE INDEX i3 ON orders (status) USING HASH` | 312 ms | 20 ms |
 | `WHERE created BETWEEN 1000 AND 1099` | `CREATE INDEX i4 ON orders (created)` | 278 ms | 2.4 ms |
 | `WHERE customer = 42 ORDER BY created DESC LIMIT 5` | the `HASH` index on `customer` is enough | 289 ms | 0.7 ms |
+| `ORDER BY created DESC LIMIT 10` | the `BTREE` index on `created` | 219 ms | 0.7 ms |
 
 - **`HASH` is for `=` and `IN`.** It doesn't help with `<`, `>` and `BETWEEN`.
 - **`BTREE`, the default, is for ranges,** and also works for `=`. After you create it, call
@@ -40,26 +41,56 @@ Without an index, the server reads the whole table for each query:
   an index, 2.5 seconds with three `HASH` indexes, and 4 seconds with four `BTREE` indexes. The
   database grew from 33 MB to 55 MB and 77 MB.
 
-## Queries that no index makes fast yet
+## Load many rows
 
-Write them in another way.
+**Choose a primary key that grows:** a counter, `UUIDV7()`, or a text such as `order-000123`. New
+keys then share a few pages at the end of the index, and the load stays fast while the table gets
+larger. With random keys, such as UUID v4, it gets slower.
 
-### The newest rows of a table
+A load of 10,000,000 rows into a table with a primary key that grows, on a server with 2 processor cores:
 
-`ORDER BY … LIMIT` reads the whole table, also with an index on the column. Add a lower limit
-that you know, for example yesterday:
+| Clients | Rows in each `INSERT` | Rows per second |
+|--:|--:|--:|
+| 8 | 500 | 107,862 |
+| 16 | 1,000 | 124,676 |
+| 48 | 500 | 141,976 |
+
+- **The key is an `INT`, `BIGINT`, unsigned number, `UUID` or `TEXT`,** or two such columns together.
+  Of a text, the first 16 bytes count, or 8 in a key of two columns. A `TIMESTAMP` as the key
+  doesn't get this order.
+- **This holds for new tables and new indexes.** An index that exists stays as it is. Create a
+  `HASH` index again with `DROP INDEX` and `CREATE INDEX`. For the primary key, create a new table and
+  copy the rows: `INSERT INTO new_orders (id, total) SELECT id, total FROM orders`. Name the columns.
+
+## The newest rows of a table
+
+With a `BTREE` index on the column, `ORDER BY … LIMIT` reads only the first or the last part of
+the index:
 
 ```sql
 CREATE INDEX i4 ON orders (created);
 
--- 310 ms
 SELECT id, created FROM orders ORDER BY created DESC LIMIT 10;
-
--- 2.4 ms
-SELECT id, created FROM orders WHERE created >= 99900 ORDER BY created DESC LIMIT 10;
+SELECT id, created FROM orders ORDER BY created DESC LIMIT 10 OFFSET 20;
+SELECT id, created FROM orders WHERE status = 'paid' ORDER BY created DESC LIMIT 10;
 ```
 
-If you get fewer than 10 rows, ask again with a lower limit.
+The server still reads the whole table when
+
+- **a row has no value in the column and comes first.** With `DESC`, rows without a value come
+  before all others. If you don't want them there, write `ORDER BY created DESC NULLS LAST`, or
+  make the column `NOT NULL`.
+- **hardly any row meets the `WHERE`.** Create an index for that condition instead.
+- the statement sorts by more than one column or by an expression, or has `DISTINCT`.
+- the collection isn't a plain table: a document collection, a time series, a hypertable, or a
+  table with a retention.
+- the statement runs inside `BEGIN ... COMMIT`.
+
+There, a lower limit that you know helps, for example `WHERE created >= 99900`.
+
+## Queries that no index makes fast yet
+
+Write them in another way.
 
 ### JOIN for a few rows
 
@@ -124,22 +155,13 @@ field that you search often at the top level of the document.
 
 ## Keep transactions short
 
-**End each transaction with `COMMIT` or `ROLLBACK`.** While a transaction is open, even an idle
-or read-only one, queries on other connections can't use indexes and read the whole table. The
-results stay right. With 200,000 rows:
+**End each transaction with `COMMIT` or `ROLLBACK`, also after an error.** If an open transaction
+has changed more than about 8,000 rows of a table, queries on other connections read the whole
+table until it ends. Other tables aren't affected. Give a connection back to the pool only after
+`COMMIT` or `ROLLBACK`.
 
-| On another connection | Nothing open | One idle `BEGIN` |
-|---|--:|--:|
-| One row through an index | 0.15 ms | 588 ms |
-| `SELECT ... LIMIT 1` | 0.40 ms | 160 ms |
-| `UPDATE` of one value | 0.42 ms | 564 ms |
-
-Give a connection back to the pool only after `COMMIT` or `ROLLBACK`, also after an error.
-
-**Inside `BEGIN ... COMMIT`, queries don't use indexes either.** Every `SELECT` and every
-`UPDATE` with a `WHERE` reads the whole table. Run single statements without `BEGIN`, and use a
-transaction only where several changes belong together. Check whether your framework or ORM opens
-a transaction for every request.
+**Use `SERIALIZABLE` only where you need it.** Queries inside `BEGIN ... COMMIT` use the same
+indexes as outside. With `BEGIN ISOLATION LEVEL SERIALIZABLE` they read the whole table.
 
 ## Writes
 
@@ -154,8 +176,7 @@ a transaction for every request.
 
 We used the default durability, so each answer came after the write to disk.
 
-How many rows fit in one `INSERT` [depends on the number of columns](./insert.md#multiple-rows):
-100 rows fit in tables with up to 25 columns. For a large import,
+One `INSERT` can have [at most 1 MiB of text](./insert.md#multiple-rows). For a large import,
 [use bulk requests](./insert.md#large-imports).
 
 **A `UNIQUE` column other than the primary key needs a `HASH` index.** Otherwise, inserts into a

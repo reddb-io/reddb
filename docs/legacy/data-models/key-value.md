@@ -195,6 +195,8 @@ curl -X PATCH http://127.0.0.1:5000/collections/sessions/kvs/session:42 \
 Add `"dry_run": true` to validate without mutating. Scalar values (number,
 boolean, text, null) reject nested patches with a structured
 `KV_VALUE_NOT_JSON` error — use `PUT` to replace the whole value instead.
+`PATCH` of a key takes `operations` and `dry_run` only. To set a new lifetime, write the
+key with `PUT`: `{"value": 5, "ttl": "30m"}`.
 See [HTTP API › JSON Patch & path helpers](../api/http.md#json-patch--path-helpers)
 for the full error envelope.
 

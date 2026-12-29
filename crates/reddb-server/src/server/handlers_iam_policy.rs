@@ -1,11 +1,21 @@
 //! IAM policy admin HTTP endpoints.
 
 use super::*;
+use crate::auth::account_changes::AccountChange;
 use std::collections::BTreeMap;
 
 struct IamPolicyCaller {
     id: crate::auth::UserId,
     role: crate::auth::Role,
+}
+
+/// The name in the audit log for changes with the token of `RED_ADMIN_TOKEN`.
+const ADMIN_TOKEN_ACTOR: &str = "system:admin_token";
+
+/// Whether the request has the operator's token. Never without a configured
+/// token: then these routes ask for a user with the role `admin`.
+fn has_admin_token(headers: &BTreeMap<String, String>) -> bool {
+    super::routing::read_admin_token().is_some() && super::routing::admin_token_ok(headers)
 }
 
 fn resolve_iam_policy_caller(
@@ -33,10 +43,43 @@ fn resolve_iam_policy_caller(
 }
 
 impl RedDBServer {
-    fn iam_audit(&self, action: &str, target: &str, outcome: &str) {
+    fn iam_audit(
+        &self,
+        headers: &BTreeMap<String, String>,
+        action: &str,
+        target: &str,
+        outcome: &str,
+    ) {
+        let actor = if has_admin_token(headers) {
+            ADMIN_TOKEN_ACTOR.to_string()
+        } else {
+            resolve_iam_policy_caller(self, headers)
+                .map_or_else(|| "operator".to_string(), |caller| caller.id.to_string())
+        };
         self.runtime
             .audit_log()
-            .record(action, "operator", target, outcome, JsonValue::Null);
+            .record(action, &actor, target, outcome, JsonValue::Null);
+    }
+
+    /// Who joins or leaves a group: the check of `ALTER USER … ADD GROUP`.
+    fn authorize_group_change(
+        &self,
+        headers: &BTreeMap<String, String>,
+        change: AccountChange<'_>,
+        user: &crate::auth::UserId,
+    ) -> Option<HttpResponse> {
+        let store = self.auth_store.as_ref()?;
+        if has_admin_token(headers) {
+            return None;
+        }
+        let Some(caller) = resolve_iam_policy_caller(self, headers) else {
+            return (store.is_enabled() && store.config().require_auth)
+                .then(|| json_error(401, "authentication required"));
+        };
+        store
+            .authorize_account_change(&caller.id, caller.role, change, user)
+            .err()
+            .map(|message| json_error(403, message))
     }
 
     pub(super) fn authorize_policy_mutation(
@@ -48,7 +91,7 @@ impl RedDBServer {
         let Some(store) = self.auth_store.as_ref() else {
             return Some(json_error(503, "auth store not configured"));
         };
-        if !store.iam_authorization_enabled() {
+        if !store.iam_authorization_enabled() || has_admin_token(headers) {
             return None;
         }
         let caller = resolve_iam_policy_caller(self, headers);
@@ -93,11 +136,11 @@ impl RedDBServer {
         if policy.id != id {
             policy.id = id.to_string();
         }
+        let _answers = self.runtime.forget_answers_after();
         if let Err(e) = store.put_policy(policy) {
             return json_error(400, e.to_string());
         }
-        self.runtime.invalidate_result_cache();
-        self.iam_audit("iam/policy.put", id, "ok");
+        self.iam_audit(headers, "iam/policy.put", id, "ok");
         let mut obj = Map::new();
         obj.insert("ok".to_string(), JsonValue::Bool(true));
         obj.insert("id".to_string(), JsonValue::String(id.to_string()));
@@ -228,7 +271,11 @@ impl RedDBServer {
     /// `{ "target": "policy_only", "dry_run": true | false }`. Runs the
     /// same pre-flight delta simulator as the SQL `MIGRATE POLICY MODE`
     /// command and mirrors its outcomes exactly. Issue #714.
-    pub(crate) fn handle_iam_policy_migrate_mode(&self, body: Vec<u8>) -> HttpResponse {
+    pub(crate) fn handle_iam_policy_migrate_mode(
+        &self,
+        headers: &BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> HttpResponse {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
         use crate::auth::migrate_policy_mode::{
             principal_label, simulate_migration_delta, MigratePolicyDelta,
@@ -256,6 +303,15 @@ impl RedDBServer {
             .get("dry_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // As in SQL.
+        let action = if dry_run {
+            "policy:simulate"
+        } else {
+            "policy:put"
+        };
+        if let Some(response) = self.authorize_policy_mutation(headers, action, "*") {
+            return response;
+        }
 
         let parsed_mode = match PolicyEnforcementMode::parse(&target) {
             Some(m) => m,
@@ -290,7 +346,7 @@ impl RedDBServer {
         } else {
             "refused"
         };
-        self.iam_audit("iam/policy.migrate_mode", &target, outcome_str);
+        self.iam_audit(headers, "iam/policy.migrate_mode", &target, outcome_str);
 
         let items: Vec<JsonValue> = deltas
             .iter()
@@ -335,6 +391,7 @@ impl RedDBServer {
         if dry_run {
             return response;
         }
+        let _answers = self.runtime.forget_answers_after();
         if let Err(error) = store.try_set_enforcement_mode(parsed_mode) {
             return json_error(500, error.to_string());
         }
@@ -353,10 +410,10 @@ impl RedDBServer {
         if let Some(response) = self.authorize_policy_mutation(headers, "policy:drop", id) {
             return response;
         }
+        let _answers = self.runtime.forget_answers_after();
         match store.delete_policy(id) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit("iam/policy.drop", id, "ok");
+                self.iam_audit(headers, "iam/policy.drop", id, "ok");
                 HttpResponse {
                     status: 204,
                     content_type: "application/json",
@@ -387,13 +444,14 @@ impl RedDBServer {
             return response;
         }
         let uid = decode_user_arg(user);
+        let _answers = self.runtime.forget_answers_after();
         match store.attach_policy(
             crate::auth::store::PrincipalRef::User(uid.clone()),
             policy_id,
         ) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
                 self.iam_audit(
+                    headers,
                     "iam/policy.attach",
                     &format!("user:{uid}::{policy_id}"),
                     "ok",
@@ -421,13 +479,14 @@ impl RedDBServer {
             return response;
         }
         let uid = decode_user_arg(user);
+        let _answers = self.runtime.forget_answers_after();
         match store.detach_policy(
             crate::auth::store::PrincipalRef::User(uid.clone()),
             policy_id,
         ) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
                 self.iam_audit(
+                    headers,
                     "iam/policy.detach",
                     &format!("user:{uid}::{policy_id}"),
                     "ok",
@@ -444,15 +503,30 @@ impl RedDBServer {
     }
 
     /// `PUT /admin/users/:user/groups/:group`.
-    pub(crate) fn handle_iam_add_user_group(&self, user: &str, group: &str) -> HttpResponse {
+    pub(crate) fn handle_iam_add_user_group(
+        &self,
+        headers: &BTreeMap<String, String>,
+        user: &str,
+        group: &str,
+    ) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
         };
         let uid = decode_user_arg(user);
+        if let Some(response) =
+            self.authorize_group_change(headers, AccountChange::JoinGroup(group), &uid)
+        {
+            return response;
+        }
+        let _answers = self.runtime.forget_answers_after();
         match store.add_user_to_group(&uid, group) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
-                self.iam_audit("iam/group.add", &format!("user:{uid}::group:{group}"), "ok");
+                self.iam_audit(
+                    headers,
+                    "iam/group.add",
+                    &format!("user:{uid}::group:{group}"),
+                    "ok",
+                );
                 let mut obj = Map::new();
                 obj.insert("ok".to_string(), JsonValue::Bool(true));
                 json_response(200, JsonValue::Object(obj))
@@ -462,15 +536,26 @@ impl RedDBServer {
     }
 
     /// `DELETE /admin/users/:user/groups/:group`.
-    pub(crate) fn handle_iam_remove_user_group(&self, user: &str, group: &str) -> HttpResponse {
+    pub(crate) fn handle_iam_remove_user_group(
+        &self,
+        headers: &BTreeMap<String, String>,
+        user: &str,
+        group: &str,
+    ) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
         };
         let uid = decode_user_arg(user);
+        if let Some(response) =
+            self.authorize_group_change(headers, AccountChange::LeaveGroup(group), &uid)
+        {
+            return response;
+        }
+        let _answers = self.runtime.forget_answers_after();
         match store.remove_user_from_group(&uid, group) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
                 self.iam_audit(
+                    headers,
                     "iam/group.remove",
                     &format!("user:{uid}::group:{group}"),
                     "ok",
@@ -500,13 +585,14 @@ impl RedDBServer {
         {
             return response;
         }
+        let _answers = self.runtime.forget_answers_after();
         match store.attach_policy(
             crate::auth::store::PrincipalRef::Group(group.to_string()),
             policy_id,
         ) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
                 self.iam_audit(
+                    headers,
                     "iam/policy.attach",
                     &format!("group:{group}::{policy_id}"),
                     "ok",
@@ -533,13 +619,14 @@ impl RedDBServer {
         {
             return response;
         }
+        let _answers = self.runtime.forget_answers_after();
         match store.detach_policy(
             crate::auth::store::PrincipalRef::Group(group.to_string()),
             policy_id,
         ) {
             Ok(()) => {
-                self.runtime.invalidate_result_cache();
                 self.iam_audit(
+                    headers,
                     "iam/policy.detach",
                     &format!("group:{group}::{policy_id}"),
                     "ok",
@@ -596,7 +683,11 @@ impl RedDBServer {
 
     /// `POST /admin/policies/simulate` —
     /// body: `{principal, action, resource: {kind, name, tenant?}, ctx?}`.
-    pub(crate) fn handle_iam_simulate(&self, body: Vec<u8>) -> HttpResponse {
+    pub(crate) fn handle_iam_simulate(
+        &self,
+        headers: &BTreeMap<String, String>,
+        body: Vec<u8>,
+    ) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
         };
@@ -670,7 +761,12 @@ impl RedDBServer {
         let (decision_str, matched_pid, matched_sid) =
             crate::runtime::impl_core::decision_to_strings(&outcome.decision);
 
-        self.iam_audit("iam/policy.simulate", &principal.to_string(), &decision_str);
+        self.iam_audit(
+            headers,
+            "iam/policy.simulate",
+            &principal.to_string(),
+            &decision_str,
+        );
 
         let mut envelope = Map::new();
         envelope.insert("decision".to_string(), JsonValue::String(decision_str));

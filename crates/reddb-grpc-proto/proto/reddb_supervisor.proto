@@ -120,6 +120,9 @@ message SupervisorHeartbeatRequest {
   uint64 control_plane_commit_index = 6;
   repeated SupervisorControlPlaneEntry control_plane_entries = 7;
   uint64 leader_head_lsn = 8;
+  // The newest `lease_clock_ms` that the leader has from this node, 0 before
+  // the first one. The lease starts there. Missing: an older leader.
+  optional uint64 lease_clock_ms = 9;
 }
 
 message RangeWatermark {
@@ -142,6 +145,8 @@ message SupervisorHeartbeatReply {
   string known_leader_id = 7;
   string known_leader_addr = 8;
   repeated RangeWatermark peer_range_watermarks = 9;
+  // The clock of the answering node. Only that node reads it again.
+  uint64 lease_clock_ms = 10;
 }
 
 message SupervisorSignalMessage {
@@ -351,6 +356,10 @@ message ClusterRangeBatchRequest {
   bool snapshot_final = 10;
   // Owner range LSN watermark captured atomically when the snapshot began.
   uint64 snapshot_watermark_lsn = 11;
+  // Where the epoch of this owner began: the first position it wrote, and the
+  // epoch of the position before it. Zero when the owner doesn't know.
+  uint64 epoch_first_lsn = 12;
+  uint64 previous_epoch = 13;
 }
 
 message ClusterRangeBatchReply {
@@ -369,6 +378,10 @@ message ClusterRangeStreamFrame {
   string owner_id = 6;
   // Compact framed binary `RDCB` batch (optionally zstd-compressed).
   bytes change_records_binary = 7;
+  // Where the epoch of this owner began: the first position it wrote, and the
+  // epoch of the position before it. Zero when the owner doesn't know.
+  uint64 epoch_first_lsn = 8;
+  uint64 previous_epoch = 9;
 }
 
 message ClusterRangeStreamAck {

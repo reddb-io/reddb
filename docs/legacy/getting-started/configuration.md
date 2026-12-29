@@ -96,7 +96,7 @@ hand.
 - `RUST_LOG` overrides `--log-level` when set (standard
   `tracing-subscriber::EnvFilter` syntax)
 - Fields stamped on every record when available: `conn_id`,
-  `tenant`, `query_len`, `transport`, `bind`, `peer`, `err`
+  `tenant`, `transport`, `bind`, `peer`, `err`
 
 ### Examples
 
@@ -130,7 +130,7 @@ red server --path ./data.rdb --no-log-file --log-format json
 
 ```json
 {"timestamp":"2026-04-17T13:42:01.123Z","level":"INFO","fields":{"transport":"wire","bind":"127.0.0.1:50080","message":"listener online"},"target":"reddb::wire::listener"}
-{"timestamp":"2026-04-17T13:42:05.456Z","level":"INFO","span":{"conn_id":7,"tenant":"acme","query_len":28,"name":"query"},"fields":{"message":"listener online"},"target":"reddb::runtime::impl_core"}
+{"timestamp":"2026-04-17T13:42:05.456Z","level":"INFO","span":{"conn_id":7,"tenant":"acme","name":"query"},"fields":{"message":"listener online"},"target":"reddb::runtime::impl_core"}
 ```
 
 Correlation via `jq`:
@@ -401,11 +401,25 @@ For any setting, RedDB checks in order:
 (`REDDB_CONFIG_FILE`, by default `/etc/reddb/config.json`). The file sets the values of a new
 database at its first start. Later it only fills in settings that are not stored yet. The log
 names the settings of the file that don't count. To change a stored value, use `SET CONFIG`.
-The file can't set the durability: use `REDDB_DURABILITY`.
+The file can't set the durability: see the next part.
 
-**Up to v1.62.26, the file doesn't set most settings, not even for a new database.** Don't use
-it for backups or the log there:
-[see what to use instead](../reference/limitations.md#known-issues).
+### Durability of the server
+
+Start the server with `REDDB_DURABILITY=<mode>`, or change the mode while it runs:
+
+```sql
+SET CONFIG durability.mode = 'sync';
+```
+
+| Mode | A write is confirmed |
+|---|---|
+| `sync` (default) | when it is safe on disk; writers share one sync |
+| `strict` | when it is safe on disk; every commit has its own sync |
+| `async_window(<ms>)` | at once; a crash can lose the writes of the last `<ms>` milliseconds, from 1 to 60,000 |
+
+**The newer decision wins.** A mode from `SET CONFIG` also counts after a restart. It ends when
+the server starts with another `REDDB_DURABILITY` than before. `SHOW CONFIG durability.mode`
+shows the mode in use.
 
 ### AI & LLM (`ai.*` inside `red.config`)
 
@@ -576,15 +590,15 @@ the way to change it.
 ### Backup & Recovery (`backup.*`, `wal.*`, `cdc.*`)
 
 Scheduled backups are [online backups](../operations/backup.md#online-backup).
-They only work for a database in a single file without a vault. Set `backup.enabled` and
-`backup.interval_secs` with `PUT /config`, then restart the server. See
+They only work for a database in a single file without a vault. The settings take effect at
+once. If `RED_BACKUP_INTERVAL_SECS` and `RED_BACKUP_RETENTION_COUNT` are set, these win. See
 [Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
 | Key | Default | Description |
 |:----|:--------|:------------|
 | `backup.enabled` | `false` | Enable scheduled backups |
-| `backup.interval_secs` | `3600` | Backup interval (1 hour) |
-| `backup.retention_count` | `24` | Not used yet. Old backups are never removed |
+| `backup.interval_secs` | `3600` | Seconds from one backup to the next, also across restarts |
+| `backup.retention_count` | not set | How many scheduled backups to keep. If not set, all are kept |
 | `backup.upload` | `false` | Not used. A backup is uploaded when a store is set |
 | `backup.backend` | `local` | Not used to choose the store. Set `RED_BACKEND` instead |
 | `wal.archive.enabled` | `false` | Not used |
@@ -593,8 +607,7 @@ They only work for a database in a single file without a vault. Set `backup.enab
 
 ### Settings without an effect
 
-The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them
-(checked in the code of v1.62.26). `SET CONFIG` answers with success and changes nothing.
+The server stores the settings below and lists them in `SHOW CONFIG`, but nothing reads them. `SET CONFIG` answers with success and changes nothing.
 
 | Settings | What to use instead |
 |:----|:------------|

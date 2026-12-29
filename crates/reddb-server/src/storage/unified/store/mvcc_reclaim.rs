@@ -481,10 +481,8 @@ impl UnifiedStore {
                 scan_left -= batch_scanned;
                 slice_scanned += batch_scanned;
                 manager.for_each_id(&ids, |_, entity| {
-                    if matches!(
-                        entity.kind,
-                        EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                    ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                    if has_versions(&entity.kind)
+                        && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                     {
                         reclaim.push(entity.id);
                         if snapshots.is_aborted(entity.xmin) {
@@ -608,10 +606,8 @@ impl UnifiedStore {
                             decoded_bytes = decoded_bytes.saturating_add(
                                 crate::storage::unified::memory_size::entity_bytes(&entity),
                             );
-                            if matches!(
-                                entity.kind,
-                                EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
-                            ) && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
+                            if has_versions(&entity.kind)
+                                && reclaimable(snapshots, slice_cutoff, entity.xmin, entity.xmax)
                             {
                                 reclaim.push(id);
                                 if snapshots.is_aborted(entity.xmin) {
@@ -724,6 +720,16 @@ impl UnifiedStore {
             .unwrap_or(usize::MAX)
             .clamp(16 * 1024, 16 * 1024 * 1024)
     }
+}
+
+/// Kinds whose ended versions the cleanup removes. Not nodes and edges: an
+/// edge or the label index can name a node by the number of an old version,
+/// and only that version tells which node it is.
+fn has_versions(kind: &EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::TableRow { .. } | EntityKind::QueueMessage { .. }
+    )
 }
 
 /// Names the rows of `aborted` that were removed. A walk of the collection can
@@ -1060,6 +1066,16 @@ mod tests {
             assert!(error
                 .to_string()
                 .contains("injected deferred WAL append failure"));
+            assert_eq!(queue.count(), 2, "a failed DELETE leaves no message");
+            set_current_connection_id(874);
+            runtime.execute_query("BEGIN").expect("aborted producer");
+            for _ in 0..3 {
+                runtime
+                    .enqueue_event_payload("reclaim_events", Value::text(payload.as_str()))
+                    .expect("aborted message");
+            }
+            runtime.execute_query("ROLLBACK").expect("abort messages");
+            clear_current_connection_id();
             assert_eq!(drain(), 3, "aborted messages retained at cycle {cycle}");
             assert_eq!(
                 queue.count(),

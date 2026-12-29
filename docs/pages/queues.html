@@ -25,15 +25,27 @@ QUEUE PUSH refresh_jobs BATCH ('LIS-FCO', 'LIS-MAD');
 QUEUE READ refresh_jobs GROUP workers CONSUMER w1 COUNT 2;</code></pre>
 <p>After refreshing the fares, replace both strings below with the <code>message_id</code> values from the read. The separate <code>delivery_id</code> identifies an attempt and is invalid in this batch command.</p>
 <pre><code class="language-sql">QUEUE ACK refresh_jobs BATCH GROUP workers ('first-id', 'second-id');</code></pre>
+<h2 id="retries">Limit retries for a job</h2>
+<p>Suppose a worker can try to send a receipt three times. The first delivery counts as one, so <code>MAX_ATTEMPTS 3</code> leaves two retries.</p>
+<pre><code class="language-sql">CREATE QUEUE failed_receipts WORK;
+CREATE QUEUE receipt_jobs WORK MAX_ATTEMPTS 3 WITH DLQ failed_receipts;
+QUEUE GROUP CREATE receipt_jobs mailers;
+QUEUE PUSH receipt_jobs 'order-42';</code></pre>
+<p>Run the read first. If the job fails, replace the placeholder in the second statement with the <code>delivery_id</code> from that read. Repeat with the current ID for each failure.</p>
+<pre><code class="language-sql">QUEUE READ receipt_jobs GROUP mailers CONSUMER w1 COUNT 1;
+QUEUE NACK receipt_jobs WITH delivery_id = '&lt;delivery_id&gt;';</code></pre>
+<p>The reads report <code>delivery_count</code> values 1, 2 and 3. With durable leases the sequence continues even if the server restarts after each successful NACK. An ACK on delivery 3 finishes the job. A NACK on delivery 3 moves the payload to <code>failed_receipts</code>. Without <code>WITH DLQ</code>, the last NACK drops the job.</p>
+<pre><code class="language-sql">QUEUE LEN receipt_jobs;
+QUEUE PEEK failed_receipts 2;</code></pre>
+<p>After three NACKs the source is empty and the peek shows <code>order-42</code> once.</p>
 <h2 id="leases">Choose what survives a restart</h2>
-<p>With the default <code>LEASE_DURABILITY DURABLE</code>, the write-ahead log records claims and extensions. Keep this setting for fanout queues. For short jobs that can safely run again, a work queue can keep leases in memory. Pushes and acknowledgements still follow the queue's persistence policy.</p>
+<p>With the default <code>LEASE_DURABILITY DURABLE</code>, the write-ahead log records claims and extensions. For short jobs that can safely run again, a queue can keep leases in memory. Pushes and acknowledgements still follow the queue's persistence policy.</p>
 <p>Choose in-memory leases when you create the queue:</p>
 <pre><code class="language-sql">CREATE QUEUE fare_checks WORK LEASE_DURABILITY VOLATILE;</code></pre>
-<aside data-note="warning" title="Plan for redelivery"><p>A restart discards volatile leases. An unacknowledged job can return immediately, even if a worker already completed its external action. Deduplicate by a stable job key and acknowledge after the action succeeds.</p></aside>
+<aside data-note="warning" title="Plan for redelivery"><p>A restart discards volatile leases and their delivery counts. The next WORK delivery starts at 1. An unacknowledged job can return immediately, even if a worker already completed its external action. Deduplicate by a stable job key and acknowledge after the action succeeds.</p></aside>
 <h3 id="change-leases">Change the setting later</h3>
-<p>Change a work queue to <code>VOLATILE</code> only when no message is being processed. Let the workers acknowledge what they have first. Messages they still hold are otherwise <strong>not delivered again</strong>, even after a restart. If that has happened, change the queue back to <code>DURABLE</code> and wait until the deadline of those messages has passed.</p>
+<p>You can change the setting while the queue is in use. After a change to <code>DURABLE</code>, messages in progress are delivered again, so a message can be processed twice. After a change to <code>VOLATILE</code>, they come back when their deadline has passed.</p>
 <pre><code class="language-sql">ALTER QUEUE fare_checks SET LEASE_DURABILITY DURABLE;</code></pre>
-<p>Change a fanout queue that uses <code>VOLATILE</code> to <code>DURABLE</code> too, because its groups can miss messages. You can do this while the queue is in use, but messages in progress are delivered again, so a message can be processed twice. See the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/reference/limitations.md#known-issues">known issues</a>.</p>
 <h2 id="replay">Replay one fanout group</h2>
 <p>Each fanout group tracks its own position in the retained messages. Use <code>SEEK</code> to rewind a group for reprocessing or skip its backlog without moving the other groups.</p>
 <aside data-note="info" title="Start alerts from the next update"><p>Move alerts to the end after publishing two updates. Alerts receives only <mark>MAD-FCO</mark>. Pricing receives all three routes.</p></aside>

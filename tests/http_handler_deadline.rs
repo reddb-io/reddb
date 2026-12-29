@@ -189,13 +189,18 @@ fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
 
     // The timed-out worker is still blocked. A readiness probe must stop
     // advertising this process instead of checking only the lifecycle phase.
-    let (unready, _) = send_health_ready(&addr, Duration::from_secs(5));
+    // On a slow machine the probe itself can pass the deadline of 200 ms and
+    // gets the answer of any late request, so it asks again.
+    let unready = (0..20)
+        .map(|_| send_health_ready(&addr, Duration::from_secs(5)).0)
+        .find(|answer| !answer.contains("deadline expired during engine execution"))
+        .expect("every readiness probe passed the deadline itself");
     assert!(
         unready.starts_with("HTTP/1.1 503"),
         "readiness must fail after query execution stops making progress: {unready:?}"
     );
     assert!(unready.contains("handler_deadline_exceeded"));
-    assert!(unready.contains(r#""status":"unready""#));
+    assert!(unready.contains(r#""status":"unready""#), "{unready:?}");
 
     // Releasing the original worker lets SELECT 1 complete. That real query
     // progress clears the latch without a restart or a synthetic timer.

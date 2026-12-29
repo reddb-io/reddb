@@ -38,6 +38,13 @@ class RunnerPolicy(unittest.TestCase):
         workflow['on']['schedule'][0]['cron'] = '* * * * *'
         self.assertNotEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
 
+    def test_only_the_version_workflow_follows_main(self):
+        workflow = {'on': {'push': {'branches': ['main']}}, 'jobs': {'build': {'runs-on': 'ubuntu-latest'}}}
+        self.assertEqual(self.check_workflow(workflow, 'changesets.yml').returncode, 0)
+        self.assertNotEqual(self.check_workflow(workflow, 'release.yml').returncode, 0)
+        workflow['on']['push']['branches'] = ['**']
+        self.assertNotEqual(self.check_workflow(workflow, 'changesets.yml').returncode, 0)
+
     def test_company_workers_only_receive_opted_in_main_contracts(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         routes = {name: job['runs-on'] for name, job in ci['jobs'].items()
@@ -230,7 +237,11 @@ const tag = start({});
 assert.equal(tag.cancel, false);
 // Two publishers of one tag run one after the other, and none stops the other.
 assert.deepEqual(start({...manual, preview_platforms: false, build_only: false}), tag);
-assert.notEqual(start({}, 'refs/tags/v1.2.4').group, tag.group);
+// The older of two versions must not move `latest` last.
+assert.deepEqual(start({}, 'refs/tags/v1.2.4'), tag);
+for (const channel of ['rc', 'next', 'staging']) {
+  assert.notEqual(start({channel}, 'refs/heads/one').group, start({channel}, 'refs/heads/two').group);
+}
 for (const flag of ['preview_platforms', 'build_only']) {
   const check = start({...manual, preview_platforms: false, build_only: false, [flag]: true});
   assert.equal(check.cancel, true);

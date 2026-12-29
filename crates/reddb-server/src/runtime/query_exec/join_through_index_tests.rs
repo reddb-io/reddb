@@ -345,6 +345,37 @@ fn a_transaction_sees_its_own_changes_and_others_do_not() {
     }
 }
 
+/// The index no longer has the entries that an open transaction needs after
+/// somebody else changed the table. Then it reads the table.
+#[test]
+fn a_transaction_keeps_its_rows_when_others_change_the_table() {
+    let runtime = shop();
+    let sql = format!("{ONE} WHERE c.id = 42");
+    let before = check(&runtime, &sql, Some(true));
+    assert!(before > 1);
+    set_current_connection_id(901);
+    run(&runtime, "BEGIN");
+    assert_eq!(check(&runtime, &sql, Some(true)), before);
+    set_current_connection_id(902);
+    // A change of another table leaves the index as it is.
+    run(&runtime, "CREATE TABLE notes (id INT)");
+    run(&runtime, "INSERT INTO notes (id) VALUES (1)");
+    run(&runtime, "UPDATE notes SET id = 2 WHERE id = 1");
+    set_current_connection_id(901);
+    assert_eq!(check(&runtime, &sql, Some(true)), before);
+    set_current_connection_id(902);
+    run(
+        &runtime,
+        "UPDATE orders SET customer = 43 WHERE customer = 42",
+    );
+    assert_eq!(check(&runtime, &sql, None), 0);
+    set_current_connection_id(901);
+    assert_eq!(check(&runtime, &sql, Some(false)), before);
+    run(&runtime, "COMMIT");
+    assert_eq!(check(&runtime, &sql, None), 0);
+    clear_current_connection_id();
+}
+
 #[test]
 fn row_policies_and_masks_hold() {
     let runtime = shop();

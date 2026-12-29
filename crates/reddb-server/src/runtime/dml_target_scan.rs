@@ -33,20 +33,6 @@ pub(super) struct DmlTargetScan<'a> {
     stored: super::record_search::StoredRows,
 }
 
-/// Whether the snapshot's index fallback applies to a read of `table`. A
-/// fallback set only for hidden real writers does not when none of them
-/// changes `table`.
-pub(crate) fn snapshot_requires_index_fallback_for(
-    snapshot: &crate::runtime::impl_core::SnapshotContext,
-    table: &str,
-) -> bool {
-    snapshot.requires_index_fallback
-        && (!snapshot.hidden_writers_only
-            || snapshot
-                .manager
-                .snapshot_hides_real_writers_of(&snapshot.snapshot, table))
-}
-
 fn dml_filter_can_retry(filter: &Filter) -> bool {
     match filter {
         Filter::Compare { .. }
@@ -111,6 +97,17 @@ fn integer_range<'a>(filter: &'a Filter, table: &str) -> Option<(&'a str, RangeI
         } if qualifier.is_empty() || qualifier == table => Some((column, lower..=upper)),
         _ => None,
     }
+}
+
+/// The entries of the indexes of the declared table `table` that can match
+/// `filter`, or `None` if no index helps.
+pub(super) fn table_index_candidates(
+    runtime: &RedDBRuntime,
+    table: &str,
+    filter: &Filter,
+) -> RedDBResult<Option<HashCandidates>> {
+    DmlTargetScan::with_update_target(runtime, table, Some(filter), None, UpdateTarget::Rows)
+        .lookup_index(filter)
 }
 
 impl<'a> DmlTargetScan<'a> {
@@ -195,6 +192,13 @@ impl<'a> DmlTargetScan<'a> {
             && self.filter.is_some_and(|filter| {
                 super::side_values::SideValues::tags_read_by(self.runtime, self.table, filter)
             });
+        // What an index can answer when a row policy asks who the caller is.
+        // Every candidate is still tested with the complete filter.
+        let session_lookup = self
+            .filter
+            .and_then(query_exec::before_session_tests)
+            .filter(|_| self.delete_exists.is_none());
+        let lookup = session_lookup.as_ref().or(self.filter);
 
         if let Some(ids) = super::retention_sweeper::take_delete_candidates() {
             return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
@@ -255,23 +259,26 @@ impl<'a> DmlTargetScan<'a> {
         // autocommit statement. Current index entries cannot recover old values.
         // Only retry a pure filter outside stored-function work limits if
         // publication raced the lookup. Query deadlines still cover both scans.
-        let can_retry = self.filter.is_some_and(dml_filter_can_retry)
-            && (compiled_filter.is_some() || matches!(self.target, Some(UpdateTarget::Documents)))
+        let can_retry = lookup.is_some_and(dml_filter_can_retry)
+            && (compiled_filter.is_some()
+                || session_lookup
+                    .as_ref()
+                    .is_some_and(|lookup| self.compile(lookup).is_some())
+                || matches!(self.target, Some(UpdateTarget::Documents)))
             && !super::function_budget::stored_function_active();
         let scan_required = reads_tags
             || self.target.is_none() && self.limit.is_some()
             || snapshot
                 .as_ref()
-                .is_some_and(|ctx| snapshot_requires_index_fallback_for(ctx, self.table))
+                .is_some_and(|ctx| ctx.index_is_behind(self.table))
             || !can_retry
             || !query_exec::runtime_indexes_queryable(self.table, index_store)
             || index_store.indexed_mutation_active_for(self.table)
             || !index_store
                 .await_insert_publications(self.table, snapshot.as_ref().map(|ctx| &ctx.snapshot))
-            || snapshot.as_ref().is_some_and(|ctx| {
-                ctx.manager
-                    .real_writer_of_began_after(&ctx.snapshot, self.table)
-            });
+            || snapshot
+                .as_ref()
+                .is_some_and(|ctx| ctx.writer_began_after(self.table));
         if scan_required {
             if self.target.is_none() && can_retry {
                 if let (Some(ctx), Some(compiled)) = (snapshot.as_ref(), compiled_filter.as_ref()) {
@@ -283,7 +290,7 @@ impl<'a> DmlTargetScan<'a> {
                 }
             }
         } else {
-            if let Some(filter) = self.filter {
+            if let Some(filter) = lookup {
                 #[cfg(test)]
                 index_store.mutation_test_hook(
                     self.table,
@@ -308,17 +315,47 @@ impl<'a> DmlTargetScan<'a> {
                     }
                     candidates => candidates,
                 };
+                // A miss does not rule out rows that equal a value of another
+                // type.
+                let candidates = candidates.filter(|ids| {
+                    session_lookup.is_none()
+                        || !ids.is_empty()
+                        || query_exec::hash_miss_answers_filter(
+                            &self.runtime.db(),
+                            self.table,
+                            filter,
+                        )
+                });
                 if let Some(ids) = candidates {
                     let result = self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                     if !index_store.indexed_mutation_active_for(self.table)
                         && generation == index_store.indexed_mutation_generation_for(self.table)
-                        && snapshot.as_ref().is_none_or(|ctx| {
-                            !ctx.manager
-                                .real_writer_of_began_after(&ctx.snapshot, self.table)
-                        })
+                        && snapshot
+                            .as_ref()
+                            .is_none_or(|ctx| !ctx.writer_began_after(self.table))
                     {
                         return result;
                     }
+                }
+            }
+        }
+
+        // The indexes alone cannot answer. Together with the versions that the
+        // writers of this table closed they can.
+        if can_retry
+            && !reads_tags
+            && self.limit.is_none()
+            && self.declares_table()
+            && query_exec::runtime_indexes_queryable(self.table, index_store)
+        {
+            if let (Some(context), Some(filter)) = (snapshot.as_ref(), self.filter) {
+                let rows = manager.count();
+                let candidates =
+                    super::closed_rows::candidates(index_store, context, self.table, rows, || {
+                        self.lookup_index(filter)
+                    });
+                if let Some(ids) = candidates {
+                    return self.recheck_index_candidates(&ids, compiled_filter.as_ref());
                 }
             }
         }
@@ -727,6 +764,19 @@ impl<'a> DmlTargetScan<'a> {
         Ok(Some(combined.into()))
     }
 
+    /// Whether the target holds the rows of a declared table and nothing else.
+    fn declares_table(&self) -> bool {
+        matches!(self.target, None | Some(UpdateTarget::Rows))
+            && (self.declared_table
+                || self
+                    .runtime
+                    .db()
+                    .collection_contract_arc(self.table)
+                    .is_some_and(|contract| {
+                        contract.declared_model == crate::catalog::CollectionModel::TABLE
+                    }))
+    }
+
     fn try_integer_primary_key_range(
         &self,
         filter: &Filter,
@@ -802,7 +852,11 @@ impl<'a> DmlTargetScan<'a> {
     }
 
     fn compiled_filter(&self) -> Option<query_exec::CompiledEntityFilter> {
-        let filter = self.filter?;
+        self.compile(self.filter?)
+    }
+
+    /// `None` when a part of `filter` needs the general evaluator.
+    fn compile(&self, filter: &Filter) -> Option<query_exec::CompiledEntityFilter> {
         let db = self.runtime.db();
         let store = db.store();
         let manager = store.get_collection(self.table)?;
@@ -1325,6 +1379,7 @@ mod tests {
             });
         });
         let (probes, visits) = count_delete_visits(&rt);
+        let listed = crate::runtime::closed_rows::LISTED_READS.get();
         let rr = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).unwrap();
         {
             let _guards = rr.install(&rt);
@@ -1338,8 +1393,11 @@ mod tests {
             exec(&rt, "DELETE FROM pk_probe WHERE id = 3").affected_rows,
             1
         );
+        // The index alone does not have the old row 1. With the list of closed
+        // versions it does, and nobody reads the table.
         assert_eq!(probes.load(Ordering::Relaxed), 0);
-        assert!(visits.load(Ordering::Relaxed) > 0);
+        assert_eq!(visits.load(Ordering::Relaxed), 0);
+        assert!(crate::runtime::closed_rows::LISTED_READS.get() >= listed + 3);
         exec(&rt, "ROLLBACK");
         // The older autocommit frame is eligible to probe, but the current
         // index cannot substitute a new incarnation for its old target.

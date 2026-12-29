@@ -38,6 +38,7 @@ use reddb_rql::ast::{
     AsOfClause, Expr, FieldRef, Filter, OrderByClause, Projection, SelectItem, TableQuery,
     TableSource,
 };
+use reddb_rql::known_functions::{answers_anew, may_answer_anew};
 use reddb_types::Value;
 
 use crate::api::{RedDBError, RedDBResult};
@@ -458,7 +459,7 @@ pub(crate) fn enter_runtime_scope(
     } else {
         [0u8; 32]
     };
-    let raw_sql_volatile = sql_text_has_volatile_token(raw_sql);
+    let raw_sql_volatile = may_answer_anew(raw_sql);
 
     let scope = ActiveDedupeScope {
         coordinator,
@@ -808,76 +809,6 @@ fn canonical_as_of(clause: &AsOfClause) -> String {
     format!("{clause:?}")
 }
 
-fn sql_text_has_volatile_token(sql: &str) -> bool {
-    const TOKENS: &[&[u8]] = &[
-        b"now(",
-        b"current_timestamp",
-        b"current_date",
-        b"current_time",
-        b"clock_timestamp",
-        b"statement_timestamp",
-        b"transaction_timestamp",
-        b"localtime",
-        b"localtimestamp",
-        b"timeofday(",
-        b"random(",
-        b"rand(",
-        b"uuid(",
-        b"uuidv4(",
-        b"uuid_v4(",
-        b"uuidv7(",
-        b"uuid_v7(",
-        b"gen_random_uuid(",
-        b"pg_advisory_",
-        b"$config",
-        b"$secret",
-        b"$red.secret",
-        b"$kv",
-        b"config(",
-        b"secret(",
-    ];
-    let bytes = sql.as_bytes();
-    TOKENS.iter().any(|needle| {
-        if needle.len() > bytes.len() {
-            return false;
-        }
-        bytes
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
-    })
-}
-
-fn is_volatile_function_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "now"
-            | "current_timestamp"
-            | "current_date"
-            | "current_time"
-            | "clock_timestamp"
-            | "statement_timestamp"
-            | "transaction_timestamp"
-            | "localtime"
-            | "localtimestamp"
-            | "timeofday"
-            | "random"
-            | "rand"
-            | "uuid"
-            | "uuidv4"
-            | "uuid_v4"
-            | "uuidv7"
-            | "uuid_v7"
-            | "gen_random_uuid"
-            | "config"
-            | "secret"
-            | "kv"
-            | "pg_advisory_lock"
-            | "pg_try_advisory_lock"
-            | "pg_advisory_unlock"
-    )
-}
-
 fn table_query_has_volatile_or_unsupported_expr(query: &TableQuery) -> bool {
     query.select_items.iter().any(|item| match item {
         SelectItem::Wildcard => false,
@@ -918,11 +849,11 @@ fn projection_is_volatile(proj: &Projection) -> bool {
         | Projection::Alias(_, _)
         | Projection::Field(_, _) => false,
         Projection::Function(name, args) => {
-            is_volatile_function_name(name) || args.iter().any(projection_is_volatile)
+            answers_anew(name) || args.iter().any(projection_is_volatile)
         }
         Projection::Expression(filter, _) => filter_is_volatile(filter),
         Projection::Window { name, args, .. } => {
-            is_volatile_function_name(name) || args.iter().any(projection_is_volatile)
+            answers_anew(name) || args.iter().any(projection_is_volatile)
         }
     }
 }
@@ -963,7 +894,7 @@ fn expr_is_volatile_or_unsupported(expr: &Expr) -> bool {
         }
         Expr::Cast { inner, .. } => expr_is_volatile_or_unsupported(inner),
         Expr::FunctionCall { name, args, .. } => {
-            is_volatile_function_name(name) || args.iter().any(expr_is_volatile_or_unsupported)
+            answers_anew(name) || args.iter().any(expr_is_volatile_or_unsupported)
         }
         Expr::Case {
             branches, else_, ..
@@ -986,7 +917,7 @@ fn expr_is_volatile_or_unsupported(expr: &Expr) -> bool {
                 || expr_is_volatile_or_unsupported(high)
         }
         Expr::WindowFunctionCall { name, args, .. } => {
-            is_volatile_function_name(name) || args.iter().any(expr_is_volatile_or_unsupported)
+            answers_anew(name) || args.iter().any(expr_is_volatile_or_unsupported)
         }
     }
 }
@@ -1875,7 +1806,7 @@ mod tests {
             "explicit BEGIN transaction must bypass dashboard dedupe"
         );
 
-        // (h) Volatile expressions (NOW() / GEN_RANDOM_UUID() / RANDOM()): must bypass!
+        // (h) Volatile expressions (NOW() / GEN_RANDOM_UUID()): must bypass!
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
         let _ = rt
@@ -1884,9 +1815,6 @@ mod tests {
         let _ = rt
             .execute_query("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl")
             .expect("volatile GEN_RANDOM_UUID()");
-        assert!(sql_text_has_volatile_token(
-            "SELECT COUNT(*), AVG(RANDOM()) FROM iso_tbl"
-        ));
         assert!(
             coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
             "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"

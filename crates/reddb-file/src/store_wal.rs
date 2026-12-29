@@ -550,23 +550,31 @@ pub fn encode_store_wal_action_frame_ref(
     Ok(out)
 }
 
-/// Fast O(1) peek of the number of entity records inside an upsert action frame.
-/// Returns `None` for non-upsert actions or malformed headers.
-pub fn store_wal_entity_record_count(bytes: &[u8]) -> Option<usize> {
-    if bytes.len() < 2 || bytes[0] != STORE_WAL_ACTION_VERSION {
-        return None;
+/// The collection of an upsert action and how many entity records it has,
+/// without a look at the records. `None` for an action of another kind.
+pub fn store_wal_entity_record_target(bytes: &[u8]) -> io::Result<Option<(&str, usize)>> {
+    let [STORE_WAL_ACTION_VERSION, kind, ..] = bytes else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid store WAL action header",
+        ));
+    };
+    if !matches!(kind, 3 | 5) {
+        return Ok(None);
     }
-    match bytes[1] {
-        3 => Some(1),
-        5 => {
-            let mut pos = 2usize;
-            let name_len = read_u32(bytes, &mut pos).ok()? as usize;
-            pos = pos.checked_add(name_len)?;
-            let count = read_u32(bytes, &mut pos).ok()? as usize;
-            Some(count)
-        }
-        _ => Some(0),
-    }
+    let mut position = 2;
+    let length = read_u32(bytes, &mut position)? as usize;
+    let name = bytes[position..]
+        .get(..length)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated store WAL field"))?;
+    let collection = std::str::from_utf8(name)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    position += length;
+    let count = match kind {
+        3 => 1,
+        _ => read_u32(bytes, &mut position)? as usize,
+    };
+    Ok(Some((collection, count)))
 }
 
 /// Visit borrowed entity records and their byte offsets within an upsert action.
@@ -625,6 +633,58 @@ pub fn visit_store_wal_entity_records(
         ));
     }
     Ok(())
+}
+
+/// Where the action that begins in `bytes` ends according to its own content,
+/// which gives the length of every field. Beyond `bytes` if they are cut off.
+/// `None` if they are no action, or not one that tells its length.
+pub(crate) fn store_wal_action_end(bytes: &[u8]) -> Option<usize> {
+    const NUMBER: usize = size_of::<u32>();
+    let number = |at: usize| {
+        let field = bytes.get(at..at + NUMBER)?;
+        Some(u32::from_le_bytes(field.try_into().ok()?) as usize)
+    };
+    let cut_off = Some(bytes.len() + 1);
+    let kind = match bytes {
+        [] | [STORE_WAL_ACTION_VERSION] => return cut_off,
+        [STORE_WAL_ACTION_VERSION, kind @ 1..=9, ..] => *kind,
+        _ => return None,
+    };
+    let Some(length) = number(2) else {
+        return cut_off;
+    };
+    let mut end = 2 + NUMBER + length;
+    // Every kind but 7 begins with the name of its collection.
+    let name = &bytes[2 + NUMBER..end.min(bytes.len())];
+    let no_text = |error: std::str::Utf8Error| error.error_len().is_some() || end <= bytes.len();
+    if kind != 7 && std::str::from_utf8(name).is_err_and(no_text) {
+        return None;
+    }
+    let ids = |at: usize| Some(at + NUMBER + number(at).map_or(0, |count| count * 8));
+    let records = match kind {
+        1 | 2 | 7 => return Some(end),
+        3 => 1,
+        4 => return Some(end + 8),
+        8 => {
+            let branch = if bytes.get(end + 8) == Some(&1) { 8 } else { 0 };
+            return ids(end + 8 + 1 + branch);
+        }
+        9 => return ids(end),
+        _ => {
+            let count = number(end);
+            end += NUMBER;
+            count.unwrap_or(0)
+        }
+    };
+    for _ in 0..records {
+        match number(end) {
+            // No record is empty: these are bytes that were never written.
+            Some(0) => return None,
+            Some(length) => end += NUMBER + length,
+            None => return Some(end + NUMBER),
+        }
+    }
+    Some(end)
 }
 
 pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionFrame> {

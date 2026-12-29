@@ -298,7 +298,7 @@ fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
                     "CREATE TABLE {t} (id INTEGER, v INTEGER, g INTEGER)",
                 );
                 insert(&runtime, &name, 0..4);
-                for sql in [first, second] {
+                for sql in [first, "DROP INDEX i ON {t}", second] {
                     run(&runtime, &sql.replace("{t}", &format!("x_{name}")));
                 }
                 insert(&runtime, &name, 4..8);

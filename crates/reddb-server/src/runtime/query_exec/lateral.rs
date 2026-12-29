@@ -51,6 +51,17 @@ pub(in crate::runtime) fn bind_outer_row(
     inner: &TableQuery,
     row: &UnifiedRecord,
 ) -> RedDBResult<TableQuery> {
+    replace_outer_columns(left, inner, |column| {
+        Expr::lit(row.get(column).cloned().unwrap_or(Value::Null))
+    })
+}
+
+/// `inner` with `value` in place of each column of the outer row.
+pub(in crate::runtime) fn replace_outer_columns(
+    left: &TableQuery,
+    inner: &TableQuery,
+    mut value: impl FnMut(&str) -> Expr,
+) -> RedDBResult<TableQuery> {
     let mut bound = inner.clone();
     let mut replace = |expr: &mut Expr| {
         let Expr::Column { field, .. } = expr else {
@@ -59,7 +70,7 @@ pub(in crate::runtime) fn bind_outer_row(
         let Some(column) = outer_column(left, inner, field) else {
             return Ok(false);
         };
-        *expr = Expr::lit(row.get(column).cloned().unwrap_or(Value::Null));
+        *expr = value(column);
         Ok(true)
     };
     for item in &mut bound.select_items {
@@ -138,7 +149,10 @@ pub(super) fn execute_lateral_join(
             "aggregation over LATERAL JOIN is unsupported".into(),
         ));
     }
-    let left_rows = super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
+    let mut left_rows =
+        super::execute_runtime_canonical_expr_node(runtime, left_plan, &query.left)?;
+    crate::runtime::virtual_columns::add_to_join_side(runtime, &query.left, &mut left_rows)?;
+    crate::runtime::join_own_columns::fill_declared(&query.left, &mut left_rows);
     let mut output = Vec::new();
     for row in &left_rows {
         crate::runtime::function_budget::charge(1)?;

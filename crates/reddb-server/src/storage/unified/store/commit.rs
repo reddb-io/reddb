@@ -293,9 +293,69 @@ static NEXT_STORE_TX_ID: CachePaddedAtomicU64 = CachePaddedAtomicU64::new(1);
 
 pub(crate) use reddb_engine::storage::store_wal::StoreWalAction;
 
+/// The rows of one collection. After `DROP` or `TRUNCATE` the rows with that
+/// name are others, also in a new collection.
+#[derive(Clone, Debug)]
+pub(crate) struct TheseRows {
+    collection: String,
+    of: Arc<parking_lot::ReentrantMutex<()>>,
+    truncations: u64,
+}
+
+impl TheseRows {
+    /// The rows that `collection` has now, if it exists.
+    pub(crate) fn now(store: &UnifiedStore, collection: &str) -> Option<Self> {
+        let rows = store.get_collection(collection)?;
+        Some(Self {
+            collection: collection.to_string(),
+            of: rows.row_constraint_lock(),
+            truncations: rows.truncations(),
+        })
+    }
+
+    fn are_in(&self, rows: &SegmentManager) -> bool {
+        self.truncations == rows.truncations() && Arc::ptr_eq(&self.of, &rows.row_constraint_lock())
+    }
+
+    /// Whether nobody has dropped or emptied the collection since. `DROP` and
+    /// `TRUNCATE` hold the store lock, so with it the answer stays true.
+    pub(crate) fn are_still_there(&self, store: &UnifiedStore) -> bool {
+        store
+            .get_collection(&self.collection)
+            .is_some_and(|rows| self.are_in(&rows))
+    }
+}
+
+/// The collection whose rows `action` changes.
+fn collection_of_rows(action: &StoreWalAction) -> Option<&str> {
+    match action {
+        StoreWalAction::UpsertEntityRecord { collection, .. }
+        | StoreWalAction::DeleteEntityRecord { collection, .. }
+        | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+        | StoreWalAction::BulkStampXmax { collection, .. }
+        | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => Some(collection.as_str()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
+    /// Rows that `actions` adds. They already stand in memory, so they must
+    /// go again if the log refuses the actions.
+    inserted: Vec<(String, Vec<EntityId>)>,
+    /// The rows that `actions` changes, each collection once.
+    changed: Vec<TheseRows>,
+}
+
+impl DeferredStoreWalActions {
+    /// The first collection for which `wanted` holds and whose rows change.
+    pub(crate) fn changed_collection(&self, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+        self.actions
+            .iter()
+            .filter_map(collection_of_rows)
+            .find(|collection| wanted(collection))
+    }
 }
 
 pub(crate) struct StoreWalCaptureGuard<'a> {
@@ -345,13 +405,92 @@ impl DeferredStoreWalActions {
         self.actions.is_empty()
     }
 
+    pub(crate) fn take_inserted(&mut self) -> Vec<(String, Vec<EntityId>)> {
+        std::mem::take(&mut self.inserted)
+    }
+
+    /// Leave out the rows that a failed statement added and return them. The
+    /// rows of `keep` stay.
+    pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
+        let mut inserted = self.take_inserted();
+        inserted.retain(|(collection, _)| collection != keep);
+        let mut added = std::collections::HashMap::<&str, std::collections::HashSet<u64>>::new();
+        for (collection, ids) in &inserted {
+            let ids = ids.iter().map(|id| id.raw());
+            added.entry(collection).or_default().extend(ids);
+        }
+        let is_added = |collection: &str, record: &[u8]| {
+            let id = StoreCommitCoordinator::record_entity_id(record);
+            added
+                .get(collection)
+                .zip(id)
+                .is_some_and(|(ids, id)| ids.contains(&id))
+        };
+        self.actions.retain_mut(|action| match action {
+            StoreWalAction::UpsertEntityRecord { collection, record } => {
+                !is_added(collection, record)
+            }
+            StoreWalAction::BulkUpsertEntityRecords {
+                collection,
+                records,
+            } => {
+                records.retain(|record| !is_added(collection, record));
+                !records.is_empty()
+            }
+            _ => true,
+        });
+        inserted
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
+        for rows in other.changed {
+            self.changes(rows);
+        }
         self.actions.extend(other.actions);
+    }
+
+    /// The next actions change `rows`. What is here for earlier rows of the
+    /// collection goes: those rows are gone.
+    fn changes(&mut self, rows: TheseRows) {
+        let known = self
+            .changed
+            .iter_mut()
+            .find(|known| known.collection == rows.collection);
+        let Some(known) = known else {
+            self.changed.push(rows);
+            return;
+        };
+        if known.truncations != rows.truncations || !Arc::ptr_eq(&known.of, &rows.of) {
+            self.actions
+                .retain(|action| collection_of_rows(action) != Some(rows.collection.as_str()));
+            *known = rows;
+        }
+    }
+
+    /// Leave out the changes of rows that are gone, and return the names of
+    /// their collections. In the log they would stand after the `DROP` or the
+    /// `TRUNCATE`, and the next start would bring the rows back. The caller
+    /// holds the store lock until the actions are in the log.
+    pub(crate) fn leave_out_rows_that_are_gone(&mut self, store: &UnifiedStore) -> Vec<String> {
+        let mut gone = Vec::new();
+        self.changed.retain(|rows| {
+            let stay = rows.are_still_there(store);
+            if !stay {
+                gone.push(rows.collection.clone());
+            }
+            stay
+        });
+        if !gone.is_empty() {
+            self.actions.retain(|action| {
+                collection_of_rows(action).is_none_or(|name| gone.iter().all(|gone| gone != name))
+            });
+        }
+        gone
     }
 }
 
 thread_local! {
-    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<Vec<StoreWalAction>>> =
+    static DEFERRED_STORE_WAL_ACTIONS: RefCell<Option<DeferredStoreWalActions>> =
         const { RefCell::new(None) };
 }
 
@@ -359,15 +498,49 @@ fn begin_deferred_store_wal_capture() {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         debug_assert!(guard.is_none());
-        *guard = Some(Vec::new());
+        *guard = Some(DeferredStoreWalActions::default());
     });
 }
 
-fn capture_deferred_store_wal_actions(actions: Vec<StoreWalAction>) -> bool {
+/// Remember rows that were added to memory while their log record waits.
+pub(super) fn note_deferred_insert(collection: &str, ids: &[EntityId]) {
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(pending) = guard.as_mut() else {
+            return;
+        };
+        match pending.inserted.last_mut() {
+            Some((last, rows)) if last == collection => rows.extend_from_slice(ids),
+            _ => pending
+                .inserted
+                .push((collection.to_string(), ids.to_vec())),
+        }
+    });
+}
+
+fn capture_deferred_store_wal_actions(store: &UnifiedStore, actions: Vec<StoreWalAction>) -> bool {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| {
         let mut guard = cell.borrow_mut();
         if let Some(pending) = guard.as_mut() {
-            pending.extend(actions);
+            let mut last = None;
+            for name in actions.iter().filter_map(collection_of_rows) {
+                if last == Some(name) {
+                    continue;
+                }
+                last = Some(name);
+                let Some(rows) = store.get_collection(name) else {
+                    continue;
+                };
+                let mut known = pending.changed.iter();
+                if !known.any(|known| known.collection == name && known.are_in(&rows)) {
+                    pending.changes(TheseRows {
+                        collection: name.to_string(),
+                        of: rows.row_constraint_lock(),
+                        truncations: rows.truncations(),
+                    });
+                }
+            }
+            pending.actions.extend(actions);
             true
         } else {
             false
@@ -380,9 +553,7 @@ fn deferred_store_wal_capture_active() -> bool {
 }
 
 fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
-    DEFERRED_STORE_WAL_ACTIONS.with(|cell| DeferredStoreWalActions {
-        actions: cell.borrow_mut().take().unwrap_or_default(),
-    })
+    DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take().unwrap_or_default())
 }
 
 #[derive(Debug)]
@@ -465,6 +636,8 @@ pub(crate) struct WalAppendQueue {
     /// the `wal_buffers` pool). Cache-line padded so readers sampling memory
     /// accounting never contend or false-share with enqueuers.
     queued_bytes: CachePaddedAtomicU64,
+    /// Every wave begins with a mark, see `reddb_file::wal_waves`.
+    marks: bool,
 }
 
 struct DrainedWalWave {
@@ -487,18 +660,45 @@ impl DrainedWalWave {
 
 struct WalQueueState {
     next_lsn: u64,
+    /// Bytes of all marks since the log was opened.
+    mark_bytes: u64,
+    /// Empty, or a wave with the space for its mark in front.
     staging_buf: Vec<u8>,
     batch_count: usize,
     min_tx_id: u64,
     max_tx_id: u64,
 }
 
+impl WalQueueState {
+    /// Leave space for the mark if the next record is the first of its wave.
+    fn begin_wave(&mut self, marks: bool) -> u64 {
+        if !marks || !self.staging_buf.is_empty() {
+            return 0;
+        }
+        self.staging_buf.resize(reddb_file::WAL_WAVE_MARK_BYTES, 0);
+        let length = reddb_file::WAL_WAVE_MARK_BYTES as u64;
+        self.next_lsn += length;
+        self.mark_bytes += length;
+        length
+    }
+
+    /// Take back a record that could not be encoded, and the space for the
+    /// mark if it was the first of its wave.
+    fn undo_record(&mut self, before_len: usize, mark_len: u64) {
+        self.staging_buf.truncate(before_len - mark_len as usize);
+        self.next_lsn -= mark_len;
+        self.mark_bytes -= mark_len;
+    }
+}
+
 impl WalAppendQueue {
-    fn new(initial_lsn: u64) -> Self {
+    fn new(initial_lsn: u64, marks: bool) -> Self {
         Self {
+            marks,
             epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
+                mark_bytes: 0,
                 staging_buf: Vec::with_capacity(PING_PONG_INITIAL_CAPACITY),
                 batch_count: 0,
                 min_tx_id: 0,
@@ -516,6 +716,7 @@ impl WalAppendQueue {
     fn enqueue_bytes(&self, bytes: &[u8], tx_id: u64) -> u64 {
         let len = bytes.len() as u64;
         let mut state = self.pending.lock();
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         state.next_lsn = start_lsn + len;
         state.staging_buf.extend_from_slice(bytes);
@@ -527,7 +728,8 @@ impl WalAppendQueue {
             state.max_tx_id = state.max_tx_id.max(tx_id);
         }
         drop(state);
-        self.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + len, Ordering::Relaxed);
         start_lsn + len
     }
 
@@ -547,6 +749,7 @@ impl WalAppendQueue {
         use super::checkpoint_wal::CheckpointWalBatch;
         let mut state = self.pending.lock();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
         // Frame directly into the contiguous ping-pong staging buffer even when
@@ -560,7 +763,7 @@ impl WalAppendQueue {
             crate::storage::wal::record::WAL_DEFAULT_TERM,
             &mut state.staging_buf,
         ) {
-            state.staging_buf.truncate(before_len);
+            state.undo_record(before_len, mark_len);
             return Err(err);
         }
         let frame_len = (state.staging_buf.len() - before_len) as u64;
@@ -572,7 +775,8 @@ impl WalAppendQueue {
         }
         state.max_tx_id = state.max_tx_id.max(tx_id);
         drop(state);
-        self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
         let mut references = if retain {
             CheckpointWalBatch::from_encoded_actions(
                 frame_len as usize,
@@ -601,6 +805,7 @@ impl WalAppendQueue {
         use super::checkpoint_wal::CheckpointWalBatch;
         let mut state = self.pending.lock();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let mark_len = state.begin_wave(self.marks);
         let start_lsn = state.next_lsn;
         let before_len = state.staging_buf.len();
         let primary_offset = match reddb_file::encode_preframed_tx_commit_batch_into(
@@ -612,7 +817,7 @@ impl WalAppendQueue {
         ) {
             Ok(offset) => offset,
             Err(err) => {
-                state.staging_buf.truncate(before_len);
+                state.undo_record(before_len, mark_len);
                 return Err(err);
             }
         };
@@ -625,7 +830,8 @@ impl WalAppendQueue {
         }
         state.max_tx_id = state.max_tx_id.max(tx_id);
         drop(state);
-        self.queued_bytes.fetch_add(frame_len, Ordering::Relaxed);
+        self.queued_bytes
+            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
         let references = if retain {
             let action_offset_in_wal =
                 start_lsn
@@ -685,6 +891,10 @@ impl WalAppendQueue {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 Some(queued.saturating_sub(drained_len))
             });
+        if self.marks {
+            reddb_file::complete_wal_wave_mark(&mut swap_buf, start_lsn)
+                .expect("an empty commit can always be encoded");
+        }
         DrainedWalWave {
             start_lsn,
             bytes: swap_buf,
@@ -810,6 +1020,8 @@ pub(super) struct CheckpointWalBoundary {
     lane_count: usize,
     lane_ends: [u64; reddb_file::MAX_WAL_LANES],
     ownership_bytes: u64,
+    /// Bytes of the marks of lane 0 up to its end.
+    mark_bytes: u64,
 }
 
 impl CheckpointWalBoundary {
@@ -1060,8 +1272,8 @@ impl StoreCommitCoordinator {
         let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
         let initial_durable_lsn = wal.durable_lsn();
         let initial_current_lsn = wal.current_lsn();
+        let queue = Arc::new(WalAppendQueue::new(initial_current_lsn, wal.takes_marks()));
         let wal = Arc::new(WalMutex::new(wal));
-        let queue = Arc::new(WalAppendQueue::new(initial_current_lsn));
         let state = Arc::new((
             CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
             CommitStateCondvar::new(),
@@ -1081,7 +1293,7 @@ impl StoreCommitCoordinator {
             0
         }));
 
-        let mut effective_config = config;
+        let mut effective_config = Self::synced_options(mode, config);
         if effective_config.window_ms == 0 {
             if let Some(ms) = fs_recommended_window_ms {
                 effective_config.window_ms = ms;
@@ -1580,7 +1792,7 @@ impl StoreCommitCoordinator {
             let mut cursor = LaneTailCursor {
                 lane: lane.lane_id as u8,
                 durable_lsn,
-                iter: reader.iter(),
+                iter: reader.iter_until(durable_lsn),
                 peeked: None,
             };
             cursor.advance(after_tx_id, watermark)?;
@@ -1696,6 +1908,19 @@ impl StoreCommitCoordinator {
         let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
         std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
         Ok(reddb_file::decode_wal_file_header(&header)?.version)
+    }
+
+    /// The options for commits that wait for the disk. After a start with
+    /// `Async`, `window_ms` says how long rows may stay in memory. A commit that
+    /// waits, after `SET CONFIG durability.mode = 'sync'`, must not wait that long.
+    fn synced_options(
+        start: DurabilityMode,
+        mut options: crate::api::GroupCommitOptions,
+    ) -> crate::api::GroupCommitOptions {
+        if matches!(start, DurabilityMode::Async) {
+            options.window_ms = 0;
+        }
+        options
     }
 
     /// Resolve the effective group-commit window from the configured
@@ -2354,6 +2579,21 @@ impl StoreCommitCoordinator {
         total
     }
 
+    /// The same without waiting: `None` while a lane writes or syncs.
+    pub(super) fn wal_len_now(&self) -> Option<u64> {
+        let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let mut total = self.primary().wal.try_lock()?.current_lsn();
+        for lane in &self.lanes[1..] {
+            let length = lane.wal.try_lock()?.current_lsn();
+            total = total.saturating_add(length.saturating_sub(header));
+        }
+        Some(total)
+    }
+
+    pub(super) fn lane_count(&self) -> usize {
+        self.lanes.len()
+    }
+
     // A forced barrier also covers file metadata and must always reach the OS.
     // It leaves the records that are still queued where they are.
     fn sync_wal_lane(&self, lane: &WalLane) -> io::Result<()> {
@@ -2373,7 +2613,7 @@ impl StoreCommitCoordinator {
             state.pending_statements = 0;
             state.pending_wal_bytes = 0;
             state.first_pending_at = None;
-            state.last_error = None;
+            // `last_error` stays: another write can have failed since the sync.
             cond.notify_all();
         }
         Ok(())
@@ -2398,10 +2638,21 @@ impl StoreCommitCoordinator {
         if lane_id == 0 {
             self.wal_generation.fetch_add(1, Ordering::AcqRel);
         }
-        wal.truncate_incomplete_tail(valid_lsn)?;
+        let refused = |error: io::Error| {
+            crate::storage::wal::writer::refused_at_a_start(&lane.wal_path, &error)
+        };
+        wal.truncate_incomplete_tail(valid_lsn).map_err(refused)?;
+        tracing::warn!(
+            path = %lane.wal_path.display(),
+            byte = valid_lsn,
+            "the last write to the log never finished; the log was cut in front of it"
+        );
+        // The next write must not be judged by the mark of the one that was cut.
+        wal.mark_end(true).map_err(refused)?;
         let durable = wal.durable_lsn();
+        let current = wal.current_lsn();
         drop(wal);
-        lane.queue.reset(valid_lsn);
+        lane.queue.reset(current);
 
         let (state_lock, cond) = &*lane.state;
         let mut state = state_lock.lock();
@@ -2437,14 +2688,20 @@ impl StoreCommitCoordinator {
             _epochs.push(lane.queue.epoch.write());
         }
         let mut lane_ends = [0u64; reddb_file::MAX_WAL_LANES];
+        let mut mark_bytes = 0;
         for (idx, lane) in self.lanes.iter().enumerate() {
-            lane_ends[idx] = lane.queue.pending.lock().next_lsn;
+            let state = lane.queue.pending.lock();
+            lane_ends[idx] = state.next_lsn;
+            if idx == 0 {
+                mark_bytes = state.mark_bytes;
+            }
         }
         CheckpointWalBoundary {
             generation: self.wal_generation.load(Ordering::Acquire),
             lane_count: self.lanes.len(),
             lane_ends,
             ownership_bytes: self.ownership_bytes.load(Ordering::Relaxed),
+            mark_bytes,
         }
     }
 
@@ -2464,6 +2721,9 @@ impl StoreCommitCoordinator {
         for lane in &self.lanes {
             _epochs.push(lane.queue.epoch.write());
         }
+        // A flush that held one of the locks until now can have failed. A new
+        // generation would tell its callers that their records are safe.
+        self.check_write_error()?;
         if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
             return Err(io::Error::other(
                 "checkpoint belongs to a previous WAL generation",
@@ -2480,16 +2740,18 @@ impl StoreCommitCoordinator {
                 if wave.start_lsn != wal.current_lsn() {
                     return Err(io::Error::other("WAL queue offset differs from writer"));
                 }
-                wal.append_bytes(&wave.bytes)?;
+                if let Err(error) = wal.append_bytes(&wave.bytes) {
+                    wal.refuse_writes(&error);
+                    return Err(error);
+                }
                 if wave.max_tx_id > 0 {
                     lane.durable_commit_seq
                         .fetch_max(wave.max_tx_id, Ordering::Release);
                 }
                 lane.queue.recycle_ping_pong_buf(wave.bytes);
             }
-            if had_wave || wal.current_lsn() > wal.durable_lsn() {
-                wal.sync()?;
-            }
+            // With nothing to sync this still hears of an earlier failure.
+            wal.sync()?;
             synced_ends[idx] = wal.current_lsn();
         }
         let synced_end = synced_ends[0];
@@ -2546,11 +2808,14 @@ impl StoreCommitCoordinator {
         let retain_runtime =
             !runtime_snapshots_durable && self.runtime_wal_state.load(Ordering::Acquire) == 2;
         // Only completed ownership records can be discarded past the boundary.
-        // They were validated above. Every other frame belongs to a later write.
+        // They were validated above. Every other frame belongs to a later write,
+        // apart from the marks of the waves.
+        let marks = primary.queue.pending.lock().mark_bytes - boundary.mark_bytes;
         let ownership_end = self
             .ownership_bytes
             .load(Ordering::Relaxed)
             .checked_sub(boundary.ownership_bytes)
+            .and_then(|bytes| bytes.checked_add(marks))
             .and_then(|bytes| boundary.primary_end().checked_add(bytes));
         let mut any_rewrite = retain_runtime || ownership_end != Some(wal.current_lsn());
         if any_rewrite {
@@ -2705,6 +2970,8 @@ impl StoreCommitCoordinator {
                 }
             }
             drop(source);
+            // The marks that were copied do not count at another place.
+            retained.mark_end(true)?;
             retained.sync()?;
             retained.rename_to(lane_path)?;
             *wal = retained;
@@ -2757,8 +3024,6 @@ impl StoreCommitCoordinator {
                 drop(temp_file);
                 WalWriter::open(&temporary)?
             };
-            let mut previous = None;
-            let end = wal.current_lsn();
             let mut buffer = [0u8; 64 * 1024];
             let mut copy_frame = |start: u64, end: u64| -> io::Result<()> {
                 source.seek(SeekFrom::Start(start))?;
@@ -2774,11 +3039,10 @@ impl StoreCommitCoordinator {
                 }
                 Ok(())
             };
-            for item in WalReader::open(&self.wal_path)?.iter() {
+            // This leaves the marks out: they do not count at another place.
+            let mut records = WalReader::open(&self.wal_path)?.iter();
+            while let Some(item) = records.next() {
                 let (offset, record) = item?;
-                if let Some((start, true)) = previous.take() {
-                    copy_frame(start, offset)?;
-                }
                 let runtime = matches!(
                     record,
                     WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
@@ -2790,12 +3054,12 @@ impl StoreCommitCoordinator {
                             WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
                         ));
                 has_runtime |= runtime && keep;
-                previous = Some((offset, keep));
-            }
-            if let Some((start, true)) = previous {
-                copy_frame(start, end)?;
+                if keep {
+                    copy_frame(offset, records.next_record_lsn())?;
+                }
             }
             drop(source);
+            retained.mark_end(true)?;
             retained.sync()?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
@@ -3322,6 +3586,9 @@ impl StoreCommitCoordinator {
                         let payload_bytes = payload.len() as u64;
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
+                        store.forget_sketch_changes_before(&action).map_err(|err| {
+                            io::Error::other(format!("failed to replay store wal action: {err}"))
+                        })?;
                         match action {
                             StoreWalAction::BulkUpsertEntityRecords {
                                 collection,
@@ -3523,11 +3790,11 @@ impl StoreCommitCoordinator {
             // while replay constructs replacement generations.
             #[cfg(test)]
             if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_REPLAY_IO") {
-                use crate::storage::engine::pager;
+                let pager = store.pager.as_ref().expect("pager");
                 match fault.as_str() {
-                    "empty" => pager::test_fail_next_pager_write(None, 0),
-                    "partial" => pager::test_fail_next_pager_write(None, 17),
-                    "sync" => pager::test_fail_pager_sync_after(0),
+                    "empty" => pager.faults.fail_next_write(None, 0),
+                    "partial" => pager.faults.fail_next_write(None, 17),
+                    "sync" => pager.faults.fail_sync_after(0),
                     _ => panic!("unknown replay publication I/O fault {fault}"),
                 }
             }
@@ -3750,6 +4017,9 @@ impl StoreCommitCoordinator {
             for payload in actions {
                 let action = StoreWalAction::decode(&payload)?;
                 applied = true;
+                store.forget_sketch_changes_before(&action).map_err(|err| {
+                    io::Error::other(format!("failed to replay store wal action: {err}"))
+                })?;
                 store.apply_replayed_action(&action, false).map_err(|err| {
                     io::Error::other(format!("failed to replay store wal action: {err}"))
                 })?;
@@ -3844,6 +4114,14 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    /// The failed write that refuses every later one. Doesn't wait: a lane
+    /// that is busy right now can still write.
+    fn write_failure(&self) -> Option<String> {
+        self.lanes
+            .iter()
+            .find_map(|lane| lane.state.0.try_lock()?.last_error.clone())
+    }
+
     fn check_write_error(&self) -> io::Result<()> {
         for lane in &self.lanes {
             if let Some(error) = &lane.state.0.lock().last_error {
@@ -3863,10 +4141,13 @@ impl StoreCommitCoordinator {
     ) -> io::Result<u64> {
         if wave.is_empty() {
             let mut wal = wal_mutex.lock();
-            if wal.durable_lsn() < wal.current_lsn() {
-                #[cfg(test)]
-                let started = probe.map(|_| Instant::now());
-                wal.sync()?;
+            let unsynced = wal.durable_lsn() < wal.current_lsn();
+            #[cfg(test)]
+            let started = probe.map(|_| Instant::now());
+            // Also with nothing to sync: after a failed write this is the only
+            // place where a caller whose record it had hears of the error.
+            wal.sync()?;
+            if unsynced {
                 #[cfg(test)]
                 if let (Some(probe), Some(started)) = (probe, started) {
                     probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
@@ -3883,7 +4164,10 @@ impl StoreCommitCoordinator {
             let mut wal = wal_mutex.lock();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
-            wal.append_bytes_and_sync(&bytes)?;
+            if let Err(error) = wal.append_bytes_and_sync(&bytes) {
+                wal.refuse_writes(&error);
+                return Err(error);
+            }
             #[cfg(test)]
             if let (Some(probe), Some(started)) = (probe, started) {
                 probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
@@ -4595,6 +4879,8 @@ enum PendingGroupedBackend {
 }
 
 pub(crate) struct PendingResultCacheAppend {
+    /// Held until the bytes are in the file.
+    _room: Option<super::disk_room::RoomTaken>,
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
 }
@@ -4736,6 +5022,23 @@ impl UnifiedStore {
     /// running without an external paged WAL coordinator).
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
+    }
+
+    /// Why writes are refused until the database is opened again. Takes no
+    /// lock that a statement or a checkpoint holds for long.
+    pub(crate) fn write_failure(&self) -> Option<String> {
+        let pages = self.ensure_pager_writeback_available().err();
+        pages.map(|error| error.to_string()).or_else(|| {
+            self.commit
+                .as_ref()
+                .and_then(|commit| commit.write_failure())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_writes_for_test(&self, error: &str) {
+        let commit = self.commit.as_ref().expect("a database with a log");
+        commit.primary().state.0.lock().last_error = Some(error.into());
     }
 
     /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`
@@ -4928,6 +5231,14 @@ impl UnifiedStore {
             .map_or(0, |s| s.wal_flush_count())
     }
 
+    /// Nothing reaches the disk while the returned value lives.
+    #[cfg(test)]
+    pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
+        let commit = self.commit.as_ref();
+        let commit = commit.expect("fixture requires an external WAL");
+        commit.primary().wal.lock()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit
@@ -5040,6 +5351,23 @@ impl UnifiedStore {
 
     pub(crate) fn deferred_store_wal_capture_active() -> bool {
         deferred_store_wal_capture_active()
+    }
+
+    /// Runs `f` without the unit of the open transaction or statement: what it
+    /// writes is in the log when it returns, and stays after a `ROLLBACK`.
+    ///
+    /// For a record that is one for all sessions, like the definitions. Kept
+    /// in the unit until the `COMMIT`, an old one lands after a newer one of
+    /// another session and takes back what that session has confirmed.
+    pub(crate) fn outside_deferred_capture<T>(f: impl FnOnce() -> T) -> T {
+        struct Unit(Option<DeferredStoreWalActions>);
+        impl Drop for Unit {
+            fn drop(&mut self) {
+                DEFERRED_STORE_WAL_ACTIONS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let _unit = Unit(DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take()));
+        f()
     }
 
     pub(crate) fn begin_deferred_store_wal_capture() {
@@ -5172,6 +5500,7 @@ impl UnifiedStore {
                 }
             } else if let Some(commit) = &self.commit {
                 self.ensure_pager_writeback_available()?;
+                let room = self.take_disk_room(&actions.actions)?;
                 let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
                     cell.borrow().as_ref().and_then(|vec| {
                         vec.iter().rev().find_map(|item| match &item.backend {
@@ -5202,6 +5531,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5230,6 +5560,7 @@ impl UnifiedStore {
             return Ok(None);
         }
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5285,6 +5616,7 @@ impl UnifiedStore {
                 self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
+                        _room: room,
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
@@ -5301,6 +5633,7 @@ impl UnifiedStore {
                 )));
             }
         }
+        drop(room);
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
     }
@@ -5313,6 +5646,7 @@ impl UnifiedStore {
             return Ok(());
         }
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room(&actions.actions)?;
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5332,10 +5666,15 @@ impl UnifiedStore {
                 "injected deferred WAL append failure",
             )));
         }
+        let _publication = self.vault_publication_lock.lock();
+        let mut actions = actions;
+        actions.leave_out_rows_that_are_gone(self);
+        if actions.is_empty() {
+            return Ok(());
+        }
         if self.config.embedded_wal_path.is_some() {
             return self.append_embedded_store_wal_actions(&actions.actions);
         }
-        let _publication = self.vault_publication_lock.lock();
         let mut actions = actions.actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
         // Deferred transactions need a committed WAL batch even in Strict
@@ -5398,7 +5737,7 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let actions: Vec<StoreWalAction> = actions.into_iter().collect();
         if deferred_store_wal_capture_active() {
-            let captured = capture_deferred_store_wal_actions(actions);
+            let captured = capture_deferred_store_wal_actions(self, actions);
             debug_assert!(captured);
             return Ok(());
         }
@@ -5435,6 +5774,7 @@ impl UnifiedStore {
         {
             return Ok(());
         }
+        let _room = self.take_disk_room(&actions)?;
         let _publication = self.lock_publication_for_actions(&actions);
         let mut actions = actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
@@ -5718,7 +6058,10 @@ impl UnifiedStore {
         let session = self
             .embedded_commit_session
             .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-        let options = self.config.group_commit;
+        let options = StoreCommitCoordinator::synced_options(
+            self.config.durability_mode,
+            self.config.group_commit,
+        );
         let grouped = self.effective_durability_mode() == DurabilityMode::WalDurableGrouped;
         let window = if grouped {
             StoreCommitCoordinator::resolve_window(&options)
@@ -5793,6 +6136,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -5804,6 +6148,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(actions)?;
         let _publication = self.lock_publication_for_actions(actions);
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
@@ -5824,6 +6169,7 @@ impl UnifiedStore {
             self.remember_checkpoint_rows(actions_vec, references);
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -5894,6 +6240,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
+                        _room: None,
                         backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
@@ -5905,6 +6252,7 @@ impl UnifiedStore {
         };
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -5928,6 +6276,7 @@ impl UnifiedStore {
             );
         }
         Ok(Some(PendingResultCacheAppend {
+            _room: room,
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
@@ -5962,6 +6311,7 @@ impl UnifiedStore {
         }
         self.full_compact_clean.store(false, Ordering::Release);
         self.ensure_pager_writeback_available()?;
+        let _room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for_collection(
@@ -6130,6 +6480,20 @@ impl UnifiedStore {
             }
         });
         DeferredFsyncScope { store: self, owned }
+    }
+
+    /// Runs `f` outside the [`DeferredFsyncScope`] of this thread, so what it
+    /// logs is on disk when it returns. The leader of a group needs this: it
+    /// answers for the writes of other threads.
+    pub(crate) fn without_deferred_fsyncs<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<Vec<DeferredGroupedFsync>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                DEFERRED_GROUPED_FSYNCS.with(|cell| *cell.borrow_mut() = self.0.take());
+            }
+        }
+        let _restore = Restore(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow_mut().take()));
+        f()
     }
 
     pub(crate) fn complete_deferred_fsyncs(
@@ -6380,10 +6744,11 @@ impl UnifiedStore {
 
         // Build a fresh manager. Done outside the collections lock so
         // the critical section is just the pointer swap below.
-        let new_manager = Arc::new(SegmentManager::with_config(
-            name,
-            self.config.manager_config.clone(),
-        ));
+        let previous = self.get_collection(name);
+        let new_manager = Arc::new(
+            SegmentManager::with_config(name, self.config.manager_config.clone())
+                .with_locks_of(previous.as_deref()),
+        );
 
         let mut prepared = entities;
         for entity in &mut prepared {
@@ -6754,6 +7119,129 @@ mod tests {
         assert!(!coordinator.primary().queue.has_pending());
     }
 
+    fn coordinator_in(directory: &Path, mode: DurabilityMode) -> Arc<StoreCommitCoordinator> {
+        let path = directory.join("data.wal");
+        let coordinator = StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default());
+        Arc::new(coordinator.expect("coordinator"))
+    }
+
+    fn commits_in(directory: &Path) -> Vec<u64> {
+        let records = WalReader::open(directory.join("data.wal")).expect("log");
+        let records = records.iter().map_while(Result::ok);
+        records
+            .filter_map(|(_, record)| match record {
+                WalRecord::Commit { tx_id } => Some(tx_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A checkpoint waits for the lock of a flush, and the flush fails. The
+    /// disk has room again right after it. No caller may hear that the lost
+    /// record is safe, not by the new generation either.
+    #[test]
+    fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            // A log with a record that a checkpoint keeps is written anew.
+            for keeps_a_record in [false, true] {
+                let directory = tempfile::tempdir().expect("temporary WAL directory");
+                let coordinator = coordinator_in(directory.path(), mode);
+                coordinator
+                    .append_single_record(WalRecord::Commit { tx_id: 1 })
+                    .expect("first record");
+                if keeps_a_record {
+                    coordinator
+                        .append_single_record(WalRecord::ProbabilisticDelta {
+                            kind: 1,
+                            operation: 1,
+                            name: "visitors".into(),
+                            operands: vec![vec![1]],
+                        })
+                        .expect("kept record");
+                }
+                let generation = coordinator.wal_generation.load(Ordering::Acquire);
+                let boundary = coordinator.checkpoint_boundary();
+                let lane = coordinator.primary();
+                let lease = lane.queue.epoch.read();
+                let record = WalRecord::Commit { tx_id: 2 }.encode();
+                let lost = lane.queue.enqueue_bytes(&record, 2);
+                let checkpoint = {
+                    let coordinator = Arc::clone(&coordinator);
+                    std::thread::spawn(move || coordinator.truncate_through(boundary, false))
+                };
+                // Once it waits for the lock, nobody else gets a new lease.
+                let end = Instant::now() + Duration::from_secs(30);
+                while lane.queue.epoch.try_read().is_some() {
+                    assert!(Instant::now() < end, "the checkpoint does not come");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                lane.wal.lock().test_fail_flush_after(1);
+                coordinator
+                    .wait_until_durable_on_lane(0, lost, record.len() as u64, false, None)
+                    .expect_err("no write");
+                drop(lease);
+                let checkpoint = checkpoint.join().expect("checkpoint");
+                checkpoint.expect_err("a checkpoint over a lost record");
+                assert_eq!(
+                    coordinator.wal_generation.load(Ordering::Acquire),
+                    generation
+                );
+                // One that comes back for its record late.
+                coordinator
+                    .flush_lane_queue_inline(lane, lost, generation)
+                    .expect_err("a lost record");
+                // There is room again. The log still takes nothing.
+                coordinator
+                    .append_single_record(WalRecord::Commit { tx_id: 3 })
+                    .expect_err("a write behind a lost record");
+                coordinator.force_sync().expect_err("sync");
+                coordinator.sync_pending().expect_err("sync");
+                coordinator.truncate().expect_err("another checkpoint");
+                drop(coordinator);
+                assert_eq!(commits_in(directory.path()), [1]);
+                let reopened = coordinator_in(directory.path(), mode);
+                reopened
+                    .append_single_record(WalRecord::Commit { tx_id: 4 })
+                    .expect("a write after the start");
+            }
+        }
+    }
+
+    /// The error of the lane can be missing: a sync that ended before the write
+    /// failed cleared it. Only the log itself knows it then, and a caller must
+    /// not ask it in a circle for good.
+    #[test]
+    fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            let directory = tempfile::tempdir().expect("temporary WAL directory");
+            let coordinator = coordinator_in(directory.path(), mode);
+            coordinator.primary().wal.lock().test_fail_flush_after(1);
+            coordinator
+                .append_single_record(WalRecord::Commit { tx_id: 1 })
+                .expect_err("no write");
+            let forget = || coordinator.primary().state.0.lock().last_error = None;
+            let target = coordinator.primary().queue.pending.lock().next_lsn;
+            assert!(coordinator.primary().state.0.lock().durable_lsn < target);
+            forget();
+            let (send, receive) = std::sync::mpsc::channel();
+            let waiter = Arc::clone(&coordinator);
+            std::thread::spawn(move || {
+                let _ = send.send(waiter.wait_until_durable_on_lane(0, target, 1, false, None));
+            });
+            let answer = receive.recv_timeout(Duration::from_secs(30));
+            answer.expect("a circle").expect_err("a lost record");
+            forget();
+            coordinator.force_sync().expect_err("sync");
+            forget();
+            let generation = coordinator.wal_generation.load(Ordering::Acquire);
+            coordinator.truncate().expect_err("checkpoint");
+            assert_eq!(
+                coordinator.wal_generation.load(Ordering::Acquire),
+                generation
+            );
+        }
+    }
+
     #[test]
     fn runtime_wal_retention_serializes_concurrent_appends() {
         let directory = tempfile::tempdir().expect("temporary WAL directory");
@@ -6886,7 +7374,7 @@ mod tests {
                 let after_bytes = std::fs::read(&path).unwrap();
                 assert!(
                     after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
-                        == reddb_file::encode_wal_file_header_v4()
+                        == reddb_file::encode_marked_wal_file_header()
                         && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
                             .iter()
                             .all(|&b| b == 0)
@@ -7709,7 +8197,12 @@ mod tests {
                 reopened.truncate().is_err(),
                 "reopen must rediscover ownership records"
             );
-            assert_eq!(std::fs::read(&path).expect("preserved WAL"), before);
+            use crate::storage::wal::reader::log_up_to_its_last_record;
+            let after = std::fs::read(&path).expect("preserved WAL");
+            assert_eq!(
+                log_up_to_its_last_record(&after),
+                log_up_to_its_last_record(&before)
+            );
         }
     }
 
@@ -10064,6 +10557,41 @@ mod bounded_wal_replay_tests {
             assert_eq!(clean.replay_checkpoint_flushes(), 0);
             verify_all(&clean, "pass3");
         }
+    }
+
+    /// The rows need more memory than there is, so the start saves in between
+    /// (B-1151). Without a start nobody could delete anything.
+    #[test]
+    fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
+        use crate::storage::unified::store::disk_room::FREE_AT_START;
+
+        let folder = tempfile::tempdir().expect("folder");
+        let path = folder.path().join("full.rdb");
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            page_cache_slots: Some(32),
+            durability_mode: DurabilityMode::Strict,
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("store");
+        store.create_collection("logs").expect("collection");
+        for id in 1..=450u64 {
+            let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
+            store.insert("logs", row).expect("row");
+        }
+        // Without a save, so all rows are only in the log.
+        drop(store);
+
+        let before = FREE_AT_START.replace(1 << 20);
+        let store = UnifiedStore::open_with_config(&path, config);
+        FREE_AT_START.set(before);
+        let store = store.expect("start on a full disk");
+        assert!(store.replay_checkpoint_flushes() > 0);
+        assert_eq!(store.get_collection("logs").expect("logs").count(), 450);
+        let error = store.persist().expect_err("a save needs room").to_string();
+        assert!(error.contains("the disk is almost full"), "{error}");
+        store.set_free_disk_for_test(None);
+        store.persist().expect("saved");
     }
 
     #[test]

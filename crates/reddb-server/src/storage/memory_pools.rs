@@ -1398,6 +1398,25 @@ impl MemoryAccounting {
             && !self.governor_borrowing_paused.load(Ordering::Relaxed)
     }
 
+    /// Whether a quarter of the budget stays free after `bytes` more. Never in
+    /// a small container.
+    #[inline]
+    pub(crate) fn has_plenty_of_room(&self, bytes: u64) -> bool {
+        let budget = self.budget.resolved_bytes;
+        let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
+        budget > TLS_QUERY_BUFFER_MIN_BUDGET_BYTES
+            && committed.saturating_add(bytes) <= budget - budget / 4
+    }
+
+    /// Whether a sixteenth of the budget stays free after `bytes` more, with
+    /// everything booked since the last count still in the sum.
+    #[inline]
+    pub(crate) fn has_room_for_sure(&self, bytes: u64) -> bool {
+        let budget = self.budget.resolved_bytes;
+        let committed = self.admission_committed_bytes.load(Ordering::Relaxed);
+        committed.saturating_add(bytes) <= budget - budget / 16
+    }
+
     #[inline]
     fn tls_headroom_ample(&self) -> bool {
         let budget = self.budget.resolved_bytes;
@@ -1662,6 +1681,13 @@ impl MemoryAccounting {
     /// This pool's share of the budget.
     pub fn share_bytes(&self, pool: MemoryPool) -> u64 {
         self.shares.share_bytes(pool)
+    }
+
+    /// The bytes that admission has counted: the last sample, everything
+    /// reserved since, and the query buffers.
+    #[inline]
+    pub(crate) fn admission_committed_bytes(&self) -> u64 {
+        self.admission_committed_bytes.load(Ordering::Acquire)
     }
 
     /// Σ(used) across every pool plus owned elastic acceleration bytes — the

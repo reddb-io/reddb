@@ -99,9 +99,8 @@ scrape_configs:
       - targets: ['127.0.0.1:5000']
 ```
 
-**If your server requires a login and uses policies, leave `RED_ADMIN_TOKEN` unset.** Otherwise
-`/metrics`, `/admin/status` and `/admin/audit` answer `401`,
-[even with the right token](../reference/limitations.md#known-issues).
+**If `RED_ADMIN_TOKEN` is set, put that token into the file.** `/metrics`, `/admin/status` and
+`/admin/audit` then accept no other one.
 
 Useful alerts:
 

@@ -14,6 +14,7 @@
 #[path = "table_scan.rs"]
 pub(crate) mod table_scan;
 
+use reddb_engine::query::parameters::visit_expr;
 use reddb_engine::query::planning::aggregation::{
     prepare_aggregate_runtime_plan, validate_aggregate_projection_shape_with_host,
     AggregateGroupBinding, AggregateShapeHost,
@@ -29,6 +30,9 @@ use reddb_engine::query::runtime::aggregation::{
 };
 pub(crate) use reddb_engine::query::runtime::aggregation::{
     base_function_name, has_aggregate_projections, is_aggregate_function,
+};
+use reddb_engine::query::runtime::field_resolution::{
+    parse_runtime_document_path, resolve_runtime_document_path_from_value,
 };
 use reddb_engine::query::runtime::text::RegexCache;
 
@@ -158,11 +162,16 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
     }
 }
 
+enum IndexedAggregateInput {
+    Candidates(crate::storage::unified::hash_index::HashCandidates),
+    Count(u64),
+}
+
 /// The rows an index names for an aggregate's filter, and what proves after
 /// the read that no change of the table ran beside it.
 struct IndexedAggregateRows<'a> {
     index_store: &'a IndexStore,
-    ids: crate::storage::unified::hash_index::HashCandidates,
+    input: IndexedAggregateInput,
     generation: u64,
     /// Rows of a result built from a row of each group: a group none of whose
     /// rows passes the complete filter leaves fewer, and the walk answers.
@@ -254,6 +263,69 @@ fn aggregate_filter_can_repeat(filter: &Filter) -> bool {
     }
 }
 
+fn count_equality<'a>(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &'a Filter,
+    index_store: &IndexStore,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+) -> Option<(crate::RedDBRuntime, &'a str, &'a Value)> {
+    use super::filter_compiled::{classify_field, EntityFieldKind};
+
+    let Filter::Compare {
+        field: field @ FieldRef::TableColumn { column, .. },
+        op: reddb_rql::ast::CompareOp::Eq,
+        value: value @ (Value::Integer(_) | Value::Text(_)),
+    } = filter
+    else {
+        return None;
+    };
+    if !is_scalar_count_query(query)
+        || !matches!(
+            classify_field(
+                field,
+                &query.table,
+                query.alias.as_deref().unwrap_or(&query.table)
+            ),
+            EntityFieldKind::RowField(_)
+        )
+        || !query.grouping_sets.is_empty()
+        || effective_table_having_filter(query).is_some()
+        || !query.order_by.is_empty()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+    {
+        return None;
+    }
+    let contract = db.collection_contract(&query.table)?;
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || contract
+            .declared_columns
+            .iter()
+            .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+    {
+        return None;
+    }
+    let declared = contract
+        .declared_columns
+        .iter()
+        .find(|c| c.name == *column)?;
+    if declared.primary_key
+        || declared.unique
+        || !declared_col_matches_bound_family(&declared.data_type, value)
+    {
+        return None;
+    }
+    let rt = db.runtime.get()?.upgrade()?;
+    if rt.current_xid().is_some()
+        || rt.tenant_column(&query.table).is_some()
+        || !covering_btree_query_allowed(db, &rt, snapshot, query, index_store)
+    {
+        return None;
+    }
+    Some((rt, column, value))
+}
+
 /// The candidates of an aggregate whose filter an index bounds to a small
 /// part of the table, under the guard a DML target read uses. `None` leaves
 /// the aggregate to walk the collection, as it always did.
@@ -268,6 +340,10 @@ fn indexed_aggregate_rows<'a>(
     let Some(filter) = super::bound_table_filter(db, query) else {
         return Ok(None);
     };
+    // The rows are tested with the complete filter, the caller's name included.
+    let session = super::before_session_tests(&filter);
+    let tests_session = session.is_some();
+    let filter = session.unwrap_or(filter);
     let Some(manager) = db.store().get_collection(table) else {
         return Ok(None);
     };
@@ -278,20 +354,46 @@ fn indexed_aggregate_rows<'a>(
         || query.sessionize.is_some()
         || !aggregate_filter_can_repeat(&filter)
         || crate::runtime::function_budget::stored_function_active()
-        || snapshot.as_ref().is_some_and(|ctx| {
-            crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(ctx, table)
-        })
+        || snapshot
+            .as_ref()
+            .is_some_and(|ctx| ctx.index_is_behind(table))
         || !super::runtime_indexes_queryable(table, index_store)
         || index_store.indexed_mutation_active_for(table)
         || !index_store.await_insert_publications(table, snapshot.as_ref().map(|ctx| &ctx.snapshot))
         || snapshot
             .as_ref()
-            .is_some_and(|ctx| ctx.manager.real_writer_of_began_after(&ctx.snapshot, table))
+            .is_some_and(|ctx| ctx.writer_began_after(table))
     {
         return Ok(None);
     }
     let generation = index_store.indexed_mutation_generation_for(table);
-    if let Some((column, limit, offset)) = distinct_group_column(query) {
+    if !tests_session {
+        if let (Some(ctx), Some((rt, column, value))) = (
+            snapshot.as_ref(),
+            count_equality(db, query, &filter, index_store, snapshot.as_ref()),
+        ) {
+            use crate::runtime::paged_btree_index::CoveringCount;
+            let input = match index_store
+                .covering_btree_eq_count(&rt, &manager, table, column, value, ctx)?
+            {
+                CoveringCount::Candidates => None,
+                CoveringCount::Scan => return Ok(None),
+                CoveringCount::Count(count) => Some(IndexedAggregateInput::Count(count)),
+                CoveringCount::Sparse(ids) => Some(IndexedAggregateInput::Candidates(ids)),
+            };
+            if let Some(input) = input {
+                return Ok(Some(IndexedAggregateRows {
+                    index_store,
+                    input,
+                    generation,
+                    groups_rows: None,
+                }));
+            }
+        }
+    }
+    // The walk keeps a few rows of each group, which may be other callers' rows.
+    let distinct = (!tests_session).then(|| distinct_group_column(query));
+    if let Some((column, limit, offset)) = distinct.flatten() {
         let groups_max = limit.map_or(usize::MAX, |limit| limit.saturating_add(offset));
         if let Some(walk) =
             index_store.paged_btree_distinct_groups(table, &filter, column, groups_max)?
@@ -300,7 +402,7 @@ fn indexed_aggregate_rows<'a>(
             if walk.groups == groups_max || walk.exhausted {
                 return Ok(Some(IndexedAggregateRows {
                     index_store,
-                    ids: walk.ids,
+                    input: IndexedAggregateInput::Candidates(walk.ids),
                     generation,
                     groups_rows: Some(
                         walk.groups
@@ -337,7 +439,7 @@ fn indexed_aggregate_rows<'a>(
         .or_else(|| geo_index_rows(db, query, &filter, manager.count()))
         .map(|ids| IndexedAggregateRows {
             index_store,
-            ids,
+            input: IndexedAggregateInput::Candidates(ids),
             generation,
             groups_rows: None,
         }))
@@ -377,7 +479,8 @@ thread_local! {
 /// An aggregate reads through an index at most one row in this many of the
 /// table, and never fewer than [`INDEXED_AGGREGATE_ROWS_MIN`]: the bound a
 /// range read through a paged index has.
-const INDEXED_AGGREGATE_SELECTIVITY: usize = 32;
+const INDEXED_AGGREGATE_SELECTIVITY: usize =
+    crate::runtime::paged_btree_index::COUNT_CANDIDATE_SELECTIVITY;
 const INDEXED_AGGREGATE_ROWS_MIN: usize = 64;
 /// The same for the rows an H3 index names.
 const GEO_AGGREGATE_SELECTIVITY: usize = 4;
@@ -427,7 +530,7 @@ pub(super) fn execute_aggregate_query(
             }
             if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
                 let groups_rows = indexed.groups_rows;
-                if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
+                if let Some(result) = aggregate_rows(db, query, Some(indexed), exists, None)?
                     .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
                 {
                     #[cfg(test)]
@@ -437,7 +540,16 @@ pub(super) fn execute_aggregate_query(
             }
         }
     }
-    aggregate_rows(db, query, None, exists)?.ok_or_else(|| {
+    aggregate_collection(db, query, exists, None)
+}
+
+pub(super) fn aggregate_collection(
+    db: &RedDB,
+    query: &TableQuery,
+    exists: Option<&ExistsEvaluator<'_>>,
+    group_limit: Option<(&'static str, usize)>,
+) -> RedDBResult<UnifiedResult> {
+    aggregate_rows(db, query, None, exists, group_limit)?.ok_or_else(|| {
         RedDBError::Internal("an aggregate over the collection has no result".to_string())
     })
 }
@@ -578,6 +690,7 @@ fn aggregate_rows(
     query: &TableQuery,
     indexed: Option<IndexedAggregateRows<'_>>,
     exists: Option<&ExistsEvaluator<'_>>,
+    group_limit: Option<(&'static str, usize)>,
 ) -> RedDBResult<Option<UnifiedResult>> {
     validate_aggregate_projection_shape_with_host(&NativeAggregateShapeHost, query)?;
     let mut sensitivity_source = UnifiedRecord::new();
@@ -664,15 +777,33 @@ fn aggregate_rows(
     let mut sensitive_query = uses_secrets(&sensitivity_source);
     let table_masked = crate::runtime::masking::active_table_has_masking(&query.table);
 
+    let table_name = query.table.as_str();
+    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+    let runtime_plan = prepare_aggregate_runtime_plan(query)
+        .map_err(|message| RedDBError::Query(message.into()))?;
+    let all_aggregate_projections = &runtime_plan.aggregate_projections;
+    let effective_group_by = &runtime_plan.group_bindings;
+    // Both fast readers below go by the name after the dot: they would take a
+    // top-level `org` for `deep.org`.
+    let nested_fields = nested_fields(
+        db,
+        table_name,
+        table_alias,
+        effective_group_by,
+        all_aggregate_projections,
+    );
+
     // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
     // parallelised across segments via rayon + Maor Kern L1/L2 cache-resident
     // radix partitioning for high-cardinality groupings. Runs before the
     // single-threaded pushdown planner so eligible unfiltered GROUP BY queries
     // take full advantage of multi-core radix partitioning.
-    if declared_schema
+    if group_limit.is_none()
+        && declared_schema
         && !sensitive_query
         && !table_masked
         && indexed.is_none()
+        && nested_fields.is_empty()
         && !crate::runtime::function_budget::stored_function_active()
     {
         if let Some(result) = try_execute_parallel_single_col_numeric_aggs(db, query)? {
@@ -691,7 +822,13 @@ fn aggregate_rows(
     // Unsupported shapes return None and fall through to the legacy
     // path below — this is a strict subset, so behaviour is identical
     // for queries it accepts.
-    if declared_schema && !sensitive_query && !table_masked && indexed.is_none() {
+    if group_limit.is_none()
+        && declared_schema
+        && !sensitive_query
+        && !table_masked
+        && indexed.is_none()
+        && nested_fields.is_empty()
+    {
         if let Some(result) =
             super::aggregate_pushdown_dispatch::try_execute_pushdown_aggregate(db, query)?
         {
@@ -701,18 +838,12 @@ fn aggregate_rows(
 
     let effective_projections = effective_table_projections(query);
     let effective_filter = super::bound_table_filter(db, query);
-    let runtime_plan = prepare_aggregate_runtime_plan(query)
-        .map_err(|message| RedDBError::Query(message.into()))?;
-    let all_aggregate_projections = &runtime_plan.aggregate_projections;
-    let effective_group_by = &runtime_plan.group_bindings;
 
     let store = db.store();
     let manager = store
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
 
-    let table_name = query.table.as_str();
-    let table_alias = query.alias.as_deref().unwrap_or(table_name);
     let has_group_by = !effective_group_by.is_empty();
 
     // Compile the filter ONCE before the for_each_entity loop. The
@@ -1020,7 +1151,8 @@ fn aggregate_rows(
     const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
     // Approximate per-entry cost: 128 B for AggState + 64 B for group key + overhead
     const ESTIMATED_ENTRY_BYTES: usize = 256;
-    let max_groups = WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES;
+    let max_groups = (WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES)
+        .min(group_limit.map_or(usize::MAX, |(_, limit)| limit));
 
     // Hot accumulator: in-memory HashMap for per-row mutation.
     // Flushed to `spill_agg` when it exceeds max_groups.
@@ -1127,26 +1259,63 @@ fn aggregate_rows(
     // a row policy would test an empty column and admit the row.
     let record_schema = manager.column_schema();
     let stored = super::super::record_search::StoredRows::of(db, table_name);
+    let mut needs_series_tags = !nested_fields.is_empty();
+    if let Some(filter) = effective_filter
+        .as_ref()
+        .filter(|_| !needs_series_tags && !declared_table)
+    {
+        crate::runtime::join_filter::visit_filter_fields(filter, &mut |field| {
+            if let FieldRef::TableColumn { table, column } = field {
+                needs_series_tags |= table.eq_ignore_ascii_case("tags")
+                    || column
+                        .split('.')
+                        .next()
+                        .is_some_and(|root| root.eq_ignore_ascii_case("tags"));
+            }
+        });
+    }
+    let mut series_tags = None;
     let initial_sensitive_query = sensitive_query;
     let mut doc_agg_result = None;
     let mut matched_count = 0u64;
+    let mut counted_from_blocks = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
-        // Apply WHERE to the same logical tags as a non-aggregate table scan.
-        let hydrated;
-        let entity = if compiled_filter.is_some()
-            || !matches!(&entity.data, crate::storage::EntityData::TimeSeries(_))
-        {
-            hydrated = stored.read(entity);
-            hydrated.as_ref()
-        } else {
-            entity
+        use crate::storage::EntityData;
+        use std::borrow::Cow;
+
+        let hydrated = match &entity.data {
+            EntityData::TimeSeries(point) => {
+                let mut row = Cow::Borrowed(entity);
+                if let Some(id) = point
+                    .series_id
+                    .filter(|_| needs_series_tags && point.tags.is_empty())
+                {
+                    let dictionary = match &series_tags {
+                        Some(tags) => tags,
+                        None => series_tags.insert(
+                            crate::runtime::load_timeseries_series_tags_map(&store, table_name)?,
+                        ),
+                    };
+                    let tags = dictionary.get(&id).ok_or_else(|| {
+                        RedDBError::Internal(format!(
+                            "the tags of series {id} in '{table_name}' are missing"
+                        ))
+                    })?;
+                    if let EntityData::TimeSeries(point) = &mut row.to_mut().data {
+                        point.tags.clone_from(tags);
+                        point.series_id = None;
+                    }
+                }
+                row
+            }
+            _ => stored.read(entity),
         };
-        if !crate::runtime::masking::stored_row_admitted(db, table_name, entity) {
+        if !crate::runtime::masking::stored_row_admitted(db, table_name, &hydrated) {
             return Ok(true);
         }
-        let masked_entity = crate::runtime::masking::mask_entity_ref(
+        let masked_entity = crate::runtime::masking::mask_entity_cow(
             table_name,
-            entity,
+            hydrated,
             agg_mask_schema.as_deref().map(Vec::as_slice),
         );
         let entity = masked_entity.as_ref();
@@ -1228,6 +1397,14 @@ fn aggregate_rows(
             return Ok(true);
         }
 
+        let mut absent = Vec::new();
+        if !nested_fields.is_empty() {
+            let _ = get_or_make_record!();
+            if let Some(record) = record_cache.as_mut() {
+                absent = set_nested_fields(record, &nested_fields);
+            }
+        }
+
         let group_values = if has_group_by {
             if group_by_all_fast {
                 // Fast path: all GROUP BY are simple columns → read from entity.
@@ -1297,6 +1474,13 @@ fn aggregate_rows(
             Entry::Occupied(occ) => occ.into_mut(),
             Entry::Vacant(vac) => {
                 if need_spill_check {
+                    if let Some((executor, _)) = group_limit {
+                        return Err(RedDBError::MaterializationLimitExceeded {
+                            executor,
+                            limit: max_groups,
+                            current: max_groups + 1,
+                        });
+                    }
                     if sensitive_query {
                         spill_err =
                             Some("secret aggregation exceeded its in-memory group limit".into());
@@ -1367,6 +1551,12 @@ fn aggregate_rows(
                     state.accumulate(&NativeAggregateHost, slot, Value::Boolean(true));
                     continue;
                 }
+            }
+
+            // `FIRST` and `ARRAY_AGG` pass over a row without the field.
+            if matches!(args.first(), Some(Projection::Field(field, _)) if absent.contains(&field))
+            {
+                continue;
             }
 
             // Resolve argument value: entity fast path first, then record.
@@ -1512,6 +1702,29 @@ fn aggregate_rows(
                 if !bitmap_handled && !doc_agg_handled {
                     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
 
+                    let count_hint = if scalar_count
+                        && columnar
+                        && count_projection_has_no_expiry
+                        && runtime_plan.hidden_aggregates.is_empty()
+                        && aggregate_filters.iter().all(Option::is_none)
+                    {
+                        effective_filter.as_ref().zip(hypertable.as_ref()).and_then(
+                            |(filter, spec)| {
+                                if spec.default_ttl_ns.is_some() || !exact_time_predicate(filter) {
+                                    return None;
+                                }
+                                let bounds =
+                                    super::helpers::sealed_time_filter(spec, query, filter)?;
+                                db.hypertables().count_window_hint(
+                                    table_name,
+                                    bounds.start_ns,
+                                    bounds.end_ns,
+                                )
+                            },
+                        )
+                    } else {
+                        None
+                    };
                     let fence_spec = hypertable.as_ref().filter(|_| {
                         !table_masked
                             && !crate::runtime::function_budget::stored_function_active()
@@ -1521,7 +1734,7 @@ fn aggregate_rows(
                             && snapshot
                                 .as_ref()
                                 .is_none_or(|ctx| ctx.branch.is_none() && ctx.own_xids.is_empty())
-                            && observed.is_none()
+                            && (observed.is_none() || count_hint.is_some())
                             && integer_equality.is_none()
                             && manager.has_backing()
                     });
@@ -1534,7 +1747,18 @@ fn aggregate_rows(
                             table_alias,
                         ) {
                             let mut cb_err: Option<RedDBError> = None;
+                            let count_cut = count_hint.and_then(|_| {
+                                let publication = store.vault_publication_lock.try_lock()?;
+                                let pin = manager.clean_backing_cut()?;
+                                Some((publication, pin))
+                            });
+                            let mut whole_rows = 0;
                             let run_result = manager.try_with_pinned_backing(|view| {
+                                let clean = count_cut.is_some();
+                                drop(count_cut);
+                                if observed.is_some() && !clean {
+                                    return Ok(false);
+                                }
                                 let Some(fence) = ht_cache::lookup_cached_fence(
                                     table_name,
                                     &spec.time_column,
@@ -1544,6 +1768,12 @@ fn aggregate_rows(
                                     return Ok(false);
                                 };
                                 let resident_ids = view.resident_identities();
+                                let count_whole_blocks = clean
+                                    && resident_ids.is_empty()
+                                    && fence.covers_count(view.total_entities(), snapshot.as_ref());
+                                if observed.is_some() && !count_whole_blocks {
+                                    return Ok(false);
+                                }
                                 let resident_set: std::collections::HashSet<
                                     crate::storage::EntityId,
                                 > = resident_ids.iter().copied().collect();
@@ -1551,10 +1781,14 @@ fn aggregate_rows(
                                     None => (Vec::new(), fence.blocks.len(), fence.blocks.len()),
                                     Some((low_ts, high_ts)) => {
                                         let Some(plan) = ht_cache::plan_windowed_block_spans(
-                                            &fence, low_ts, high_ts,
+                                            &fence,
+                                            low_ts,
+                                            high_ts,
+                                            count_whole_blocks,
                                         ) else {
                                             return Ok(false);
                                         };
+                                        whole_rows = plan.counted_rows;
                                         (plan.spans, plan.total_blocks, plan.skipped_blocks)
                                     }
                                 };
@@ -1653,6 +1887,7 @@ fn aggregate_rows(
                                         return Ok(false);
                                     };
                                     seeks_used = span_idx + 1;
+                                    let mut decode = view.base_record_decoder(usize::MAX);
                                     while let Some(id) = cursor.peek_id()? {
                                         if id > last_id {
                                             break;
@@ -1700,8 +1935,7 @@ fn aggregate_rows(
                                             cb_err = Some(err);
                                             return Ok(false);
                                         }
-                                        let entity =
-                                            view.decode_base_record(&record, usize::MAX)?;
+                                        let entity = decode(&record)?;
                                         if !visible(&entity)
                                             || !db.entity_visible_in_collection_at_read(
                                                 table_name, &manager, &entity,
@@ -1748,12 +1982,17 @@ fn aggregate_rows(
                                     skipped_blocks,
                                     seeks_used,
                                 );
+                                if let Some(counters) = observed.as_mut() {
+                                    counters.decoded += u64::from(seen);
+                                }
                                 Ok(true)
                             });
                             if let Some(err) = cb_err {
                                 return Err(err);
                             }
                             if run_result?.unwrap_or(false) {
+                                crate::runtime::query_budget::charge(0)?;
+                                counted_from_blocks = whole_rows;
                                 fence_handled = true;
                             }
                         }
@@ -1787,6 +2026,8 @@ fn aggregate_rows(
                         };
                         let mut learn_state = learn_meta;
                         let mut scan_stopped_early = false;
+                        let mut learning_scan =
+                            reddb_engine::storage::scan_metrics::CountScan::default();
                         crate::runtime::function_budget::try_scan_result(
                             |visit| {
                                 if let Some(mut compare) = integer_equality {
@@ -1806,12 +2047,15 @@ fn aggregate_rows(
                                     );
                                 }
                                 if let Some((_, _, _, ref mut learner)) = learn_state {
+                                    let broad = count_hint.is_some_and(|rows| {
+                                        rows.saturating_mul(2) >= manager.count() as u64
+                                    });
                                     // Learn physical block fences inline BEFORE applying
                                     // visibility or WHERE so every physical row is covered.
                                     return manager.try_for_each_entity_observed(
                                         usize::MAX,
-                                        observed.as_mut(),
-                                        time_filter,
+                                        Some(observed.as_mut().unwrap_or(&mut learning_scan)),
+                                        if broad { None } else { time_filter },
                                         |entity| {
                                             learner.observe(entity);
                                             if !visible(entity) {
@@ -1842,7 +2086,9 @@ fn aggregate_rows(
                                 }
                             },
                         )?;
-                        if !scan_stopped_early {
+                        if !scan_stopped_early
+                            && observed.as_ref().unwrap_or(&learning_scan).resident == 0
+                        {
                             if let Some((time_col, expected_total, start_rev, learner)) =
                                 learn_state
                             {
@@ -1869,31 +2115,45 @@ fn aggregate_rows(
             }
         }
         Some(rows) => {
-            let mut wanted = true;
-            // Each candidate is resolved to the version this statement sees,
-            // including the TTL check inside indexed_table_records. `None` is an index
-            // entry whose row is gone.
-            let complete = super::table::indexed_table_records(
-                db,
-                table_name,
-                &rows.ids,
-                &[],
-                usize::MAX,
-                |entity| {
-                    if wanted {
-                        wanted = consume(entity)?;
+            let complete = match &rows.input {
+                IndexedAggregateInput::Count(count) => {
+                    if !scalar_count
+                        || sensitive_query
+                        || table_masked
+                        || !count_projection_has_no_expiry
+                    {
+                        return Ok(None);
                     }
-                    Ok(false)
-                },
-            )?
-            .is_some();
+                    matched_count = *count;
+                    true
+                }
+                IndexedAggregateInput::Candidates(ids) => {
+                    let mut wanted = true;
+                    // Each candidate is resolved to the version this statement sees,
+                    // including the TTL check inside indexed_table_records. `None` is an index
+                    // entry whose row is gone.
+                    super::table::indexed_table_records(
+                        db,
+                        table_name,
+                        ids,
+                        &[],
+                        usize::MAX,
+                        |entity| {
+                            if wanted {
+                                wanted = consume(entity)?;
+                            }
+                            Ok(false)
+                        },
+                    )?
+                    .is_some()
+                }
+            };
             if !complete
                 || rows.index_store.indexed_mutation_active_for(table_name)
                 || rows.generation != rows.index_store.indexed_mutation_generation_for(table_name)
-                || snapshot.as_ref().is_some_and(|ctx| {
-                    ctx.manager
-                        .real_writer_of_began_after(&ctx.snapshot, table_name)
-                })
+                || snapshot
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.writer_began_after(table_name))
             {
                 return Ok(None);
             }
@@ -1928,6 +2188,7 @@ fn aggregate_rows(
     }
 
     if scalar_count {
+        matched_count += counted_from_blocks;
         if let Some(mut counters) = observed.filter(|_| !sensitive_query) {
             counters.matched = matched_count;
             reddb_engine::storage::scan_metrics::record_count(counters);
@@ -2148,6 +2409,122 @@ fn validate_h3_resolution_value(function_name: &str, resolution: i64) -> RedDBRe
     Err(RedDBError::Query(format!(
         "{function_name} H3 resolution {resolution} is invalid; expected H3 resolution in range 0..=15"
     )))
+}
+
+struct NestedField {
+    field: FieldRef,
+    name: String,
+    path: Vec<String>,
+}
+
+/// The fields inside an object that the groups and the aggregates read.
+///
+/// In a table that is a field below a declared column. Any other name before
+/// the dot keeps its meaning there.
+fn nested_fields(
+    db: &RedDB,
+    table: &str,
+    alias: &str,
+    groups: &[AggregateGroupBinding],
+    aggregates: &[Projection],
+) -> Vec<NestedField> {
+    fn visit_projection(projection: &Projection, visit: &mut impl FnMut(&Expr)) {
+        if let Some((expr, _)) = reddb_rql::sql_lowering::projection_to_expr(projection) {
+            visit_expr(&expr, visit);
+        } else if let Projection::Function(_, args) = projection {
+            for arg in args {
+                visit_projection(arg, visit);
+            }
+        }
+    }
+
+    let contract = db.collection_contract(table);
+    let in_object = |field: &FieldRef| {
+        let (Some(contract), FieldRef::TableColumn { table: parent, .. }) = (&contract, field)
+        else {
+            return false;
+        };
+        super::helpers::names_nested_field(db, table, alias, field)
+            && match contract.declared_model {
+                crate::catalog::CollectionModel::Document => {
+                    !parent.eq_ignore_ascii_case(table) && !parent.eq_ignore_ascii_case(alias)
+                }
+                crate::catalog::CollectionModel::TABLE => parse_runtime_document_path(parent)
+                    .first()
+                    .is_some_and(|root| contract.declared_columns.iter().any(|c| c.name == *root)),
+                _ => false,
+            }
+    };
+    let series = contract.as_ref().is_some_and(|contract| {
+        matches!(
+            contract.declared_model,
+            crate::catalog::CollectionModel::TimeSeries(_)
+        )
+    });
+    let mut fields: Vec<NestedField> = Vec::new();
+    let mut collect = |expr: &Expr| {
+        let Expr::Column { field, .. } = expr else {
+            return;
+        };
+        let FieldRef::TableColumn {
+            table: parent,
+            column,
+        } = field
+        else {
+            return;
+        };
+        if fields.iter().any(|bound| &bound.field == field) || (!series && !in_object(field)) {
+            return;
+        }
+        let name = field_ref_name(field);
+        let path = if series
+            && (parent.eq_ignore_ascii_case(table) || parent.eq_ignore_ascii_case(alias))
+        {
+            parse_runtime_document_path(column)
+        } else {
+            parse_runtime_document_path(&name)
+        };
+        if !series || path.first().is_some_and(|root| root == "tags") {
+            fields.push(NestedField {
+                field: field.clone(),
+                name,
+                path,
+            });
+        }
+    };
+    for group in groups {
+        visit_expr(&group.expression, &mut collect);
+    }
+    for aggregate in aggregates {
+        visit_projection(aggregate, &mut collect);
+    }
+    fields
+}
+
+/// Give the record each of `fields` under its full name. Returns the fields
+/// that the row lacks and that now hold NULL.
+fn set_nested_fields<'a>(
+    record: &mut UnifiedRecord,
+    fields: &'a [NestedField],
+) -> Vec<&'a FieldRef> {
+    let mut absent = Vec::new();
+    for NestedField { field, name, path } in fields {
+        if record.get(name).is_some() {
+            continue;
+        }
+        let value = path.split_first().and_then(|(root, tail)| {
+            resolve_runtime_document_path_from_value(record.get(root)?, tail)
+        });
+        match value {
+            Some(value) => record.set(name, value),
+            None if resolve_runtime_field(record, field, None, None).is_some() => {
+                record.set(name, Value::Null);
+                absent.push(field);
+            }
+            None => {}
+        }
+    }
+    absent
 }
 
 fn resolve_group_by_value(
@@ -5220,6 +5597,42 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
     }))
 }
 
+fn covering_btree_query_allowed(
+    db: &RedDB,
+    rt: &crate::RedDBRuntime,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    query: &TableQuery,
+    index_store: &IndexStore,
+) -> bool {
+    let table_name = query.table.as_str();
+    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
+    // VCS branching, AS OF time-travel, SSI read-set tracking, active
+    // transaction snapshots, or concurrent writers.
+    !(query.as_of.is_some()
+        || db.collection_has_timed_visibility(table_name)
+        || rt.is_rls_enabled(table_name)
+        || crate::runtime::masking::active_table_has_masking(table_name)
+        || rt
+            .collection_moderate_policy(table_name)
+            .is_some_and(|p| p.sync_gate)
+        || rt.vcs_is_versioned(table_name).unwrap_or(true)
+        || !super::runtime_indexes_queryable(table_name, index_store)
+        || index_store.indexed_mutation_active_for(table_name)
+        || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
+        || snapshot.is_some_and(|ctx| {
+            ctx.branch.is_some()
+                || ctx.serializable_reader.is_some()
+                || !ctx.own_xids.is_empty()
+                || ctx
+                    .manager
+                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
+                || ctx.index_is_behind(table_name)
+                || ctx
+                    .manager
+                    .real_writer_of_began_after(&ctx.snapshot, table_name)
+        }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_execute_covering_btree_ordered_agg(
     db: &RedDB,
@@ -5253,35 +5666,7 @@ fn try_execute_covering_btree_ordered_agg(
     let table_name = query.table.as_str();
     let index_store = rt.index_store_ref();
 
-    // Strict safety proof gates: never bypass TTL, RLS, masking, moderation,
-    // VCS branching, AS OF time-travel, SSI read-set tracking, active
-    // transaction snapshots, or concurrent writers.
-    if query.as_of.is_some()
-        || db.collection_has_timed_visibility(table_name)
-        || rt.is_rls_enabled(table_name)
-        || crate::runtime::masking::active_table_has_masking(table_name)
-        || rt
-            .collection_moderate_policy(table_name)
-            .is_some_and(|p| p.sync_gate)
-        || rt.vcs_is_versioned(table_name).unwrap_or(true)
-        || !super::runtime_indexes_queryable(table_name, index_store)
-        || index_store.indexed_mutation_active_for(table_name)
-        || !index_store.await_insert_publications(table_name, snapshot.map(|ctx| &ctx.snapshot))
-        || snapshot.is_some_and(|ctx| {
-            ctx.branch.is_some()
-                || ctx.serializable_reader.is_some()
-                || !ctx.own_xids.is_empty()
-                || ctx
-                    .manager
-                    .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
-                || ctx
-                    .manager
-                    .real_writer_of_began_after(&ctx.snapshot, table_name)
-        })
-    {
+    if !covering_btree_query_allowed(db, rt, snapshot, query, index_store) {
         record_covering_btree_skip(CoveringBtreeSkipReason::SafetyGate);
         return Ok(None);
     }
@@ -5898,9 +6283,7 @@ fn try_execute_btree_subtree_range_agg(
                 || ctx
                     .manager
                     .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
+                || ctx.index_is_behind(table_name)
                 || ctx
                     .manager
                     .real_writer_of_began_after(&ctx.snapshot, table_name)
@@ -6247,9 +6630,7 @@ fn try_execute_btree_subtree_grouped_agg(
                 || ctx
                     .manager
                     .snapshot_hides_real_writers_of(&ctx.snapshot, table_name)
-                || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-                    ctx, table_name,
-                )
+                || ctx.index_is_behind(table_name)
                 || ctx
                     .manager
                     .real_writer_of_began_after(&ctx.snapshot, table_name)
@@ -6601,8 +6982,15 @@ fn columnar_range_state(
     if let Some(revision) = proof.backing_revision {
         // This proof covers a clean immutable base only. Pin its identity
         // while checking the revision, visibility and absence of an overlay.
+        // A changed table needs no lock to be refused. For an unchanged one,
+        // reading the rows is the way out when the lock is not free in time.
+        if manager.clean_backing_cut().is_none() {
+            return Ok(None);
+        }
         let store = db.store();
-        let _publication = store.vault_publication_lock.lock();
+        let Some(_publication) = store.lock_for_saved_answer(manager.count()) else {
+            return Ok(None);
+        };
         let Some(_pin) = manager.clean_backing_cut() else {
             return Ok(None);
         };
@@ -9359,6 +9747,50 @@ mod aggregate_numeric_route_parity_tests {
         assert!(error.to_string().contains("must appear in GROUP BY"));
     }
 
+    /// The rule, as in PostgreSQL: a name in `GROUP BY` is a column of the table
+    /// first, and only then a name of the `SELECT` list. `HAVING` follows it
+    /// too. This covers aggregates. Another computed column with the name of a
+    /// real one still wins (B-984).
+    #[test]
+    fn an_aggregate_with_the_name_of_a_column_does_not_replace_it_in_group_by() {
+        let runtime = runtime_with_table("INTEGER");
+        for (bucket, value) in [("red", -10), ("red", 10), ("blue", 20), ("green", 30)] {
+            insert(&runtime, bucket, Value::Integer(value));
+        }
+        for (having, expected) in [
+            ("", vec![("blue", 1), ("green", 1), ("red", 2)]),
+            (
+                "HAVING COUNT(*) > 0",
+                vec![("blue", 1), ("green", 1), ("red", 2)],
+            ),
+            (
+                "HAVING NOT (MIN(value) = 20)",
+                vec![("green", 1), ("red", 2)],
+            ),
+            ("HAVING MAX(value) < 30", vec![("blue", 1), ("red", 2)]),
+        ] {
+            let sql = format!(
+                "SELECT MIN(bucket) AS bucket, COUNT(*) AS n FROM samples GROUP BY bucket {having}"
+            );
+            let result = runtime.execute_query(&sql).expect(&sql).result;
+            assert_eq!(result.columns, ["bucket", "n"], "{sql}");
+            let mut rows: Vec<_> = result
+                .records
+                .iter()
+                .map(|row| {
+                    let value = |column| row.get(column).expect(column);
+                    (value("bucket").plain_text(), number(value("n")))
+                })
+                .collect();
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(bucket, n)| (bucket.to_string(), f64::from(n)))
+                .collect();
+            assert_eq!(rows, expected, "{sql}");
+        }
+    }
+
     #[test]
     fn shared_shape_validation_retains_native_h3_admission() {
         let runtime = runtime_with_table("BIGINT");
@@ -10888,6 +11320,313 @@ mod indexed_aggregate_tests {
         .expect("runtime");
         drop(runtime.background_tasks.take());
         runtime
+    }
+
+    #[test]
+    fn covering_equality_counts_follow_changes_and_reopen() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (id INT PRIMARY KEY, state TEXT, bucket INT)",
+            "CREATE INDEX ledger_state ON ledger (state)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (id,state,bucket) VALUES \
+                (1,'a',3),(2,'a',3),(3,'aa',4),(4,NULL,NULL),(5,'b',4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let check = |rt: &RedDBRuntime, filter: &str, expected: i64| {
+            reset_test_covering_btree_agg_trace();
+            let sql = format!("SELECT COUNT(*) AS n FROM ledger WHERE {filter}");
+            let result = rt.execute_query(&sql).expect("filtered count").result;
+            assert_eq!(
+                result.records[0].get("n"),
+                Some(&Value::Integer(expected)),
+                "{sql}"
+            );
+            assert_eq!(
+                test_covering_btree_agg_trace(),
+                (1, expected as u64, None),
+                "{sql}"
+            );
+        };
+        rt.checkpoint().expect("publish");
+        check(&rt, "state='a'", 2);
+        check(&rt, "state='aa'", 1);
+        check(&rt, "bucket=3", 2);
+        check(&rt, "bucket=8", 0);
+        for sql in [
+            "UPDATE ledger SET state='b', bucket=4 WHERE id=1",
+            "UPDATE ledger SET state='a', bucket=3 WHERE id=3",
+            "DELETE FROM ledger WHERE id=2",
+            "INSERT INTO ledger (id,state,bucket) VALUES (6,'a',4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "state='a'"), 2);
+        assert_eq!(count(&rt, "state='aa'"), 0);
+        assert_eq!(count(&rt, "bucket=3"), 1);
+        assert_eq!(count(&rt, "bucket=4"), 3);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        rt.checkpoint().expect("publish changes");
+        drop(rt);
+        let rt = disk_resident(&directory);
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        check(&rt, "state='a'", 2);
+        check(&rt, "bucket=3", 1);
+        check(&rt, "bucket=4", 3);
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "state='a' AND bucket=3"), 1);
+        assert_eq!(count(&rt, "state IS NULL"), 1);
+        rt.execute_query("BEGIN").expect("begin");
+        rt.execute_query("INSERT INTO ledger (id,state,bucket) VALUES (7,'a',3)")
+            .expect("own write");
+        assert_eq!(count(&rt, "state='a'"), 3);
+        rt.execute_query("ROLLBACK").expect("rollback");
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        assert_eq!(count(&rt, "state='a'"), 2);
+    }
+
+    #[test]
+    fn covering_equality_count_obeys_an_older_autocommit_snapshot_across_checkpoint() {
+        use crate::runtime::impl_core::CurrentSnapshotGuard;
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(4)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        rt.checkpoint().expect("publish");
+        let (mut snapshot, _retained) = rt.native_read_snapshot().expect("read snapshot");
+        snapshot.requires_index_fallback = false;
+        let sql = "SELECT COUNT(*) AS n FROM ledger WHERE bucket=3";
+        let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query
+        else {
+            panic!("expected table query");
+        };
+        let read_older = || {
+            reset_test_covering_btree_agg_trace();
+            let _guard = CurrentSnapshotGuard::install(snapshot.clone());
+            let result =
+                super::execute_aggregate_query(&rt.db(), &query, Some(rt.index_store_ref()), None)
+                    .expect("older read");
+            assert_eq!(result.records[0].get("n"), Some(&Value::Integer(1)));
+            assert_eq!(test_covering_btree_agg_trace().0, 0);
+        };
+        rt.execute_query("INSERT INTO ledger (bucket) VALUES (3)")
+            .expect("later insert");
+        read_older();
+        rt.checkpoint().expect("publish later insert");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 1);
+        read_older();
+    }
+
+    #[test]
+    fn covering_equality_count_sees_direct_storage_deletion_across_checkpoint() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(3),(3)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let id = store
+            .get_collection("ledger")
+            .expect("ledger")
+            .query_all(|_| true)[0]
+            .id;
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 3);
+        assert_eq!(test_covering_btree_agg_trace().0, 1);
+        assert!(store.delete("ledger", id).expect("physical delete"));
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        rt.checkpoint().expect("publish deletion");
+        assert_eq!(count(&rt, "bucket=3"), 2);
+    }
+
+    #[test]
+    fn covering_equality_count_keeps_sparse_reads_cheap_until_a_broad_read() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (city INT, state TEXT)",
+            "CREATE INDEX ledger_city ON ledger (city)",
+            "CREATE INDEX ledger_state ON ledger (state)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let values = (0..256)
+            .map(|i| format!("({i},'open')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (city,state) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        let before = indexed_aggregates();
+        assert_eq!(count(&rt, "city=2"), 1);
+        assert_eq!(count(&rt, "city=300"), 0);
+        assert_eq!(indexed_aggregates() - before, 2);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+        assert_eq!(count(&rt, "state='open'"), 256);
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "city=3"), 1);
+        assert_eq!(test_covering_btree_agg_trace(), (1, 1, None));
+        rt.execute_query("INSERT INTO ledger (city,state) VALUES (3,'closed')")
+            .unwrap();
+        rt.checkpoint().expect("publish insert");
+        reset_test_covering_btree_agg_trace();
+        let before = indexed_aggregates();
+        assert_eq!(count(&rt, "city=3"), 2);
+        assert_eq!(indexed_aggregates() - before, 1);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+    }
+
+    #[test]
+    fn covering_equality_count_respects_custom_json_after_switching_to_strict() {
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (title TEXT) FLEXIBLE",
+            "CREATE INDEX ledger_title ON ledger (title)",
+            r#"INSERT INTO ledger (title,body) VALUES ('outside',{"title":"inside"})"#,
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let values = vec!["('other')"; 128].join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (title) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish");
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(count(&rt, "title='inside'"), 0);
+        rt.execute_query("ALTER TABLE ledger SET STRICT = true")
+            .unwrap();
+        rt.checkpoint().expect("publish strict schema");
+        drop(rt);
+        let rt = disk_resident(&directory);
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(count(&rt, "title='inside'"), 0);
+    }
+
+    #[test]
+    fn covering_equality_count_uses_the_checked_index_for_sparse_matches() {
+        use crate::storage::unified::store::secondary_index::checkpoint_secondary_indices_without_entity;
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX a_partial ON ledger (bucket)",
+            "CREATE INDEX b_complete ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (9)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let manager = store.get_collection("ledger").unwrap();
+        let missing = manager.query_all(|_| true)[0].id.raw();
+        let values = vec!["(3)"; 128].join(",");
+        rt.execute_query(&format!("INSERT INTO ledger (bucket) VALUES {values}"))
+            .unwrap();
+        rt.checkpoint().expect("publish both indexes");
+        store.rebuild_secondary_indices_on_next_checkpoint("ledger", &["a_partial"]);
+        {
+            let _skip = checkpoint_secondary_indices_without_entity("ledger", missing);
+            rt.checkpoint().expect("omit a posting");
+        }
+        assert_eq!(count(&rt, "bucket=9"), 1);
+        assert_eq!(count(&rt, "bucket=10"), 0);
+    }
+
+    #[test]
+    fn covering_equality_count_checks_table_columns_instead_of_json_fields() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+        };
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE ledger (body JSON, title TEXT)",
+            "CREATE INDEX ledger_title ON ledger (title)",
+            r#"INSERT INTO ledger (body,title) VALUES ({"title":"inside"},'outside')"#,
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        rt.checkpoint().expect("publish");
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "title='inside'"), 0);
+        assert_eq!(count(&rt, "title='outside'"), 1);
+        assert_eq!(test_covering_btree_agg_trace().0, 0);
+    }
+
+    #[test]
+    fn covering_equality_count_falls_back_for_incomplete_postings() {
+        use crate::runtime::paged_btree_index::{
+            reset_test_covering_btree_agg_trace, test_covering_btree_agg_trace,
+            CoveringBtreeSkipReason,
+        };
+        use crate::storage::unified::store::secondary_index::checkpoint_secondary_indices_without_entity;
+
+        let directory = tempfile::tempdir().expect("directory");
+        let rt = disk_resident(&directory);
+        for sql in [
+            "CREATE TABLE ledger (bucket INT)",
+            "CREATE INDEX ledger_bucket ON ledger (bucket)",
+            "INSERT INTO ledger (bucket) VALUES (3),(3),(3)",
+        ] {
+            rt.execute_query(sql).expect(sql);
+        }
+        let store = rt.db().store();
+        let manager = store.get_collection("ledger").expect("ledger");
+        let missing = manager.query_all(|_| true)[0].id.raw();
+        rt.checkpoint().expect("publish complete index");
+        store.rebuild_secondary_indices_on_next_checkpoint("ledger", &["ledger_bucket"]);
+        {
+            let _skip = checkpoint_secondary_indices_without_entity("ledger", missing);
+            rt.checkpoint().expect("publish incomplete tree");
+        }
+        reset_test_covering_btree_agg_trace();
+        assert_eq!(count(&rt, "bucket=3"), 3);
+        assert_eq!(
+            test_covering_btree_agg_trace(),
+            (0, 0, Some(CoveringBtreeSkipReason::IncompleteCoverage))
+        );
     }
 
     /// `SELECT organization_id … GROUP BY organization_id ORDER BY
@@ -14181,5 +14920,146 @@ mod b111_single_seg_group_by_tests {
             );
             assert_eq!(got, expected, "cold reopen backed parity mismatch");
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_lock_tests {
+    use super::*;
+    use crate::RedDBRuntime;
+
+    /// The answer of `sql` on another thread, while this thread holds the
+    /// publication lock, as a long statement or a checkpoint does.
+    fn read_beside_the_publication_lock(
+        rt: &RedDBRuntime,
+        sql: &str,
+    ) -> (crate::runtime::RuntimeQueryResult, table_scan::Stats) {
+        let store = rt.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        let (send, answer) = std::sync::mpsc::channel();
+        let (reader, sql) = (rt.clone(), sql.to_string());
+        let reader = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                // Not the connection of the test, whose transaction may be open.
+                crate::runtime::execution_context::set_current_connection_id(838);
+                let (result, stats) = table_scan::observe(|| reader.execute_query(&sql));
+                let _ = send.send((result.expect("read"), stats));
+            });
+        drop(reader.expect("reader thread"));
+        answer
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("a read must not wait for the publication lock")
+    }
+
+    #[test]
+    fn b838_an_aggregate_does_not_wait_for_the_publication_lock() {
+        const SQL: &str = "SELECT COUNT(*) AS c, SUM(v) AS s FROM t";
+        const ROWS: &str = "SELECT COUNT(*) AS c FROM t";
+        for bounded in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let opts = crate::RedDBOptions::persistent(dir.path().join("b838.rdb"))
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(bounded)
+                .with_auto_checkpoint(0);
+            let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable cache");
+            rt.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT)")
+                .expect("create");
+            for start in (0..5_000i64).step_by(500) {
+                let rows: Vec<_> = (start..start + 500).map(|i| format!("({i}, 1)")).collect();
+                rt.execute_query(&format!("INSERT INTO t (id, v) VALUES {}", rows.join(",")))
+                    .expect("insert");
+            }
+            rt.checkpoint().expect("checkpoint");
+            let check = |result: &crate::runtime::RuntimeQueryResult, sum: i64| {
+                let row = &result.result.records[0];
+                assert_eq!(row.get("c"), Some(&Value::Integer(5_000)), "{bounded}");
+                assert_eq!(row.get("s"), Some(&Value::Integer(sum)), "{bounded}");
+            };
+            let check_rows = || {
+                let (held, _) = read_beside_the_publication_lock(&rt, ROWS);
+                let count = held.result.records[0].get("c").cloned();
+                assert_eq!(count, Some(Value::Integer(5_000)), "{bounded}");
+            };
+
+            // Only a table on disk has saved columns here.
+            let check_reason = |stats: &table_scan::Stats, reason: &str| {
+                assert!(!bounded || stats.reason == reason, "{}", stats.reason);
+            };
+
+            // The lock is free: the saved columns answer.
+            let read = || table_scan::observe(|| rt.execute_query(SQL).expect("read"));
+            let (mut free, mut stats) = read();
+            for _ in 0..100 {
+                if stats.reason != "publication lock is busy" {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                (free, stats) = read();
+            }
+            check(&free, 5_000);
+            assert!(!bounded || stats.plan == "columnar", "{}", stats.reason);
+
+            // Another statement holds it: the rows answer.
+            let (held, stats) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 5_000);
+            check_reason(&stats, "publication lock is busy");
+            check_rows();
+
+            // A changed table never asks for the lock, and a change that is
+            // not committed does not show.
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query("UPDATE t SET v = 2 WHERE id < 1000")
+                .expect("update");
+            let (held, stats) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 5_000);
+            check_reason(&stats, "missing or stale generation");
+            check_rows();
+            rt.execute_query("COMMIT").expect("commit");
+            let (held, _) = read_beside_the_publication_lock(&rt, SQL);
+            check(&held, 6_000);
+            check_rows();
+        }
+    }
+
+    #[test]
+    fn b838_a_hypertable_range_does_not_wait_for_the_publication_lock() {
+        const SECOND: u64 = 1_000_000_000;
+        const BASE: u64 = 1_700_000_000 * SECOND;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = crate::RedDBOptions::persistent(dir.path().join("b838_ts.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+        rt.execute_query("CREATE HYPERTABLE h TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+            .expect("create hypertable");
+        let rows: Vec<_> = (0..200u64)
+            .map(|i| format!("({}, 0.5)", BASE + i * SECOND / 100))
+            .collect();
+        rt.execute_query(&format!(
+            "INSERT INTO h (ts, value) VALUES {}",
+            rows.join(",")
+        ))
+        .expect("insert");
+        assert_eq!(rt.seal_hypertable_chunks("h").expect("seal"), 2);
+        rt.checkpoint().expect("checkpoint");
+        assert!(
+            rt.db()
+                .hypertables()
+                .sql_projection("h")
+                .is_some_and(|proof| proof.backing_revision.is_some()),
+            "the blocks must describe the saved table"
+        );
+
+        let sql = format!("SELECT COUNT(*) AS c, SUM(value) AS s FROM h WHERE ts >= {BASE}");
+        let (held, _) = read_beside_the_publication_lock(&rt, &sql);
+        let row = &held.result.records[0];
+        assert_eq!(row.get("c"), Some(&Value::Integer(200)));
+        assert_eq!(row.get("s"), Some(&Value::Float(100.0)));
     }
 }

@@ -135,6 +135,9 @@ fn sealed_logs_preserve_full_text_tenant_filters_and_replica_replay() {
     assert_packed_log_queries(&replica_http, &globex, "globex", &[1, 2, 3]);
 
     write_log_events(&server, &acme, "acme", &[4]);
+    // The background worker writes this file after the write has answered.
+    let sent = primary.primary_replication().expect("primary");
+    sent.sync_durable_projections().expect("write the file");
     let spool = LogicalWalSpool::open(&primary_path).expect("primary WAL");
     let records = spool.read_since(lsn, 8).expect("read post-backup writes");
     assert!(!records.is_empty());

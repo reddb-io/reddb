@@ -71,6 +71,21 @@ Use `db.query(sql, ...params)` or `db.execute(sql, ...params)` for
 parameterized statements. The compatibility form `db.query(sql, paramsArray)`
 is still accepted.
 
+Use `bigint` for integer parameters outside JavaScript's safe integer range.
+For scalar parameters, RedWire and gRPC accept signed 64-bit integers.
+HTTP also accepts unsigned 64-bit values through `18446744073709551615n`.
+A scalar above the signed maximum returns `UNSUPPORTED_PARAM` on RedWire
+and gRPC. Inside a gRPC JSON object parameter, signed and unsigned 64-bit
+integers are sent as JSON numbers on runtimes with `JSON.rawJSON`.
+
+On Node 22 and later, gRPC query rows return 64-bit integer tokens outside
+the safe range as `bigint`. To send these rows as JSON, convert each `bigint`
+to a decimal string, for example with
+`JSON.stringify(rows, (_, v) => typeof v === 'bigint' ? v.toString() : v)`.
+Upgrade the server first if you query large whole-valued floats. Servers
+through 1.63.0 can encode a float such as `1e18` and an integer with the
+same digits identically, so the client can read both as `bigint`.
+
 For `http://` and `https://` connections, `connect()` verifies readiness with
 a lightweight `SELECT 1` round-trip. `/health` states such as `degraded` are
 transient during boot and are not fatal as long as queries succeed.
@@ -159,6 +174,41 @@ The client follows the SDK Helper Spec for the shared JS/TS surface:
   `readWaitEntries` preserves `message_id`, `consumer`, and `delivery_count`
   for ACK/NACK handling. Multi-message waits retain the SQL compatibility
   path until the wire protocol has an explicit terminal frame.
+
+## Resuming an HTTP key watch
+
+Each call to `watch` or `watchPrefix` reads one finite page. The limit counts
+changes scanned before filtering, so an empty page can still advance the cursor.
+Connect to a stable HTTP endpoint and use the same key or prefix for each page.
+
+```js
+const db = await connect('http://127.0.0.1:5000', { routing: 'single-endpoint' })
+try {
+  const prices = db.kv('prices')
+  let cursor = 0n
+  let previous
+  do {
+    previous = cursor
+    for await (const change of prices.watch('fare42', {
+      sinceLsn: cursor,
+      limit: 100,
+      onCursor: next => { cursor = next },
+    })) {
+      console.log(change)
+    }
+  } while (cursor > previous)
+} finally {
+  await db.close()
+}
+```
+
+The client awaits `onCursor` with the exact `bigint` position once iteration
+finishes. Breaking early, a failed read or an older server without the
+`X-RedDB-Next-LSN` header leaves your saved position unchanged. Omitting
+`sinceLsn` starts at the current position. Use a non-negative safe integer
+or an unsigned 64-bit `bigint`. Redirects are refused. Resume only within
+the same server's retained change history. A restart, a different node or
+expired history can require a fresh snapshot.
 
 ## Accepted URI schemes
 

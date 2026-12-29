@@ -9,6 +9,8 @@ use crate::storage::unified::{Metadata, MetadataValue};
 use reddb_rql::ast::PolicyAction;
 use reddb_types::encoding::hex;
 
+use super::authz::policy_columns::runtime_iam_context;
+use super::execution_context::caller_account;
 use super::impl_config_secret::show_secrets_allows_key;
 use super::impl_core::{current_auth_identity, current_connection_id, current_tenant};
 use super::*;
@@ -295,6 +297,8 @@ impl<'a> KvAtomicOps<'a> {
         } else {
             key.to_string()
         };
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, &lock_key);
         let _rmw_guard = rmw_lock.lock();
         self.set_holding_key(
@@ -370,6 +374,9 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
         mut metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+        if model == crate::catalog::CollectionModel::KV {
+            super::kv_write::check_may_write_keys(self.runtime, collection, !if_not_exists)?;
+        }
         let versioned = self.is_versioned_collection(model, collection)?;
         self.ensure_keyed_collection(model, collection)?;
 
@@ -477,7 +484,7 @@ impl<'a> KvAtomicOps<'a> {
         // xid so `old.xmax == new.xmin` and exactly one version is visible to
         // any snapshot.
         if mvcc_versioned {
-            let version_xid = match self.runtime.current_xid() {
+            let version_xid = match self.runtime.write_xid(collection) {
                 Some(xid) => xid,
                 None => {
                     let mgr = self.runtime.snapshot_manager();
@@ -496,6 +503,7 @@ impl<'a> KvAtomicOps<'a> {
                 let epoch = self.runtime.vcs_writer_epoch(collection)?;
                 let previous_xmax = epoch.map_or(prior.xmax, |epoch| prior.branch_xmax(epoch));
                 let old_id = prior.id;
+                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&prior, epoch);
                 self.tombstone_version(collection, prior, version_xid)?;
                 if in_txn {
                     self.runtime.record_pending_versioned_update(
@@ -505,6 +513,7 @@ impl<'a> KvAtomicOps<'a> {
                         output_id,
                         version_xid,
                         previous_xmax,
+                        replaced,
                     );
                     if !versioned {
                         self.runtime.stage_kv_predecessor_delete_before_insert(
@@ -589,6 +598,8 @@ impl<'a> KvAtomicOps<'a> {
         let _row_policies = self
             .runtime
             .prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Delete])?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -692,7 +703,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(!deleted.is_empty());
         }
         let in_txn = self.runtime.current_xid().is_some();
-        let xid = self.runtime.current_xid().unwrap_or_else(|| {
+        let xid = self.runtime.write_xid(collection).unwrap_or_else(|| {
             let mgr = self.runtime.snapshot_manager();
             let xid = mgr.begin();
             mgr.commit(xid);
@@ -714,6 +725,7 @@ impl<'a> KvAtomicOps<'a> {
                     epoch,
                 )?;
             } else {
+                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&entity, epoch);
                 self.tombstone_version(collection, entity, xid)?;
                 if in_txn {
                     self.runtime.record_pending_tombstone(
@@ -723,6 +735,7 @@ impl<'a> KvAtomicOps<'a> {
                         xid,
                         previous_xmax,
                         epoch,
+                        replaced,
                     );
                 }
             }
@@ -877,9 +890,12 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         if model == crate::catalog::CollectionModel::KV
             && self.runtime.primary_replication().is_some()
@@ -931,22 +947,23 @@ impl<'a> KvAtomicOps<'a> {
         self.ensure_kv_collection(collection)?;
         self.check_key_write(model, collection, key, true)?;
         let existing = self.runtime.get_kv(collection, key)?;
+        // These texts go to the server log, so they never name the value.
+        let overflow = || RedDBError::Internal(format!("INCR overflow in '{collection}'"));
         let current: i64 = match existing.as_ref() {
             None => 0,
             Some((reddb_types::Value::Integer(n), _)) => *n,
-            Some((reddb_types::Value::Float(f), _)) => reddb_types::types::f64_to_i64(*f)
-                .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {f} + {by}")))?,
+            Some((reddb_types::Value::Float(f), _)) => {
+                reddb_types::types::f64_to_i64(*f).ok_or_else(overflow)?
+            }
             Some((other, _)) => {
                 return Err(RedDBError::Internal(format!(
-                    "INCR on non-integer value: {:?}",
-                    other
+                    "INCR on non-integer value of type {}",
+                    other.data_type()
                 )));
             }
         };
 
-        let next = current
-            .checked_add(by)
-            .ok_or_else(|| RedDBError::Internal(format!("INCR overflow: {current} + {by}")))?;
+        let next = current.checked_add(by).ok_or_else(overflow)?;
 
         // `KV INCR key [BY n] [EXPIRE dur]` has no TAGS clause, and EXPIRE is
         // optional, so the command cannot restate either. Non-versioned KV
@@ -1136,6 +1153,7 @@ impl<'a> KvAtomicOps<'a> {
         };
         let bytes = super::memory_admission::estimate_row_growth(&fields(last))
             .saturating_mul(deltas.len() as u64);
+        self.runtime.check_memory_line(collection, bytes)?;
         let Ok(_reservation) = self.runtime.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             collection,
@@ -1221,10 +1239,13 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
         let new_value = self.runtime.resolve_crypto_sentinel(new_value)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
         )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
         let _latest = self.read_latest()?;
@@ -1329,11 +1350,80 @@ impl<'a> KvAtomicOps<'a> {
         Ok((true, current))
     }
 
+    /// Replace the value of `key` by what `change` makes of it, while no other
+    /// writer of the key runs. All else that the key has stays: its tags and
+    /// the end of its lifetime. `None` if there is no such key. An error of
+    /// `change` leaves the key as it is.
+    pub(crate) fn change<E>(
+        &self,
+        collection: &str,
+        key: &str,
+        change: impl FnOnce(&Value) -> Result<Value, E>,
+    ) -> RedDBResult<Option<Result<crate::storage::EntityId, E>>> {
+        let model = CollectionModel::KV;
+        reject_red_config_kv(collection)?;
+        super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
+        self.runtime.checkpoint_before_statement_for(
+            super::memory_admission::WritePaceScope::Collection(collection),
+        )?;
+        let locks = self.runtime.locks_before_keys(collection);
+        let _held = locks.lock();
+        let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
+        let _rmw_guard = rmw_lock.lock();
+        let _latest = self.read_latest()?;
+        let store = self.runtime.db().store();
+        let versioned = self.is_versioned_collection(model, collection)?;
+        let in_txn = self.runtime.current_xid().is_some();
+        let _publication = (versioned || in_txn).then(|| store.vault_publication_lock.lock());
+
+        let Some((value, id)) = self.runtime.get_kv(collection, key)? else {
+            return Ok(None);
+        };
+        let value = match change(&value) {
+            Ok(value) => value,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let tags = self.try_tags_for_key(collection, key)?;
+        let mut metadata = store
+            .try_get_metadata(collection, id, usize::MAX)?
+            .unwrap_or_default();
+        // A lifetime without its end counts from the start of the row, and the
+        // new row starts now.
+        let end = store.get(collection, id).and_then(|row| {
+            reddb_engine::storage::manager::metadata_expiry_deadline_ms(&row, &metadata)
+        });
+        if let Some(end) = end {
+            metadata.set("_expires_at", MetadataValue::Timestamp(end));
+        }
+        metadata.remove("_kv_tags");
+        let (_, id) = self.with_kv_txn_wal_capture(|| {
+            self.set_with_tags_and_metadata_unlocked(
+                model,
+                collection,
+                key,
+                value,
+                None,
+                &tags,
+                false,
+                metadata.fields.into_iter().collect(),
+            )
+        })?;
+        Ok(Some(Ok(id)))
+    }
+
     pub fn invalidate_tags(&self, collection: &str, tags: &[String]) -> RedDBResult<usize> {
         reject_red_config_kv(collection)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
+        // HTTP, gRPC and MCP come here without a statement.
+        self.runtime
+            .authorize_statement(&reddb_rql::ast::QueryExpr::KvCommand(
+                reddb_rql::ast::KvCommand::InvalidateTags {
+                    collection: collection.to_string(),
+                    tags: tags.to_vec(),
+                },
+            ))?;
         self.ensure_kv_collection(collection)?;
         if tags.is_empty() {
             return Ok(0);
@@ -1549,7 +1639,10 @@ impl<'a> KvAtomicOps<'a> {
         // A refused write leaves no collection behind.
         self.runtime
             .check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
-        let _creating = super::ddl::polymorphic_resolver::CREATING_KV.lock();
+        // Until the kind of the new collection is saved, others would take it
+        // for a table. A lock only for this would have to come before the store
+        // lock, which a transaction holds here.
+        let _creating = store.vault_publication_lock.lock();
         let db = self.runtime.inner.db.snapshot();
         if !super::ddl::polymorphic_resolver::create_if_missing(&db, collection, model)? {
             return self.ensure_declared_model(model, collection);
@@ -2799,7 +2892,7 @@ impl RedDBRuntime {
             );
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
+        let principal_id = caller_account(&principal);
         let resource_of = |key: &str| {
             let mut resource = crate::auth::policies::ResourceRef::new(
                 "vault",
@@ -2815,15 +2908,7 @@ impl RedDBRuntime {
         let resource = resource_of(key);
         // A denial holds for every name of the entry, a permission for one.
         let others = super::rule_columns::other_key_names(key);
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         let denied = !others.is_empty() && {
             use crate::auth::policies::{evaluate, Decision, Policy};
             let policies = auth_store.effective_policies(&principal_id);
@@ -2835,9 +2920,10 @@ impl RedDBRuntime {
         };
         let allowed = if denied {
             false
-        } else if owner_tenant != ctx.principal_tenant.as_deref() {
-            // Legacy admin role is authority inside its own tenant, never an
-            // implicit platform or cross-tenant secret grant.
+        } else if owner_tenant != tenant.as_deref() {
+            // The legacy admin role is authority inside the tenant that the
+            // statement works for, never an implicit platform or cross-tenant
+            // secret grant.
             auth_store.check_policy_authz(&principal_id, action, &resource, &ctx)
         } else {
             auth_store.check_policy_authz_with_role(&principal_id, action, &resource, &ctx, role)
@@ -2984,7 +3070,7 @@ impl RedDBRuntime {
         let principal = current_auth_identity().map(|(principal, _)| principal);
         let actor_user = principal
             .as_ref()
-            .map(|principal| crate::auth::UserId::from_parts(tenant.as_deref(), principal));
+            .map(|principal| caller_account(principal));
         let request_id = Self::vault_request_id();
         let actor = actor_user
             .as_ref()
@@ -3481,7 +3567,7 @@ impl RedDBRuntime {
             return Ok(deleted);
         }
         self.check_transaction_write()?;
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let ops = KvAtomicOps::new(self);
         let deleted = ops.delete(CollectionModel::KV, collection, key)?;
         self.invalidate_result_cache();
@@ -4470,21 +4556,13 @@ impl RedDBRuntime {
         }
 
         let tenant = crate::runtime::impl_core::current_tenant();
-        let principal = crate::auth::UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             crate::auth::policies::ResourceRef::new("kv".to_string(), collection.to_string());
         if let Some(tenant) = tenant.clone() {
             resource = resource.with_tenant(tenant);
         }
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: current_unix_ms(),
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(
             &principal,
             "kv:invalidate",
@@ -5915,6 +5993,30 @@ mod tests {
             .incr(CollectionModel::KV, "kv_default", "name", 1, None)
             .unwrap_err();
         assert!(err.to_string().contains("non-integer"));
+        assert!(!err.to_string().contains("alice"), "{err}");
+
+        // The server log gets these texts, so they do not name the value.
+        let large = i64::MAX - 5;
+        for value in [
+            reddb_types::Value::Integer(large),
+            reddb_types::Value::Float(4e300),
+        ] {
+            ops.set(
+                CollectionModel::KV,
+                "kv_default",
+                "large",
+                value,
+                None,
+                false,
+            )
+            .unwrap();
+            let err = ops
+                .incr(CollectionModel::KV, "kv_default", "large", 10, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("INCR overflow in 'kv_default'"), "{err}");
+            assert!(!err.contains(&large.to_string()) && !err.contains("4000"));
+        }
     }
 
     // --- CAS tests ---

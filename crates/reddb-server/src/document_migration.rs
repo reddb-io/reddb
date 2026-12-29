@@ -182,8 +182,7 @@ fn read_source_collections(store_dir: &Path) -> RedDBResult<Vec<SourceCollection
 /// handling both legacy plain-JSON and (already-)binary bodies.
 fn decode_body(row: &crate::storage::RowData) -> RedDBResult<crate::json::Value> {
     match row.get_field("body") {
-        Some(Value::Json(bytes)) => Ok(reddb_types::value_json::json_bytes_to_json(bytes)),
-        Some(other) => Ok(other.to_json()),
+        Some(value) => Ok(value.to_stored_json()),
         None => Err(RedDBError::InvalidOperation(
             "document row is missing its `body` field".to_string(),
         )),

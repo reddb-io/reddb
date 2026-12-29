@@ -1,8 +1,18 @@
 name: Changesets
 
+# The repository variable AUTOMATIC_RELEASES decides what happens by itself.
+#   on      Every push to main updates the version PR. When its checks are green
+#           it is merged, tagged and released, one version at a time.
+#   pause   (or anything else, or no variable) A push does nothing. A manual run
+#           opens the version PR, or tags the version that was merged.
+# A pause does not stop a run that has started: cancel that one as well.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
+# Every run starts from what is on main, so a waiting run can take the place of
+# another one that waits.
 concurrency:
   group: changesets-${{ github.workflow }}
   cancel-in-progress: false
@@ -11,23 +21,27 @@ jobs:
   changesets:
     name: Version Packages
     runs-on: ubuntu-latest
-    # Skip on the version-bump commit itself to avoid an infinite loop. The
-    # commit landing the version bump is authored by github-actions[bot] —
-    # that push doesn't need to re-trigger this workflow.
-    if: (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') && (github.actor != 'github-actions[bot]')
+    # No loop: after a version is merged no changesets are left, and a version
+    # with a tag and a release run is not released again. The bot has to be able
+    # to start this, a finished release does.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.AUTOMATIC_RELEASES == 'on')
+    timeout-minutes: 90
     permissions:
       contents: write
       pull-requests: write
       actions: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history so `changesets/action` can rewrite tags / detect
           # changes against main.
           fetch-depth: 0
-          # Tag pushes use the workflow token; the publish script dispatches
-          # release.yml explicitly instead of relying on a suppressed push event.
-          token: ${{ github.token }}
+          # `changesets/action` pushes the version branch, and git takes a kept
+          # workflow token before the action's own. The checks of a version PR
+          # that this token has updated wait until a person starts them.
+          # The publish script brings the workflow token for the tag itself.
+          persist-credentials: false
 
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
@@ -52,8 +66,14 @@ jobs:
 
       - name: Configure git identity
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git config user.name 'filipeforattini'
+          git config user.email 'filipe@forattini.com.br'
+
+      - name: Release the version on main if it has no tag yet
+        if: vars.AUTOMATIC_RELEASES == 'on'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/changesets-tag-release.sh
 
       - name: Create release PR or tag the release
         id: changesets
@@ -69,13 +89,34 @@ jobs:
           # PR has been merged) the action runs this script. We use it to push
           # the version tag and dispatch release.yml on that immutable ref.
           publish: bash scripts/changesets-tag-release.sh
+          # The version commit and the tag get the name set above.
+          setupGitUser: false
           commit: 'chore(release): version packages'
           title: 'chore(release): version packages'
           # Do not let the action create a GitHub release; release.yml does
           # that as part of the `publish-github` job once binaries are built.
           createGithubReleases: false
         env:
-          # A PAT lets release PR creation trigger normal PR checks. Publishing
-          # uses workflow_dispatch, which also works with the workflow token.
+          # A PAT lets a new and an updated release PR trigger normal PR checks.
+          # Publishing uses workflow_dispatch, which also works with the
+          # workflow token.
           GITHUB_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+
+      - name: Merge the version when its checks are green and release it
+        if: vars.AUTOMATIC_RELEASES == 'on' && steps.changesets.outputs.pullRequestNumber != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # GitHub names the owner of the token as the author of the merge.
+          MERGE_TOKEN: ${{ secrets.RELEASE_PAT || github.token }}
+          VERSION_PR: ${{ steps.changesets.outputs.pullRequestNumber }}
+        run: bash scripts/release-next-version.sh "$VERSION_PR"
+
+      - name: Open or close the issue
+        if: vars.AUTOMATIC_RELEASES == 'on' && !cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ job.status == 'success' && 'green' || 'red' }}
+        run: |
+          git checkout -q --detach "$GITHUB_SHA"
+          bash .github/scripts/report-red.sh "The next version was not prepared" "$RESULT"

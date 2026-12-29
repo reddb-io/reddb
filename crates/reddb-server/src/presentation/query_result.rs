@@ -310,10 +310,12 @@ fn write_value_json(buf: &mut String, value: &Value) {
             let _ = write!(buf, "{p}");
         }
         Value::Float(f) => {
-            if f.is_finite() {
-                let _ = write!(buf, "{f}");
-            } else {
+            if !f.is_finite() {
                 buf.push_str("null");
+            } else if f.abs() >= 9_007_199_254_740_992.0 {
+                let _ = write!(buf, "{f:e}");
+            } else {
+                let _ = write!(buf, "{f}");
             }
         }
         Value::Latitude(micro) | Value::Longitude(micro) => {
@@ -360,10 +362,12 @@ fn write_value_json(buf: &mut String, value: &Value) {
                 if i > 0 {
                     buf.push(',');
                 }
-                if f.is_finite() {
-                    let _ = write!(buf, "{f}");
-                } else {
+                if !f.is_finite() {
                     buf.push_str("null");
+                } else if f.abs() >= 9_007_199_254_740_992.0 {
+                    let _ = write!(buf, "{f:e}");
+                } else {
+                    let _ = write!(buf, "{f}");
                 }
             }
             buf.push(']');
@@ -420,16 +424,10 @@ pub(crate) fn tagged_summary(result: &RuntimeQueryResult) -> JsonValue {
         JsonValue::Number(result.affected_rows as f64),
     );
 
-    let mut columns = Vec::new();
-    if let Some(first) = result.result.records.first() {
-        let mut keys: Vec<String> = first
-            .column_names()
-            .into_iter()
-            .map(|key| key.to_string())
-            .collect();
-        keys.sort();
-        columns = keys.into_iter().map(JsonValue::String).collect();
-    }
+    let columns = UnifiedRecord::names_of_all(&result.result.records)
+        .into_iter()
+        .map(JsonValue::String)
+        .collect();
     envelope.insert("columns".to_string(), JsonValue::Array(columns));
     envelope.insert(
         "rows".to_string(),
@@ -1074,6 +1072,24 @@ mod tests {
         assert_eq!(reply.mode, "sql");
         assert_eq!(reply.affected_rows, 0);
         assert_eq!(reply.record_count, 1);
+    }
+
+    #[test]
+    fn grpc_distinguishes_large_whole_floats_from_integer_tokens() {
+        let result = result_with(
+            &["id", "amount", "samples", "edge"],
+            vec![
+                Value::BigInt(1_000_000_000_000_000_000),
+                Value::Float(1e18),
+                Value::Vector(vec![-1e18, 0.5]),
+                Value::Array(vec![Value::Float(-9_007_199_254_740_992.0)]),
+            ],
+        );
+        let reply = proto_reply(runtime_result("select", 0, result), &None, &None);
+        assert!(reply.result_json.contains(concat!(
+            r#""id":1000000000000000000,"amount":1e18,"#,
+            r#""samples":[-1e18,0.5],"edge":[-9.007199254740992e15]"#
+        )));
     }
 
     #[test]

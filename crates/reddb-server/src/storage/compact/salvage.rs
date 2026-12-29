@@ -11,10 +11,16 @@ pub struct PagedIndexSalvageFinding {
 #[derive(Debug)]
 pub struct PagedIndexSalvageReport {
     pub indexes: Vec<PagedIndexSalvageFinding>,
+    /// Pages without an owner. The output has none of them.
+    pub lost_pages: u64,
 }
 
 impl PagedIndexSalvageReport {
     pub fn machine_json(&self) -> String {
+        self.json_with(self.lost_pages)
+    }
+
+    pub(super) fn json_with(&self, lost_pages: u64) -> String {
         let indexes: Vec<_> = self
             .indexes
             .iter()
@@ -32,6 +38,7 @@ impl PagedIndexSalvageReport {
             "action": "discarded_for_rebuild",
             "page_generation_freshness_verified": false,
             "indexes": indexes,
+            "lost_pages": lost_pages,
         })
         .to_string_compact()
     }
@@ -67,8 +74,11 @@ pub fn salvage_paged_indexes(source: &Path, destination: &Path) -> Result<PagedI
         });
     }
     ensure(!indexes.is_empty(), "no damaged secondary index to recover")?;
-    let report = PagedIndexSalvageReport { indexes };
-    compact_paged_inner(source, destination, Some(&report), None)?;
+    let mut report = PagedIndexSalvageReport {
+        indexes,
+        lost_pages: 0,
+    };
+    report.lost_pages = compact_paged_inner(source, destination, Some(&report), None)?.lost_pages;
     Ok(report)
 }
 
@@ -82,10 +92,16 @@ pub struct PagedCollectionLoss {
 #[derive(Debug)]
 pub struct PagedCollectionSalvageReport {
     pub collections: Vec<PagedCollectionLoss>,
+    /// Pages without an owner. The output has none of them.
+    pub lost_pages: u64,
 }
 
 impl PagedCollectionSalvageReport {
     pub fn machine_json(&self) -> String {
+        self.json_with(self.lost_pages)
+    }
+
+    pub(super) fn json_with(&self, lost_pages: u64) -> String {
         let collections: Vec<_> = self
             .collections
             .iter()
@@ -98,7 +114,7 @@ impl PagedCollectionSalvageReport {
                 })
             })
             .collect();
-        crate::serde_json::json!({"scope": "legacy_collection_trees", "page_generation_freshness_verified": false, "identity_high_water_verified": false, "safe_for_writes": false, "collections": collections}).to_string_compact()
+        crate::serde_json::json!({"scope": "legacy_collection_trees", "page_generation_freshness_verified": false, "identity_high_water_verified": false, "safe_for_writes": false, "collections": collections, "lost_pages": lost_pages}).to_string_compact()
     }
 }
 
@@ -177,8 +193,11 @@ pub fn salvage_paged_collections(
         !collections.is_empty(),
         "no damaged collection root to recover",
     )?;
-    let report = PagedCollectionSalvageReport { collections };
-    compact_paged_inner(source, destination, None, Some(&report))?;
+    let mut report = PagedCollectionSalvageReport {
+        collections,
+        lost_pages: 0,
+    };
+    report.lost_pages = compact_paged_inner(source, destination, None, Some(&report))?.lost_pages;
     Ok(report)
 }
 

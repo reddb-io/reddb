@@ -14,7 +14,11 @@ pub struct ProbabilisticStore {
     pub hlls: RwLock<HashMap<String, HyperLogLog>>,
     pub sketches: RwLock<HashMap<String, CountMinSketch>>,
     pub filters: RwLock<HashMap<String, CuckooFilter>>,
-    pub(crate) replayed_names: Mutex<BTreeSet<(u8, String)>>,
+    /// Sketches whose stored row is missing or older than what is above. The
+    /// next checkpoint writes them.
+    pub(crate) unsaved: Mutex<BTreeSet<(u8, String)>>,
+    /// The first change in the log that the start could not apply.
+    pub(crate) left_out: Mutex<Option<String>>,
 }
 
 impl ProbabilisticStore {
@@ -23,7 +27,8 @@ impl ProbabilisticStore {
             hlls: RwLock::new(HashMap::new()),
             sketches: RwLock::new(HashMap::new()),
             filters: RwLock::new(HashMap::new()),
-            replayed_names: Mutex::new(BTreeSet::new()),
+            unsaved: Mutex::new(BTreeSet::new()),
+            left_out: Mutex::new(None),
         }
     }
 
@@ -31,7 +36,7 @@ impl ProbabilisticStore {
         self.hlls.write().clear();
         self.sketches.write().clear();
         self.filters.write().clear();
-        self.replayed_names.lock().clear();
+        self.unsaved.lock().clear();
     }
 }
 

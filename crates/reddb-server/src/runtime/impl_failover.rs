@@ -331,6 +331,7 @@ impl RedDBRuntime {
             promoted_cfg.quorum.clone(),
         ));
 
+        primary.tell_the_disk_room(&store);
         *self.inner.replication_state.primary.write() = Some(Arc::clone(&primary));
         *self.inner.replication_state.quorum.write() = Some(quorum);
 
@@ -405,10 +406,12 @@ impl RedDBRuntime {
         let store = db.store();
 
         // Drain any in-flight commit / CDC publish using strict lock order:
-        // role_transition_lock -> vault_publication_lock -> logical_publication.
+        // role_transition_lock -> vault_publication_lock -> logical_publication
+        // -> logical_sending.
         let old_primary = {
             let _publication = store.vault_publication_lock.lock();
             let _logical = self.inner.logical_publication.lock();
+            let _sending = self.inner.logical_sending.lock();
             *self.inner.replication_state.quorum.write() = None;
             self.inner.replication_state.primary.write().take()
         };
@@ -941,6 +944,44 @@ mod tests {
         ));
     }
 
+    /// A primary writes a second log, so it leaves more room on its disk.
+    #[test]
+    fn a_promoted_replica_leaves_as_much_room_as_a_primary() {
+        use crate::storage::unified::store::disk_room::RoomUse;
+        let folder = tempfile::tempdir().expect("folder");
+        let open = |name: &str, replication: Option<ReplicationConfig>| {
+            let mut options = RedDBOptions::persistent(folder.path().join(name))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("paged profile")
+                .with_replica_loop_enabled(false);
+            if let Some(replication) = replication {
+                options = options.with_replication(replication);
+            }
+            RedDBRuntime::with_options(options).expect(name)
+        };
+        // Below this free space a `DELETE` is refused.
+        let room_to_delete = |runtime: &RedDBRuntime| {
+            let store = runtime.db().store();
+            store.set_free_disk_for_test(Some(0));
+            let refused = store.check_disk_room(RoomUse::Frees);
+            store.set_free_disk_for_test(None);
+            refused.expect_err("no room").needed
+        };
+        let primary = open("primary.rdb", Some(ReplicationConfig::primary()));
+        let of_a_primary = room_to_delete(&primary);
+        // A replica with a file doesn't ask its primary for one.
+        let alone = open("replica.rdb", None);
+        alone.checkpoint().expect("saved");
+        drop(alone);
+        let replica = ReplicationConfig::replica("127.0.0.1:1");
+        let replica = open("replica.rdb", Some(replica));
+        assert!(room_to_delete(&replica) < of_a_primary);
+        replica
+            .promote_to_primary_in_process("replica-a", 2, 10)
+            .expect("promoted");
+        assert_eq!(room_to_delete(&replica), of_a_primary);
+    }
+
     #[test]
     fn hot_promote_and_hot_demote_roundtrip_without_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1114,6 +1155,14 @@ mod tests {
         });
     }
 
+    /// Creates `items` for a tenant.
+    fn create_items(runtime: &RedDBRuntime, tenant: &str) {
+        crate::runtime::mvcc::set_current_tenant(tenant.into());
+        let created = runtime.execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)");
+        crate::runtime::mvcc::clear_current_tenant();
+        created.expect("create items");
+    }
+
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         let dir = tempfile::tempdir().expect("tempdir");
         let replica_path = dir.path().join("replica.rdb");
@@ -1122,9 +1171,7 @@ mod tests {
         // Seed v1 database on replica_path.
         {
             let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
-            seed_v1
-                .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
-                .expect("create v1");
+            create_items(&seed_v1, "globex");
             seed_v1
                 .execute_query("INSERT INTO items (id, tag) VALUES (1, 'v1-old')")
                 .expect("insert v1");
@@ -1142,9 +1189,7 @@ mod tests {
         // Materialize v2 replacement database at pending_path.
         {
             let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
-            seed_v2
-                .execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)")
-                .expect("create v2");
+            create_items(&seed_v2, "acme");
             seed_v2
                 .execute_query("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')")
                 .expect("insert v2");
@@ -1216,6 +1261,8 @@ mod tests {
                 .len()
         };
         assert_eq!(all_rows("after a failed switch"), 40);
+        let owner = || crate::runtime::red_schema::collection_creator(&runtime.db(), "items");
+        assert_eq!(owner(), Some(Some("globex".to_string())));
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
@@ -1274,6 +1321,7 @@ mod tests {
             .expect("old id gone");
         assert_eq!(old_lookup.result.records.len(), 0);
         assert_eq!(all_rows("after the switch"), 1);
+        assert_eq!(owner(), Some(Some("acme".to_string())));
         let new_lookup = runtime
             .execute_query("SELECT id, tag FROM items WHERE id = 42")
             .expect("new id visible");

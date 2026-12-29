@@ -23,6 +23,8 @@ operation, explicit column denies win for the projected or written fields.
 ## Decision rules
 
 - Table allow is required before column checks can allow a projection or write.
+- To hide a column, deny it. A user who can read the table can read every column
+  that no policy denies, also if another policy allows only some columns.
 - Explicit column deny supersedes table, schema, database, or wildcard allows.
 - `SELECT *` expands to visible source columns before the result is returned; a
   deny on any expanded column blocks the query instead of silently dropping it.

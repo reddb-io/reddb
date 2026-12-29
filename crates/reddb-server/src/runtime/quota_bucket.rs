@@ -10,9 +10,12 @@
 //!
 //! ## Principal resolution
 //!
-//! The HTTP layer derives a principal label per request:
-//!   * Bearer-token caller → `bearer:<sha256-prefix>` (don't log
+//! Every way in counts its requests, with a label per caller:
+//!   * HTTP and gRPC with a token → `bearer:<sha256-prefix>` (don't log
 //!     the raw token).
+//!   * PostgreSQL and RedWire with a login → `user:<sha256-prefix>` of the
+//!     user, because the metrics show the label. All connections of a user
+//!     count together.
 //!   * Anonymous → `anon`.
 //!
 //! Each unique principal gets its own bucket. A bucket that is full again
@@ -59,7 +62,48 @@ pub enum QuotaOutcome {
     NotConfigured,
 }
 
+/// The label of a caller with this token.
+pub(crate) fn token_caller(token: &str) -> String {
+    let digest = crate::crypto::sha256(token.as_bytes());
+    format!("bearer:{}", crate::utils::to_hex_prefix(&digest, 8))
+}
+
+/// The label of a user who logged in on a connection.
+pub(crate) fn user_caller(tenant: Option<&str>, username: &str) -> String {
+    let user = crate::auth::UserId::from_parts(tenant, username).to_string();
+    let digest = crate::crypto::sha256(user.as_bytes());
+    format!("user:{}", crate::utils::to_hex_prefix(&digest, 8))
+}
+
+pub(crate) const ANONYMOUS_CALLER: &str = "anon";
+
+/// Whether `sql` only ends a transaction. It never waits for the quota: the
+/// transaction would keep its locks.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let sql = sql.trim_matches(|c: char| c.is_whitespace() || c == ';' || c == '\0');
+    let mut words = sql.split_ascii_whitespace();
+    let is = |word: Option<&str>, names: &[&str]| {
+        word.is_some_and(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)))
+    };
+    let first = words.next();
+    let second = words.next();
+    is(first, &["COMMIT", "ROLLBACK", "END", "ABORT"])
+        && (second.is_none() || is(second, &["WORK", "TRANSACTION"]))
+        && words.next().is_none()
+}
+
 impl QuotaBucket {
+    /// `Err` with a message for the client when `caller` has to wait.
+    pub(crate) fn admit(&self, caller: &str) -> Result<(), String> {
+        match self.consume(caller) {
+            QuotaOutcome::Throttled => Err(format!(
+                "rate limited: try again in {} s; retryable=true",
+                self.retry_after_secs()
+            )),
+            QuotaOutcome::Granted | QuotaOutcome::NotConfigured => Ok(()),
+        }
+    }
+
     pub fn new(rate_per_sec: f64, burst: f64) -> Self {
         let rate_per_sec = rate_per_sec.max(0.0);
         let burst = if burst > 0.0 { burst } else { rate_per_sec };
@@ -238,6 +282,41 @@ mod tests {
             }
         }
         assert!(q.rejection_snapshot().len() <= MAX_BUCKETS);
+    }
+
+    #[test]
+    fn the_label_of_a_user_hides_the_name_and_keeps_tenants_apart() {
+        let label = user_caller(Some("acme"), "alice");
+        assert!(
+            label.starts_with("user:") && !label.contains("alice"),
+            "{label}"
+        );
+        assert_eq!(label, user_caller(Some("acme"), "alice"));
+        assert_ne!(label, user_caller(None, "alice"));
+        assert_ne!(label, user_caller(Some("globex"), "alice"));
+    }
+
+    #[test]
+    fn only_the_plain_end_of_a_transaction_is_free() {
+        for sql in [
+            "COMMIT",
+            " rollback; ",
+            "END\0",
+            "Commit Work;",
+            "ABORT TRANSACTION",
+        ] {
+            assert!(ends_transaction(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            "BEGIN",
+            "COMMIT; SELECT 1",
+            "ROLLBACK TO SAVEPOINT a",
+            "COMMIT PREPARED 'x'",
+            "SELECT 1",
+        ] {
+            assert!(!ends_transaction(sql), "{sql}");
+        }
     }
 
     #[test]

@@ -151,7 +151,23 @@ struct VersionedLease {
 /// of "this backend can enforce CAS" — backends that cannot
 /// (Turso, D1, plain HTTP without ETag) deliberately do not
 /// implement the trait, so wiring them into a `LeaseStore` becomes
-/// a compile error rather than a runtime fail-closed.
+/// a compile error rather than a runtime fail-closed:
+///
+/// ```
+/// use reddb_server::replication::lease::LeaseStore;
+/// use reddb_server::storage::backend::AtomicRemoteBackend;
+/// fn store(backend: std::sync::Arc<dyn AtomicRemoteBackend>) -> LeaseStore {
+///     LeaseStore::new(backend)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use reddb_server::replication::lease::LeaseStore;
+/// use reddb_server::storage::backend::RemoteBackend;
+/// fn store(backend: std::sync::Arc<dyn RemoteBackend>) -> LeaseStore {
+///     LeaseStore::new(backend)
+/// }
+/// ```
 pub struct LeaseStore {
     backend: Arc<dyn AtomicRemoteBackend>,
     prefix: String,
@@ -178,6 +194,18 @@ impl LeaseStore {
         match std::env::var("RED_LEASE_PREFIX") {
             Ok(prefix) if !prefix.trim().is_empty() => store.with_prefix(prefix),
             _ => store,
+        }
+    }
+
+    /// The same store, with no request longer than `limit` where the backend
+    /// can limit one.
+    pub(crate) fn with_request_limit(self: Arc<Self>, limit: std::time::Duration) -> Arc<Self> {
+        match self.backend.with_request_limit(limit) {
+            Some(backend) => Arc::new(Self {
+                backend,
+                prefix: self.prefix.clone(),
+            }),
+            None => self,
         }
     }
 
@@ -405,6 +433,10 @@ impl LeaseStore {
     /// `Stale` if the holder/generation no longer matches what's
     /// currently published. The returned lease is the new
     /// in-effect record.
+    ///
+    /// A [`LeaseError::Backend`] says nothing about the owner: the caller may
+    /// call again. If the lost answer belonged to a write that arrived, the
+    /// next call finds this holder and generation and renews from there.
     pub fn refresh(&self, lease: &WriterLease, ttl_ms: u64) -> Result<WriterLease, LeaseError> {
         let now_ms = crate::utils::now_unix_millis();
         let observed = self.current_versioned(&lease.database_key)?;
@@ -422,10 +454,18 @@ impl LeaseStore {
                         err,
                         LeaseError::Backend(BackendError::PreconditionFailed(_))
                     ) {
+                        let observed = self.current(&lease.database_key)?;
+                        // Only this holder writes its generation, so an earlier
+                        // refresh without an answer arrived in between.
+                        if observed.as_ref().is_some_and(|o| {
+                            o.holder_id == lease.holder_id && o.generation == lease.generation
+                        }) {
+                            return Err(err);
+                        }
                         return Err(LeaseError::Stale {
                             attempted_holder: lease.holder_id.clone(),
                             attempted_generation: lease.generation,
-                            observed: self.current(&lease.database_key)?,
+                            observed,
                         });
                     }
                     return Err(err);

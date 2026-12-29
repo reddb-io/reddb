@@ -1356,6 +1356,16 @@ fn star_and_column_layout() {
         collect_visible_columns(&[projected.clone(), sparse]),
         ["extra", "nickname", "quantity"]
     );
+    // One record of many is enough, wherever it stands.
+    for at in 0..30 {
+        let mut records = vec![projected.clone(); 30];
+        records[at].set("rare", Value::Integer(7));
+        assert_eq!(
+            collect_visible_columns(&records),
+            ["nickname", "quantity", "rare"],
+            "{at}"
+        );
+    }
     assert_eq!(
         collect_visible_columns(&[projected.clone(), projected]),
         ["nickname", "quantity"]

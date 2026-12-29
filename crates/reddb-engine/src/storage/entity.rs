@@ -40,6 +40,42 @@ pub enum EntityKind {
     QueueMessage { queue: String, position: u64 },
 }
 
+/// Which kinds of entities there are. Nodes and edges count as one kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntityKinds(u8);
+
+impl EntityKinds {
+    pub const TABLE: Self = Self(1);
+    pub const GRAPH: Self = Self(1 << 1);
+    pub const VECTOR: Self = Self(1 << 2);
+    pub const TIME_SERIES: Self = Self(1 << 3);
+    pub const QUEUE: Self = Self(1 << 4);
+    /// Nothing is known, so every kind is possible.
+    pub(crate) const ANY: Self = Self((1 << 5) - 1);
+
+    pub fn of(kind: &EntityKind) -> Self {
+        match kind {
+            EntityKind::TableRow { .. } => Self::TABLE,
+            EntityKind::GraphNode(_) | EntityKind::GraphEdge(_) => Self::GRAPH,
+            EntityKind::Vector { .. } => Self::VECTOR,
+            EntityKind::TimeSeriesPoint(_) => Self::TIME_SERIES,
+            EntityKind::QueueMessage { .. } => Self::QUEUE,
+        }
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn is_one(self) -> bool {
+        self.0.count_ones() == 1
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GraphNodeKind {
     pub label: String,

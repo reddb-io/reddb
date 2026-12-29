@@ -70,6 +70,13 @@ thread_local! {
     static THREAD_FENCES: RefCell<Vec<ThreadFenceState>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether this thread holds the publication fence of any store, whole or for
+/// one collection.
+#[inline]
+pub(crate) fn any_held_by_this_thread() -> bool {
+    THREAD_FENCES.with(|cell| !cell.borrow().is_empty())
+}
+
 /// Deterministic FNV-1a stripe selector for a canonical collection name.
 #[inline]
 pub(crate) fn collection_stripe_index(collection: &str) -> usize {
@@ -83,6 +90,12 @@ pub(crate) fn collection_stripe_index(collection: &str) -> usize {
     }
     let mixed = hash ^ (hash >> 32) ^ (hash >> 16);
     (mixed as usize) & (COLLECTION_STRIPES - 1)
+}
+
+/// Whether this thread holds a fence of any store, shared or exclusive.
+#[inline]
+pub(crate) fn held_by_current_thread() -> bool {
+    THREAD_FENCES.with(|cell| !cell.borrow().is_empty())
 }
 
 /// Two-level reentrant publication fence coordinating concurrent single-
@@ -218,6 +231,13 @@ impl PublicationFence {
                 }
             }
         });
+    }
+
+    pub(super) fn wait_for_exclusive_writer(&self) {
+        if !self.is_owned_by_current_thread() {
+            let slot = THREAD_BARRIER_SLOT.with(|&slot| slot);
+            drop(self.barrier_slots[slot].0.read());
+        }
     }
 
     /// Acquire the global exclusive publication barrier (reentrant for the

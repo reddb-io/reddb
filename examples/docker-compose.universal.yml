@@ -32,16 +32,11 @@ services:
       REDDB_REPLICA_COUNT: "0"
       RED_BACKEND: "fs"
       RED_FS_PATH: "/backups"
-      # Without this, the snapshots go to /data/backups instead of /backups.
-      REDDB_LOCAL_BACKEND_ROOT: "/"
       RED_AUTO_RESTORE: "true"
       RED_BACKUP_ON_SHUTDOWN: "true"
-      # No environment variable turns on regular backups. For one a day, run this
-      # once and restart the container:
-      #   curl -X PUT http://localhost:5000/config/backup.enabled -d '{"value": true}'
-      #   curl -X PUT http://localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
-      # The server never removes old backups, and each one is a full copy. Delete
-      # old ones with your own job: docs/legacy/operations/backup.md
+      # One backup a day. Keep the newest 14; each one is a full copy.
+      RED_BACKUP_INTERVAL_SECS: "86400"
+      RED_BACKUP_RETENTION_COUNT: "14"
       RED_MAX_DB_SIZE_BYTES: "10737418240"
       RED_MAX_BATCH_SIZE: "10000"
       RED_MAX_QUERY_DURATION_MS: "30000"

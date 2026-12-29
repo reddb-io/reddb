@@ -11,6 +11,7 @@
 //! - User/Password login -> session token
 //! - API key -> direct auth with assigned role
 
+pub(crate) mod account_changes;
 pub mod action_catalog;
 #[cfg(not(target_family = "wasm"))]
 pub mod browser_token;

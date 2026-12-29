@@ -8,6 +8,8 @@ use crate::physical::{CollectionContract, ContractOrigin};
 use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
 use reddb_rql::ast::ConfigValueType;
 
+use super::authz::policy_columns::runtime_iam_context;
+use super::execution_context::caller_account;
 use super::impl_core::{current_auth_identity, current_connection_id, current_tenant};
 use super::*;
 
@@ -287,12 +289,7 @@ impl RedDBRuntime {
             | ConfigCommand::History { collection, .. }
             | ConfigCommand::List { collection, .. }
             | ConfigCommand::Watch { collection, .. } => {
-                let snapshot = self.inner.db.snapshot().catalog_model_snapshot();
-                let Some(actual_model) = snapshot
-                    .collections
-                    .iter()
-                    .find(|c| c.name == *collection)
-                    .map(|c| c.declared_model.unwrap_or(c.model))
+                let Some(actual_model) = self.inner.db.snapshot().collection_model(collection)
                 else {
                     return Ok(());
                 };
@@ -604,13 +601,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.snapshot().store().delete(collection, id);
-            let _ = self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            );
+            let _ = self.remove_config_rows(collection, &[id]);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -625,6 +616,7 @@ impl RedDBRuntime {
                     if let Some(mode) =
                         crate::auth::enforcement_mode::PolicyEnforcementMode::parse(text)
                     {
+                        let _answers = self.forget_answers_after();
                         auth_store
                             .try_set_enforcement_mode(mode)
                             .map_err(|error| RedDBError::Query(error.to_string()))?;
@@ -776,13 +768,7 @@ impl RedDBRuntime {
             None,
             &evidence,
         ) {
-            let _ = self.inner.db.snapshot().store().delete(collection, id);
-            let _ = self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            );
+            let _ = self.remove_config_rows(collection, &[id]);
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -1043,6 +1029,11 @@ impl RedDBRuntime {
             )?;
             return Ok(());
         }
+        // Two first values at once make one contract, with one creator.
+        let _publication = store.vault_publication_lock.lock();
+        if self.db().collection_contract(collection).is_some() {
+            return Ok(());
+        }
         let now = current_unix_ms();
         self.inner
             .db
@@ -1133,20 +1124,19 @@ impl RedDBRuntime {
                 .map(|version| version.id);
             return self.insert_vcs_state_version(collection, entity, previous);
         }
-        let id = self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .insert(collection, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            collection,
-            id.raw(),
-            "config_row",
-        )?;
+        let store = self.inner.db.snapshot().store();
+        let (id, records) = self.add_row(collection, "config_row", false, || {
+            store
+                .insert(collection, entity)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
+        self.announce_new_row(collection, "config_row", id, records)?;
         Ok(id)
+    }
+
+    fn remove_config_rows(&self, collection: &str, ids: &[EntityId]) -> RedDBResult<()> {
+        let (removed, records) = self.remove_rows(collection, "config_row", ids)?;
+        self.announce_removed_rows(collection, "config_row", &removed, records)
     }
 
     fn latest_config_version(
@@ -1255,19 +1245,12 @@ impl RedDBRuntime {
         }
         versions.sort_by_key(|(version, _)| *version);
         let drop_count = versions.len() - CONFIG_HISTORY_LIMIT;
-        let store = self.inner.db.snapshot().store();
-        for (_, id) in versions.into_iter().take(drop_count) {
-            store
-                .delete(collection, id)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
-                collection,
-                id.raw(),
-                "config_row",
-            )?;
-        }
-        Ok(())
+        let old: Vec<_> = versions
+            .iter()
+            .take(drop_count)
+            .map(|(_, id)| *id)
+            .collect();
+        self.remove_config_rows(collection, &old)
     }
 
     fn authorize_config_write_for_event(&self, collection: &str, key: &str) -> ConfigMutationAuthz {
@@ -1287,16 +1270,8 @@ impl RedDBRuntime {
             };
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let principal_id = caller_account(&principal);
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         let gate = crate::auth::managed_config::ManagedConfigGate::new(
             self.inner.config_registry.as_ref(),
         );
@@ -1419,7 +1394,7 @@ impl RedDBRuntime {
         let principal = current_auth_identity();
         let actor_user = principal
             .as_ref()
-            .map(|(principal, _)| crate::auth::UserId::from_parts(tenant.as_deref(), principal));
+            .map(|(principal, _)| caller_account(principal));
         let actor = actor_user
             .as_ref()
             .map(ActorRef::User)
@@ -1519,7 +1494,7 @@ impl RedDBRuntime {
             );
         };
         let tenant = current_tenant();
-        let principal_id = crate::auth::UserId::from_parts(tenant.as_deref(), &principal);
+        let principal_id = caller_account(&principal);
         let mut resource = crate::auth::policies::ResourceRef::new(
             "config",
             config_target_resource(collection, key),
@@ -1527,15 +1502,7 @@ impl RedDBRuntime {
         if let Some(ref tenant) = tenant {
             resource = resource.with_tenant(tenant.clone());
         }
-        let ctx = crate::auth::policies::EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::utils::now_unix_millis() as u128,
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal_id.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal_id, tenant.as_deref());
         if action == "config:write" {
             let gate = crate::auth::managed_config::ManagedConfigGate::new(
                 self.inner.config_registry.as_ref(),

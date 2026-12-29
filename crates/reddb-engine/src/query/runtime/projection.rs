@@ -232,66 +232,10 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
         .collect()
 }
 
+/// The columns of `SELECT *`: every one that some record has.
 pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
-    // Uniform-schema fast path: for table-row result sets every record
-    // carries the same key set. Sample the first record, then spot-check
-    // a few more. If everything matches, return the sampled keys — we
-    // skip iterating the remaining ~thousands of records and their
-    // HashSet churn. This was the dominant cost on SELECT * workloads
-    // (~32% of query time after the cross-index fix).
-    if let Some(first) = records.first() {
-        // column_names() merges columnar side-channel + HashMap so
-        // scan fast-path rows contribute their schema.
-        let first_cols = first.column_names();
-        let mut seen: std::collections::HashSet<String> =
-            std::collections::HashSet::with_capacity(first_cols.len());
-        let mut keys: Vec<String> = Vec::with_capacity(first_cols.len());
-        for key in &first_cols {
-            let k: &str = key;
-            if !k.starts_with('_') && seen.insert(k.to_string()) {
-                keys.push(k.to_string());
-            }
-        }
-
-        let n = records.len();
-        let step = (n / 8).max(1);
-        let mut uniform = true;
-        let mut idx = step;
-        while idx < n {
-            let rec = &records[idx];
-            for key in rec.column_names() {
-                let k: &str = &key;
-                if k.starts_with('_') {
-                    continue;
-                }
-                if !seen.contains(k) {
-                    uniform = false;
-                    break;
-                }
-            }
-            if !uniform {
-                break;
-            }
-            idx += step;
-        }
-
-        if uniform {
-            keys.sort();
-            return keys;
-        }
-    }
-
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for record in records {
-        for key in record.column_names() {
-            let k: &str = &key;
-            if !k.starts_with('_') && !seen.contains(k) {
-                seen.insert(k.to_string());
-            }
-        }
-    }
-    let mut columns: Vec<String> = seen.into_iter().collect();
-    columns.sort();
+    let mut columns = UnifiedRecord::names_of_all(records);
+    columns.retain(|name| !name.starts_with('_'));
     columns
 }
 

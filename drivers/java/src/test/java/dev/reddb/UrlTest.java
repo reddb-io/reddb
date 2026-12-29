@@ -157,4 +157,46 @@ class UrlTest {
         String s = "red://user:pw@host:5050?token=t";
         assertEquals(s, Url.parse(s).original());
     }
+
+    @Test
+    void tlsParameterMeansTheTlsScheme() {
+        for (String value : new String[] {"true", "TRUE", "1"}) {
+            assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?tls=" + value).kind());
+            assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?tls=" + value).kind());
+        }
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?proto=redwires").kind());
+        assertEquals(Url.Kind.HTTPS, Url.parse("red://host:1?proto=https").kind());
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?proto=grpc").kind());
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?proto=grpcs").kind());
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?tls=false").kind());
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?tls=false").kind());
+    }
+
+    @Test
+    void sslmodeMeansTheTlsScheme() {
+        for (String mode : new String[] {"require", "verify-ca", "Verify-Full"}) {
+            assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?sslmode=" + mode).kind());
+            assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?sslmode=" + mode).kind());
+        }
+        assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?sslmode=disable").kind());
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?sslmode=disable").kind());
+        assertEquals(Url.Kind.HTTPS, Url.parse("http://host:1?proto=https").kind());
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?ca=/x.pem").kind());
+        assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?cert=/x.pem&tls=true").kind());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "red://host:1?sslmode=verify_full", "red://host:1?proto=redss", "reds://host:1?proto=redss",
+        "http://host:1?proto=redss", "red://host:1?ca=/x.pem", "http://host:1?cert=/x.pem",
+        "red://host:1?key=/x.pem"})
+    void refusesAnAddressThatCannotHaveTls(String uri) {
+        assertThrows(IllegalArgumentException.class, () -> Url.parse(uri));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"yes", "ture", ""})
+    void refusesAnUnknownTlsValue(String value) {
+        assertThrows(IllegalArgumentException.class, () -> Url.parse("red://host:1?tls=" + value));
+    }
 }

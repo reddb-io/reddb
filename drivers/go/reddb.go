@@ -275,6 +275,11 @@ func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	if parsed.Kind == KindEmbedded {
 		return connectEmbedded(parsed.Path)
 	}
+	if isPlain(parsed.Kind) && (o.TLSRootCAs != nil || len(o.TLSCertificates) > 0 ||
+		o.TLSServerName != "" || o.TLSInsecureSkipVerify) {
+		return nil, NewError(CodeUnparseableURI,
+			"WithTLSConfig needs TLS: use a TLS scheme such as reds://, or tls=true")
+	}
 	return connectRouted(ctx, parsed, &o)
 }
 

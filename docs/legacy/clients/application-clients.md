@@ -41,6 +41,12 @@ before `ACK`, so handlers must be idempotent. The server-issued `delivery_id`
 is opaque and must be returned unchanged. Do not acknowledge a message when it
 is received and do not derive an ACK handle from the payload or message ID.
 
+For a `WORK` queue, `MAX_ATTEMPTS 3` allows one delivery and up to two retries.
+A NACK on the third delivery moves the job to the configured dead-letter queue
+or drops it if there is none. A retry delay controls when the job can return.
+Connection backoff controls when the client tries to receive again. See the
+[retry example](../data-models/queues.md#retry-policy).
+
 Workers process one delivery at a time by default. Run one worker per pod on a
 logical client dedicated to that worker. Two pods therefore already provide
 two-way parallelism. The optional bounded `concurrency` setting creates

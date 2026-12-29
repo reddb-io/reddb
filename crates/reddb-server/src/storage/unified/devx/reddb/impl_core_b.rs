@@ -15,6 +15,20 @@ impl RedDB {
         };
         report = report.with_diagnostic("collections", self.collections().len().to_string());
         report = report.with_diagnostic("entities", self.stats().total_entities.to_string());
+        // The header in memory is right by then, the one in the file is not.
+        if let Some(error) = self
+            .unwritten_header
+            .get()
+            .filter(|_| self.store.ensure_pager_writeback_available().is_err())
+        {
+            report.issue(
+                "native_header",
+                format!(
+                    "the start could not write the native header again: {error}. Writes are \
+                     refused until the server is started again"
+                ),
+            );
+        }
         let catalog_consistency = consistency_report(catalog_snapshot);
         report = report.with_diagnostic(
             "catalog.declared_indexes",
@@ -393,6 +407,20 @@ impl RedDB {
             "retention.exports",
             self.options.export_retention.to_string(),
         );
+        let mut physical = self.physical_health();
+        if !physical.issues.is_empty() {
+            let _publication = self.store.vault_publication_lock.lock();
+            physical = self.physical_health();
+        }
+        report.diagnostics.append(&mut physical.diagnostics);
+        for issue in physical.issues {
+            report.issue(issue.component, issue.message);
+        }
+        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+    }
+
+    fn physical_health(&self) -> HealthReport {
+        let mut report = HealthReport::healthy();
         if let Some(path) = self.path() {
             let metadata_for_native = self.physical_metadata();
             if let Some(native_state) = self.native_physical_state() {
@@ -942,6 +970,6 @@ impl RedDB {
                 report.issue("metadata", "physical metadata is missing or unreadable");
             }
         }
-        report.with_diagnostic("paged_mode", self.paged_mode.to_string())
+        report
     }
 }

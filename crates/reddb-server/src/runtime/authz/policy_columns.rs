@@ -179,6 +179,7 @@ pub(crate) fn update_of_upsert(
         expires_at_ms: None,
         with_metadata: Vec::new(),
         returning: None,
+        keyword_names: Vec::new(),
         claim_limit: None,
         claim_exact: false,
         order_by: Vec::new(),
@@ -232,7 +233,8 @@ pub(crate) fn update_returning_columns_for_policy(
             push_returning_policy_column(&mut columns, column);
         }
     }
-    (!columns.is_empty()).then_some(columns)
+    // `*` reads the collection, also one without named columns.
+    (project_all || !columns.is_empty()).then_some(columns)
 }
 
 pub(crate) fn collect_returning_star_columns(
@@ -847,18 +849,22 @@ fn is_constant(column: &str) -> bool {
     column.starts_with(CONSTANT)
 }
 
+/// What the conditions of a policy can ask: who is logged in (`account`, see
+/// [`caller_account`](super::super::execution_context::caller_account)) and
+/// for which `tenant` the statement works.
 pub(crate) fn runtime_iam_context(
     role: crate::auth::Role,
+    account: &crate::auth::UserId,
     tenant: Option<&str>,
 ) -> crate::auth::policies::EvalContext {
     crate::auth::policies::EvalContext {
-        principal_tenant: tenant.map(|t| t.to_string()),
+        principal_tenant: account.tenant.clone(),
         current_tenant: tenant.map(|t| t.to_string()),
         peer_ip: None,
         mfa_present: false,
         now_ms: crate::auth::now_ms(),
         principal_is_admin_role: role == crate::auth::Role::Admin,
-        principal_is_platform_scoped: tenant.is_none(),
+        principal_is_platform_scoped: account.tenant.is_none(),
     }
 }
 

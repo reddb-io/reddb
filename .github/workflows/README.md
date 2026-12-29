@@ -4,9 +4,71 @@ Only `quick-checks.yml` runs on PRs, merge groups and pushes to
 main or develop. It checks manifests, workflow policy, version consistency and
 small fixtures on one Ubuntu runner with a three-minute limit. When those pass
 and code changed, a second job compiles the tests of every crate, without
-running them. Core CI runs once per night on the default branch at 05:23 UTC
-(02:23 in São Paulo). It runs the standard unit and integration shards outside
-the publication workflow. A nightly failure does not hold up a release.
+running them. Once a PR that changes the Rust code or its tests is no draft, the
+unit and integration tests run too, from [`tests.yml`](tests.yml).
+
+Core CI runs once per night on the default branch at 05:23 UTC (02:23 in São
+Paulo). It runs the same tests and the backup and crash drills, outside the
+publication workflow. A nightly failure does not hold up a release. It opens the
+issue "The nightly run is red", and the next green night closes it.
+
+## What a change needs before the merge
+
+| Change | Required |
+| --- | --- |
+| Documentation, workflows, benchmarks | `Quick checks` |
+| Rust tests | the same, `Compile all tests` and `Tests` |
+| Program | the same and a changeset, see [Changesets](../../.changeset/README.md) |
+| Storage, log, recovery, replication | the same, and a kill test for the new case in the PR |
+
+[`pr_rules.py`](../scripts/pr_rules.py) tells them apart by the changed files.
+`Tests` includes the existing kill and power cut tests. It takes about 35 minutes
+and starts when the PR is no draft. To run it on a branch before:
+
+```sh
+gh workflow run quick-checks.yml --ref <branch> -f tests=true
+```
+
+The version PR does not repeat `Tests`, its changes have passed them. The driver
+tests run before a release is published, not in the PR.
+
+## Automatic releases
+
+The repository variable `AUTOMATIC_RELEASES` turns them on. Anything else than
+`on`, or no variable, is a pause.
+
+```sh
+gh variable set AUTOMATIC_RELEASES --body on
+gh variable set AUTOMATIC_RELEASES --body pause
+```
+
+| When | What happens |
+| --- | --- |
+| A PR is merged | `changesets.yml` updates the version PR from all changesets on main |
+| No release is running | It starts the quick checks on the version PR, merges it when they are green, tags the version commit and starts `release.yml` |
+| A release is running | The version PR waits. The last job of the release starts `changesets.yml` again |
+| Something is red | Nothing is merged or tagged, and an issue is opened |
+
+The tag names the version commit. What reaches main while its checks run is in
+the next version. A new major version is never merged automatically. During a
+pause a manual run of `changesets.yml` opens the version PR, or tags the version
+that was merged. A pause does not stop a run that has started: cancel it too.
+Do not tag by hand while automatic releases are on.
+
+If a release fails before it is published, its tag stays and its number is lost.
+Do nothing by hand: merge the repair with its changeset, and it goes out with the
+next number.
+
+A stable version waits until the one before it is published, and `release.yml`
+refuses a version older than the published one, so `latest` never goes back.
+GitHub keeps only one waiting run: a third release tagged by hand while one runs
+and one waits cancels the waiting one. Automatic releases never tag a third.
+
+The author of the version commit and of the tag is `filipeforattini`. For the merge
+commit GitHub takes the owner of the token. The secret `RELEASE_PAT`, a token of
+`filipeforattini` for this repository with write access to contents and pull
+requests, sets the same author there. Without it the merge commit names
+`github-actions[bot]`, and everything else works.
 
 | Purpose | Workflows |
 | --- | --- |

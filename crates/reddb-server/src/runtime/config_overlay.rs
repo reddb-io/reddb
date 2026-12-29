@@ -67,11 +67,13 @@ pub fn config_file_path() -> String {
     )
 }
 
-/// Settings that the options of the start decide. The file can't set them, so
-/// a value from it must not appear in `SHOW CONFIG`.
+/// Settings that the options of the start decide, and the mode of the policies,
+/// which the store of the users holds. The file can't set them, so a value from
+/// it must not appear in `SHOW CONFIG`.
 fn decided_at_start(key: &str) -> bool {
     key == "durability.mode"
         || key.starts_with("storage.deploy.")
+        || crate::auth::enforcement_mode::check_setting(key).is_err()
         || crate::auth::login_config::WITHOUT_EFFECT.contains(&key)
 }
 
@@ -168,6 +170,10 @@ fn unused_settings(store: &UnifiedStore, path: &str) -> Vec<String> {
     for (key, value) in settings {
         // A setting that asks for a login has its own warning.
         if crate::auth::login_config::WITHOUT_EFFECT.contains(&key.as_str()) {
+            continue;
+        }
+        if let Err(reason) = crate::auth::enforcement_mode::check_setting(&key) {
+            warnings.push(format!("the configuration file {path}: {reason}"));
             continue;
         }
         let variable = match key.as_str() {
@@ -387,7 +393,8 @@ mod tests {
                 "logging": {"level": "debug"},
                 "durability": {"mode": "async"},
                 "slow_query": {"threshold_ms": 5},
-                "auth": {"enabled": true}
+                "auth": {"enabled": true},
+                "policy": {"enforcement_mode": "legacy_rbac"}
             }"#,
         )
         .expect("file");
@@ -398,7 +405,7 @@ mod tests {
         store.set_config_tree("query.max_recursion_depth", &crate::json!(1000));
         store.set_config_tree("logging.level", &crate::json!("debug"));
         let warnings = unused_settings(&store, path);
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
         let all = warnings.join("\n");
         for text in [
             "`durability.mode` has no effect",
@@ -407,6 +414,7 @@ mod tests {
             "use RED_SLOW_QUERY_THRESHOLD_MS",
             "`backup.enabled`",
             "`backup.interval_secs`",
+            "use MIGRATE POLICY MODE",
         ] {
             assert!(all.contains(text), "{text}: {all}");
         }
@@ -426,7 +434,8 @@ mod tests {
         );
         assert_eq!(store.get_config("durability.mode"), None);
         assert_eq!(store.get_config("auth.enabled"), None);
-        assert_eq!(unused_settings(&store, path).len(), 2);
+        assert_eq!(store.get_config("policy.enforcement_mode"), None);
+        assert_eq!(unused_settings(&store, path).len(), 3);
     }
 
     #[test]

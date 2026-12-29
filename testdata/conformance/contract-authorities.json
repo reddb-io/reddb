@@ -69,6 +69,12 @@
       "owns": "RedWire SCRAM-SHA-256 recorded exchanges and rejection vectors"
     },
     {
+      "id": "number-results",
+      "type": "file",
+      "path": "testdata/conformance/results/numbers.json",
+      "owns": "numbers of an answer as every language driver returns them"
+    },
+    {
       "id": "redwire-protocol-authority",
       "type": "file",
       "path": "crates/reddb-wire/tests/protocol_authority.rs",

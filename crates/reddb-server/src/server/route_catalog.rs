@@ -644,11 +644,24 @@ fn render_column_sources() -> String {
 
 pub(crate) type RouteCatalog = CommandCatalog;
 
-/// Changes the graph projections and analytics jobs of the server. HTTP and
-/// gRPC ask the same right for these.
-pub(crate) fn changes_graph_work(command: &CommandSpec) -> bool {
+/// Changes the graph projections, the analytics jobs or the stored files of the
+/// server. HTTP and gRPC ask the same right for these: `write` on the command.
+/// A checkpoint stays open to every writer, because schedulers send it. Work on
+/// the indexes or vectors of a collection checks the rights on the collection.
+pub(crate) fn needs_right_on_command(command: &CommandSpec) -> bool {
     command.method != RouteMethod::Get
-        && (command.id.starts_with("graph.jobs.") || command.id.starts_with("graph.projections."))
+        && (command.id.starts_with("graph.jobs.")
+            || command.id.starts_with("graph.projections.")
+            || matches!(
+                command.id,
+                "physical.export.create"
+                    | "physical.snapshot.create"
+                    | "physical.retention.apply"
+                    | "physical.maintenance"
+                    | "physical.metadata.rebuild"
+                    | "physical.native_header.repair"
+                    | "physical.native_state.repair"
+            ))
 }
 
 /// Whether the command `id`, which changes something, works on the whole
@@ -662,6 +675,12 @@ pub(crate) fn reaches_beyond_a_tenant(id: &str) -> bool {
             id,
             "ops.backup.trigger" | "serverless.reclaim" | "serverless.tick" | "serverless.warmup"
         )
+}
+
+/// Whether the command `id` needs a login also where requests may come without
+/// one. These work on the files of the server, with the rows of every tenant.
+pub(crate) fn needs_a_login(id: &str) -> bool {
+    reaches_beyond_a_tenant(id) && !id.starts_with("graph.")
 }
 
 /// Boundary to the ADR 0021 policy engine. Dispatchers supply a context and

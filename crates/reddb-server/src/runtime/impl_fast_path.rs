@@ -9,6 +9,7 @@ use super::execution_context::{
     current_auth_identity, current_tenant, entity_visible_under_current_snapshot,
 };
 use super::impl_core::has_scope_override_active;
+use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::mvcc::current_connection_id;
 use super::*;
 use reddb_engine::query::records::{projected_row_schema, projected_table_row};
@@ -110,6 +111,55 @@ pub(crate) struct FastParamUpdatePlan {
     /// ID replacement stays on the fast path instead of falling back to generic
     /// UPDATE whenever a table carries e.g. `idx_accounts_tenant`.
     unmodified_secondary_cols: Vec<(String, usize)>,
+    /// The statement as it was parsed, for the rights of its caller.
+    statement: QueryExpr,
+}
+
+impl FastParamUpdatePlan {
+    /// Whether nobody has replaced version `id` since it was read. `cold` is
+    /// what `try_get_cold_with_metadata` gave for it, if it came from disk.
+    /// Ask under the publication lock: nobody else replaces a version then. If
+    /// another writer was first, the full executor reports the conflict.
+    ///
+    /// A row from disk has a copy in memory as soon as anybody marks it. The
+    /// file itself, and with it the revision, stays the same.
+    fn is_still_current(
+        &self,
+        id: crate::storage::unified::EntityId,
+        cold: &Option<(Option<crate::storage::Metadata>, u64)>,
+    ) -> bool {
+        match cold {
+            Some((_, revision)) => {
+                self.manager.get_with(id, |_| ()).is_none()
+                    && self.manager.is_cold_unchanged(id, *revision)
+            }
+            None => self.manager.get_with(id, |old| old.xmax == 0) == Some(true),
+        }
+    }
+}
+
+/// `INSERT INTO <table> (<columns>) VALUES (...)` and no other clause than
+/// `RETURNING`.
+fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
+    insert.entity_type == reddb_rql::ast::InsertEntityType::Row
+        && insert.source.is_none()
+        && insert.on_conflict.is_none()
+        && insert.auto_embed.is_none()
+        && insert.ttl_ms.is_none()
+        && insert.expires_at_ms.is_none()
+        && insert.with_metadata.is_empty()
+        && !insert.columns.is_empty()
+        && !insert.value_exprs.is_empty()
+        && insert
+            .value_exprs
+            .iter()
+            .all(|row| row.len() == insert.columns.len())
+        && !super::red_schema::is_virtual_table(&insert.table)
+        && !super::is_system_schema_name(&insert.table)
+        && !insert
+            .columns
+            .iter()
+            .any(|column| super::impl_dml::resolve_sql_ttl_metadata_key(column).is_some())
 }
 
 pub(crate) struct FastParamInsertPlan {
@@ -117,8 +167,12 @@ pub(crate) struct FastParamInsertPlan {
     pub(crate) table: String,
     pub(crate) table_arc: Arc<str>,
     pub(crate) ddl_epoch: u64,
+    /// The columns that the statement names, in its order.
+    pub(crate) given_columns: Arc<Vec<String>>,
+    /// The columns that a row stores: those and the ones with a default, in the
+    /// order of the table. The same `Arc` if the statement names them like this.
     pub(crate) column_names: Arc<Vec<String>>,
-    /// Flattened `(row_count * column_names.len())` cell bindings so both
+    /// Flattened `(row_count * given_columns.len())` cell bindings so both
     /// single-row (`row_count == 1`) and multi-row parameterized batches
     /// (`VALUES ($1,$2), ($3,$4), ...`) skip per-statement RQL lexing/parsing.
     row_count: usize,
@@ -126,9 +180,14 @@ pub(crate) struct FastParamInsertPlan {
     expected_param_count: usize,
     pub(crate) suppress_events: bool,
     pub(crate) single_pk_stripe: Option<SinglePkStripePlan>,
+    /// Why the table is locked, if it is.
+    pub(crate) table_lock: TableLockReason,
     pub(crate) indexed_schema: Vec<String>,
     pub(crate) indexed_slots: Vec<usize>,
     pub(crate) has_cached_indexed_slots: bool,
+    /// The statement as it was parsed, for the rights of its caller.
+    /// `None` when they were checked before the plan was made.
+    statement: Option<QueryExpr>,
 }
 
 enum RangeAccessPlan {
@@ -332,12 +391,29 @@ thread_local! {
         std::cell::RefCell::new(TlsPlanCache::default());
     #[cfg(test)]
     static FAST_PARAM_INSERT_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread sends its one-row writes to the full executor.
+    #[cfg(test)]
+    pub(crate) static SHORT_WRITES_OFF: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// One-row UPDATEs that this thread ran on the short way.
+    #[cfg(test)]
+    pub(crate) static FAST_PARAM_UPDATE_HITS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FAST_PARAM_INSERT_TX_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FAST_POINT_LOOKUP_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     #[cfg(test)]
     static FAST_POINT_LOOKUP_DOC_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many statements of one runtime took each short way, on any thread.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct ShortWays {
+    pub(super) updates: std::sync::atomic::AtomicU64,
+    pub(super) inserts: std::sync::atomic::AtomicU64,
+    pub(super) reads: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(test)]
@@ -420,6 +496,49 @@ fn split_trailing_int_eq_literal(query: &str) -> Option<(String, Value)> {
     template.push_str(before_num);
     template.push_str(" $1");
     Some((template, Value::Integer(n)))
+}
+
+/// `n = 5, note = 'x'` with the values taken out: `n = $2, note = $3`, and the
+/// values. `None` for everything but plain names with whole numbers or simple
+/// strings, which the parser has to read.
+fn split_set_literals(set_clause: &str) -> Option<(String, Vec<Value>)> {
+    let mut template = String::with_capacity(set_clause.len() + 8);
+    let mut values = Vec::new();
+    let mut rest = set_clause.trim_start();
+    loop {
+        let (column, after) = rest.split_once('=')?;
+        if !is_plain_rql_ident(column.trim_end()) {
+            return None;
+        }
+        let after = after.trim_start();
+        let (value, after) = if let Some(text) = after.strip_prefix('\'') {
+            let (text, after) = text.split_once('\'')?;
+            // `''` is a quote inside of the string.
+            if text.contains('\\') || after.starts_with('\'') {
+                return None;
+            }
+            (Value::text(text), after)
+        } else {
+            let end = after
+                .find(|c: char| c == ',' || c.is_ascii_whitespace())
+                .unwrap_or(after.len());
+            let (number, after) = after.split_at(end);
+            if number.starts_with('+') {
+                return None;
+            }
+            (Value::Integer(number.parse().ok()?), after)
+        };
+        values.push(value);
+        template.push_str(column.trim_end());
+        // `$1` is the key.
+        template.push_str(&format!(" = ${}", values.len() + 1));
+        let after = after.trim_start();
+        if after.is_empty() {
+            return Some((template, values));
+        }
+        rest = after.strip_prefix(',')?.trim_start();
+        template.push_str(", ");
+    }
 }
 
 /// Split an autocommit SQL literal `IN` lookup of the form
@@ -1656,6 +1775,10 @@ thread_local! {
     /// committed. A hook of the index store turns the fast way off.
     pub(crate) static FAST_UPDATE_LOGGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// Called when a fast update of this thread has read its row and not yet
+    /// locked the store to replace it.
+    pub(crate) static FAST_UPDATE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether the text before `WHERE` selects the plain row.
@@ -1758,10 +1881,9 @@ impl RedDBRuntime {
                 return None;
             }
             let col_idx = plan
-                .column_names
+                .given_columns
                 .iter()
-                .position(|c| c.eq_ignore_ascii_case(&shard_col))
-                .unwrap_or(0);
+                .position(|c| c.eq_ignore_ascii_case(&shard_col))?;
             let value = match plan.cells.get(col_idx)? {
                 FastInsertCell::Param(idx) => params.get(*idx)?.clone(),
                 FastInsertCell::Literal(val) => val.clone(),
@@ -1860,6 +1982,9 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if self.db().store().save_holds_writers() {
+            return None;
+        }
         if params.is_empty() {
             if let Some(result) = self.try_fast_entity_lookup(query) {
                 return Some(result);
@@ -1956,18 +2081,23 @@ impl RedDBRuntime {
         self.execute_fast_int_in_lookup_plan(query, &plan, &ints)
     }
 
+    /// Nothing about this session changes what a statement does or may do,
+    /// apart from a login.
     #[inline]
-    fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
-        if has_scope_override_active()
+    fn fast_path_session_is_plain(&self, conn_id: u64) -> bool {
+        !(has_scope_override_active()
             || self.inner.query_audit.has_rules()
             || self.resource_limits().read_execution_limits_enabled()
             || crate::runtime::function_budget::stored_function_active()
             || current_tenant().is_some()
-            || current_auth_identity().is_some()
             || super::execution_context::anonymous_request_active()
             || self.graph_insert_xid().is_some()
-            || self.inner.transaction_state.local_tenant(conn_id).is_some()
-        {
+            || self.inner.transaction_state.local_tenant(conn_id).is_some())
+    }
+
+    #[inline]
+    fn fast_path_base_context_eligible(&self, conn_id: u64) -> bool {
+        if !self.fast_path_session_is_plain(conn_id) || current_auth_identity().is_some() {
             return false;
         }
         if self
@@ -1986,6 +2116,58 @@ impl RedDBRuntime {
         true
     }
 
+    /// The same for a write by key, which a caller with a login may also send.
+    /// Its plan must ask `caller_may_write` at every execution. Reads must not
+    /// use this: nothing on their short way applies policies or masks.
+    #[inline]
+    fn fast_write_context_eligible(&self, conn_id: u64) -> bool {
+        #[cfg(test)]
+        if SHORT_WRITES_OFF.get() {
+            return false;
+        }
+        if current_auth_identity().is_none() {
+            return self.fast_path_base_context_eligible(conn_id);
+        }
+        self.fast_path_session_is_plain(conn_id)
+            && super::execution_context::current_auth_principal()
+                .is_some_and(|user| user.tenant.is_none())
+    }
+
+    /// Whether the caller may run `statement`, a write to `table`, on the short
+    /// way. These are the checks of the full executor, called again for every
+    /// execution, so a right that was taken away counts at once. Whatever they
+    /// refuse goes to the full executor, which answers with the error.
+    ///
+    /// `values` are the ones that `statement` has only parameters for.
+    ///
+    /// Call it with the statement lock held and the plan's `ddl_epoch`
+    /// compared, and before anything looks for the row.
+    fn caller_may_write<'a>(
+        &self,
+        table: &str,
+        statement: Option<&QueryExpr>,
+        values: impl Iterator<Item = &'a Value>,
+    ) -> bool {
+        let Some((_, role)) = current_auth_identity() else {
+            return true;
+        };
+        let Some(statement) = statement else {
+            return false;
+        };
+        super::statement_frame::Privilege::Write.is_satisfied_by(role)
+            && !self.has_masked_tables()
+            && !self.is_rls_enabled(table)
+            && self
+                .validate_model_operations_before_auth(statement)
+                .is_ok()
+            && self.check_query_privilege(statement).is_ok()
+            && match statement {
+                QueryExpr::Insert(insert) => self.check_insert_column_policy(insert).is_ok(),
+                _ => true,
+            }
+            && !self.values_need_check(statement, values)
+    }
+
     #[inline]
     pub(crate) fn fast_point_lookup_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
@@ -1996,7 +2178,7 @@ impl RedDBRuntime {
     #[inline]
     fn fast_param_insert_context_eligible(&self) -> bool {
         let conn_id = current_connection_id();
-        if !self.fast_path_base_context_eligible(conn_id)
+        if !self.fast_write_context_eligible(conn_id)
             || super::execution_context::VisitorInsert::active()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
         {
@@ -2013,6 +2195,16 @@ impl RedDBRuntime {
             return false;
         }
         true
+    }
+
+    #[inline]
+    fn fast_param_update_context_eligible(&self) -> bool {
+        // An UPDATE in a transaction needs its snapshot and its undo record.
+        !self
+            .inner
+            .transaction_state
+            .in_transaction(current_connection_id())
+            && self.fast_param_insert_context_eligible()
     }
 
     /// Statement lock for writes that run without a `StatementExecutionFrame`,
@@ -3027,6 +3219,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
+            let reads = &self.inner.short_ways.reads;
+            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if plan.is_document() {
                 FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -4195,6 +4389,9 @@ impl RedDBRuntime {
     /// Compiled zero-parse fast path for single-PK autocommit relational
     /// `UPDATE <table> SET <non_indexed_cols> = <expr> WHERE <pk> = $p` (`M-14`).
     ///
+    /// Also for a caller with a login (`caller_may_write`) and beside open
+    /// transactions of other connections (`B-888`).
+    ///
     /// Skips per-statement RQL lexing/parsing, `compile_update_plan`, `Snapshot`
     /// allocation, `DmlTargetScan`, and `RowPublicationQueue`, releasing
     /// `vault_publication_lock` BEFORE `fdatasync` so concurrent updates coalesce
@@ -4211,22 +4408,7 @@ impl RedDBRuntime {
         if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
-            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-            || super::execution_context::VisitorInsert::active()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
-            return None;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if !self.fast_param_update_context_eligible() {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -4251,22 +4433,7 @@ impl RedDBRuntime {
         if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
             return None;
         }
-        if !self.fast_point_lookup_context_eligible()
-            || self.inner.transaction_state.has_active_transactions()
-            || self.primary_replication().is_some()
-            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-            || super::execution_context::VisitorInsert::active()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if self.index_store_ref().mutation_hook.lock().is_some() {
-            return None;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some()
-            && !crate::cluster::live_coordinator::in_cluster_local_exec()
-        {
+        if !self.fast_param_update_context_eligible() {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -4275,14 +4442,26 @@ impl RedDBRuntime {
             )));
         }
         let (template, literal_val) = split_trailing_int_eq_literal(query)?;
-        // Only intercept ad-hoc literal updates whose SET RHS is a constant
-        // arithmetic delta (`col = col +/- k`, e.g. `balance = balance + 1`),
-        // so ad-hoc statements with varying SET literals (`SET balance = 7000
-        // WHERE id = 7`) don't thrash `fast_param_update_cache` and instead
-        // share one normalized entry in `query_cache`.
         let set_pos = template.to_ascii_uppercase().find(" SET ")?;
         let where_pos = template.to_ascii_uppercase().rfind(" WHERE ")?;
         let set_clause = template.get(set_pos + 5..where_pos)?;
+        // The plan belongs to the text, so the values leave it: one plan for
+        // `SET n = 5` and `SET n = 6`.
+        if let Some((assignments, values)) = split_set_literals(set_clause) {
+            let sql = format!(
+                "{}{assignments}{}",
+                &template[..set_pos + 5],
+                &template[where_pos..]
+            );
+            let plan = self.resolve_fast_param_update_plan(&sql)?;
+            let params: Vec<Value> = std::iter::once(literal_val).chain(values).collect();
+            if plan.expected_param_count != params.len() {
+                return None;
+            }
+            return self.execute_fast_param_update_plan(query, &plan, &params);
+        }
+        // Of the others only `col = col +/- k`. A plan for every other text
+        // would push the useful ones out of the cache.
         if !set_clause.contains('+') && !set_clause.contains('-') {
             return None;
         }
@@ -4368,8 +4547,8 @@ impl RedDBRuntime {
         sql: &str,
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamUpdatePlan>, ()>> {
-        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Update(uq) = parsed else {
+        let statement = reddb_rql::modes::parse_multi(sql).ok()?;
+        let QueryExpr::Update(uq) = statement.clone() else {
             return None;
         };
         if uq.target != reddb_rql::ast::UpdateTarget::Rows
@@ -4626,6 +4805,7 @@ impl RedDBRuntime {
             pk_hash_index,
             pk_hash_index_gen,
             unmodified_secondary_cols,
+            statement,
         })))
     }
 
@@ -4642,6 +4822,7 @@ impl RedDBRuntime {
             || plan.manager.has_any_metadata_expiry_versions()
             || plan.manager.column_schema_epoch() != plan.schema_epoch
             || !self.inner.pending_claim_locks.read().is_empty()
+            || !self.caller_may_write(&plan.table, Some(&plan.statement), params.iter())
         {
             return None;
         }
@@ -4779,6 +4960,13 @@ impl RedDBRuntime {
             }
         }
         let logical_id = target_logical?;
+        // Waits for a transaction that locked the row with `FOR UPDATE`, and
+        // makes such a read wait for this statement.
+        let _row_reservation =
+            match self.reserve_table_rows(&plan.table, vec![logical_id], false, false) {
+                Ok(rows) => rows,
+                Err(error) => return Some(Err(error)),
+            };
         let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
         let _rmw_guard = rmw_lock.lock();
 
@@ -4971,8 +5159,21 @@ impl RedDBRuntime {
         if let Err(error) = store.ensure_entity_replicable(&new_version) {
             return Some(Err(error.into()));
         }
+        // A primary and a server without a data file keep every version in
+        // memory, so the budget is asked before one is added. Held until the
+        // version is in place.
+        let _memory = if self.primary_replication().is_some() || self.keeps_rows_in_memory() {
+            Some(self.try_reserve_new_version(&plan.table, &new_version)?)
+        } else {
+            None
+        };
 
-        let xid = snap_mgr.begin_in(&plan.table);
+        let xid = snap_mgr.begin_listed_in(&plan.table);
+        let closes = crate::storage::transaction::snapshot::ClosedVersion {
+            id: old_id,
+            row: Some(logical_id),
+        };
+        snap_mgr.will_close(xid, &plan.table, Some(closes));
         let new_id = store.next_entity_id();
         old_version.set_xmax(xid);
         new_version.id = new_id;
@@ -4995,11 +5196,43 @@ impl RedDBRuntime {
             fields
         };
 
+        plan.pk_hash_index
+            .adopt_for_update(pk_key.as_bytes(), old_id);
+        if !secondary_fields.is_empty() {
+            idx_store
+                .hash
+                .paged_overlay_adopt(&plan.table, old_id, &secondary_fields);
+        }
+
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
-        let persist_res = {
+        #[cfg(test)]
+        if let Some(pause) = FAST_UPDATE_READ.take() {
+            pause();
+        }
+        let mut records = self.statement_records(1);
+        let persist_res = if let Some(records) = &mut records {
+            let logged = self.log_point_update_with_record(
+                plan,
+                old_version,
+                new_version,
+                cold_old_hint,
+                coerced_pk.as_ref(),
+                xid,
+            );
+            let Some(logged) = logged else {
+                snap_mgr.rollback(xid);
+                return None;
+            };
+            logged.map(|last_lsn| records.last_lsn = last_lsn)
+        } else {
             let publication = store.lock_publication_for_collection(&plan.table);
+            if !plan.is_still_current(old_id, &cold_old_hint) {
+                drop(publication);
+                snap_mgr.rollback(xid);
+                return None;
+            }
             match store.install_versioned_table_row_update_enqueued_with_cold_hint(
                 &plan.table,
                 old_version,
@@ -5019,6 +5252,7 @@ impl RedDBRuntime {
                 }
                 Err(error) => Err(error),
             }
+            .map_err(|error| RedDBError::Internal(error.to_string()))
         };
         if let Err(error) = persist_res {
             let _ = self.revive_versioned_update(
@@ -5027,9 +5261,10 @@ impl RedDBRuntime {
                 new_id,
                 xid,
                 0,
-                topology_lock.read_recursive(),
+                topology_lock.read(),
             );
-            return Some(Err(RedDBError::Internal(error.to_string())));
+            snap_mgr.rollback(xid);
+            return Some(Err(error));
         }
 
         #[cfg(test)]
@@ -5042,7 +5277,7 @@ impl RedDBRuntime {
         // Inserting `new_id` BEFORE `snap_mgr.commit(xid)` and removing `old_id`
         // AFTER guarantees readers never observe an empty candidate window.
         {
-            let _idx_mut = idx_store.begin_indexed_mutation(&plan.table);
+            let _idx_mut = self.begin_row_mutation(&plan.table);
             let _ = plan
                 .pk_hash_index
                 .insert_for_update(pk_key.as_bytes(), new_id);
@@ -5068,23 +5303,98 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
 
-        if let Err(err) = self.cdc_emit_with_replaced_id(
+        // The same event as the full executor.
+        self.inner.cdc.emit_with_columns(
             crate::replication::cdc::ChangeOperation::Update,
             &plan.table,
-            new_id.raw(),
+            logical_id.raw(),
             "row",
-            Some(old_id),
-        ) {
-            return Some(Err(err));
-        }
+            None,
+        );
         self.note_table_write_with_ranges(&plan.table, true);
+        // Last: the row is stored, also when no replica answers in time.
+        if let Some(records) = records {
+            if let Err(error) = records.send() {
+                return Some(Err(error));
+            }
+        }
+        #[cfg(test)]
+        FAST_PARAM_UPDATE_HITS.with(|hits| hits.set(hits.get() + 1));
 
+        #[cfg(test)]
+        self.inner
+            .short_ways
+            .updates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
             1,
             "update",
             "runtime-dml-fast",
         )))
+    }
+
+    /// On a primary: stores the new version of a row and logs what the replicas
+    /// get for it in the same batch, so a crash keeps both or neither (B-452).
+    ///
+    /// Returns the position of the record when the batch is on disk. After an
+    /// error the caller takes the row back. `None`: another writer has replaced
+    /// the old version since it was read, and nothing was changed here.
+    fn log_point_update_with_record(
+        &self,
+        plan: &FastParamUpdatePlan,
+        old_version: crate::storage::UnifiedEntity,
+        new_version: crate::storage::UnifiedEntity,
+        cold_old_hint: Option<(Option<crate::storage::Metadata>, u64)>,
+        key: &Value,
+        xid: u64,
+    ) -> Option<RedDBResult<u64>> {
+        let store = self.inner.db.snapshot().store();
+        let (old_id, new_id) = (old_version.id, new_version.id);
+        let mut replaced = false;
+        let install = || {
+            if !plan.is_still_current(old_id, &cold_old_hint) {
+                replaced = true;
+                return Err(RedDBError::Internal("the row was replaced".into()));
+            }
+            store
+                .install_versioned_table_row_update_enqueued_with_cold_hint(
+                    &plan.table,
+                    old_version,
+                    new_version,
+                    None,
+                    cold_old_hint,
+                )
+                .map(drop)
+                .map_err(|error| RedDBError::Internal(error.to_string()))
+        };
+        let record = |_: &()| -> RedDBResult<Vec<crate::replication::cdc::ChangeRecord>> {
+            let row = plan
+                .manager
+                .get(new_id)
+                .ok_or_else(|| RedDBError::Internal("the updated row is missing".into()))?;
+            // An UPDATE with an assignment to the key does not come here, so
+            // the key of the old version is the one of the statement.
+            let previous_key = [(
+                plan.expected_row_schema[plan.pk_col_idx].clone(),
+                key.clone(),
+            )];
+            let mut record = self.prebuilt_record(
+                0,
+                crate::replication::cdc::ChangeOperation::Update,
+                &plan.table,
+                &row,
+                "row",
+                None,
+                &previous_key,
+            )?;
+            self.capture_publication(&mut record);
+            Ok(vec![record])
+        };
+        let logged = self
+            .change_rows_with_records(xid, None, install, record)
+            .and_then(|((), last_lsn)| last_lsn);
+        (!replaced).then_some(logged)
     }
 
     /// Compiled zero-parse fast path for parameterized relational
@@ -5173,6 +5483,15 @@ impl RedDBRuntime {
         if plan.runtime_id != self.runtime_cache_id() || plan.ddl_epoch != self.ddl_epoch() {
             return None;
         }
+        // A plan or a token can come from another caller.
+        let literals = plan.cells.iter().filter_map(|cell| match cell {
+            FastInsertCell::Literal(value) => Some(value),
+            FastInsertCell::Param(_) => None,
+        });
+        let values = params.iter().chain(literals);
+        if !self.caller_may_write(&plan.table, plan.statement.as_ref(), values) {
+            return None;
+        }
         if params.len() != plan.expected_param_count {
             // Fall back to standard binder so canonical INVALID_PARAMS error fires.
             return None;
@@ -5200,6 +5519,9 @@ impl RedDBRuntime {
             .inner
             .transaction_state
             .in_transaction(current_connection_id());
+        let _write = (!in_tx
+            && plan.row_count > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&plan.table, plan.row_count));
         if !in_tx {
             if let Err(err) = self.checkpoint_before_statement_for(
                 super::memory_admission::WritePaceScope::Collection(&plan.table),
@@ -5210,6 +5532,7 @@ impl RedDBRuntime {
 
         // Neither plan is built for a ledger or a table with signed rows.
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&plan.table);
+        let _table_lock = InsertTableLock::because(plan.table_lock);
         let inserted_res = if plan.row_count == 1 {
             let mut row = Vec::with_capacity(plan.cells.len());
             for cell in &plan.cells {
@@ -5223,13 +5546,14 @@ impl RedDBRuntime {
             }
             if in_tx {
                 self.with_deferred_store_wal_if_transaction(|| {
-                    self.create_single_row_columnar_fast(plan, row)
+                    self.create_single_row_columnar_fast(plan, row, false)
                 })
             } else {
-                self.create_single_row_columnar_fast(plan, row)
+                self.create_single_row_columnar_fast(plan, row, false)
             }
+            .map(|(inserted, _)| inserted)
         } else {
-            let col_count = plan.column_names.len();
+            let col_count = plan.given_columns.len();
             let mut rows = Vec::with_capacity(plan.row_count);
             for chunk in plan.cells.chunks_exact(col_count) {
                 let mut row = Vec::with_capacity(col_count);
@@ -5248,7 +5572,7 @@ impl RedDBRuntime {
                 self.with_deferred_store_wal_if_transaction(|| {
                     self.create_rows_batch_columnar_count(
                         plan.table.clone(),
-                        Arc::clone(&plan.column_names),
+                        Arc::clone(&plan.given_columns),
                         rows,
                         plan.suppress_events,
                     )
@@ -5256,7 +5580,7 @@ impl RedDBRuntime {
             } else {
                 self.create_rows_batch_columnar_count(
                     plan.table.clone(),
-                    Arc::clone(&plan.column_names),
+                    Arc::clone(&plan.given_columns),
                     rows,
                     plan.suppress_events,
                 )
@@ -5266,6 +5590,8 @@ impl RedDBRuntime {
         #[cfg(test)]
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
+            let inserts = &self.inner.short_ways.inserts;
+            inserts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if in_tx {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5336,7 +5662,7 @@ impl RedDBRuntime {
         let FastLiteralBatchInsert {
             table,
             columns,
-            rows,
+            mut rows,
         } = match take_preparsed_fast_literal_batch_insert(query) {
             Some(parsed) => {
                 #[cfg(test)]
@@ -5410,6 +5736,8 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
+        let _write = (rows.len() > crate::storage::unified::store::ROWS_NOT_ANNOUNCED)
+            .then(|| self.begin_active_write(&table, rows.len()));
         if let Err(err) = self.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(&table),
         ) {
@@ -5423,8 +5751,25 @@ impl RedDBRuntime {
             .filter(|existing| existing.as_slice() == columns.as_slice())
             .unwrap_or_else(|| Arc::new(columns));
         let _sql_insert = super::execution_context::SqlInsertScope::enter(&table);
-        match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
+        // One row locks its key and not the table.
+        let plan = (rows.len() == 1)
+            .then(|| self.plain_insert_plan(&table, &column_names, 1, false, self.ddl_epoch()))
+            .and_then(Result::ok);
+        let stored = match plan {
+            Some(plan) => {
+                let row = rows.pop().expect("one row");
+                self.create_single_row_columnar_fast(&plan, row, false)
+                    .map(|(inserted, _)| inserted)
+            }
+            None => self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false),
+        };
+        match stored {
             Ok(inserted) => {
+                #[cfg(test)]
+                self.inner
+                    .short_ways
+                    .inserts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if inserted > 0 {
                     self.note_table_write(&table);
                 }
@@ -5506,44 +5851,22 @@ impl RedDBRuntime {
         sql: &str,
         ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
-        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
-        let QueryExpr::Insert(insert) = parsed else {
+        // The rights are asked for the columns under their declared names, as
+        // the full executor does.
+        let mut statement = self.resolve_keyword_columns(reddb_rql::modes::parse_multi(sql).ok()?);
+        let QueryExpr::Insert(insert) = statement.clone() else {
             return None;
         };
-        if insert.entity_type != reddb_rql::ast::InsertEntityType::Row
-            || insert.source.is_some()
-            || insert.on_conflict.is_some()
-            || insert.returning.is_some()
-            || insert.auto_embed.is_some()
-            || insert.ttl_ms.is_some()
-            || insert.expires_at_ms.is_some()
-            || !insert.with_metadata.is_empty()
-            || insert.columns.is_empty()
-            || insert.value_exprs.is_empty()
-        {
+        // The rights depend on the table and the columns, not on the rows.
+        if let QueryExpr::Insert(kept) = &mut statement {
+            kept.value_exprs.truncate(1);
+            kept.values.truncate(1);
+        }
+        if !is_plain_row_insert(&insert) || insert.returning.is_some() {
             return None;
         }
         let col_count = insert.columns.len();
         let row_count = insert.value_exprs.len();
-        if insert
-            .value_exprs
-            .iter()
-            .any(|row_exprs| row_exprs.len() != col_count)
-        {
-            return None;
-        }
-        if super::red_schema::is_virtual_table(&insert.table)
-            || super::is_system_schema_name(&insert.table)
-        {
-            return None;
-        }
-        if insert
-            .columns
-            .iter()
-            .any(|col| super::impl_dml::resolve_sql_ttl_metadata_key(col).is_some())
-        {
-            return None;
-        }
 
         let mut cells = Vec::with_capacity(row_count.saturating_mul(col_count));
         let mut max_param_idx: Option<usize> = None;
@@ -5571,66 +5894,144 @@ impl RedDBRuntime {
             }
         }
         let expected_param_count = max_param_idx?.checked_add(1)?;
+        let plan = match self.plain_insert_plan(
+            &insert.table,
+            &insert.columns,
+            row_count,
+            insert.suppress_events,
+            ddl_epoch,
+        ) {
+            Ok(plan) => Ok(plan),
+            Err(None) => Err(()),
+            Err(Some(_)) => return None,
+        };
+        Some(plan.map(|plan| {
+            Arc::new(FastParamInsertPlan {
+                cells,
+                expected_param_count,
+                statement: Some(statement),
+                ..plan
+            })
+        }))
+    }
 
+    /// The plan of a one-row `INSERT` whose values are already known, if its
+    /// key alone can be locked. The caller checks the rights first.
+    pub(super) fn bound_row_insert_plan(
+        &self,
+        insert: &reddb_rql::ast::InsertQuery,
+    ) -> Result<FastParamInsertPlan, TableLockReason> {
+        if insert.on_conflict.is_some() {
+            return Err(TableLockReason::OnConflict);
+        }
+        if !is_plain_row_insert(insert) {
+            return Err(TableLockReason::Other);
+        }
+        let plan = self
+            .plain_insert_plan(
+                &insert.table,
+                &insert.columns,
+                insert.value_exprs.len(),
+                insert.suppress_events,
+                self.ddl_epoch(),
+            )
+            .map_err(|reason| reason.unwrap_or(TableLockReason::Other))?;
+        if plan.single_pk_stripe.is_none() {
+            Err(plan.table_lock)
+        } else if insert.value_exprs.len() != 1 {
+            Err(TableLockReason::SeveralRows)
+        } else {
+            Ok(plan)
+        }
+    }
+
+    /// What the table says about a plain `INSERT`. The plan has no cells.
+    /// `Err(None)` when the table may change right now, otherwise the error
+    /// says what the short way does not do.
+    fn plain_insert_plan(
+        &self,
+        table: &str,
+        columns: &[String],
+        rows: usize,
+        suppress_events: bool,
+        ddl_epoch: u64,
+    ) -> Result<FastParamInsertPlan, Option<TableLockReason>> {
         // Check target table contract — if table hasn't been created yet, wait (`RetryLater`).
         let db = self.inner.db.snapshot();
-        let Some(contract) = db.collection_contract_arc(&insert.table) else {
-            return Some(Err(()));
+        let Some(contract) = db.collection_contract_arc(table) else {
+            return Err(None);
         };
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || contract.is_ledger()
-            || contract.timestamps_enabled
-            || contract.default_ttl_ms.is_some()
-            || !contract.subscriptions.is_empty()
-            || self.tenant_column(&insert.table).is_some()
-            || crate::runtime::rls_injection::rls_is_enabled(self, &insert.table)
-            || self
-                .collection_moderate_policy(&insert.table)
-                .is_some_and(|p| p.sync_gate)
-            || self.vcs_is_versioned(&insert.table).unwrap_or(true)
-            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), &insert.table)
-                .unwrap_or(true)
-        {
-            return None;
+        if !contract.subscriptions.is_empty() {
+            return Err(Some(TableLockReason::Events));
         }
-        if contract.declared_columns.len() != insert.columns.len()
-            || !contract
-                .declared_columns
-                .iter()
-                .zip(&insert.columns)
-                .all(|(declared, col)| {
-                    declared.name == *col
-                        && declared.generated.is_none()
-                        && declared.check.is_none()
-                        && !declared.data_type.eq_ignore_ascii_case("secret")
-                })
+        if self.tenant_column(table).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(self, table)
         {
-            return None;
+            return Err(Some(TableLockReason::Policy));
         }
-        if contract.table_def.as_ref().is_some_and(|table| {
-            table
+        if self.vcs_is_versioned(table).unwrap_or(true) {
+            return Err(Some(TableLockReason::Versioned));
+        }
+        let declared_columns = &contract.declared_columns;
+        if declared_columns.iter().any(|column| column.check.is_some()) {
+            return Err(Some(TableLockReason::Check));
+        }
+        if contract.table_def.as_ref().is_some_and(|definition| {
+            definition
                 .columns
                 .iter()
                 .any(|c| c.metadata.contains_key("identity_generation"))
         }) {
-            return None;
+            return Err(Some(TableLockReason::Identity));
         }
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.is_ledger()
+            || contract.timestamps_enabled
+            || contract.default_ttl_ms.is_some()
+            || self
+                .collection_moderate_policy(table)
+                .is_some_and(|p| p.sync_gate)
+            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), table).unwrap_or(true)
+            || declared_columns.iter().any(|column| {
+                column.generated.is_some() || column.data_type.eq_ignore_ascii_case("secret")
+            })
+        {
+            return Err(Some(TableLockReason::Other));
+        }
+        let given_columns = Arc::new(columns.to_vec());
+        let column_names = if declared_columns
+            .iter()
+            .map(|column| &column.name)
+            .eq(given_columns.iter())
+        {
+            Arc::clone(&given_columns)
+        } else {
+            // Without a list: an unknown or repeated name, or a value is missing.
+            let stored =
+                reddb_engine::catalog::enforcement::InsertNormalizer::new(&contract, table, 0, 0)
+                    .ok()
+                    .flatten()
+                    .and_then(|normalizer| normalizer.stored_column_names(&given_columns))
+                    .ok_or(Some(TableLockReason::Other))?;
+            if stored == *given_columns {
+                Arc::clone(&given_columns)
+            } else {
+                Arc::new(stored)
+            }
+        };
 
         let idx_store = self.index_store_ref();
         let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
-        let unique_indexes = idx_store.unique_indexes(&insert.table);
+        let unique_indexes = idx_store.unique_indexes(table);
+        let table_lock = self.insert_table_lock_reason(table, &rules, rows);
         let single_pk_stripe = if rules.len() == 1
             && rules[0].columns.len() == 1
             && unique_indexes.len() == 1
             && unique_indexes[0].columns.len() == 1
             && unique_indexes[0].columns[0].eq_ignore_ascii_case(&rules[0].columns[0])
-            && !idx_store.has_uuid_columns(&insert.table)
-            && !self.needs_constraint_publication(&insert.table)
+            && !self.needs_constraint_publication(table)
         {
-            let col_slot = insert
-                .columns
-                .iter()
-                .rposition(|c| c == &rules[0].columns[0]);
+            let col_slot = column_names.iter().rposition(|c| c == &rules[0].columns[0]);
             let pocket = unique_indexes[0].hash_lookup_name();
             col_slot.map(|col_slot| SinglePkStripePlan {
                 col_slot,
@@ -5642,18 +6043,18 @@ impl RedDBRuntime {
         };
 
         let needs_auto_id = idx_store.needs_auto_id_index_for_schema(
-            &insert.table,
-            &insert.columns,
+            table,
+            &column_names,
             db.store().config().auto_index_id,
         );
         let (indexed_schema, indexed_slots, has_cached_indexed_slots) = if !needs_auto_id {
-            let indexed_cols = idx_store.indexed_columns_set(&insert.table);
+            let indexed_cols = idx_store.indexed_columns_set(table);
             if indexed_cols.is_empty() {
                 (Vec::new(), Vec::new(), true)
             } else {
                 let mut s = Vec::with_capacity(indexed_cols.len());
                 let mut slots = Vec::with_capacity(indexed_cols.len());
-                for (idx, name) in insert.columns.iter().enumerate() {
+                for (idx, name) in column_names.iter().enumerate() {
                     if indexed_cols.contains(name) {
                         s.push(name.clone());
                         slots.push(idx);
@@ -5661,8 +6062,8 @@ impl RedDBRuntime {
                 }
                 if s.len() < indexed_cols.len() {
                     (
-                        insert.columns.clone(),
-                        (0..insert.columns.len()).collect(),
+                        column_names.as_ref().clone(),
+                        (0..column_names.len()).collect(),
                         true,
                     )
                 } else {
@@ -5674,24 +6075,27 @@ impl RedDBRuntime {
         };
 
         if self.ddl_epoch() != ddl_epoch {
-            return Some(Err(()));
+            return Err(None);
         }
-        let table_arc: Arc<str> = Arc::from(insert.table.as_str());
-        Some(Ok(Arc::new(FastParamInsertPlan {
+        let table_arc: Arc<str> = Arc::from(table);
+        Ok(FastParamInsertPlan {
             runtime_id: self.runtime_cache_id(),
-            table: insert.table,
+            table: table.to_string(),
             table_arc,
             ddl_epoch,
-            column_names: Arc::new(insert.columns),
-            row_count,
-            cells,
-            expected_param_count,
-            suppress_events: insert.suppress_events,
+            given_columns,
+            column_names,
+            row_count: rows,
+            cells: Vec::new(),
+            expected_param_count: 0,
+            suppress_events,
             single_pk_stripe,
+            table_lock,
             indexed_schema,
             indexed_slots,
             has_cached_indexed_slots,
-        })))
+            statement: None,
+        })
     }
 
     pub(crate) fn invalidate_plan_cache(&self) {
@@ -6015,6 +6419,52 @@ mod tests {
         }
         assert_eq!(by_plan.get("pro"), Some(&2));
         assert_eq!(by_plan.get("enterprise"), Some(&1));
+    }
+
+    /// Writes of a table with a foreign key hold the publication fence before
+    /// they come to the checkpoint gate. The checkpoint holds the gate and
+    /// waits for the fence, so the write must not wait for the checkpoint.
+    #[test]
+    fn a_write_that_holds_the_publication_fence_does_not_wait_for_the_checkpoint() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE TABLE owners (id BIGINT PRIMARY KEY)")
+            .expect("create owners");
+        rt.execute_query(
+            "CREATE TABLE pets (id BIGINT PRIMARY KEY, owner BIGINT, FOREIGN KEY (owner) REFERENCES owners (id))",
+        )
+        .expect("create pets");
+        rt.execute_query("INSERT INTO owners (id) VALUES (1)")
+            .expect("owner");
+        assert!(rt.needs_constraint_publication("pets"));
+        let index_store = rt.index_store_ref();
+        let store = rt.db().store();
+        let locks = rt.locks_to_change("pets");
+
+        let (took, inserted) = std::thread::scope(|scope| {
+            // The INSERT takes the same locks again below; this is its first part.
+            let held = locks.lock();
+            let checkpoint = scope.spawn(|| {
+                let _gate = index_store.admit_checkpoint().expect("nobody is inside");
+                let _fence = store.vault_publication_lock.lock();
+            });
+            let started = std::time::Instant::now();
+            while !index_store.checkpoint_closed_the_gate() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let started = std::time::Instant::now();
+            let inserted = rt.execute_query("INSERT INTO pets (id, owner) VALUES (7, 1)");
+            let took = started.elapsed();
+            drop(held);
+            checkpoint.join().expect("checkpoint");
+            (took, inserted)
+        });
+        assert_eq!(inserted.expect("insert").affected_rows, 1);
+        // Without the exception the INSERT waits five seconds at the gate.
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "the INSERT waited {took:?} for a checkpoint that waited for it"
+        );
     }
 
     #[test]
@@ -6466,19 +6916,20 @@ mod tests {
         });
         assert_eq!(columnar_rows, 20, "single-row INSERT must stay columnar");
 
+        // The short way does not need the shared plan. It does not read parentheses.
         // Repeated normalized UPDATEs with different BIGINT PK literals must populate
         // and reuse the normalized plan cache (`PlanCache::peek` on the read-lock hot
         // path does not mutate `hits`, so verify the normalized shape entry exists
         // and carries `parameter_count == 2` across all 10 varying literal updates).
         for id in 1..=10i64 {
             rt.execute_query(&format!(
-                "UPDATE accounts SET balance = {} WHERE id = {id}",
+                "UPDATE accounts SET balance = {} WHERE (id = {id})",
                 id * 1000
             ))
             .expect("update");
         }
         let (shape, binds) = crate::storage::query::planner::cache_key::normalize_and_extract(
-            "UPDATE accounts SET balance = 7000 WHERE id = 7",
+            "UPDATE accounts SET balance = 7000 WHERE (id = 7)",
         );
         assert_eq!(binds.len(), 2);
         let cache = rt.inner.query_cache.read();
@@ -9966,8 +10417,8 @@ mod tests {
         rt.execute_query("COMMIT").expect("commit 1");
         assert_eq!(fast_param_insert_test_counters(), (1, 1));
 
-        // 1. ALTER TABLE adds a column with DEFAULT 77: 2-column INSERT must invalidate
-        //    stale fast plan and route through standard SQL insert (populating DEFAULT 77).
+        // 1. ALTER TABLE adds a column with DEFAULT 77: the 2-column INSERT must
+        //    not use the plan from before, which does not know the default.
         rt.execute_query("ALTER TABLE drift ADD COLUMN extra INTEGER DEFAULT 77")
             .expect("alter table");
         reset_fast_param_insert_test_counters();
@@ -9975,12 +10426,9 @@ mod tests {
         let r2 = rt
             .execute_query_with_params(insert_sql, &[Value::Integer(2), Value::text("after-alter")])
             .expect("insert after alter");
-        assert_ne!(
-            r2.engine, "runtime-dml-fast",
-            "subset-column insert after ALTER TABLE must not reuse stale 2-column fast plan"
-        );
+        assert_eq!(r2.engine, "runtime-dml-fast");
         rt.execute_query("COMMIT").expect("commit 2");
-        assert_eq!(fast_param_insert_test_counters(), (0, 0));
+        assert_eq!(fast_param_insert_test_counters(), (1, 1));
 
         let check = rt
             .execute_query("SELECT id, val, extra FROM drift WHERE id = 2")

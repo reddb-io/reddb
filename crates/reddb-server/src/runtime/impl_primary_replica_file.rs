@@ -15,6 +15,12 @@ const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
 const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
+
+/// How many bytes of the stage file a record takes.
+pub(super) fn staged_len(record: &[u8]) -> u64 {
+    (REPLICA_STAGE_WAL_HEADER_LEN + record.len()) as u64
+}
+
 /// Preallocated staging ring extent (`4 MiB` — comfortably covers a full
 /// 10,000-row / ~3 MiB bulk burst without extending ext4 `i_size` or triggering
 /// journal metadata commits, while steady-state rewinds at `2 MiB`, `B-39`).
@@ -822,6 +828,7 @@ impl RedDBRuntime {
                     change.operation,
                 );
             }
+            self.drop_own_sketch_rows(&changes);
         } else {
             for change in &changes {
                 applier
@@ -841,6 +848,7 @@ impl RedDBRuntime {
                     &change.entity_kind,
                     change.operation,
                 );
+                self.drop_own_sketch_rows(std::slice::from_ref(change));
             }
             let cursor =
                 Self::replica_cursor_config(last_lsn, replayed_wal, primary_lsn, oldest_opt)?;
@@ -1786,30 +1794,25 @@ impl RedDBRuntime {
             .max(applied_lsn)
             .max(durable_lsn);
         let result = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-        if repl.spool_prune_candidate() {
-            let fork_lsns = self.primary_replica_fork_lsns()?;
-            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            self.clean_replication_log(due, current_lsn)?;
         }
         Ok(result)
     }
 
     /// Hot-path gRPC replica ACK handler: wakes synchronous commit waiters
-    /// immediately, amortizes slot-catalog persistence, and runs segment /
-    /// spool pruning only when a segment or retention stride boundary is
-    /// crossed.
+    /// immediately and amortizes slot-catalog persistence. A cleanup of the log
+    /// that is due now runs in the background: it can take seconds, and the
+    /// replica must not wait for it.
     pub(crate) fn ack_primary_replica_lsn_from_rpc(
         &self,
+        repl: &crate::replication::primary::PrimaryReplication,
         replica_id: &str,
         applied_lsn: u64,
         durable_lsn: u64,
         apply_errors_total: u64,
         divergence_total: u64,
-    ) -> RedDBResult<()> {
-        let Some(repl) = self.primary_replication() else {
-            return Ok(());
-        };
+    ) {
         repl.ack_replica_lsn_from_rpc(
             replica_id,
             applied_lsn,
@@ -1823,15 +1826,52 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn())
             .max(applied_lsn)
             .max(durable_lsn);
-        if let Some(plan) = self.primary_replica_file_plan_result()? {
-            if repl.should_check_wal_segment_prune(current_lsn, plan.segment_bytes) {
-                let _ = self.prune_primary_replica_wal_segments_at(current_lsn)?;
-            }
+        if let Some(due) = repl.begin_due_log_cleanup(current_lsn) {
+            let runtime = self.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = runtime.clean_replication_log(due, current_lsn) {
+                    tracing::warn!(%error, "failed to clean up the replication log");
+                }
+            });
         }
-        if repl.spool_prune_candidate() {
-            let fork_lsns = self.primary_replica_fork_lsns()?;
-            if let Err(error) = repl.maybe_prune_logical_wal_spool(&fork_lsns) {
-                tracing::warn!(%error, "failed to prune logical WAL spool after gRPC replica ACK");
+    }
+
+    /// A backup has archived the records up to `archived_lsn`. A fork can still
+    /// need them.
+    pub(crate) fn prune_archived_replication_log(&self, archived_lsn: u64) -> RedDBResult<()> {
+        let Some(repl) = self.primary_replication() else {
+            return Ok(());
+        };
+        let forks = self.primary_replica_fork_lsns()?;
+        let released = forks.into_iter().fold(archived_lsn, u64::min);
+        repl.prune_archived_wal_through(released)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        Ok(())
+    }
+
+    /// Removes records from both copies of the replication log that every
+    /// replica, fork and backup has passed.
+    pub(crate) fn clean_replication_log(
+        &self,
+        due: crate::replication::primary::DueLogCleanup,
+        current_lsn: u64,
+    ) -> RedDBResult<()> {
+        let Some(repl) = self.primary_replication() else {
+            return Ok(());
+        };
+        if due.segments {
+            self.prune_primary_replica_wal_segments_at(current_lsn)?;
+        }
+        if due.spool {
+            let mut held_lsns = self.primary_replica_fork_lsns()?;
+            // The next online backup continues where the last one ended, and
+            // fails when records in between are missing.
+            let archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
+            if archived_lsn > 0 && self.db().remote_backend.is_some() {
+                held_lsns.push(archived_lsn);
+            }
+            if let Err(error) = repl.maybe_prune_logical_wal_spool(&held_lsns) {
+                tracing::warn!(%error, "failed to prune logical WAL spool after replica ACK");
             }
         }
         Ok(())
@@ -2559,6 +2599,137 @@ mod tests {
         }
     }
 
+    /// The server ends with the returned tokio runtime.
+    fn serve(primary: &RedDBRuntime) -> (tokio::runtime::Runtime, std::net::SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let io = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio");
+        io.spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
+        (io, address)
+    }
+
+    fn catch_up(primary: &RedDBRuntime, replica: &RedDBRuntime) {
+        let head = primary.primary_logical_head_lsn();
+        let start = std::time::Instant::now();
+        while replica.config_u64("replication.last_applied_lsn", 0) < head {
+            let error = replica.config_string("replication.last_error", "");
+            assert!(start.elapsed().as_secs() < 30, "replica is behind: {error}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// An older version stored an index on `level` as `LEVEL` (B-500), as
+    /// `("LEVEL")` does now. The primary repairs it at its start.
+    #[test]
+    fn a_replica_gets_the_repaired_index_of_the_primary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = |name: &str| {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).expect("folder");
+            RedDBOptions::persistent(folder.join("data.rdb"))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+        };
+        let columns = |runtime: &RedDBRuntime| {
+            let indexes = runtime.index_store_ref().list_indices("t");
+            assert_eq!(indexes.len(), 1, "one index");
+            indexes[0].columns.clone()
+        };
+        let insert = |no: i64, level: &str| {
+            format!("INSERT INTO t DOCUMENT VALUES ({{\"no\":{no},\"level\":\"{level}\"}})")
+        };
+        let primary = RedDBRuntime::with_options(
+            options("primary").with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        for sql in [
+            "CREATE DOCUMENT t",
+            "CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING HASH",
+            &insert(1, "a"),
+            &insert(2, "b"),
+        ] {
+            primary.execute_query(sql).expect(sql);
+        }
+        let (_io, address) = serve(&primary);
+        let replica = RedDBRuntime::with_options(
+            options("replica")
+                .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
+        )
+        .expect("replica");
+        catch_up(&primary, &replica);
+        assert_eq!(columns(&replica), ["LEVEL"]);
+
+        // The same call as at the start of the primary.
+        primary.repair_keyword_indexes();
+        primary.execute_query(&insert(3, "c")).expect("insert");
+        catch_up(&primary, &replica);
+        for (name, runtime) in [("primary", &primary), ("replica", &replica)] {
+            assert_eq!(columns(runtime), ["level"], "{name}");
+            for level in ["a", "b", "c"] {
+                let sql = format!("SELECT no FROM t WHERE level = '{level}'");
+                let found = runtime.execute_query(&sql).expect(&sql).result.records;
+                assert_eq!(found.len(), 1, "{name}: {level}");
+            }
+        }
+        assert!(primary.execute_query(&insert(4, "a")).is_err());
+        drop(replica);
+        let replica = RedDBRuntime::with_options(
+            options("replica")
+                .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
+        )
+        .expect("replica after a restart");
+        assert_eq!(columns(&replica), ["level"]);
+    }
+
+    #[test]
+    fn a_primary_repairs_an_old_index_at_its_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = || {
+            let options = RedDBOptions::persistent(dir.path().join("data.rdb"))
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary/replica profile")
+                .with_replication(ReplicationConfig::primary());
+            RedDBRuntime::with_options(options).expect("primary")
+        };
+        let insert = "INSERT INTO t DOCUMENT VALUES ({\"level\":\"a\"})";
+        let primary = open();
+        for sql in [
+            "CREATE DOCUMENT t",
+            "CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING HASH",
+            insert,
+        ] {
+            primary.execute_query(sql).expect(sql);
+        }
+        let head = primary.primary_logical_head_lsn();
+        drop(primary);
+        let primary = open();
+        assert_eq!(
+            primary.index_store_ref().list_indices("t")[0].columns,
+            ["level"]
+        );
+        assert!(
+            primary.primary_logical_head_lsn() > head,
+            "the replicas must get the new definition"
+        );
+        assert!(primary.execute_query(insert).is_err());
+    }
+
     /// The log record is cut by the checkpoint, so the files need the row (B-739).
     #[test]
     fn a_checkpoint_saves_a_logged_update_of_a_primary() {
@@ -2602,27 +2773,7 @@ mod tests {
         )
         .expect("primary");
         create_logged_rows(&primary);
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
-        let server = RedDBGrpcServer::with_options(
-            primary.clone(),
-            GrpcServerOptions {
-                bind_addr: address.to_string(),
-                tls: None,
-            },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
-        );
-        let io = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio");
-        io.spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
-
+        let (_io, address) = serve(&primary);
         let mut made = None;
         during_a_logged_update(&primary, || {
             let config = ReplicationConfig::replica(format!("http://{address}"));
@@ -2632,15 +2783,7 @@ mod tests {
             made = Some(replica);
         });
         let replica = made.expect("replica");
-        let catch_up = || {
-            let head = primary.primary_logical_head_lsn();
-            let start = std::time::Instant::now();
-            while replica.config_u64("replication.last_applied_lsn", 0) < head {
-                let error = replica.config_string("replication.last_error", "");
-                assert!(start.elapsed().as_secs() < 30, "replica is behind: {error}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
+        let catch_up = || catch_up(&primary, &replica);
         catch_up();
         check_logged_rows(&primary, &[1], "primary");
         check_logged_rows(&replica, &[1], "replica");

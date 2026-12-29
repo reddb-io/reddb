@@ -2,7 +2,7 @@
 //! This plans output references; it does not admit reads or execute expressions.
 use crate::query::runtime::aggregation::{
     aggregate_argument_key, aggregate_output_name, base_function_name,
-    computed_aggregate_projection, is_aggregate_function,
+    computed_aggregate_projection, has_aggregate_projections, is_aggregate_function,
 };
 use crate::query::runtime::projection::{field_ref_name, projection_name};
 use reddb_rql::ast::{
@@ -977,6 +977,8 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
     Ok(())
 }
 
+/// Rows can't be grouped by an aggregate, so `MIN(id) AS id … GROUP BY id`
+/// means the column.
 fn resolve_group_by_aliases(projections: &[Projection], group_by: Vec<Expr>) -> Vec<Expr> {
     group_by
         .into_iter()
@@ -993,6 +995,7 @@ fn resolve_group_by_aliases(projections: &[Projection], group_by: Vec<Expr>) -> 
             }
             projections
                 .iter()
+                .filter(|projection| !has_aggregate_projections(std::slice::from_ref(projection)))
                 .find(|projection| projection_name(projection).eq_ignore_ascii_case(column))
                 .and_then(|projection| projection_to_expr(projection).map(|(expr, _)| expr))
                 .unwrap_or(expr)

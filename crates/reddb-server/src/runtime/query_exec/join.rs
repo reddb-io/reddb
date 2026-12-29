@@ -18,6 +18,7 @@ use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
 use crate::runtime::text_comparison::bind_join_filter;
+use crate::runtime::virtual_columns::add_to_join_side;
 use crate::runtime::where_subquery::join_may_read;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
@@ -45,10 +46,36 @@ mod sorted_rows;
 mod through_index;
 use sorted_rows::SortedRows;
 
+/// The select list of a join has no window functions yet: they would all be
+/// NULL (B-885). Remove this check when they are computed.
+fn refuse_window_functions(query: &JoinQuery) -> RedDBResult<()> {
+    let mut found = query
+        .return_
+        .iter()
+        .any(|item| matches!(item, Projection::Window { .. }));
+    for item in &query.return_items {
+        if let SelectItem::Expr { expr, .. } = item {
+            visit_expr(expr, &mut |part| {
+                found |= matches!(part, Expr::WindowFunctionCall { .. });
+            });
+        }
+    }
+    if found {
+        return Err(RedDBError::Query(
+            "NOT_YET_SUPPORTED: a window function in the select list of a JOIN; write the \
+             JOIN in FROM (SELECT ... JOIN ...) AS q, and the window function in the SELECT \
+             around it"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn execute_runtime_join_query(
     runtime: &RedDBRuntime,
     query: &JoinQuery,
 ) -> RedDBResult<UnifiedResult> {
+    refuse_window_functions(query)?;
     let using_layout = join_using_layout(&runtime.inner.db.snapshot(), query)?;
     let records = execute_runtime_canonical_join_query(runtime, query)?;
     let effective_projections = effective_join_projections(query);
@@ -175,7 +202,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
         !query.group_by.is_empty() || join_may_read(&runtime.inner.db.snapshot(), query, name)
     })?;
     let _own = join_own_columns::enter(runtime, query);
-    if join_own_columns::current().is_empty() {
+    if !join_own_columns::any_denied() {
         if let Some(fast) = try_execute_direct_table_radix_join(runtime, query)? {
             return Ok(fast);
         }
@@ -186,6 +213,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
     let db_guard = runtime.inner.db.snapshot();
     let db = db_guard.as_ref();
     let mut bound = query.clone();
+    crate::runtime::virtual_columns::expand_join_sides(runtime, &mut bound)?;
     through_index::copy_inner_key_condition(runtime, db, &mut bound);
     if !bound.group_by.is_empty() {
         // Every column of a base relation is determined by its full primary
@@ -234,7 +262,9 @@ pub(crate) fn execute_runtime_canonical_join_query(
         }
     }
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Join(bound.clone()));
-    execute_runtime_canonical_join_node(runtime, &plan.root, &bound)
+    let mut records = execute_runtime_canonical_join_node(runtime, &plan.root, &bound)?;
+    join_own_columns::drop_hidden(&mut records);
+    Ok(records)
 }
 
 pub(crate) fn execute_runtime_canonical_join_node(
@@ -355,10 +385,8 @@ fn stream_runtime_canonical_join_node(
             execute_runtime_canonical_join_base(runtime, node, query, output)
         }
         "join" => {
-            let mut records = Vec::new();
-            execute_runtime_canonical_join_base(runtime, node, query, &mut records)?;
-            join_own_columns::fill_absent(query, &mut records);
-            push_all(output, records)
+            let mut output = join_own_columns::FillAbsent::new(query, output);
+            execute_runtime_canonical_join_base(runtime, node, query, &mut output)
         }
         _ => push_all(
             output,
@@ -1348,6 +1376,10 @@ pub(crate) fn execute_runtime_canonical_join_base(
         ),
     };
     let (mut left_records, mut right_records) = inputs;
+    add_to_join_side(runtime, &query.left, &mut left_records)?;
+    add_to_join_side(runtime, &query.right, &mut right_records)?;
+    join_own_columns::fill_declared(&query.left, &mut left_records);
+    join_own_columns::fill_declared(&query.right, &mut right_records);
 
     let projections = effective_join_projections(query);
     if !query.group_by.is_empty()
@@ -1740,7 +1772,13 @@ pub(crate) fn project_runtime_join_record_with_db(
     record.vector_results = source.vector_results.clone();
 
     if select_all {
+        let any_hidden = source
+            .iter_fields()
+            .any(|(key, _)| key.starts_with(join_own_columns::HIDDEN));
         for key in visible_value_keys(source) {
+            if any_hidden && source.contains_column(&format!("{}{key}", join_own_columns::HIDDEN)) {
+                continue;
+            }
             if let Some(value) = source.get(key.as_str()) {
                 let cloned = value.clone();
                 record.set_arc(std::sync::Arc::from(key), cloned);
@@ -1803,7 +1841,13 @@ pub(crate) fn project_runtime_join_record_with_db(
                 super::super::join_filter::try_evaluate_embed(args, source)?
             }
             Projection::Function(name, args) => {
-                super::super::expr_eval::try_evaluate_projection_function(db, name, args, source)?
+                super::super::expr_eval::try_evaluate_projection_function(
+                    db,
+                    name,
+                    args,
+                    source,
+                    (None, None),
+                )?
             }
             Projection::All => None,
             Projection::Window { .. } => None,
@@ -1963,7 +2007,15 @@ fn try_execute_direct_table_radix_join(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            (None, Some(r)) => Some((true, r)),
+            // The first table has it too, but no value in these rows.
+            (None, Some(r))
+                if !left_contract
+                    .declared_columns
+                    .iter()
+                    .any(|c| c.name == *column) =>
+            {
+                Some((true, r))
+            }
             _ => None,
         }
     };
@@ -2492,7 +2544,15 @@ fn try_execute_direct_table_join_aggregate(
         }
         match (in_left, in_right) {
             (Some(l), None) => Some((false, l)),
-            (None, Some(r)) => Some((true, r)),
+            // The first table has it too, but no value in these rows.
+            (None, Some(r))
+                if !left_contract
+                    .declared_columns
+                    .iter()
+                    .any(|c| c.name == *column) =>
+            {
+                Some((true, r))
+            }
             _ => None,
         }
     };
@@ -3365,6 +3425,12 @@ fn try_project_join_records_columnar(
                         if found.is_none() {
                             found = find_col(column.as_str());
                         }
+                    } else if found.is_none() {
+                        // A table inside a nested join, which has no name of its own.
+                        if left_table_name.is_some() || left_table_alias.is_some() {
+                            return None;
+                        }
+                        found = Some(find_col(column.as_str())?);
                     }
                     found
                 } else {
@@ -3549,16 +3615,28 @@ fn try_evaluate_runtime_join_filter_with_db(
             let (Some(left), Some(right)) = (side(lhs)?, side(rhs)?) else {
                 return Ok(None);
             };
-            if reddb_engine::query::runtime::filter::is_null_without_null_input(
-                [(lhs, &left), (rhs, &right)],
-                field_value,
-            ) {
+            if left.is_null() || right.is_null() {
                 return Ok(None);
             }
             let left = literal_beside_number(lhs, left, (rhs, &right));
             let right = literal_beside_number(rhs, right, (lhs, &left));
             refuse_unnamed_variant(&left, &right)?;
             return Ok(Some(compare_runtime_values(&left, &right, *op)));
+        }
+        if !matches!(filter, Filter::IsNull(_) | Filter::IsNotNull(_)) {
+            let mut null_path = false;
+            crate::runtime::join_filter::visit_filter_fields(filter, &mut |field| {
+                if let FieldRef::TableColumn { table, column } = field {
+                    null_path |= !table.is_empty()
+                        && crate::runtime::authz::denied_columns::is_path(column)
+                        && record
+                            .get(&format!("{table}.{column}"))
+                            .is_some_and(Value::is_null);
+                }
+            });
+            if null_path {
+                return Ok(None);
+            }
         }
         evaluate_runtime_join_filter_leaf(
             record,

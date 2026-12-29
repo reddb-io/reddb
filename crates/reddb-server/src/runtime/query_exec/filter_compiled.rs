@@ -611,6 +611,11 @@ impl GeoTest {
     }
 }
 
+/// Whether `lhs op rhs` is a [`GeoTest`].
+pub(in crate::runtime) fn is_geo_test(lhs: &Expr, op: CompareOp, rhs: &Expr) -> bool {
+    GeoTest::recognize(lhs, op, rhs).is_some()
+}
+
 /// A compiled entity filter: flat opcode list + the table context
 /// captured at compile time so fallback paths can re-enter the
 /// legacy walker.

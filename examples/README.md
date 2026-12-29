@@ -46,8 +46,7 @@ make test-env PROFILE=serverless
 ```
 
 The human-facing examples mount `examples/container-config.json` at
-`/etc/reddb/config.json`. The file only sets settings that the database hasn't stored yet, and
-most of them are stored at the first start. Set the log with `--log-level` and `--log-format`,
+`/etc/reddb/config.json`. The file sets the values of a new database at its first start. Set
 slow queries with `RED_SLOW_QUERY_THRESHOLD_MS`, and backups as described in
 [Make online backups regularly](../docs/legacy/operations/backup.md#make-online-backups-regularly).
 

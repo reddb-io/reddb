@@ -31,6 +31,8 @@ impl Scope {
                 "execution work_max and timeout_ms must be positive",
             ));
         }
+        // A function can write to more than tables.
+        super::row_reservation::statement_has_changed();
         CURRENT.with(|slot| {
             assert!(
                 slot.get().is_none(),

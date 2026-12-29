@@ -25,7 +25,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use parking_lot::{Mutex, RwLock};
-use reddb_grpc_proto::supervisor::red_db_supervisor_client::RedDbSupervisorClient;
 use reddb_grpc_proto::supervisor::{
     ClusterForwardReply, ClusterForwardRequest, ClusterTopologyRange, ClusterTopologyReply,
     ClusterTopologyRequest,
@@ -50,6 +49,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::Request;
 
 use crate::cluster::live_coordinator::{parse_cluster_peers, ClusterPeerInfo};
+use crate::replication::supervisor::{answer_too_large, is_message_too_large, supervisor_client};
 use ::serde_json::{self, json, Value as JsonValue};
 
 const DEFAULT_TOPOLOGY_POLL_MS: u64 = 2_000;
@@ -446,7 +446,7 @@ impl StatelessRouterNode {
                     continue;
                 }
             };
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let req = self.decorate_outbound(ClusterTopologyRequest {
                 collection: String::new(),
             });
@@ -752,7 +752,7 @@ impl StatelessRouterNode {
                 .peer_channel(&target.grpc_addr)
                 .await
                 .map_err(StatelessRouterError::Unavailable)?;
-            let mut client = RedDbSupervisorClient::new(channel);
+            let mut client = supervisor_client(channel);
             let req = ClusterForwardRequest {
                 sql: sql.to_string(),
                 params_json: params_json.clone(),
@@ -787,6 +787,10 @@ impl StatelessRouterNode {
             .await
             {
                 Ok(Ok(resp)) => resp.into_inner(),
+                // The peer is healthy and would answer the same again.
+                Ok(Err(status)) if is_message_too_large(&status) => {
+                    return Err(StatelessRouterError::Upstream(answer_too_large(&status)));
+                }
                 Ok(Err(status)) => {
                     self.evict_channel(&target.grpc_addr);
                     return Err(StatelessRouterError::Unavailable(format!(
@@ -1229,7 +1233,15 @@ async fn http_health_ready(State(router): State<Arc<StatelessRouterNode>>) -> Re
     }
 }
 
-async fn http_cluster_topology(State(router): State<Arc<StatelessRouterNode>>) -> Response {
+async fn http_cluster_topology(
+    State(router): State<Arc<StatelessRouterNode>>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+) -> Response {
+    // It names every sharded collection, so it needs the same login as a data node.
+    if let Err(err) = router.http_caller(&headers, &extensions).await {
+        return router_error_response(err);
+    }
     match router.topology_snapshot() {
         Some(reply) => (StatusCode::OK, json_body(topology_reply_to_json(&reply))).into_response(),
         None => (
@@ -2349,6 +2361,25 @@ mod tests {
         .await;
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(mirror_forwards.lock().len(), forwarded);
+        for (value, wanted) in [
+            (Some("Bearer invalid".to_string()), StatusCode::UNAUTHORIZED),
+            (Some(format!("Bearer {token}")), StatusCode::OK),
+            // This data node doesn't require a login.
+            (None, StatusCode::OK),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = &value {
+                headers.insert("authorization", value.parse().unwrap());
+            }
+            let answer =
+                http_cluster_topology(State(router.clone()), headers, Default::default()).await;
+            assert_eq!(answer.status(), wanted);
+        }
+        // What a data node answers without a token when it requires a login.
+        assert!(matches!(
+            Caller::from_whoami(&json!({"authenticated": false, "denied": true}), false),
+            Err(StatelessRouterError::Unauthorized)
+        ));
 
         // A topology update removes the only healthy mirror. The next
         // read-only request must fail without dialing the primary.

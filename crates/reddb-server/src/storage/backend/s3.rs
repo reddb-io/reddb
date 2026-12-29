@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -49,6 +50,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const CURL_CONNECT_TIMEOUT_SECS: u64 = 10;
 const CURL_STALL_TIMEOUT_SECS: u64 = 60;
+/// How often a read is sent again after a signal interrupted it.
+const INTERRUPTED_READS: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct S3Config {
@@ -238,6 +241,19 @@ impl S3Backend {
             .max_redirects(0)
             .build()
             .into()
+    }
+
+    /// Send a request that changes nothing, again when a signal interrupted it.
+    /// Linux doesn't continue a read with a timeout after a stopped process
+    /// goes on. A write isn't sent again: it may have arrived.
+    fn call_read<T>(mut call: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+        for _ in 0..INTERRUPTED_READS {
+            match call() {
+                Err(ureq::Error::Io(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+        call()
     }
 
     /// Create a new S3 backend with the given configuration.
@@ -583,9 +599,10 @@ impl RemoteBackend for S3Backend {
 
         let temp = Self::download_temp_path(local_path);
         let result = (|| {
-            let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
-                .call()
-                .map_err(|e| BackendError::Transport(format!("s3 GET {url} failed: {e}")))?;
+            let mut resp = Self::call_read(|| {
+                Self::apply_signed_headers(self.agent.get(&url), &headers).call()
+            })
+            .map_err(|e| BackendError::Transport(format!("s3 GET {url} failed: {e}")))?;
             let code = resp.status().as_u16();
             if !Self::read_status("GET", &url, code)? {
                 return Ok(false);
@@ -627,9 +644,9 @@ impl RemoteBackend for S3Backend {
             &[],
             &[("range", range_header.as_str())],
         )?;
-        let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
-            .call()
-            .map_err(|e| BackendError::Transport(format!("s3 range GET {url} failed: {e}")))?;
+        let mut resp =
+            Self::call_read(|| Self::apply_signed_headers(self.agent.get(&url), &headers).call())
+                .map_err(|e| BackendError::Transport(format!("s3 range GET {url} failed: {e}")))?;
         let code = resp.status().as_u16();
         match code {
             206 | 200 => {
@@ -695,9 +712,9 @@ impl RemoteBackend for S3Backend {
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
 
-        let resp = Self::apply_signed_headers(self.agent.head(&url), &headers)
-            .call()
-            .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
+        let resp =
+            Self::call_read(|| Self::apply_signed_headers(self.agent.head(&url), &headers).call())
+                .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
         Self::read_status("HEAD", &url, resp.status().as_u16())
     }
 
@@ -741,9 +758,10 @@ impl RemoteBackend for S3Backend {
             let headers =
                 self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
 
-            let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
-                .call()
-                .map_err(|e| BackendError::Transport(format!("s3 LIST {url} failed: {e}")))?;
+            let mut resp = Self::call_read(|| {
+                Self::apply_signed_headers(self.agent.get(&url), &headers).call()
+            })
+            .map_err(|e| BackendError::Transport(format!("s3 LIST {url} failed: {e}")))?;
             let code = resp.status().as_u16();
             match code {
                 200..=299 => {}
@@ -780,6 +798,20 @@ impl RemoteBackend for S3Backend {
 }
 
 impl AtomicRemoteBackend for S3Backend {
+    fn with_request_limit(&self, limit: Duration) -> Option<Arc<dyn AtomicRemoteBackend>> {
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(limit))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into();
+        Some(Arc::new(Self {
+            config: self.config.clone(),
+            credentials_file: self.credentials_file.clone(),
+            agent,
+        }))
+    }
+
     fn object_version(
         &self,
         remote_key: &str,
@@ -788,9 +820,9 @@ impl AtomicRemoteBackend for S3Backend {
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
 
-        let resp = Self::apply_signed_headers(self.agent.head(&url), &headers)
-            .call()
-            .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
+        let resp =
+            Self::call_read(|| Self::apply_signed_headers(self.agent.head(&url), &headers).call())
+                .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
         let code = resp.status().as_u16();
         match code {
             200..=299 => Self::response_etag(&resp)
@@ -1179,6 +1211,51 @@ mod tests {
             "access_key_id": "temporary-access", "secret_access_key": "temporary-secret",
             "session_token": "temporary-session", "expires_at_unix_seconds":
                 SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_secs() + 3600})
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupted_is_sent_again() {
+        let interrupted = || ureq::Error::Io(std::io::ErrorKind::Interrupted.into());
+        let mut calls = 0;
+        let answer = S3Backend::call_read(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(interrupted())
+            } else {
+                Ok("answer")
+            }
+        });
+        assert_eq!((answer.expect("third call"), calls), ("answer", 3));
+
+        let mut calls = 0;
+        let refused = S3Backend::call_read(|| {
+            calls += 1;
+            Err::<(), _>(ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into()))
+        });
+        assert!(refused.is_err());
+        assert_eq!(calls, 1, "only an interrupted read is sent again");
+
+        let mut calls = 0;
+        let endless = S3Backend::call_read(|| {
+            calls += 1;
+            Err::<(), _>(interrupted())
+        });
+        assert!(endless.is_err());
+        assert_eq!(calls, INTERRUPTED_READS + 1);
+    }
+
+    /// The store accepts the connection and never answers.
+    #[test]
+    fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let endpoint = format!("http://{}", silent.local_addr().expect("address"));
+        let backend = S3Backend::new(S3Config::generic(&endpoint, "b", "key", "secret"))
+            .with_request_limit(Duration::from_millis(300))
+            .expect("S3 can limit a request");
+        let started = std::time::Instant::now();
+        let error = backend.object_version("leases/db").expect_err("no answer");
+        assert!(matches!(error, BackendError::Transport(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

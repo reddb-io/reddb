@@ -136,6 +136,8 @@ impl RedDBRuntime {
     /// `inner.materialized_views`) directly — no write paths run, so
     /// rehydrate does not re-persist what it just read.
     ///
+    /// The regular views come after them, from their own place.
+    ///
     /// Malformed rows (missing `name`/`source_sql`, parse errors) are
     /// skipped with a `SchemaCorruption` operator event so a single
     /// bad entry does not block startup.
@@ -156,6 +158,7 @@ impl RedDBRuntime {
                 loaded => loaded?,
             }
         }
+        self.load_saved_views();
         // A rehydrated view shape may differ from any plans the cache
         // bootstrapped before this method ran — flush to be safe.
         self.invalidate_plan_cache();
@@ -202,6 +205,7 @@ impl RedDBRuntime {
             retention_duration_ms: descriptor.retention_duration_ms,
         };
         self.inner.materialized_views.write().register(def);
+        self.note_altered_view(&view_name);
         self.ensure_materialized_view_backing(&view_name)
             .map_err(|err| {
                 RedDBError::Query(format!(
@@ -247,10 +251,11 @@ impl RedDBRuntime {
 
     pub(crate) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
+        let column = self.tenant_column_name(table, column);
         self.inner
             .tenant_tables
             .write()
-            .insert(table.to_string(), column.to_string());
+            .insert(table.to_string(), column.clone());
 
         // Build the policy: col = CURRENT_TENANT()
         // Uses CompareExpr so the comparison happens at runtime against
@@ -260,7 +265,7 @@ impl RedDBRuntime {
         let lhs = Expr::Column {
             field: FieldRef::TableColumn {
                 table: table.to_string(),
-                column: column.to_string(),
+                column,
             },
             span: Span::synthetic(),
         };
@@ -316,16 +321,20 @@ impl RedDBRuntime {
         if column.contains('.') {
             return;
         }
+        let column = &self.tenant_column_name(table, column);
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
         let index_name = format!("__tenant_idx_{table}");
         let registry = self.inner.index_store.list_indices(table);
-        if registry.iter().any(|idx| idx.name == index_name) {
-            return;
+        if let Some(index) = registry.iter().find(|idx| idx.name == index_name) {
+            if index.columns.first() == Some(column) {
+                return;
+            }
+            self.inner.index_store.drop_index(&index_name, table);
         }
         if registry
             .iter()
-            .any(|idx| idx.columns.first().map(|c| c.as_str()) == Some(column))
+            .any(|idx| idx.columns.first() == Some(column) && idx.name != index_name)
         {
             return;
         }
@@ -367,6 +376,7 @@ impl RedDBRuntime {
             .collect();
 
         let columns = vec![column.to_string()];
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store
@@ -456,6 +466,7 @@ impl RedDBRuntime {
 
         let columns = pk_columns.to_vec();
         self.inner.index_store.bind_uuid_columns(table, &self.db());
+        self.snapshot_manager().index_built(table);
         if self
             .inner
             .index_store
@@ -584,6 +595,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
+        super::row_reservation::statement_has_changed();
         // Skip the write lock when the table is already marked
         // dirty. With single-row UPDATEs in a loop this used to
         // grab the planner_dirty_tables write lock N times even

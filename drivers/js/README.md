@@ -389,9 +389,9 @@ await db.queues.purge('jobs')
 
 ## Graph, vector and time-series
 
-RedDB is one multi-model engine: graphs, vectors and time-series live in the
-same database and are reached through `db.query()` (dedicated helpers arrive in
-Helper Spec v1.1). Every snippet below is executed on each release by
+Graphs, vectors and time-series share a database. Use `db.query()` for SQL and
+`db.timeseries` for typed sample writes and reads. Every release runs these
+examples through
 [`test/readme-examples.test.mjs`](test/readme-examples.test.mjs).
 
 **Graph** — nodes and edges in a `network` collection, then a shortest-path
@@ -421,14 +421,44 @@ const hits = await db.query('SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1', [
 hits.rows[0].score   // 1 — the identical vector scores exactly 1
 ```
 
-**Time-series** — declare a series with retention + downsampling, ingest
-points (timestamps are nanoseconds), then bucket them:
+**Time-series** — write multiple samples in one parameterized statement, then
+read a window by metric and tag.
 
 ```js
 await db.query('CREATE TIMESERIES metrics RETENTION 7 d CHUNK_SIZE 64 DOWNSAMPLE 1h:5m:avg')
-await db.query("INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 10.0, '{\"host\":\"srv-a\"}', 0)")
-await db.query("INSERT INTO metrics (metric, value, tags, timestamp) VALUES ('cpu.usage', 20.0, '{\"host\":\"srv-a\"}', 60000000000)")
+const from = 1_796_601_600_000_000_001n
+const cpu = { metric: 'cpu.usage', tags: { host: 'srv-a' } }
+await db.timeseries.write('metrics', [
+  { ...cpu, timestamp: from, value: 10 },
+  { ...cpu, timestamp: from + 1n, value: 20 },
+])
 
+const window = { ...cpu, from, to: from + 60_000_000_000n }
+const points = await db.timeseries.range('metrics', { ...window, limit: 20 })
+const latest = await db.timeseries.latest('metrics', cpu)
+for await (const point of db.timeseries.stream('metrics', { ...window, batchSize: 100 })) {
+  console.log(point.timestamp, point.value)
+}
+```
+
+Timestamps are non-negative nanoseconds. Pass a `bigint` above
+`Number.MAX_SAFE_INTEGER`. Reads always return `bigint` timestamps. Use simple
+SQL identifiers for collection names and tag keys, and strings for tag values.
+Each `write` accepts up to 16,384 samples and returns `{ affected }`.
+
+`range` and `stream` include `from` and exclude `to`. Both return the oldest
+samples first, breaking timestamp ties by row ID. The default `limit` for
+`range` and `batchSize` for `stream` is 100, with a maximum of 10,000.
+`stream` fetches each page on demand. Separate pages can see intervening
+writes. `latest` accepts an optional window and returns one point or `null`.
+When several samples share the latest timestamp, it returns the one with
+the highest row ID.
+All three reads accept optional `metric` and `tags` filters. Every supplied
+tag must match.
+
+Use SQL for rollups over the same samples.
+
+```js
 const rollup = await db.query(
   'SELECT time_bucket(5m) AS bucket, avg(value) AS avg_value, count(*) AS samples ' +
     "FROM metrics WHERE metric = 'cpu.usage' GROUP BY time_bucket(5m)",
@@ -488,10 +518,10 @@ with `INVALID_ARGUMENT`.
 | `wire.probabilistic.hll_round_trip`  | provisional (SQL via `db.query`) |
 | `wire.vectors.sql_round_trip`        | reachable via `db.query` (no v1.0 case) |
 | `wire.graph.sql_round_trip`          | reachable via `db.query` (no v1.0 case) |
-| `wire.timeseries.sql_round_trip`     | reachable via `db.query` (no v1.0 case) |
+| `wire.timeseries.sql_round_trip`     | available via `db.timeseries` and `db.query` (no v1.0 case) |
 
 **Out-of-scope in v1.0 helpers** (reach via raw `db.query` until v1.1, per
-spec): first-class `vectors.*`, `graph.*`, `timeseries.*`, and
+spec): first-class `vectors.*`, `graph.*`, and
 `probabilistic.*` helpers (see [Graph, vector and
 time-series](#graph-vector-and-time-series)); KV TTL (`kv.expire`) and gRPC
 watch; priority queues, consumer groups, dead-letter routing; cross-shard

@@ -162,17 +162,22 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
     assert_eq!(pending.len(), 1);
     let id = pending[0].logical_id();
     assert!(rt.get_collection_entity("msgs", id).unwrap().is_none());
-    let patch = PatchEntityInput {
-        collection: "msgs".into(),
-        id,
-        payload: reddb_server::serde_json::from_str(r#"{"fields":{"__moderation_status":""}}"#)
-            .unwrap(),
-        operations: Vec::new(),
+    let patch = |payload: &str| {
+        rt.patch_entity(PatchEntityInput {
+            collection: "msgs".into(),
+            id,
+            payload: reddb_server::serde_json::from_str(payload).unwrap(),
+            operations: Vec::new(),
+        })
     };
     assert!(matches!(
-        rt.patch_entity(patch),
+        patch(r#"{"fields":{"body":"changed"}}"#),
         Err(reddb_server::RedDBError::NotFound(_))
     ));
+    // Refused for every row, so the answer does not tell that this one waits.
+    let error = patch(r#"{"fields":{"__moderation_status":""}}"#).err();
+    let error = error.expect("the mark is refused").to_string();
+    assert!(error.contains("reserved system field"), "{error}");
     let deleted = rt
         .delete_entity(DeleteEntityInput {
             collection: "msgs".into(),

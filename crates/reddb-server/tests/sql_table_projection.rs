@@ -772,6 +772,64 @@ fn offline_scrub_and_compaction_account_for_projection_frames() {
     verify(&copy);
 }
 
+// B-982: the blocks are written in groups of 64, into pages a dropped table
+// gave back.
+#[test]
+fn blocks_written_in_groups_into_freed_pages_answer_and_scrub_clean() {
+    use reddb_server::storage::compact::scrub_paged;
+
+    const ROWS: usize = 40_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("groups.rdb");
+    let sum = Value::Integer((0..ROWS as i64).map(|i| i % 1009).sum());
+    let query = "SELECT SUM(total) AS s FROM vendas";
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        seed(&rt, ROWS);
+        rt.checkpoint().unwrap();
+        rt.execute_query("DROP TABLE vendas").unwrap();
+        rt.checkpoint().unwrap();
+        rt.checkpoint().unwrap();
+        let free = rt.db().store().pager().unwrap().free_page_count().unwrap();
+        assert!(free > 80, "only {free} free pages");
+        seed(&rt, ROWS);
+        rt.checkpoint().unwrap();
+        let pages = frame_pages(&rt);
+        assert_eq!(pages.len(), 4);
+        assert!(pages
+            .iter()
+            .all(|column| column.len() == ROWS.div_ceil(2048)));
+        let mut all: Vec<u64> = pages.into_iter().flatten().collect();
+        assert!(all.iter().all(|page| *page != 0));
+        let blocks = all.len();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), blocks, "two blocks share a page");
+        assert_eq!(plan(&rt, query), "columnar");
+        assert_eq!(
+            rt.execute_query(query).unwrap().result.records[0].get("s"),
+            Some(&sum)
+        );
+        rt.graceful_shutdown(false).unwrap();
+    }
+    let report = scrub_paged(&path).unwrap();
+    assert!(
+        report.trees.findings.is_empty(),
+        "{:?}",
+        report.trees.findings
+    );
+    assert!(report.assets_verified);
+    assert_eq!(report.unclassified_pages, 0);
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    assert_eq!(plan(&rt, query), "columnar");
+    assert_eq!(
+        rt.execute_query(query).unwrap().result.records[0].get("s"),
+        Some(&sum)
+    );
+}
+
 #[test]
 fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
     use reddb_server::storage::compact::scrub_paged;

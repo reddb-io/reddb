@@ -234,7 +234,6 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
                 decoded.collection,
                 decoded.columns,
                 decoded.rows,
-                false,
                 None,
                 0,
             ) {
@@ -279,11 +278,9 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
     }
 }
 
-/// `MSG_BULK_INSERT_PREVALIDATED` handler — same wire format as
-/// `MSG_BULK_INSERT_BINARY`, but routes through the port's
-/// pre-validated path which skips per-row contract + uniqueness
-/// checks. Used by typed-bench-style workloads where the client
-/// already validated types before sending.
+/// `MSG_BULK_INSERT_PREVALIDATED` handler: the same wire format and the same
+/// checks as `MSG_BULK_INSERT_BINARY`. It skipped the rules of the table until
+/// B-1075. Only the errors name another call.
 pub(crate) fn handle_bulk_insert_binary_prevalidated(
     runtime: &RedDBRuntime,
     payload: &[u8],
@@ -304,7 +301,6 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
                 decoded.collection,
                 decoded.columns,
                 decoded.rows,
-                true,
                 None,
                 0,
             ) {
@@ -333,9 +329,8 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
         rows.push(values);
     }
 
-    let (result, post_lsn) = runtime.with_commit_lsn(|| {
-        runtime.create_rows_batch_prevalidated_columnar(collection, schema, rows)
-    });
+    let (result, post_lsn) =
+        runtime.with_commit_lsn(|| runtime.create_rows_batch_columnar(collection, schema, rows));
     match result {
         Ok(count) => {
             if count > 0 {
@@ -413,9 +408,8 @@ fn value_bytes_estimate(v: &reddb_types::Value) -> usize {
 
 /// Drain `session.pending` into the runtime's columnar insert path.
 /// Called from ROWS when a threshold trips and from COMMIT for any
-/// residual rows. Same entry MSG_BULK_INSERT_PREVALIDATED uses —
-/// contract / uniqueness checks are skipped because the stream's
-/// semantics are "caller pre-validated".
+/// residual rows. Same entry MSG_BULK_INSERT_BINARY uses, with every rule of
+/// the table.
 ///
 /// On error, the session is left untouched so the caller can emit
 /// MSG_ERROR and the connection can discard or re-open a new stream.
@@ -436,7 +430,7 @@ fn flush_pending_rows(
     let rows = std::mem::take(&mut session.pending);
     let count = rows.len() as u64;
     let (result, lsn) = runtime.with_commit_lsn(|| {
-        runtime.create_rows_batch_prevalidated_columnar(
+        runtime.create_rows_batch_columnar(
             session.collection.clone(),
             std::sync::Arc::clone(&session.schema),
             rows,
@@ -533,9 +527,8 @@ pub(crate) fn handle_stream_rows(
 }
 
 /// `MSG_BULK_STREAM_COMMIT` payload: empty. Finalises the streaming
-/// session: flushes the accumulated rows via
-/// `create_rows_batch_prevalidated_columnar` (the same fast path the
-/// one-shot MSG_BULK_INSERT_PREVALIDATED uses) and responds with
+/// session: flushes the accumulated rows via `create_rows_batch_columnar`
+/// (the same path the one-shot MSG_BULK_INSERT_BINARY uses) and responds with
 /// `MSG_BULK_OK { count u64 }`. Session state is cleared whether
 /// the flush succeeds or fails.
 pub(crate) fn handle_stream_commit(
@@ -669,6 +662,31 @@ pub(crate) fn handle_execute_prepared_or_moved(
         }
     }
 
+    // A read by key. The direct scan below gives up while any index changes,
+    // so beside writers this is the only short way.
+    let read_by_key = |params: &[ParamValue]| {
+        if runtime.cluster_coordinator().is_some() {
+            return None;
+        }
+        let result = stmts
+            .registry
+            .try_point_read(runtime, prepared_id, params)?;
+        Some(match result {
+            Ok(result) => encode_result(runtime, &result),
+            Err(err) => make_error(err.to_string().as_bytes()).into(),
+        })
+    };
+    // The direct scan answers `SELECT *` with fewer of the server's own
+    // columns than every other way does: there it keeps its turn.
+    let after_the_scan = if stmts.registry.reads_whole_rows(prepared_id) {
+        Some(params.clone())
+    } else {
+        if let Some(answer) = read_by_key(&params) {
+            return Ok(answer);
+        }
+        None
+    };
+
     let executor = QueryRequestExecutor::new(runtime, &stmts.registry);
     let bound = match executor.bind(QueryRequest::prepared(prepared_id, params)) {
         Ok(bound) => bound,
@@ -688,6 +706,9 @@ pub(crate) fn handle_execute_prepared_or_moved(
                 return Ok(resp);
             }
         }
+    }
+    if let Some(answer) = after_the_scan.and_then(|params| read_by_key(&params)) {
+        return Ok(answer);
     }
 
     match executor.execute_bound(bound) {
@@ -1117,6 +1138,130 @@ mod tests {
         // for this trivial point lookup.
         let inline = handle_query(&runtime, b"SELECT * FROM users WHERE id = 5");
         assert_eq!(prepared_resp, inline, "prepared result must match inline");
+    }
+
+    #[test]
+    fn b1020_a_prepared_read_by_key_keeps_its_short_way_beside_writers() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let runtime = create_runtime();
+        for sql in [
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
+            "CREATE TABLE locked (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO accounts (id, name, n) VALUES (1, 'a', 10), (2, 'b', 20), (3, NULL, 30)",
+            "INSERT INTO locked (id, n) VALUES (1, 1)",
+            "CREATE POLICY nobody ON locked USING (n = 0)",
+            "ALTER TABLE locked ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime
+                .execute_query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let mut stmts = PreparedStatements::default();
+        for (id, sql) in [
+            (1, "SELECT * FROM accounts WHERE id = $1"),
+            (2, "SELECT n, name FROM accounts WHERE id = $1"),
+            (3, "SELECT * FROM locked WHERE id = $1"),
+            (4, "SELECT * FROM accounts WHERE id = 1"),
+        ] {
+            let answer = handle_prepare(&runtime, &prepare_payload(id, sql), &mut stmts);
+            assert_eq!(answer.get(4), Some(&MSG_PREPARED_OK), "{sql}");
+        }
+        let answers = || {
+            let mut all = Vec::new();
+            for statement in [1, 2] {
+                for key in 1..=4 {
+                    let bound = execute_payload(statement, &[Value::Integer(key)]);
+                    all.push(handle_execute_prepared(&runtime, &bound, &stmts).to_vec());
+                }
+            }
+            all
+        };
+        let short = |statement: u32, key: i64| {
+            let (id, _) = stmts.wire_ids[&statement];
+            let params = [crate::runtime::query_request::ParamValue::Int64(key)];
+            stmts
+                .registry
+                .try_point_read(&runtime, id, &params)
+                .map(|answer| answer.expect("read").result.records.len())
+        };
+
+        // What a prepared read answers while nobody writes, byte for byte.
+        let direct = |statement: u32, key: i64| {
+            let (id, _) = stmts.wire_ids[&statement];
+            let request = QueryRequest::prepared(id, vec![ParamValue::Int64(key)]);
+            let executor = QueryRequestExecutor::new(&runtime, &stmts.registry);
+            let bound = executor.bind(request).expect("bind");
+            let Some(reddb_rql::ast::QueryExpr::Table(query)) = bound.prepared_expr() else {
+                panic!("a read of one table")
+            };
+            let answer = super::super::query_direct::try_direct_scan(&runtime, query);
+            answer.expect("nobody writes").to_vec()
+        };
+        let expected: Vec<_> = [1, 2]
+            .into_iter()
+            .flat_map(|statement| (1..=4).map(move |key| (statement, key)))
+            .map(|(statement, key)| direct(statement, key))
+            .collect();
+        assert_eq!(answers(), expected);
+
+        // The other ways have the columns in another order, and the server's
+        // own under both of their names.
+        let known = named_rows(&expected[0])[0].clone();
+        let values = |answers: Vec<Vec<u8>>| -> Vec<_> {
+            let rows = answers.iter().flat_map(|answer| named_rows(answer));
+            rows.map(|mut row| {
+                row.retain(|name, _| known.contains_key(name));
+                row
+            })
+            .collect()
+        };
+        let expected = values(expected);
+        set_current_connection_id(7_031);
+        runtime.execute_query("BEGIN").expect("begin");
+        assert_eq!(short(1, 1), None, "inside a transaction");
+        assert_eq!(values(answers()), expected);
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        clear_current_connection_id();
+        assert_eq!(short(3, 1), None, "a table with a row policy");
+        assert_eq!(short(4, 1), None, "its value is no placeholder");
+
+        let other = |sql: &'static str| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_032);
+                runtime.execute_query(sql).expect(sql);
+                clear_current_connection_id();
+            })
+            .join()
+            .expect("the other session");
+        };
+        other("BEGIN");
+        other("UPDATE accounts SET n = 21 WHERE id = 2");
+        assert_eq!(short(1, 1), Some(1));
+        assert_eq!(short(2, 3), Some(1));
+        assert_eq!(values(answers()), expected, "nobody sees the change yet");
+        other("COMMIT");
+        assert_ne!(values(answers()), expected);
+        assert_eq!(short(1, 2), Some(1));
+    }
+
+    /// The rows of a binary answer, whatever the order of the columns.
+    fn named_rows(answer: &[u8]) -> Vec<std::collections::BTreeMap<String, String>> {
+        let body = &answer[5..];
+        let columns = usize::from(u16::from_le_bytes([body[0], body[1]]));
+        let mut at = 2;
+        let mut names = Vec::with_capacity(columns);
+        for _ in 0..columns {
+            let end = at + 2 + usize::from(u16::from_le_bytes([body[at], body[at + 1]]));
+            names.push(String::from_utf8(body[at + 2..end].to_vec()).expect("name"));
+            at = end;
+        }
+        let rows = decoded_rows(answer).into_iter();
+        rows.map(|row| {
+            let values = row.iter().map(|value| format!("{value:?}"));
+            names.iter().cloned().zip(values).collect()
+        })
+        .collect()
     }
 
     /// The rows of a binary answer, and the values as in `SELECT`.
@@ -1914,6 +2059,60 @@ mod tests {
             crate::wire::protocol::encode_value(&mut p, &Value::text(name.to_string()));
         }
         p
+    }
+
+    /// B-1075: these calls stored what a table without a key refuses, and left
+    /// the columns with a default empty.
+    #[test]
+    fn every_binary_insert_keeps_the_rules_of_a_table_without_a_key() {
+        let runtime = create_runtime();
+        runtime
+            .execute_query(
+                "CREATE TABLE target (id INT CHECK (id > 0), name TEXT NOT NULL,                  state TEXT DEFAULT 'new')",
+            )
+            .expect("table");
+        let rows = |id: Value, name: Value| {
+            let mut payload = 1u32.to_le_bytes().to_vec();
+            for value in [&id, &name] {
+                crate::wire::protocol::encode_value(&mut payload, value);
+            }
+            payload
+        };
+        let bulk = |rows: &[u8]| {
+            let mut payload = stream_start_payload("target", &["id", "name"]);
+            payload.extend_from_slice(rows);
+            payload
+        };
+        let send = |call: &str, rows: &[u8]| match call {
+            "binary" => handle_bulk_insert_binary(&runtime, &bulk(rows)),
+            "prevalidated" => handle_bulk_insert_binary_prevalidated(&runtime, &bulk(rows)),
+            _ => {
+                let mut session = with_test_session(0, 0);
+                let answer = handle_stream_rows(&runtime, rows, &mut session);
+                assert!(answer.is_empty(), "the rows wait for the commit");
+                handle_stream_commit(&runtime, &mut session)
+            }
+        };
+        for (index, call) in ["binary", "prevalidated", "stream"].into_iter().enumerate() {
+            for (id, name) in [
+                (Value::Integer(5), Value::Null),
+                (Value::Integer(-5), Value::text("a")),
+                (Value::text("five"), Value::text("a")),
+            ] {
+                let answer = send(call, &rows(id, name));
+                assert_eq!(answer.get(4), Some(&MSG_ERROR), "{call}");
+            }
+            let answer = send(call, &rows(Value::Integer(1), Value::text("a")));
+            assert_eq!(answer.get(4), Some(&MSG_BULK_OK), "{call}");
+            let stored = runtime
+                .execute_query("SELECT id FROM target WHERE state = 'new'")
+                .expect("rows");
+            assert_eq!(stored.result.records.len(), index + 1, "{call}");
+            let all = runtime
+                .execute_query("SELECT id FROM target")
+                .expect("rows");
+            assert_eq!(all.result.records.len(), index + 1, "{call}");
+        }
     }
 
     fn with_test_session(flush_rows: usize, flush_bytes: usize) -> Option<BulkStreamSession> {

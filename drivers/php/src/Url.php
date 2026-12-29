@@ -132,7 +132,6 @@ final class Url
         }
 
         $host = $parts['host'];
-        $port = isset($parts['port']) ? (int) $parts['port'] : self::defaultPortFor($kind);
         $username = isset($parts['user']) ? rawurldecode($parts['user']) : null;
         $password = isset($parts['pass']) ? rawurldecode($parts['pass']) : null;
 
@@ -151,6 +150,8 @@ final class Url
                 }
             }
         }
+        $kind = self::kindFromParams($kind, $params);
+        $port = isset($parts['port']) ? (int) $parts['port'] : self::defaultPortFor($kind);
         $token = $params['token'] ?? null;
         $apiKey = $params['apiKey'] ?? ($params['api_key'] ?? null);
 
@@ -191,6 +192,50 @@ final class Url
             'https' => self::KIND_HTTPS,
             default => null,
         };
+    }
+
+    /**
+     * An address that asks for TLS gets it or is an error. `proto=` picks the transport of
+     * `red://`. A TLS transport there, `tls=true|1` and every `sslmode=` except `disable` mean
+     * the same as the TLS scheme. TLS always checks the certificate and the host name.
+     * `ca`, `cert` and `key` need TLS.
+     *
+     * @param array<string, string> $params
+     */
+    private static function kindFromParams(string $kind, array $params): string
+    {
+        $name = strtolower($params['proto'] ?? '');
+        $proto = match ($name) {
+            '', 'redwire', 'grpc' => self::KIND_REDWIRE,
+            'redwires', 'grpcs' => self::KIND_REDWIRE_TLS,
+            default => self::kindFromScheme($name)
+                ?? throw new \InvalidArgumentException("unknown proto='{$name}'. Supported: red, reds, http, https, grpc, grpcs"),
+        };
+        $tls = match (strtolower($params['tls'] ?? 'false')) {
+            'true', '1' => true,
+            'false', '0' => false,
+            default => throw new \InvalidArgumentException("tls='{$params['tls']}' must be true or false"),
+        };
+        $sslmode = match (strtolower($params['sslmode'] ?? '')) {
+            'require', 'verify-ca', 'verify-full' => true,
+            '', 'disable' => false,
+            default => throw new \InvalidArgumentException("unknown sslmode='{$params['sslmode']}'"),
+        };
+        if ($kind === self::KIND_REDWIRE) {
+            $kind = $proto;
+        }
+        if ($kind !== self::KIND_REDWIRE && $kind !== self::KIND_HTTP) {
+            return $kind;
+        }
+        if ($tls || $sslmode || $proto === self::KIND_REDWIRE_TLS || $proto === self::KIND_HTTPS) {
+            return $kind === self::KIND_HTTP ? self::KIND_HTTPS : self::KIND_REDWIRE_TLS;
+        }
+        foreach (['ca', 'cert', 'key'] as $file) {
+            if (array_key_exists($file, $params)) {
+                throw new \InvalidArgumentException("{$file} needs TLS: use reds:// or https://, or tls=true");
+            }
+        }
+        return $kind;
     }
 
     private static function defaultPortFor(string $kind): int

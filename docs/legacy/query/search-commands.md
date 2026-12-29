@@ -171,11 +171,6 @@ SEARCH CONTEXT '<query>' [FIELD <field>] [COLLECTION <col>] [DEPTH <n>] [LIMIT $
 | `DEPTH n` | No | Graph traversal depth (default 1, max 3) |
 | `LIMIT n` | No | Maximum results per structure type (default 25) |
 
-> [!WARNING]
-> After a checkpoint or a restart, `DEPTH` can leave out connected nodes. To read the
-> neighbours of a node, use `GRAPH NEIGHBORHOOD`. See the
-> [known issue](../reference/limitations.md#known-issues).
-
 ### Examples
 
 Search across everything with a passport:
@@ -444,8 +439,7 @@ curl -X POST http://127.0.0.1:5000/ai/credentials \
 
 ## SET CONFIG / SHOW CONFIG
 
-Manage runtime configuration directly from the query engine. Most changes take effect without a restart. Scheduled backups need one: see
-[Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
+Manage runtime configuration directly from the query engine. Most changes take effect without a restart.
 
 ### SET CONFIG
 

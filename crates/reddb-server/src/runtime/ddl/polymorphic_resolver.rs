@@ -1,12 +1,9 @@
-use crate::catalog::{CatalogModelSnapshot, CollectionModel};
+use crate::catalog::CollectionModel;
+use crate::storage::RedDB;
 use crate::{RedDBError, RedDBResult};
 
-pub(crate) fn resolve(name: &str, snapshot: &CatalogModelSnapshot) -> RedDBResult<CollectionModel> {
-    snapshot
-        .collections
-        .iter()
-        .find(|collection| collection.name == name)
-        .map(|collection| collection.declared_model.unwrap_or(collection.model))
+pub(crate) fn resolve(name: &str, db: &RedDB) -> RedDBResult<CollectionModel> {
+    db.collection_model(name)
         .ok_or_else(|| RedDBError::NotFound(format!("collection '{name}' not found")))
 }
 
@@ -27,10 +24,6 @@ pub(crate) fn model_name(model: CollectionModel) -> &'static str {
         CollectionModel::METRICS => "metrics",
     }
 }
-
-/// Held by the first write to a KV collection until the kind of the new
-/// collection is saved. Without it, others would take it for a table.
-pub(crate) static CREATING_KV: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// Create a collection that RedDB makes by itself. `false` when it exists, also
 /// when another client has created it since the caller looked. A collection of

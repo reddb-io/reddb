@@ -198,8 +198,8 @@ pub(crate) fn is_server_state(key: &str) -> bool {
 }
 
 /// Whether `key` names objects that its reader may not know about. `value` is
-/// the stored one: `CREATE SCHEMA` leaves `schema.<name> = true`, and an
-/// application may use the same prefix for settings of its own.
+/// the stored one: `CREATE SCHEMA` leaves `schema.<name> = true`, and older
+/// versions let an application keep settings of its own under the prefix.
 pub(crate) fn names_engine_objects(key: &str, value: Option<&Value>) -> bool {
     if is_engine_state(key) {
         return true;
@@ -213,7 +213,10 @@ pub(crate) fn names_engine_objects(key: &str, value: Option<&Value>) -> bool {
 
 /// Refuse a config write that no caller, or not this one, may make.
 pub(crate) fn check_engine_config_write(key: &str) -> RedDBResult<()> {
-    if is_server_state(key) {
+    // `CREATE SCHEMA` keeps its names under `schema`. Unlike the state of this
+    // server, they go to the replicas, so the lists above leave them out.
+    let is_schema = below(&key.trim().to_ascii_lowercase(), "schema").is_some();
+    if is_schema || is_server_state(key) {
         return Err(RedDBError::Query(format!(
             "config key `{key}` holds engine state and cannot be set; change it with the statement that owns it, such as ALTER TABLE"
         )));
@@ -368,7 +371,7 @@ mod tests {
             "stream.integrity.default_verify",
             "rest.enabled",
             "ecosystem.name",
-            "schema.version",
+            "schemas.version",
             "app.partition.size",
             "replication.replica_id",
             "timeline.id",
@@ -759,10 +762,15 @@ mod tests {
             "CREATE SCHEMA zzhid_schema",
             "CREATE SCHEMA zzhid_gone",
             "DROP SCHEMA zzhid_gone",
-            "SET CONFIG schema.version = 3",
-            "SET CONFIG schema.owner = 'MARKOWNER'",
         ] {
             ok(&runtime, ROOT, statement);
+        }
+        // As an older version has stored them.
+        for (key, value) in [("version", "3"), ("owner", "MARKOWNER")] {
+            let value = crate::serde_json::Value::String(value.to_string());
+            runtime
+                .change_setting(&format!("schema.{key}"), &value)
+                .expect(key);
         }
         let read = |user: User, form: &str, key: &str| {
             ok(
@@ -792,6 +800,31 @@ mod tests {
             }
             let missing = read(ROOT, form, "zzhid_nothing");
             assert_ne!(read(ROOT, form, "zzhid_schema"), missing, "{form}");
+        }
+    }
+
+    /// A setting would take the name from `CREATE SCHEMA`, or drop the schema.
+    #[test]
+    fn only_the_schema_statements_change_schema_names() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        install_auth(&runtime, true);
+        ok(&runtime, ROOT, "CREATE SCHEMA sales");
+        for user in [ANN, CHIEF, PLAIN, ROOT] {
+            for key in ["schema.sales", "schema.free", "SCHEMA.free"] {
+                assert_refused(&runtime, user, key);
+            }
+            for sql in ["RESET CONFIG schema.sales", "SET CONFIG schema.free = true"] {
+                assert!(run(&runtime, user, sql).is_err(), "{}: {sql}", user.0);
+            }
+        }
+        let error = run(&runtime, ROOT, "CREATE SCHEMA sales").expect_err("it exists");
+        assert!(error.contains("already exists"), "{error}");
+        // A name is free again after `DROP SCHEMA`.
+        for _ in 0..2 {
+            ok(&runtime, ROOT, "CREATE SCHEMA free");
+            ok(&runtime, ROOT, "DROP SCHEMA free");
+            run(&runtime, ROOT, "DROP SCHEMA free").expect_err("it is gone");
+            ok(&runtime, ROOT, "DROP SCHEMA IF EXISTS free");
         }
     }
 

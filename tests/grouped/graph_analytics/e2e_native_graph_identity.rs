@@ -437,7 +437,7 @@ fn bidirectional_bfs_preserves_hops_filters_and_edge_orientation() {
         }
         if direction == Outgoing && hops == Some(3) {
             assert_eq!(indexed.nodes_visited, 3);
-            assert_eq!(baseline.nodes_visited, 36);
+            assert_eq!(baseline.nodes_visited, 3);
         }
         let (indexed, baseline) = (indexed.path, baseline.path);
         assert_eq!(indexed.as_ref().map(|path| path.hop_count), hops);

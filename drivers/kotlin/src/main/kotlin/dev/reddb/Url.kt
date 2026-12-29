@@ -95,7 +95,7 @@ public class Url private constructor(
                 "For Android content:// URIs, use ContentResolver to copy the .rdb to a local file, " +
                     "then open its file:// URI."
             }
-            val kind = kindFromScheme(scheme)
+            val schemeKind = kindFromScheme(scheme)
                 ?: throw IllegalArgumentException(
                     "unsupported URI scheme: '$scheme' in '$uri'." +
                         " Supported: red, reds, http, https"
@@ -106,6 +106,8 @@ public class Url private constructor(
             if (host.isNullOrEmpty()) {
                 throw IllegalArgumentException("URI is missing a host: '$uri'")
             }
+            val params = parseQuery(parsed.rawQuery)
+            val kind = kindFromParams(schemeKind, params)
             val port = if (parsed.port < 0) defaultPortFor(kind) else parsed.port
 
             var username: String? = null
@@ -121,7 +123,6 @@ public class Url private constructor(
                 }
             }
 
-            val params = parseQuery(parsed.rawQuery)
             val token = params["token"]
             val apiKey = params["apiKey"] ?: params["api_key"]
 
@@ -154,6 +155,40 @@ public class Url private constructor(
             "http" -> Kind.HTTP
             "https" -> Kind.HTTPS
             else -> null
+        }
+
+        /**
+         * An address that asks for TLS gets it or is an error. `proto=` picks the transport of
+         * `red://`. A TLS transport there, `tls=true|1` and every `sslmode=` except `disable`
+         * mean the same as the TLS scheme. TLS always checks the certificate and the host name.
+         * `ca`, `cert` and `key` need TLS.
+         */
+        private fun kindFromParams(schemeKind: Kind, params: Map<String, String>): Kind {
+            val proto = when (val name = params["proto"].orEmpty().lowercase(Locale.ROOT)) {
+                "", "redwire", "grpc" -> Kind.REDWIRE
+                "redwires", "grpcs" -> Kind.REDWIRE_TLS
+                else -> kindFromScheme(name) ?: throw IllegalArgumentException(
+                    "unknown proto='$name'. Supported: red, reds, http, https, grpc, grpcs"
+                )
+            }
+            val tls = when (val value = params["tls"]?.lowercase(Locale.ROOT)) {
+                "true", "1" -> true
+                null, "false", "0" -> false
+                else -> throw IllegalArgumentException("tls='$value' must be true or false")
+            }
+            val sslmode = when (val value = params["sslmode"].orEmpty().lowercase(Locale.ROOT)) {
+                "require", "verify-ca", "verify-full" -> true
+                "", "disable" -> false
+                else -> throw IllegalArgumentException("unknown sslmode='$value'")
+            }
+            val secure = tls || sslmode || proto == Kind.REDWIRE_TLS || proto == Kind.HTTPS
+            val kind = if (schemeKind == Kind.REDWIRE) proto else schemeKind
+            if (kind != Kind.REDWIRE && kind != Kind.HTTP) return kind
+            if (secure) return if (kind == Kind.HTTP) Kind.HTTPS else Kind.REDWIRE_TLS
+            listOf("ca", "cert", "key").firstOrNull { it in params }?.let {
+                throw IllegalArgumentException("$it needs TLS: use reds:// or https://, or tls=true")
+            }
+            return kind
         }
 
         private fun defaultPortFor(kind: Kind): Int = when (kind) {

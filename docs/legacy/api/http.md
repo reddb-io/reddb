@@ -117,9 +117,9 @@ The engine's result cache defaults to a 30-second TTL and 1,000 entries, configu
 | Method | Path | Description |
 |:-------|:-----|:------------|
 | `GET` | `/health` | Health with details. `503` when degraded |
-| `GET` | `/health/live` | Does the process answer? For restarts |
-| `GET` | `/health/ready` | Can the server take requests? For traffic |
-| `GET` | `/health/startup` | Has the start finished? |
+| `GET` | `/health/live` | Can answer during [recovery](../reference/health.md#during-recovery) |
+| `GET` | `/health/ready` | Send queries when this returns 200 |
+| `GET` | `/health/startup` | Local startup has finished, even if the member still needs a quorum lease or its first range copies |
 | `GET` | `/ready` | Readiness probe |
 | `GET` | `/ready/query` | Query readiness |
 | `GET` | `/ready/write` | Write readiness |
@@ -215,8 +215,8 @@ Deprecated granular catalog endpoints return `Deprecation: 2026-08-08` and `Suns
 ## Entity CRUD
 
 > [!WARNING]
-> In a cluster, create the table first and write only with SQL over `POST /query`.
-> Other writes [can be lost](../reference/limitations.md#known-issues).
+> In a cluster, create the table first, and write with SQL. Calls without SQL
+> [are refused there](../reference/limitations.md#known-issues).
 
 | Method | Path | Description |
 |:-------|:-----|:------------|
@@ -241,6 +241,17 @@ HTTP item results use the public envelope: `rid` is the RedDB ID, `collection`
 is the source collection, and `kind` is one of `row`, `document`, `kv`, `node`,
 `edge`, or `vector`. Older public identifier names such as `_entity_id`
 and `entity_id` are not part of the public response shape.
+
+The bulk endpoints store every item of the list or, if one is refused, none. The same is true for the
+bulk insert of the client libraries. There are two limits:
+
+- **On a server with replicas,** a list of nodes, edges, vectors or documents is refused as a whole if it
+  has more than 65,536 items or needs more than 4 MiB in the replication log. Send it in parts.
+- **In a cluster,** the items before the refused one stay. If you send the list again, give its rows a
+  `PRIMARY KEY`, so that none is stored twice.
+
+An item with a name that the endpoint doesn't know is refused. Write your own values into `fields`
+(rows), `properties` (nodes and edges), `metadata` (vectors) or `body` (documents).
 
 ### Bulk Insert Performance
 
@@ -351,11 +362,17 @@ Document patch (`/entities/{rid}`) targets the row fields and the document
 body (`/body/...`); intermediate objects are created on missing nested paths,
 and `unset` of a missing path is a no-op success.
 
+Without `operations`, the fields to change stand in `fields`:
+`{"fields": {"name": "Ana"}, "ttl": "30m"}`. For a row, node, edge, vector or key,
+any other name beside `fields`, `metadata`, `operations`, `dry_run` and the names for the
+[lifetime](#ttl-over-http) is refused, and nothing changes. The fields of a document can
+also stand directly in the payload: `{"name": "Ana"}`.
+
 KV patch (`/kvs/{key}`) requires the stored value to be a JSON object or array
 (or a `Value::Json` blob produced by `PUT /kvs/{key}` with an object/array
 `value`). Scalar KV values (integer, boolean, text, null) reject nested
 patches with a `KV_VALUE_NOT_JSON` error so Red UI can route to the
-replace-whole-value workflow.
+replace-whole-value workflow. The key keeps its tags and its lifetime.
 
 #### Structured error envelope
 
@@ -393,6 +410,19 @@ For entity writes, use top-level control fields:
 - `ttl`: relative duration such as `60`, `"60s"`, `"5m"`, `"250ms"`
 - `ttl_ms`: relative duration in milliseconds
 - `expires_at`: absolute expiration in Unix epoch milliseconds
+
+They work the same way beside `body` when you create or replace a document, and beside
+`value` when you write a key. Except for `metadata` beside `body` and `tags` beside `value`,
+any other name there is refused.
+
+A document can also have fields with these names. A `PATCH` of a document reads such a name
+as a field if the document has it and the payload changes other fields too. So you can send
+back the fields of a document as you read them. To store a field with such a name in every case, write it
+inside `body`:
+
+```json
+{ "body": { "ttl": "gold" } }
+```
 
 Examples:
 
@@ -1106,8 +1136,7 @@ RedDB ID `rid`, source `collection`, and item `kind`. Use `next_lsn` as the
 | `POST` | `/backup/trigger` | Force an immediate backup outside the scheduled interval |
 
 These backups need a remote store and a database in a single file without a
-vault. Check that the answer has `"uploaded": true`. With a folder as the store, also
-[check where the backups are](../operations/backup.md#check-where-your-online-backups-are).
+vault. Check that the answer has `"uploaded": true`.
 For all other setups, use a [stopped copy](../operations/backup.md).
 
 Check backup status:
@@ -1139,7 +1168,8 @@ curl http://127.0.0.1:5000/recovery/restore-points
 You can enable and tune backups and CDC through the runtime configuration endpoint:
 
 ```bash
-# Enable one online backup a day. Restart the server after this.
+# Enable one online backup a day, and keep the newest 14
+curl -X PUT localhost:5000/config/backup.retention_count -d '{"value": 14}'
 curl -X PUT localhost:5000/config/backup.enabled -d '{"value": true}'
 curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 
@@ -1147,11 +1177,11 @@ curl -X PUT localhost:5000/config/backup.interval_secs -d '{"value": 86400}'
 curl localhost:5000/config/cdc
 ```
 
-The server never removes old backups, and each one is a full copy. See
+Each backup is a full copy. Without `backup.retention_count`, the server keeps them all. See
 [Make online backups regularly](../operations/backup.md#make-online-backups-regularly).
 
-The log archive doesn't let you restore to a chosen time yet. You can only go
-back to the moment of a backup.
+A single server can only go back to the moment of a backup. A primary can also go back to
+[a moment between two backups](../operations/backup.md#which-moments-you-can-go-back-to).
 
 See [Configuration -- Backup & Recovery](/getting-started/configuration.md#backup--recovery-backup-wal-cdc) for the full list of keys.
 

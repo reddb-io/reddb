@@ -22,6 +22,7 @@ use super::impl_dml::{
 
 pub(super) fn split_insert_metadata(
     runtime: &RedDBRuntime,
+    table: &str,
     secret_columns: &[bool],
     columns: &[String],
     values: &[Value],
@@ -31,8 +32,10 @@ pub(super) fn split_insert_metadata(
     assert_eq!(columns.len(), secret_columns.len());
 
     for ((column, value), secret_column) in columns.iter().zip(values.iter()).zip(secret_columns) {
-        // Still support legacy _ttl columns for backward compat
-        if let Some(metadata_key) = resolve_sql_ttl_metadata_key(column) {
+        // `_ttl` sets the lifetime, unless the table declares a column with this name.
+        if let Some(metadata_key) =
+            resolve_sql_ttl_metadata_key(column).filter(|_| !runtime.declares_column(table, column))
+        {
             let raw_value = sql_literal_to_metadata_value(metadata_key, value)?;
             let (canonical_key, canonical_value) =
                 canonicalize_sql_ttl_metadata(metadata_key, raw_value);
@@ -243,7 +246,7 @@ pub(crate) fn find_document_body_json(
     let val = find_column_value(columns, values, "body")?;
     match val {
         Value::Json(bytes) | Value::Blob(bytes) => {
-            if let Some(body) = crate::document_body::decode_container_to_json(&bytes) {
+            if let Some(body) = crate::document_body::decode_container_to_stored_json(&bytes) {
                 Ok(body)
             } else {
                 crate::json::from_slice(&bytes)
@@ -252,7 +255,7 @@ pub(crate) fn find_document_body_json(
         }
         // A JSON-position array literal parses losslessly into `Value::Array`
         // (issue #1708); resolve it to a JSON array here.
-        Value::Array(_) => Ok(val.to_json()),
+        Value::Array(_) => Ok(val.to_stored_json()),
         // ADR 0067 (#1721): a document body is an inline strict-JSON literal.
         // A runtime string bound through a parameter (`DOCUMENT VALUES ($1)`)
         // is no longer silently coerced — wrap it with `JSON_PARSE(<expr>)`.
@@ -315,7 +318,7 @@ pub(super) fn find_column_value_opt_string(
 /// `GRAPH NEIGHBORHOOD` / `GRAPH TRAVERSE` use at query time). Ambiguous
 /// labels error so callers can fall back to the numeric id form.
 pub(super) fn resolve_edge_endpoint(
-    store: &crate::storage::unified::UnifiedStore,
+    runtime: &RedDBRuntime,
     collection: &str,
     columns: &[String],
     values: &[Value],
@@ -331,8 +334,9 @@ pub(super) fn resolve_edge_endpoint(
                 return Ok(n);
             }
             let mut matches = Vec::new();
+            let store = runtime.db().store();
             if let Some(manager) = store.get_collection(collection) {
-                complete_graph_labels(store, &manager, collection)?;
+                complete_graph_labels(&store, &manager, collection)?;
                 let physical_ids = store.lookup_graph_nodes_by_label_in(collection, &s);
                 // Recovery may index several physical versions of one node.
                 // Only distinct logical nodes make a label ambiguous.
@@ -345,8 +349,13 @@ pub(super) fn resolve_edge_endpoint(
                     // A label never changes, so any version tells whether this
                     // statement may see the node: not if another transaction
                     // still has it open or rolled it back.
-                    if let Some((logical, writer)) = logical {
-                        if super::execution_context::xids_visible_under_current_snapshot(writer, 0)
+                    if let Some((logical, writer, ended)) = logical {
+                        let visible = super::execution_context::xids_visible_under_current_snapshot;
+                        // An ended version is an old one where an UPDATE keeps
+                        // it. Elsewhere a transaction deleted the node.
+                        if visible(writer, ended)
+                            || (visible(writer, 0)
+                                && runtime.update_keeps_old_version(collection)?)
                         {
                             matches.push(logical);
                         }
@@ -371,10 +380,12 @@ pub(super) fn resolve_edge_endpoint(
     }
 }
 
-/// After a start, the label index misses the nodes that only the file has.
+/// After a start, the label index misses the nodes that were in the file.
 /// The first edge that names a node by label reads them, once per graph: a
 /// label in memory doesn't tell that the file has no second node with it.
-fn complete_graph_labels(
+/// A server that keeps every row in memory, as a primary does, has read them
+/// from the file without their labels.
+pub(super) fn complete_graph_labels(
     store: &crate::storage::unified::UnifiedStore,
     manager: &crate::storage::unified::manager::SegmentManager,
     collection: &str,
@@ -382,14 +393,8 @@ fn complete_graph_labels(
     if store.graph_labels_complete(collection) {
         return Ok(());
     }
-    let cursor = {
-        let _publication = store.vault_publication_lock.lock();
-        manager.try_paged_physical_cursor()?
-    };
     let mut stored = HashMap::<String, Vec<EntityId>>::new();
-    for record in cursor.into_iter().flatten() {
-        super::function_budget::charge(1)?;
-        let (entity, _) = record?;
+    let mut add = |entity: &UnifiedEntity| {
         if let EntityKind::GraphNode(node) = &entity.kind {
             match stored.get_mut(&node.label) {
                 Some(ids) => ids.push(entity.id),
@@ -398,13 +403,39 @@ fn complete_graph_labels(
                 }
             }
         }
+    };
+    loop {
+        let cursor = {
+            let _publication = store.vault_publication_lock.lock();
+            manager.try_paged_physical_cursor()?
+        };
+        if let Some(cursor) = cursor {
+            for record in cursor {
+                super::function_budget::charge(1)?;
+                add(&record?.0);
+            }
+            break;
+        }
+        let mut charged = Ok(());
+        manager.for_each_entity_near_graph(|entity| {
+            charged = super::function_budget::charge(1);
+            if charged.is_ok() {
+                add(entity);
+            }
+            charged.is_ok()
+        });
+        charged?;
+        // A checkpoint may have moved rows from memory to the file meanwhile.
+        if !manager.has_backing() {
+            break;
+        }
     }
     store.complete_graph_labels(collection, stored);
     Ok(())
 }
 
 pub(super) fn resolve_edge_endpoint_any(
-    store: &crate::storage::unified::UnifiedStore,
+    runtime: &RedDBRuntime,
     collection: &str,
     columns: &[String],
     values: &[Value],
@@ -415,7 +446,7 @@ pub(super) fn resolve_edge_endpoint_any(
             .iter()
             .any(|column| column.eq_ignore_ascii_case(name))
         {
-            return resolve_edge_endpoint(store, collection, columns, values, name);
+            return resolve_edge_endpoint(runtime, collection, columns, values, name);
         }
     }
 
@@ -596,6 +627,34 @@ pub(super) fn find_timeseries_timestamp_ns(
     }
 
     Ok(found)
+}
+
+/// The `value` of a point, `None` if the statement leaves it out. Text is taken
+/// as a `FLOAT` column takes it, because some clients send numbers as text.
+pub(super) fn find_timeseries_value(
+    columns: &[String],
+    values: &[Value],
+    metric: &str,
+) -> RedDBResult<Option<f64>> {
+    let place = columns.iter().position(|c| c.eq_ignore_ascii_case("value"));
+    let Some(value) = place.map(|place| &values[place]) else {
+        return Ok(None);
+    };
+    let number = match value {
+        Value::Float(number) => Some(*number),
+        Value::Integer(number) | Value::BigInt(number) => Some(*number as f64),
+        Value::UnsignedInteger(number) => Some(*number as f64),
+        Value::Text(text) => text.parse().ok(),
+        Value::Decimal(_) | Value::DecimalText(_) => value.display_string().parse().ok(),
+        _ => None,
+    };
+    number.map(Some).ok_or_else(|| {
+        RedDBError::Query(format!(
+            "the value of metric '{metric}' must be a number, not {} '{}'",
+            value.data_type(),
+            value.display_string()
+        ))
+    })
 }
 
 pub(super) fn find_timeseries_tags(
@@ -932,7 +991,7 @@ pub(super) fn dotted_tail_already_set(value: &Value, tail: &str) -> bool {
     !matches!(cursor, crate::json::Value::Null)
 }
 
-pub(super) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Option<String>> {
+pub(crate) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Option<String>> {
     let json = match value {
         Value::Null => return Ok(None),
         Value::Json(bytes) | Value::Blob(bytes) => {
@@ -982,7 +1041,7 @@ pub(super) fn dotted_tenant_text(value: &Value, tail: &str) -> RedDBResult<Optio
 /// * `Value::text(s)` if `s` is valid JSON → same as Json
 /// * anything else → error (user supplied a scalar where we need
 ///   a JSON container)
-pub(super) fn merge_dotted_tenant(
+pub(crate) fn merge_dotted_tenant(
     current: Value,
     tail: &str,
     tenant_id: &str,

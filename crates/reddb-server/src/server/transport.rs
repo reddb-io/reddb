@@ -355,6 +355,14 @@ mod transport_tests {
             (403, column),
             "a refused column is named, so the caller can leave it out"
         );
+        let shared = format!(
+            "permission denied: `t` has row policies or tenancy{}",
+            crate::runtime::ASK_ADMINISTRATOR
+        );
+        assert_eq!(
+            map_runtime_error(&RedDBError::Query(shared.clone())),
+            (403, shared)
+        );
         assert_eq!(
             map_runtime_error(&RedDBError::Query(
                 "parser input says denied by IAM policy".into()
@@ -568,7 +576,12 @@ pub(crate) fn split_target(target: &str) -> (String, BTreeMap<String, String>) {
 }
 
 pub(crate) fn query_for_path(path: &str, raw: &str) -> BTreeMap<String, String> {
-    if super::rest::is_collection_path(path) || super::rest::is_publication_path(path) {
+    let api = path.strip_prefix("/prometheus").unwrap_or(path);
+    if super::rest::is_collection_path(path)
+        || super::rest::is_publication_path(path)
+        || api == "/api/v1/labels"
+        || (api.starts_with("/api/v1/label/") && api.ends_with("/values"))
+    {
         return BTreeMap::from([(String::new(), raw.to_owned())]);
     }
     parse_query_string(raw)

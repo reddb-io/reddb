@@ -181,24 +181,35 @@ pub(super) fn execute_distinct_on(
     let mut inputs = relational_inputs(db, query, index_store)?;
     crate::runtime::materialization_limit::guard(db, "DISTINCT ON", inputs.len())?;
     try_sort_records_by_order_by_with_db(Some(db), &mut inputs, &query.order_by, table, alias)?;
-    let mut seen = HashSet::with_capacity(inputs.len());
+    let mut groups = HashSet::with_capacity(inputs.len());
     let mut first_rows = Vec::new();
     for record in inputs {
         crate::runtime::function_budget::charge(1)?;
         let mut values = Vec::with_capacity(keys.len());
+        let seen = crate::runtime::join_filter::with_absent_shown_fields(
+            Some(db),
+            &record,
+            table,
+            alias,
+            |visit| {
+                for key in &keys {
+                    crate::runtime::join_filter::visit_expr_fields(key, visit);
+                }
+            },
+        );
         for expression in &keys {
             values.push(
                 super::super::expr_eval::try_evaluate_runtime_expr_with_db(
                     Some(db),
                     expression,
-                    &record,
+                    &seen,
                     table,
                     alias,
                 )?
                 .unwrap_or(Value::Null),
             );
         }
-        if seen.insert(build_aggregate_group_key(&values)) {
+        if groups.insert(build_aggregate_group_key(&values)) {
             first_rows.push(record);
         }
     }

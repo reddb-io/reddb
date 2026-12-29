@@ -210,7 +210,10 @@ impl CommitWaiter {
     pub fn record_replica_ack(&self, replica_id: &str, lsn: u64) {
         let active_before_wake = self.active_waiters.load(Ordering::Acquire);
         let mut state = self.state.lock().expect("commit waiter mutex");
-        let entry = state.durable_lsn.entry(replica_id.to_string()).or_insert(0);
+        let entry = match state.durable_lsn.get_mut(replica_id) {
+            Some(known) => known,
+            None => state.durable_lsn.entry(replica_id.to_owned()).or_default(),
+        };
         if lsn > *entry {
             *entry = lsn;
             if active_before_wake >= 2 {
@@ -297,21 +300,18 @@ impl CommitWaiter {
         let deadline = started + timeout;
         let mut state = self.state.lock().expect("commit waiter mutex");
         loop {
-            let watermark = commit_watermark(&state.durable_lsn, required);
-            if watermark >= target_lsn {
+            let observed = count_at_or_past(&state.durable_lsn, target_lsn);
+            if target_lsn == 0 || observed >= required {
                 self.record_outcome_metrics(true, started);
-                let observed = count_at_or_past(&state.durable_lsn, target_lsn);
                 return AwaitOutcome::Reached(observed);
             }
             if state.cancelled {
                 self.record_outcome_metrics(false, started);
-                let observed = count_at_or_past(&state.durable_lsn, target_lsn);
                 return AwaitOutcome::TimedOut { observed, required };
             }
             let now = Instant::now();
             if now >= deadline {
                 self.record_outcome_metrics(false, started);
-                let observed = count_at_or_past(&state.durable_lsn, target_lsn);
                 return AwaitOutcome::TimedOut { observed, required };
             }
             let remaining = deadline - now;
@@ -360,7 +360,8 @@ impl CommitWaiter {
         }
     }
 
-    /// Wait until the named commit watermark reaches `target_lsn`.
+    /// Wait until the named commit watermark reaches `target_lsn`. Returns
+    /// false on timeout or [`cancel_all`](Self::cancel_all).
     pub fn wait_for_commit_watermark(
         &self,
         target_lsn: u64,
@@ -373,8 +374,11 @@ impl CommitWaiter {
         let started = Instant::now();
         let mut state = self.state.lock().expect("commit waiter mutex");
         loop {
-            if commit_watermark(&state.durable_lsn, required) >= target_lsn {
+            if target_lsn == 0 || count_at_or_past(&state.durable_lsn, target_lsn) >= required {
                 return true;
+            }
+            if state.cancelled {
+                return false;
             }
             let Some(limit) = timeout else {
                 state = self.cond.wait(state).expect("commit waiter condvar");
@@ -452,6 +456,31 @@ mod tests {
     }
 
     #[test]
+    fn ack_thresholds_agree_with_watermark_and_report_all_durable_replicas() {
+        let w = CommitWaiter::new();
+        for (id, lsn) in [("a", 0), ("b", 7), ("c", 7), ("b", 4), ("a", 11)] {
+            w.record_replica_ack(id, lsn);
+            let snapshot = w.snapshot();
+            for target in [0, 1, 6, 7, 8, 11, u64::MAX] {
+                let observed = snapshot.iter().filter(|(_, lsn)| *lsn >= target).count() as u32;
+                for required in 1..=4 {
+                    let reached = w.commit_watermark(required) >= target;
+                    let expected = if reached {
+                        AwaitOutcome::Reached(observed)
+                    } else {
+                        AwaitOutcome::TimedOut { observed, required }
+                    };
+                    assert_eq!(w.await_acks(target, required, Duration::ZERO), expected);
+                    assert_eq!(
+                        w.wait_for_commit_watermark(target, required, Some(Duration::ZERO)),
+                        reached
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn commit_watermark_is_nth_highest_durable_lsn() {
         let w = CommitWaiter::new();
         w.record_replica_ack("a", 10);
@@ -465,6 +494,20 @@ mod tests {
 
         w.record_replica_ack("b", 15);
         assert_eq!(w.commit_watermark(2), 20);
+    }
+
+    #[test]
+    fn b208_cancelled_watermark_wait_ends_without_a_timeout() {
+        let waiter = Arc::new(CommitWaiter::new());
+        waiter.record_replica_ack("a", 5);
+        waiter.cancel_all();
+        assert!(waiter.wait_for_commit_watermark(5, 1, None));
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(waiter.wait_for_commit_watermark(6, 1, None)));
+        let reached = outcome
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a cancelled wait must end");
+        assert!(!reached);
     }
 
     #[test]

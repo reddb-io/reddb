@@ -6,6 +6,9 @@
 //! attention-summary / `stats` readers.
 use super::*;
 
+/// The names of the collections that send events, by the name of the queue.
+pub(crate) type EventSources = std::collections::HashMap<String, Vec<String>>;
+
 fn runtime_pool_lock(runtime: &RedDBRuntime) -> std::sync::MutexGuard<'_, PoolState> {
     runtime
         .inner
@@ -266,6 +269,15 @@ impl RedDBRuntime {
         is_volume_delta: bool,
         on_cut_complete: impl FnOnce(),
     ) -> RedDBResult<()> {
+        // Before anything is written: a save that fails in the middle ends all
+        // writes until a restart.
+        self.inner
+            .db
+            .snapshot()
+            .store()
+            .check_disk_room_for_save(deferral, |name| {
+                (repack_collection == Some(name)).then_some(true)
+            })?;
         let started = std::time::Instant::now();
         if !is_volume_delta {
             checkpoint_phase(started, "seal_hypertable_chunks");
@@ -274,6 +286,9 @@ impl RedDBRuntime {
             )?;
         }
         let store = self.inner.db.snapshot().store();
+        // A caller that holds the publication lock copies nothing beside others.
+        let _tree_copies = (!store.vault_publication_lock.is_owned_by_current_thread())
+            .then(|| self.index_store_ref().tree_copies.read_recursive());
         let accounting = self.memory_accounting();
         let staging_budget = accounting
             .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
@@ -362,7 +377,7 @@ impl RedDBRuntime {
                     let deferred = self.inner.db.snapshot().store().checkpoint_deferred_rows();
                     let retired_btrees = btree_checkpoint.publish(&deferred);
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
-                    self.inner.probabilistic.replayed_names.lock().clear();
+                    self.inner.probabilistic.unsaved.lock().clear();
                     publication.unlock_fair();
                     if !already_owned {
                         store.record_publication_lock_timings(
@@ -660,6 +675,14 @@ impl RedDBRuntime {
         });
         // Public IDs are logical identities. A direct physical lookup can
         // return a superseded version or miss the version visible to a reader.
+        // The newest version is known without a walk of the collection.
+        if entity.is_none() {
+            entity = store
+                .try_live_table_row_head(collection, id)?
+                .filter(|head| {
+                    super::impl_core::entity_visible_with_context(Some(&snapshot), head)
+                });
+        }
         if entity.is_none() {
             manager.try_for_each_entity(read_bytes, |candidate| {
                 if candidate.logical_id() == id
@@ -755,6 +778,75 @@ impl RedDBRuntime {
         )
     }
 
+    /// Which collections send their events to each queue.
+    pub(crate) fn event_sources(&self) -> EventSources {
+        let db = self.inner.db.snapshot();
+        let mut sources = EventSources::new();
+        for name in db.store().list_collections() {
+            let Some(contract) = db.collection_contract_arc(&name) else {
+                continue;
+            };
+            for subscription in &contract.subscriptions {
+                let queue = sources.entry(subscription.target_queue.clone());
+                queue.or_default().push(name.clone());
+            }
+        }
+        sources
+    }
+
+    /// Whether `queue` takes only the events of collections that the current
+    /// caller may not read. Its name can hold theirs, so no list shows it. The
+    /// right to read the queue stays as it is.
+    pub(crate) fn has_only_hidden_events(
+        &self,
+        tenant: Option<&str>,
+        queue: &str,
+        sources: &EventSources,
+    ) -> bool {
+        // A tenant's queue has the tenant in front, and events that don't fit
+        // go to a second one.
+        let queue = queue.rsplit_once('/').map_or(queue, |(_, queue)| queue);
+        let queue = queue.strip_suffix("_outbox_dlq").unwrap_or(queue);
+        sources.get(queue).is_some_and(|sources| {
+            !sources
+                .iter()
+                .any(|source| super::red_schema::catalog_collection_visible(self, tenant, source))
+        })
+    }
+
+    /// The collections that no list names to the current caller: those that
+    /// caller may not read, and the queues of their events. With a `tenant`,
+    /// what belongs to another one is hidden too.
+    pub(crate) fn hidden_collections(
+        &self,
+        tenant: Option<&str>,
+    ) -> std::collections::HashSet<String> {
+        let sources = self.event_sources();
+        let mut names = self.inner.db.snapshot().store().list_collections();
+        names.retain(|name| {
+            !super::red_schema::catalog_collection_visible(self, tenant, name)
+                || self.has_only_hidden_events(tenant, name, &sources)
+        });
+        names.into_iter().collect()
+    }
+
+    /// [`Self::hidden_collections`] with the tenant of the request.
+    pub(crate) fn hidden_collections_for_caller(&self) -> std::collections::HashSet<String> {
+        self.hidden_collections(super::execution_context::current_tenant().as_deref())
+    }
+
+    /// Whether the current caller may see how the database is laid out on
+    /// disk. That names every collection, so it takes a platform administrator
+    /// from whom none is hidden. Those of the system don't count: some are
+    /// refused to everybody.
+    pub(crate) fn caller_may_see_layout(&self) -> bool {
+        self.caller_is_platform_admin()
+            && self
+                .hidden_collections(None)
+                .iter()
+                .all(|name| super::impl_ddl::is_system_schema_name(name))
+    }
+
     /// Drop the entries of collections the current caller may not read.
     /// Entries without a collection describe the database and stay.
     pub(crate) fn retain_listable<T>(
@@ -773,16 +865,53 @@ impl RedDBRuntime {
         super::authz::privilege::caller_is_platform_admin()
     }
 
+    /// Drop the counts of collections of which the caller reads only a part of
+    /// the rows, and the totals that hold them.
+    pub(crate) fn leave_out_row_counts(&self, catalog: &mut CatalogModelSnapshot) {
+        use crate::catalog::COUNT_LEFT_OUT;
+        for item in &mut catalog.collections {
+            if !super::rls_injection::caller_reads_a_part(self, &item.name) {
+                continue;
+            }
+            item.entities = COUNT_LEFT_OUT;
+            item.cross_refs = COUNT_LEFT_OUT;
+            if let Some(stats) = catalog.summary.stats_by_collection.get_mut(&item.name) {
+                stats.entities = COUNT_LEFT_OUT;
+                stats.cross_refs = COUNT_LEFT_OUT;
+            }
+            catalog.summary.total_entities = COUNT_LEFT_OUT;
+        }
+        self.leave_out_index_counts(&mut catalog.declared_indexes);
+        self.leave_out_index_counts(&mut catalog.operational_indexes);
+    }
+
+    /// The same for the entries of indexes.
+    pub(crate) fn leave_out_index_counts(&self, indexes: &mut [crate::PhysicalIndexState]) {
+        for index in indexes {
+            if index
+                .collection
+                .as_deref()
+                .is_some_and(|name| super::rls_injection::caller_reads_a_part(self, name))
+            {
+                index.entries = crate::catalog::COUNT_LEFT_OUT;
+            }
+        }
+    }
+
     /// [`Self::catalog`] limited to what the current caller may read, with the
     /// totals of that part.
     pub(crate) fn catalog_for_caller(&self) -> CatalogModelSnapshot {
         let mut catalog = self.catalog();
-        if self.caller_is_platform_admin() {
-            return catalog;
-        }
+        // A platform administrator sees all tenants here, whichever is chosen.
+        let tenant =
+            super::execution_context::current_tenant().filter(|_| !self.caller_is_platform_admin());
+        let hidden = self.hidden_collections(tenant.as_deref());
         let total = catalog.collections.len();
-        self.retain_listable(&mut catalog.collections, |item| Some(item.name.as_str()));
+        catalog
+            .collections
+            .retain(|item| !hidden.contains(&item.name));
         if catalog.collections.len() == total {
+            self.leave_out_row_counts(&mut catalog);
             return catalog;
         }
         let visible = catalog
@@ -857,6 +986,7 @@ impl RedDBRuntime {
         catalog.executable_analytics_job_count = jobs.iter().filter(|item| item.executable).count();
         catalog.analytics_jobs_requiring_rerun_count =
             jobs.iter().filter(|item| item.requires_rerun).count();
+        self.leave_out_row_counts(&mut catalog);
         catalog
     }
 
@@ -982,6 +1112,17 @@ impl RedDBRuntime {
 
     pub fn analytics_job_attention(&self) -> Vec<CatalogAnalyticsJobStatus> {
         crate::catalog::analytics_job_attention(&self.catalog_for_caller())
+    }
+
+    /// [`Self::stats`] for the current caller: the totals of all tenants are
+    /// left out for a caller who belongs to one.
+    pub(crate) fn stats_for_caller(&self) -> RuntimeStats {
+        let mut stats = self.stats();
+        if super::authz::privilege::caller_has_tenant() {
+            stats.store.total_entities = crate::catalog::COUNT_LEFT_OUT;
+            stats.store.cross_ref_count = crate::catalog::COUNT_LEFT_OUT;
+        }
+        stats
     }
 
     pub fn stats(&self) -> RuntimeStats {

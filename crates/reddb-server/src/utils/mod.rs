@@ -37,6 +37,14 @@ pub use time::{now_unix_millis, now_unix_nanos, now_unix_secs};
 /// server.
 pub(crate) const BACKGROUND_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// The server of an address, for an error text. The rest can be a
+/// secret, as in a signed address, and an error text goes to the server log.
+pub(crate) fn server_of_address(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
 /// Whether `text` contains `word`, in any mix of ASCII upper and lower case.
 /// Statements can hold thousands of rows, so this jumps from one possible
 /// first letter to the next instead of comparing at every byte.
@@ -53,7 +61,24 @@ pub(crate) fn contains_ascii_ci(text: &[u8], word: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_ascii_ci;
+    use super::{contains_ascii_ci, server_of_address};
+
+    #[test]
+    fn only_the_server_of_an_address_is_named() {
+        for address in [
+            "https://images.example:8443/a.png?signature=made-up",
+            "https://user:made-up@images.example:8443/a.png",
+            "https://images.example:8443?made-up",
+            "https://images.example:8443#made-up@other",
+            "images.example:8443/made-up",
+        ] {
+            assert_eq!(
+                server_of_address(address),
+                "images.example:8443",
+                "{address}"
+            );
+        }
+    }
 
     #[test]
     fn contains_ascii_ci_finds_the_same_words_as_a_plain_search() {

@@ -148,6 +148,10 @@ pub enum LockResult {
     LockLimitExceeded,
 }
 
+/// How long a waiting change holds back new reads of its table, and how often.
+const READS_HELD_BACK_FOR: Duration = Duration::from_millis(100);
+const READS_HELD_BACK_EVERY: Duration = Duration::from_secs(1);
+
 /// Lock waiter information
 #[derive(Debug, Clone)]
 pub struct LockWaiter {
@@ -178,6 +182,15 @@ impl LockWaiter {
     /// Check if wait has timed out
     pub fn is_timed_out(&self) -> bool {
         self.start_time.elapsed() > self.timeout
+    }
+
+    /// Whether new reads wait behind this change now: for the first moment, and
+    /// again for a moment in every second. Short reads that overlap end within
+    /// it, so the change gets its turn. A long one does not, and then a change
+    /// that waits must not stop all others.
+    fn holds_reads_back(&self) -> bool {
+        let waited = self.start_time.elapsed().as_millis();
+        waited % READS_HELD_BACK_EVERY.as_millis() < READS_HELD_BACK_FOR.as_millis()
     }
 }
 
@@ -223,28 +236,48 @@ impl Lock {
         self.holders.values().all(|m| mode.is_compatible(m))
     }
 
+    /// Earlier waiters that cannot share the lock with this request
+    fn changes_ahead(
+        &self,
+        position: usize,
+        request: &LockWaiter,
+    ) -> impl Iterator<Item = &LockWaiter> + '_ {
+        let mode = request.mode;
+        let queues = !request.passes_queue && !self.holders.contains_key(&request.txn_id);
+        self.waiters
+            .iter()
+            .take(if queues { position } else { 0 })
+            .filter(move |waiter| !mode.is_compatible(&waiter.mode) && !waiter.is_timed_out())
+    }
+
     /// Earlier waiters that this request must let go first. Without this, DDL
-    /// never gets its turn while writes keep overlapping. Reads still pass.
+    /// never gets its turn while writes keep overlapping. Reads wait only for
+    /// a moment: see [`Self::read_held_back`].
     fn waiters_ahead(
         &self,
         position: usize,
         request: &LockWaiter,
     ) -> impl Iterator<Item = TxnId> + '_ {
-        let mode = request.mode;
-        let queues = mode == LockMode::IntentExclusive
-            && !request.passes_queue
-            && !self.holders.contains_key(&request.txn_id);
-        self.waiters
-            .iter()
-            .take(if queues { position } else { 0 })
-            .filter(move |waiter| !mode.is_compatible(&waiter.mode) && !waiter.is_timed_out())
+        let queues = request.mode == LockMode::IntentExclusive;
+        self.changes_ahead(if queues { position } else { 0 }, request)
             .map(|waiter| waiter.txn_id)
+    }
+
+    /// Whether a new read lets a waiting change go first. It ends by itself, so
+    /// it is no edge of the wait graph.
+    fn read_held_back(&self, position: usize, request: &LockWaiter) -> bool {
+        request.mode == LockMode::IntentShared
+            && self
+                .changes_ahead(position, request)
+                .next()
+                .is_some_and(LockWaiter::holds_reads_back)
     }
 
     /// Whether a request at this queue position can be granted now
     fn is_ready(&self, position: usize, request: &LockWaiter) -> bool {
         self.can_grant(request.txn_id, request.mode)
             && self.waiters_ahead(position, request).next().is_none()
+            && !self.read_held_back(position, request)
     }
 
     /// Transactions a blocked request waits for
@@ -567,6 +600,14 @@ impl LockManager {
             let guard = mutex_unpoisoned(&self.waiter_mutex);
             let (_guard, _wait_result) =
                 wait_timeout_unpoisoned(&self.waiter_cv, guard, Duration::from_millis(10));
+
+            // A read that was held back goes on when the moment is over. No
+            // release tells it.
+            if mode == LockMode::IntentShared {
+                if let Some(lock) = write_unpoisoned(&self.locks).get_mut(&resource_key) {
+                    self.grant_waiters(lock);
+                }
+            }
 
             // Check if we got the lock
             let holders: Option<HashSet<TxnId>> = {
@@ -950,6 +991,88 @@ mod tests {
 
         let locks = lm.get_locks(1);
         assert_eq!(locks.len(), 2);
+    }
+
+    /// Reads one after the other on `threads` threads, always overlapping, until
+    /// `stop`. Returns the number of reads and the longest wait for the lock.
+    fn read_until(lm: &LockManager, threads: u64, stop: &AtomicUsize) -> (usize, Duration) {
+        let (reads, longest) = (AtomicUsize::new(0), Mutex::new(Duration::ZERO));
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let (reads, longest) = (&reads, &longest);
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(5 * thread));
+                    for turn in 0.. {
+                        if stop.load(Ordering::Acquire) != 0 {
+                            break;
+                        }
+                        let (id, asked) = (1_000 * (thread + 1) + turn, Instant::now());
+                        let result = lm.acquire(id, b"table", LockMode::IntentShared);
+                        assert_eq!(result, LockResult::Granted);
+                        let mut longest = mutex_unpoisoned(longest);
+                        *longest = asked.elapsed().max(*longest);
+                        drop(longest);
+                        std::thread::sleep(Duration::from_millis(20));
+                        lm.release(id, b"table");
+                        reads.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+            }
+        });
+        let longest = *mutex_unpoisoned(&longest);
+        (reads.into_inner(), longest)
+    }
+
+    #[test]
+    fn a_change_gets_its_turn_between_reads_that_overlap() {
+        let (lm, stop) = (LockManager::with_defaults(), AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let reads = scope.spawn(|| read_until(&lm, 4, &stop));
+            std::thread::sleep(Duration::from_millis(200));
+            let mut waits = Vec::new();
+            for change in 1..=5 {
+                let asked = Instant::now();
+                let result = lm.acquire_with_timeout(
+                    change,
+                    b"table",
+                    LockMode::Exclusive,
+                    Duration::from_secs(5),
+                );
+                waits.push((result, asked.elapsed()));
+                lm.release(change, b"table");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            stop.store(1, Ordering::Release);
+            let (reads, longest) = reads.join().expect("reads");
+            assert!(
+                waits
+                    .iter()
+                    .all(|(result, _)| *result == LockResult::Granted),
+                "{waits:?} beside {reads} reads"
+            );
+            println!("waits of the changes {waits:?}, {reads} reads, longest wait {longest:?}");
+        });
+    }
+
+    #[test]
+    fn a_change_that_waits_for_a_long_read_does_not_stop_the_others() {
+        let (lm, stop) = (LockManager::with_defaults(), AtomicUsize::new(0));
+        assert_eq!(
+            lm.acquire(1, b"table", LockMode::IntentShared),
+            LockResult::Granted
+        );
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| lm.acquire(2, b"table", LockMode::Exclusive));
+            let reads = scope.spawn(|| read_until(&lm, 1, &stop));
+            std::thread::sleep(Duration::from_secs(3));
+            stop.store(1, Ordering::Release);
+            let (reads, longest) = reads.join().expect("reads");
+            // Without the change there would be about 140.
+            assert!(reads > 40, "{reads} reads in 3 s, longest wait {longest:?}");
+            assert_eq!(lm.holds_lock(2, b"table"), None, "the long read still runs");
+            lm.release(1, b"table");
+            assert_eq!(change.join().expect("change"), LockResult::Granted);
+        });
     }
 
     #[test]

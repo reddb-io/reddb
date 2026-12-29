@@ -61,6 +61,11 @@ impl<P: PageStore> BTree<P> {
         Some((self.root_page_id(), self.pager.sealed_digest()?))
     }
 
+    /// For every method that writes pages after it has read some.
+    fn change(&self) -> super::page_proofs::TreeChange<'_, P> {
+        super::page_proofs::TreeChange::begin(&self.pager, &self.writer)
+    }
+
     pub fn has_page_proofs(&self) -> bool {
         self.pager.has_page_proofs()
     }
@@ -243,7 +248,7 @@ impl<P: PageStore> BTree<P> {
     /// into an [`crate::storage::overflow::OverflowChain`].
     /// The encoded bytes are then committed through [`Self::insert_encoded`].
     pub fn insert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -259,7 +264,7 @@ impl<P: PageStore> BTree<P> {
     /// generic insert machinery for fallback. Public callers should go
     /// through [`Self::insert`] which encodes for them.
     pub(crate) fn insert_encoded(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         let root_id = self.root_page_id();
 
         // Dispatch before reserving the existing-tree page buffers. A bulk
@@ -381,7 +386,7 @@ impl<P: PageStore> BTree<P> {
     /// Insert or update a key with one write of its leaf, unless the leaf has
     /// no room for the new value and splits.
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if key.len() > MAX_KEY_SIZE {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -428,7 +433,7 @@ impl<P: PageStore> BTree<P> {
     /// Callers pass lex-sorted `(key, value)` pairs. For the entity
     /// UPDATE path, IDs are big-endian so u64 ordering = lex ordering.
     pub fn upsert_batch_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if let Some((key, _)) = items.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -498,7 +503,7 @@ impl<P: PageStore> BTree<P> {
         removed: &[&[u8]],
         added: &[(Vec<u8>, Vec<u8>)],
     ) -> BTreeResult<bool> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if let Some((key, _)) = added.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
             return Err(BTreeError::KeyTooLarge(key.len()));
         }
@@ -591,7 +596,7 @@ impl<P: PageStore> BTree<P> {
     ///
     /// Falls back to per-entity `insert` on splits.
     pub fn bulk_insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if items.is_empty() {
             return Ok(());
         }
@@ -634,7 +639,7 @@ impl<P: PageStore> BTree<P> {
         &self,
         encoded_items: &[(&[u8], &[u8])],
     ) -> BTreeResult<()> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         if encoded_items.is_empty() {
             return Ok(());
         }
@@ -801,7 +806,7 @@ impl<P: PageStore> BTree<P> {
 
     /// Delete a key
     pub fn delete(&self, key: &[u8]) -> BTreeResult<bool> {
-        let _writer = self.writer.lock();
+        let _change = self.change();
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(false);
@@ -1077,6 +1082,78 @@ impl<P: PageStore> BTree<P> {
         Err(BTreeError::Corrupted(
             "B-tree descent exceeds maximum depth".into(),
         ))
+    }
+
+    /// Visit the keys that are not above `upper` from the highest one down,
+    /// until `visit` breaks.
+    ///
+    /// It goes from parent to child only and never follows the links between
+    /// leaves. No page is read inside `visit`. The caller guarantees that the
+    /// tree does not change meanwhile, as a published generation does.
+    #[cfg(feature = "full")]
+    pub(crate) fn visit_keys_descending<E>(
+        &self,
+        upper: Option<&[u8]>,
+        mut visit: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, E>,
+    ) -> BTreeResult<Result<(), E>> {
+        const MAX_TREE_DEPTH: usize = 64;
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(Ok(()));
+        }
+        // Pages still to visit, the next one last.
+        let mut pending = vec![(root_id, 1usize)];
+        while let Some((page_id, depth)) = pending.pop() {
+            if depth > MAX_TREE_DEPTH {
+                return Err(BTreeError::Corrupted(
+                    "B-tree descent exceeds maximum depth".into(),
+                ));
+            }
+            let step = self
+                .pager
+                .with_read_page(page_id, |page| match page.page_type()? {
+                    PageType::BTreeInterior => {
+                        // A child holds the keys from the separator before it up
+                        // to its own: past `upper` no child is of interest.
+                        for index in 0..usize::from(page.cell_count()) {
+                            let (separator, child) = read_interior_cell_borrowed(page, index)?;
+                            pending.push((child, depth + 1));
+                            if upper.is_some_and(|upper| separator > upper) {
+                                return Ok(Ok(std::ops::ControlFlow::Continue(())));
+                            }
+                        }
+                        if page.right_child() != 0 {
+                            pending.push((page.right_child(), depth + 1));
+                        }
+                        Ok(Ok(std::ops::ControlFlow::Continue(())))
+                    }
+                    PageType::BTreeLeaf => {
+                        let end = match upper {
+                            None => usize::from(page.cell_count()),
+                            Some(upper) => match search_leaf(page, upper)? {
+                                SearchResult::Found(position) => position + 1,
+                                SearchResult::NotFound(position) => position,
+                            },
+                        };
+                        for position in (0..end).rev() {
+                            match visit(read_leaf_cell_borrowed(page, position)?.0) {
+                                Ok(std::ops::ControlFlow::Continue(())) => {}
+                                stop => return Ok(stop),
+                            }
+                        }
+                        Ok(Ok(std::ops::ControlFlow::Continue(())))
+                    }
+                    other => Err(BTreeError::Corrupted(format!(
+                        "Unexpected page type in B-tree: {other:?}"
+                    ))),
+                })??;
+            match step {
+                Ok(std::ops::ControlFlow::Continue(())) => {}
+                Ok(std::ops::ControlFlow::Break(())) => return Ok(Ok(())),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// Visit keys `>= seek_key` in ascending order while borrowing leaf pages

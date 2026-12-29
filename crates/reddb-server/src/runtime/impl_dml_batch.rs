@@ -8,9 +8,11 @@
 //! they keep calling them by bare name.
 
 use super::impl_dml_update_analysis::*;
+use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
+use crate::storage::transaction::snapshot::ClosedVersion;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
 
 #[cfg(test)]
@@ -20,10 +22,16 @@ thread_local! {
     /// leaves the fast way of other statements on.
     pub(super) static UPDATE_COMMITTED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// The next refresh of the index entries of this thread fails.
+    pub(super) static FAIL_INDEX_ENTRY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 #[derive(Default)]
 pub(crate) struct DeleteBatchResult {
     pub(crate) affected: u64,
+    /// The deleted rows, each with its position in the change log. In a
+    /// transaction, the rows are only here for events, and the position is one
+    /// reserved for the event.
     pub(super) changes: Vec<(EntityId, u64)>,
     pub(super) pre_images: HashMap<u64, UnifiedEntity>,
     pub(super) returned: Vec<UnifiedRecord>,
@@ -38,16 +46,40 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         ids: &[EntityId],
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
         filter: Option<super::having_exists::DeletePredicate<'_>>,
         capture_pre_images: bool,
         capture_returning: bool,
+    ) -> RedDBResult<DeleteBatchResult> {
+        self.delete_entities_batch_holding(
+            collection,
+            ids,
+            topology_guard,
+            filter,
+            capture_pre_images,
+            capture_returning,
+            None,
+        )
+    }
+
+    /// [`Self::delete_entities_batch`] for a caller that holds the row already.
+    /// `ids` is then the version it has read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delete_entities_batch_holding(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
+        filter: Option<super::having_exists::DeletePredicate<'_>>,
+        capture_pre_images: bool,
+        capture_returning: bool,
+        held: Option<super::row_reservation::HeldRow<'_>>,
     ) -> RedDBResult<DeleteBatchResult> {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
         }
 
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
+        let _indexed_mutation = self.begin_row_mutation(collection);
 
         let store = self.db().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -57,33 +89,50 @@ impl RedDBRuntime {
         let bulk_table_lock = ids.len() > 256
             && self.current_xid().is_none()
             && !super::delete_publication::is_captured();
-        let (row_locks, _row_reservations) = if bulk_table_lock {
-            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
+        let mut closes: Vec<_> = ids
+            .iter()
+            .map(|&id| ClosedVersion { id, row: None })
+            .collect();
+        let (row_locks, _row_reservations) = if let Some(held) = held {
+            debug_assert_eq!(ids.len(), 1, "one row is held");
+            for version in &mut closes {
+                version.row = manager.get_with(version.id, |entity| entity.logical_id());
+            }
+            (
+                super::delete_publication::DeleteLocks::PerRow(held.locks),
+                held.reservation,
+            )
+        } else if bulk_table_lock {
             let reservations = self.reserve_table_bulk_write(collection)?;
+            let table_guard = self.inner.rmw_locks.lock_table_exclusive(collection);
             (
                 super::delete_publication::DeleteLocks::TableExclusive(table_guard),
                 reservations,
             )
         } else {
             let mut logical_ids = Vec::with_capacity(ids.len());
-            for &id in ids {
-                if let Some(logical_id) = manager.get_with(id, |entity| entity.logical_id()) {
-                    logical_ids.push(logical_id);
-                } else if let Some(entity) = store.try_get(collection, id, usize::MAX)? {
-                    logical_ids.push(entity.logical_id());
-                }
+            for version in &mut closes {
+                version.row = match manager.get_with(version.id, |entity| entity.logical_id()) {
+                    None => store
+                        .try_get(collection, version.id, usize::MAX)?
+                        .map(|entity| entity.logical_id()),
+                    found => found,
+                };
+                logical_ids.extend(version.row);
             }
+            let reservations =
+                self.reserve_table_rows(collection, logical_ids.clone(), false, false)?;
             let locks =
                 super::delete_publication::lock_delete_rows(self, collection, &logical_ids)?;
-            let reservations = self.reserve_table_rows(collection, logical_ids, false, false)?;
             (
                 super::delete_publication::DeleteLocks::PerRow(locks),
                 reservations,
             )
         };
-        // Lock order remains topology, row RMW, then store publication.
+        // The order stays: reservation, row RMW, then store publication.
         let _publication = store.vault_publication_lock.lock();
-        let active_xid = self.current_xid();
+        // In a transaction, no other row than these can be deleted.
+        let active_xid = self.write_xid_closing(collection, closes);
         let conn_id = crate::runtime::impl_core::current_connection_id();
         let mut preimages = Vec::new();
         let published = self.primary_replication().is_some()
@@ -98,19 +147,13 @@ impl RedDBRuntime {
         let mut pre_images = HashMap::new();
         let mut returned = Vec::new();
         let mut physical_returning = HashMap::new();
-        let snapshot = super::impl_core::capture_current_snapshot().map(|mut context| {
-            // A waited autocommit writer must recheck what its predecessor
-            // committed, rather than overwriting an older snapshot's xmax.
-            if active_xid.is_none() {
-                context.snapshot = context.manager.fresh_read_snapshot();
-                if let Some(view) = context.branch.as_mut() {
-                    let view = Arc::make_mut(view);
-                    view.epochs
-                        .insert(view.writer_epoch, context.snapshot.clone());
-                }
-            }
-            context
-        });
+        // A waited autocommit writer must recheck what its predecessor
+        // committed, rather than overwriting an older snapshot's xmax.
+        let snapshot = if active_xid.is_none() {
+            super::execution_context::fresh_current_snapshot()
+        } else {
+            super::impl_core::capture_current_snapshot()
+        };
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
@@ -141,6 +184,12 @@ impl RedDBRuntime {
             };
             (!compiled.has_fallback()).then_some(compiled)
         });
+
+        // A primary logs what it sends to its replicas together with the rows.
+        // A statement that collects its writes does that at its end.
+        let mut records = (!UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| self.statement_records(ids.len()))
+            .flatten();
 
         // Zero-clone bulk autocommit DELETE fast path:
         // When we already hold `TableExclusive` + `reserve_table_bulk_write` +
@@ -217,18 +266,33 @@ impl RedDBRuntime {
                 let scratch_bytes = (matched_ids.len() * std::mem::size_of::<EntityId>()) as u64;
                 reservations.admit_growth(scratch_bytes, "delete")?;
                 let _admission = self.index_store_ref().admit_mutation();
-                let stamp = self.snapshot_manager().begin_in(collection);
+                let stamp = self.snapshot_manager().begin_listed_in(collection);
+                self.snapshot_manager().will_close(
+                    stamp,
+                    collection,
+                    matched_ids
+                        .iter()
+                        .map(|&id| ClosedVersion { id, row: None }),
+                );
                 let missed = manager.set_xmax_batch_growing_in_place(&matched_ids, stamp, None);
                 debug_assert!(
                     missed.is_empty(),
                     "zero-clone bulk delete missed growing rows under publication fence"
                 );
-                if let Err(error) =
-                    store.persist_bulk_stamp_xmax(collection, stamp, None, &matched_ids)
-                {
+                if let Err(error) = self.log_deletions(
+                    collection,
+                    &old_keys,
+                    records.as_mut(),
+                    || {
+                        store
+                            .persist_bulk_stamp_xmax(collection, stamp, None, &matched_ids)
+                            .map_err(|error| RedDBError::Internal(error.to_string()))
+                    },
+                    |()| matched_ids.clone(),
+                ) {
                     let _ = manager.set_xmax_batch_growing_in_place(&matched_ids, 0, None);
                     self.snapshot_manager().rollback(stamp);
-                    return Err(RedDBError::Internal(error.to_string()));
+                    return Err(error);
                 }
                 self.snapshot_manager().commit(stamp);
                 manager.remove_metadata_expiry_batch(&matched_ids);
@@ -243,12 +307,10 @@ impl RedDBRuntime {
                 }
                 index_result?;
                 self.invalidate_result_cache_for_table(collection);
-                let lsns = self.cdc_emit_batch_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    collection,
-                    &matched_ids,
-                    "entity",
-                )?;
+                let lsns = self.announce_deletions(collection, &matched_ids, records.is_some())?;
+                if let Some(records) = records {
+                    records.send()?;
+                }
                 let affected = matched_ids.len() as u64;
                 let changes: Vec<(EntityId, u64)> = matched_ids.into_iter().zip(lsns).collect();
                 drop(row_locks);
@@ -262,6 +324,9 @@ impl RedDBRuntime {
             }
         }
 
+        // A row that is in memory for good has its values in the bounds of its
+        // segment already. Only one that comes from disk can widen them.
+        let bounds_can_grow = store.config().resident_memory_bytes_max.is_some();
         // Finish every fallible source read before allocating a writer or
         // publishing a tombstone. A later read cannot turn into a partial delete.
         for &id in ids {
@@ -279,7 +344,10 @@ impl RedDBRuntime {
                 };
                 entity = current;
             }
-            let versioned_graph = (versioned_collection || self.has_graph_contract(collection))
+            let versioned_graph = (versioned_collection
+                || active_xid.is_some()
+                || self.graph_insert_xid().is_some()
+                || self.has_graph_contract(collection))
                 && matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_));
             let versioned_vector =
                 versioned_collection && matches!(entity.data, EntityData::Vector(_));
@@ -307,10 +375,13 @@ impl RedDBRuntime {
                 // Retained preimages, postimages and the resident replacement
                 // overlap through WAL publication. Keep their admission owned
                 // by the rollback journal, including a captured event callback.
+                let bounds = if bounds_can_grow {
+                    crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity)
+                } else {
+                    0
+                };
                 let bytes = crate::storage::unified::memory_size::entity_bytes(&entity)
-                    .saturating_add(
-                        crate::storage::unified::memory_size::entity_zone_growth_bytes(&entity),
-                    )
+                    .saturating_add(bounds)
                     .saturating_mul(
                         3 + usize::from(capture_pre_images) + usize::from(capture_returning),
                     ) as u64;
@@ -385,7 +456,13 @@ impl RedDBRuntime {
                 let entities = publication.apply()?;
                 // Never dirty tree pages before this batch has durable WAL.
                 // Checkpoint and WAL replay merge the resident replacements.
-                self.persist_delete_postimages(collection, &entities)?;
+                self.log_deletions(
+                    collection,
+                    &old_keys,
+                    records.as_mut(),
+                    || self.persist_delete_postimages(collection, &entities),
+                    |()| entities.iter().map(|entity| entity.id).collect(),
+                )?;
                 Ok(entities)
             })();
             let entities = match persistence {
@@ -403,6 +480,12 @@ impl RedDBRuntime {
             let tombstoned_ids: Vec<_> = entities.into_iter().map(|entity| entity.id).collect();
             if active_xid.is_some() {
                 publication.finish_transaction(conn_id);
+                // The change log gets its entry with the COMMIT. An event is a
+                // message of this transaction, so it is queued now.
+                if capture_pre_images {
+                    let first = self.inner.cdc.reserve(tombstoned_ids.len());
+                    changes.extend(tombstoned_ids.iter().copied().zip(first..));
+                }
                 for id in tombstoned_ids {
                     if let Some(key) = old_keys.remove(&id) {
                         self.stage_published_delete(collection, id, key)?;
@@ -412,14 +495,10 @@ impl RedDBRuntime {
                 // With event capture, visibility and index removal wait for
                 // the outer WAL append. Failure there restores the preimages.
                 publication.finish_autocommit()?;
-                if old_keys.is_empty() && !tombstoned_ids.is_empty() {
+                if (old_keys.is_empty() || records.is_some()) && !tombstoned_ids.is_empty() {
                     self.invalidate_result_cache_for_table(collection);
-                    let lsns = self.cdc_emit_batch_no_cache_invalidate(
-                        crate::replication::cdc::ChangeOperation::Delete,
-                        collection,
-                        &tombstoned_ids,
-                        "entity",
-                    )?;
+                    let lsns =
+                        self.announce_deletions(collection, &tombstoned_ids, records.is_some())?;
                     for (id, lsn) in tombstoned_ids.into_iter().zip(lsns) {
                         changes.push((id, lsn));
                     }
@@ -441,9 +520,22 @@ impl RedDBRuntime {
             }
         }
 
-        let deleted_ids = store
-            .delete_batch(collection, &physical_delete_ids)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let delete = crate::replication::cdc::ChangeOperation::Delete;
+        self.note_deleted_tenants(delete, collection, &physical_delete_ids);
+        let deleted_ids = self.log_deletions(
+            collection,
+            &old_keys,
+            records.as_mut(),
+            || {
+                store
+                    .delete_batch(collection, &physical_delete_ids)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))
+            },
+            Vec::clone,
+        )?;
+        if records.is_some() {
+            store.confirm_removals_logged_elsewhere(collection, &deleted_ids);
+        }
         #[cfg(test)]
         if !deleted_ids.is_empty() {
             self.index_store_ref().mutation_test_hook(
@@ -465,6 +557,12 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
             }
             store.context_index().remove_entity(*id);
+            if records.is_some() {
+                self.invalidate_result_cache_for_table(collection);
+                let lsns = self.announce_deletions(collection, &[*id], true)?;
+                changes.extend(lsns.into_iter().map(|lsn| (*id, lsn)));
+                continue;
+            }
             changes.push((
                 *id,
                 self.cdc_emit_with_identity(
@@ -477,6 +575,9 @@ impl RedDBRuntime {
                 )?,
             ));
         }
+        if let Some(records) = records {
+            records.send()?;
+        }
 
         Ok(DeleteBatchResult {
             affected,
@@ -485,6 +586,51 @@ impl RedDBRuntime {
             returned,
             _reservations: owned_reservations,
         })
+    }
+
+    /// Runs `write`, which stages and logs the deletion of rows. On a primary
+    /// (`statement`), what it logs and the records of the deleted rows become
+    /// one log batch. The caller holds the publication fence.
+    fn log_deletions<T>(
+        &self,
+        collection: &str,
+        old_keys: &HashMap<EntityId, Vec<(String, String)>>,
+        statement: Option<&mut StatementRecords<'_>>,
+        write: impl FnOnce() -> RedDBResult<T>,
+        deleted: impl FnOnce(&T) -> Vec<EntityId>,
+    ) -> RedDBResult<T> {
+        let Some(statement) = statement else {
+            return write();
+        };
+        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let written = write();
+        let actions = capture.finish();
+        let written = written?;
+        let records = self.deletion_records(collection, &deleted(&written), old_keys);
+        let logged = self.log_rows_and_records(actions, records, 0)?;
+        statement.last_lsn = self.finish_logged_records(logged)?.max(statement.last_lsn);
+        Ok(written)
+    }
+
+    /// Change events for deleted rows, and their records unless they are
+    /// logged already.
+    fn announce_deletions(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        records_logged: bool,
+    ) -> RedDBResult<Vec<u64>> {
+        let operation = crate::replication::cdc::ChangeOperation::Delete;
+        if !records_logged {
+            return self.cdc_emit_batch_no_cache_invalidate(operation, collection, ids, "entity");
+        }
+        self.note_deleted_tenants(operation, collection, ids);
+        Ok(self.inner.cdc.emit_batch_same_collection(
+            operation,
+            collection,
+            "entity",
+            ids.iter().map(|id| id.raw()),
+        ))
     }
 
     fn delete_candidate_matches_filter(
@@ -523,10 +669,14 @@ impl RedDBRuntime {
 
     /// Flushes context-index updates and CDC for each applied mutation.
     /// Returns one LSN per entity in the same order as `applied`.
+    ///
+    /// `records` holds the records of these rows if
+    /// [`Self::persist_update_chunk`] has logged them.
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        records: Option<StatementRecords<'_>>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<Vec<u64>> {
         if applied.is_empty() {
             return Ok(Vec::new());
@@ -547,9 +697,7 @@ impl RedDBRuntime {
             );
         }
 
-        for item in applied {
-            self.refresh_update_secondary_indexes(item)?;
-        }
+        self.refresh_indexes_of_updates(applied)?;
 
         drop(topology_guard);
         #[cfg(test)]
@@ -559,11 +707,21 @@ impl RedDBRuntime {
         );
         let mut lsns = Vec::with_capacity(applied.len());
         for item in applied {
+            let kind = update_cdc_item_kind(self, &item.collection, &item.entity);
+            if records.is_some() {
+                lsns.push(self.inner.cdc.emit(
+                    crate::replication::cdc::ChangeOperation::Update,
+                    &item.collection,
+                    item.entity.logical_id().raw(),
+                    kind,
+                ));
+                continue;
+            }
             let lsn = self.cdc_emit_prebuilt_with_columns(
                 crate::replication::cdc::ChangeOperation::Update,
                 &item.collection,
                 &item.entity,
-                update_cdc_item_kind(self, &item.collection, &item.entity),
+                kind,
                 item.metadata.as_ref(),
                 false,
                 None,
@@ -571,24 +729,86 @@ impl RedDBRuntime {
             )?;
             lsns.push(lsn);
         }
+        if let Some(records) = records {
+            records.send()?;
+        }
         Ok(lsns)
+    }
+
+    /// The index entries of changed rows. The rows are stored. If one of them
+    /// can't get its entries, the others still do, and no query uses these
+    /// indexes any more. The check of a UNIQUE key still reads them.
+    pub(crate) fn refresh_indexes_of_updates(
+        &self,
+        applied: &[AppliedEntityMutation],
+    ) -> RedDBResult<()> {
+        let mut refreshed = Ok(());
+        for item in applied {
+            if let Err(error) = self.refresh_update_secondary_indexes(item) {
+                self.index_store_ref()
+                    .mark_collection_incomplete(&item.collection);
+                refreshed = refreshed.and(Err(error));
+            }
+        }
+        if refreshed.is_err() {
+            self.invalidate_plan_cache();
+            self.invalidate_result_cache();
+        }
+        refreshed
+    }
+
+    /// Stores new versions and logs what the replicas get for them in the same
+    /// batch, so a crash keeps both or neither (B-452).
+    pub(crate) fn persist_updates_with_records(
+        &self,
+        applied: &[AppliedEntityMutation],
+        kind: fn(&Self, &str, &UnifiedEntity) -> &'static str,
+        statement: &mut StatementRecords<'_>,
+    ) -> RedDBResult<()> {
+        let write = || {
+            self.persist_applied_entity_mutations(applied)?;
+            let records = applied
+                .iter()
+                .map(|item| {
+                    self.prebuilt_record(
+                        0,
+                        crate::replication::cdc::ChangeOperation::Update,
+                        &item.collection,
+                        &item.entity,
+                        kind(self, &item.collection, &item.entity),
+                        item.metadata.as_ref(),
+                        &item.pre_mutation_fields,
+                    )
+                })
+                .collect::<RedDBResult<Vec<_>>>()?;
+            self.stage_or_publish_logical_records(records)
+        };
+        if UnifiedStore::deferred_store_wal_capture_active() {
+            // The statement logs its rows and records at its end.
+            write()
+        } else {
+            self.with_deferred_store_wal_for_dml_chunk(&mut statement.last_lsn, write)
+        }
     }
 
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
+        records: Option<&mut StatementRecords<'_>>,
     ) -> RedDBResult<()> {
         // A single update can share a WAL append with other callers. A
         // multi-row chunk uses the statement's own capture, preserving writes
         // completed before a later item fails.
-        if let [item] = applied {
+        if let Some(records) = records {
+            self.persist_updates_with_records(applied, update_cdc_item_kind, records)?;
+        } else if let [item] = applied {
             if !self.try_publish_grouped_update(item)? {
                 self.persist_applied_entity_mutations(applied)?;
             }
         } else if applied.is_empty() || UnifiedStore::deferred_store_wal_capture_active() {
             self.persist_applied_entity_mutations(applied)?;
         } else {
-            self.with_deferred_store_wal_for_dml_chunk(|| {
+            self.with_deferred_store_wal_for_dml_chunk(&mut 0, || {
                 self.persist_applied_entity_mutations(applied)
             })?;
         }
@@ -679,6 +899,10 @@ impl RedDBRuntime {
     }
 
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
+        #[cfg(test)]
+        if FAIL_INDEX_ENTRY.take() {
+            return Err(RedDBError::Internal("injected index failure".to_string()));
+        }
         if applied.pre_mutation_fields.is_empty() {
             return Ok(());
         }
@@ -736,17 +960,16 @@ impl RedDBRuntime {
                 .filter(|(col, _)| indexed_cols.contains(col))
                 .cloned()
                 .collect();
-            if !old_index_fields.is_empty() || !new_index_fields.is_empty() {
-                self.index_store_ref()
-                    .index_entity_replace_version(
-                        &applied.collection,
-                        old_version.id,
-                        applied.entity.id,
-                        &old_index_fields,
-                        &new_index_fields,
-                    )
-                    .map_err(crate::RedDBError::Internal)?;
-            }
+            self.index_store_ref()
+                .index_entity_replace_version(
+                    &applied.collection,
+                    old_version.id,
+                    applied.entity.id,
+                    &old_index_fields,
+                    &new_index_fields,
+                    || self.snapshot_manager().is_active(applied.entity.xmin),
+                )
+                .map_err(crate::RedDBError::Internal)?;
             return Ok(());
         }
 

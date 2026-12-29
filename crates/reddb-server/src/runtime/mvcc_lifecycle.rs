@@ -20,7 +20,9 @@
 
 use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
+use super::tree_writer::TreeWriter;
 use super::*;
+use crate::replication::cdc::ChangeRecord;
 
 thread_local! {
     #[cfg(test)]
@@ -29,6 +31,7 @@ thread_local! {
     static GRAPH_INSERT_WRITER: std::cell::Cell<Option<(usize, u64, u64)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_OWNER: std::cell::Cell<Option<(usize, u64, bool)>> = const { std::cell::Cell::new(None) };
     static DML_CAPTURE_GRAPH_WRITER: std::cell::RefCell<Option<GraphInsertWriter>> = const { std::cell::RefCell::new(None) };
+    static DML_CAPTURE_RECORDS: std::cell::RefCell<Vec<ChangeRecord>> = const { std::cell::RefCell::new(Vec::new()) };
     static CHUNKS_CHECKPOINT_BY_VOLUME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -116,17 +119,8 @@ impl RedDBRuntime {
         });
         let Some(batch) = batch else { return };
         let mut index = batch.state.index.write();
-        let mut extent = batch.state.extent.lock();
         for (id, dense) in batch.rows {
             index.insert_slice(id, &dense);
-            if let Some(cache) = extent.as_mut() {
-                if let Err(error) = cache.append(&index.encode_for_extent(&dense)) {
-                    // The entity batch is durable. Discard the derived cache
-                    // on an uncertain write and rebuild from entities on open.
-                    *extent = None;
-                    tracing::warn!(%error, "discarding failed Turbo extent after vector batch");
-                }
-            }
         }
     }
 }
@@ -152,6 +146,12 @@ impl GraphInsertWriter {
             xid,
             finished: false,
         }
+    }
+
+    fn keep_for_commit(self) {
+        DML_CAPTURE_GRAPH_WRITER.with(|slot| {
+            assert!(slot.borrow_mut().replace(self).is_none());
+        });
     }
 
     fn commit(&mut self) {
@@ -192,10 +192,38 @@ impl Drop for DeferredUpdate {
                 self.new_id,
                 self.update.xid,
                 self.previous_xmax,
-                topology.read_recursive(),
+                topology.read(),
             ) {
                 tracing::error!(%error, "autocommit update rollback failed");
             }
+        }
+    }
+}
+
+/// What a statement that deletes rows locks before it begins.
+enum LocksOfDelete {
+    All(crate::runtime::lock_order::CollectionLocks),
+    Rows(crate::runtime::lock_order::LocksBeforeKeys),
+}
+
+/// Held for the whole statement. One of the two is there.
+struct HeldLocksOfDelete<'a> {
+    _all: Option<crate::runtime::lock_order::HeldCollectionLocks<'a>>,
+    _rows: Option<(
+        Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
+        crate::runtime::lock_order::TopologyRead<'a>,
+    )>,
+}
+
+impl LocksOfDelete {
+    fn lock(&self) -> HeldLocksOfDelete<'_> {
+        let (all, rows) = match self {
+            Self::All(locks) => (Some(locks.lock()), None),
+            Self::Rows(locks) => (None, Some(locks.lock())),
+        };
+        HeldLocksOfDelete {
+            _all: all,
+            _rows: rows,
         }
     }
 }
@@ -215,14 +243,81 @@ impl Drop for EventPushes<'_> {
     }
 }
 
+/// A `PUSH … DEDUP` of an open transaction.
+#[derive(Clone)]
+pub(crate) struct PushedKey {
+    queue: String,
+    /// With row policies, tenants don't share keys, see `find_queue_duplicate`.
+    tenant: Option<String>,
+    key: String,
+    /// The row that remembers the key.
+    pub(super) row: crate::storage::EntityId,
+    /// The transaction, or its savepoint, that pushed it.
+    writer: crate::storage::transaction::snapshot::Xid,
+}
+
+impl PushedKey {
+    fn name(&self) -> (&str, Option<&str>, &str) {
+        (&self.queue, self.tenant.as_deref(), &self.key)
+    }
+}
+
 struct DeferredUpdates;
 
-/// What a commit needs of a resident version of a row it wrote.
-struct RowVersion {
-    id: crate::storage::unified::entity::EntityId,
-    xmin: crate::storage::transaction::snapshot::Xid,
-    xmax: crate::storage::transaction::snapshot::Xid,
-    branch_origin: Option<u64>,
+/// The row version that a statement of an open transaction replaced or closed,
+/// as the statement found it. A checkpoint can move the version to the disk
+/// before COMMIT looks for a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplacedVersion {
+    row: crate::storage::EntityId,
+    made_by: crate::storage::transaction::snapshot::Xid,
+    /// It had itself replaced a version of the row. Then its maker is an
+    /// earlier writer of the row, and an INSERT is not.
+    replaced_another: bool,
+    /// Whether it may be gone, or made by anybody. A queue hands out messages
+    /// that came after the snapshot, and removes old ones.
+    is_state: bool,
+}
+
+impl ReplacedVersion {
+    /// `branch` is the writer epoch of the branch that the statement changes.
+    pub(crate) fn of(version: &crate::storage::UnifiedEntity, branch: Option<u64>) -> Self {
+        let row = version.logical_id();
+        let of_other_branch = branch.is_some_and(|epoch| {
+            version
+                .branch_version()
+                .is_some_and(|version| version.origin != epoch)
+        });
+        Self {
+            row,
+            made_by: version.xmin,
+            replaced_another: version.id != row && !of_other_branch,
+            is_state: false,
+        }
+    }
+
+    /// A message of a queue, or a row that the server keeps for itself.
+    pub(crate) fn state(row: crate::storage::EntityId) -> Self {
+        Self {
+            row,
+            made_by: 0,
+            replaced_another: false,
+            is_state: true,
+        }
+    }
+}
+
+/// A row that a transaction wrote, for the check of its COMMIT.
+struct WrittenRow {
+    collection: String,
+    replaced: ReplacedVersion,
+    /// The physical version it replaced or closed.
+    old_id: crate::storage::EntityId,
+    /// The version it made, after an UPDATE.
+    new_id: Option<crate::storage::EntityId>,
+    /// The mark that the statement found on the old version.
+    previous_xmax: crate::storage::transaction::snapshot::Xid,
+    branch: Option<u64>,
 }
 
 #[cfg(test)]
@@ -231,10 +326,6 @@ thread_local! {
     /// the rows they wrote.
     pub(crate) static COMMIT_CONFLICT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
-
-/// Resident versions by collection and logical row.
-type WrittenRowVersions =
-    HashMap<String, HashMap<crate::storage::unified::entity::EntityId, Vec<RowVersion>>>;
 
 impl DeferredUpdates {
     fn begin() -> Self {
@@ -245,12 +336,26 @@ impl DeferredUpdates {
         Self
     }
 
-    fn commit(self) {
+    /// Their versions are in the log. The caller still holds the fence under
+    /// which they were logged.
+    fn note_logged(&self, snapshots: &crate::storage::transaction::snapshot::SnapshotManager) {
+        DEFERRED_UPDATES.with(|slot| {
+            for pending in slot.borrow().as_ref().expect("update WAL scope") {
+                snapshots.note_logged(pending.update.xid);
+            }
+        });
+    }
+
+    fn commit(&self) {
         DEFERRED_UPDATES.with(|slot| {
             for mut pending in slot.borrow_mut().take().expect("update WAL scope") {
                 let update = &pending.update;
                 update.commit();
                 pending.committed = true;
+                pending
+                    .runtime
+                    .index_store_ref()
+                    .forget_moved_keys([pending.old_id]);
             }
         });
     }
@@ -301,6 +406,15 @@ impl Drop for DeferredUpdates {
     }
 }
 
+/// The collections of the updates that this thread has captured.
+pub(super) fn captured_update_collections() -> std::collections::BTreeSet<String> {
+    DEFERRED_UPDATES.with(|slot| {
+        let pending = slot.borrow();
+        let updates = pending.iter().flatten();
+        updates.map(|update| update.collection.clone()).collect()
+    })
+}
+
 pub(crate) fn autocommit_update_capture_available() -> bool {
     DEFERRED_UPDATES.with(|slot| slot.borrow().is_some())
 }
@@ -330,11 +444,23 @@ pub(crate) fn publish_autocommit_update(
     }
 }
 
+/// The replicas must not get the rows that a failed statement takes back.
+fn leave_out_records(records: &mut Vec<ChangeRecord>, refused: &[(String, Vec<EntityId>)]) {
+    let refused: std::collections::HashSet<(&str, u64)> = refused
+        .iter()
+        .flat_map(|(collection, ids)| ids.iter().map(|id| (collection.as_str(), id.raw())))
+        .collect();
+    records.retain(|record| !refused.contains(&(record.collection.as_str(), record.entity_id)));
+}
+
 /// An unwinding DML callback must not leave a thread-local capture installed.
 struct DmlWalCapture(bool);
 
 struct CapturedDmlWal {
     actions: crate::storage::unified::DeferredStoreWalActions,
+    /// What the statement sends to the replicas. Logged together with
+    /// `actions`, so a crash keeps both or neither (B-452).
+    records: Vec<ChangeRecord>,
     graph_writer: Option<GraphInsertWriter>,
 }
 
@@ -351,6 +477,7 @@ impl DmlWalCapture {
                 .is_none());
         });
         UnifiedStore::begin_deferred_store_wal_capture();
+        DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().clear());
         Self(true)
     }
 
@@ -359,6 +486,7 @@ impl DmlWalCapture {
         DML_CAPTURE_OWNER.with(|slot| slot.set(None));
         CapturedDmlWal {
             actions: UnifiedStore::take_deferred_store_wal_capture(),
+            records: DML_CAPTURE_RECORDS.with(|slot| std::mem::take(&mut *slot.borrow_mut())),
             graph_writer: DML_CAPTURE_GRAPH_WRITER.with(|slot| slot.borrow_mut().take()),
         }
     }
@@ -369,12 +497,43 @@ impl Drop for DmlWalCapture {
         if self.0 {
             DML_CAPTURE_OWNER.with(|slot| slot.set(None));
             let _ = UnifiedStore::take_deferred_store_wal_capture();
+            DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().clear());
             DML_CAPTURE_GRAPH_WRITER.with(|slot| drop(slot.borrow_mut().take()));
         }
     }
 }
 
+/// An open transaction. Its number is not public as it is: whoever stamps rows
+/// with it has to name their collection, see [`RedDBRuntime::write_xid`].
+/// Readers of a collection rely on that to use its indexes while a transaction
+/// that changes other collections, or none, stays open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenXid(crate::storage::transaction::snapshot::Xid);
+
+impl OpenXid {
+    /// The number, for a record about the transaction and never for a row.
+    pub(crate) fn for_bookkeeping(self) -> crate::storage::transaction::snapshot::Xid {
+        self.0
+    }
+}
+
 impl RedDBRuntime {
+    /// Keeps `records` until the rows of the running autocommit statement are
+    /// logged. Returns `false`, and leaves them alone, if no such statement
+    /// collects its writes on this connection.
+    pub(super) fn keep_records_for_statement(&self, records: &mut Vec<ChangeRecord>) -> bool {
+        let statement = (
+            std::sync::Arc::as_ptr(&self.inner) as usize,
+            current_connection_id(),
+            false,
+        );
+        if DML_CAPTURE_OWNER.with(|slot| slot.get()) != Some(statement) {
+            return false;
+        }
+        DML_CAPTURE_RECORDS.with(|slot| slot.borrow_mut().append(records));
+        true
+    }
+
     /// Refresh an autocommit state mutation after acquiring its publication
     /// fence. Explicit transactions retain their original read snapshot.
     pub(super) fn vcs_state_write_snapshot(
@@ -406,7 +565,7 @@ impl RedDBRuntime {
             RedDBError::InvalidOperation("state version requires a versioned collection".into())
         })?;
         let xid = self
-            .current_xid()
+            .write_xid(collection)
             .or_else(|| self.graph_insert_xid())
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("state version requires a WAL writer".into())
@@ -421,7 +580,8 @@ impl RedDBRuntime {
             let mut old = store
                 .try_get(collection, previous, usize::MAX)?
                 .ok_or_else(|| RedDBError::NotFound(previous.to_string()))?;
-            entity.set_logical_id(old.logical_id());
+            let row = old.logical_id();
+            entity.set_logical_id(row);
             if let (
                 crate::storage::EntityKind::TableRow {
                     row_id: destination,
@@ -443,6 +603,7 @@ impl RedDBRuntime {
                     id,
                     xid,
                     previous_xmax,
+                    ReplacedVersion::state(row),
                 );
             }
         } else {
@@ -465,12 +626,15 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_insert_writer(None, f)
+        self.with_insert_writer(None, None, f)
     }
 
-    fn with_insert_writer<T>(
+    /// `document` is the statement of a document insert, `tree` a command that
+    /// changes a tree.
+    pub(super) fn with_insert_writer<T>(
         &self,
         document: Option<&InsertQuery>,
+        tree: Option<&TreeWriter<'_>>,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let identity = std::sync::Arc::as_ptr(&self.inner) as usize;
@@ -501,12 +665,44 @@ impl RedDBRuntime {
             }
             let writer = GraphInsertWriter::begin(self);
             let result = f();
-            DML_CAPTURE_GRAPH_WRITER.with(|slot| {
-                assert!(slot.borrow_mut().replace(writer).is_none());
-            });
+            writer.keep_for_commit();
             return result;
         }
         self.checkpoint_before_statement()?;
+        let locks = match tree {
+            Some(tree) => Some(self.locks_to_delete_from(tree.collection)?),
+            None => None,
+        };
+        let mut last_lsn = 0;
+        let result = {
+            let _locks = locks.as_ref().map(LocksOfDelete::lock);
+            // The locks of a change let no other command in anyway.
+            let _turn = match (tree, &locks) {
+                (Some(tree), Some(LocksOfDelete::Rows(_))) => Some(tree.wait_for_turn(self)),
+                _ => None,
+            };
+            let result = self.write_as_inserts(document, tree.is_some(), &mut last_lsn, f);
+            if let Some(tree) = tree {
+                tree.finish(result.is_ok());
+            }
+            result
+        };
+        let sent = self.send_logged_records(last_lsn);
+        let value = result?;
+        sent?;
+        Ok(value)
+    }
+
+    /// The part of [`Self::with_insert_writer`] that needs its locks. Sets
+    /// `last_lsn` to the last record for the replicas.
+    fn write_as_inserts<T>(
+        &self,
+        document: Option<&InsertQuery>,
+        one_record: bool,
+        last_lsn: &mut u64,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let connection_id = current_connection_id();
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
@@ -519,13 +715,18 @@ impl RedDBRuntime {
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
+            mut records,
             mut graph_writer,
         } = capture.finish();
+        let inserted = actions.take_inserted();
         if result.is_err() {
+            self.remove_refused_rows(inserted);
             self.flush_deferred_cache_invalidation();
             return result;
         }
+        #[cfg(test)]
+        crate::runtime::insert_wait::run_before_commit()?;
         let simple_document = document.filter(|query| {
             graph_writer.is_none()
                 && !deletions.has_pending()
@@ -560,9 +761,12 @@ impl RedDBRuntime {
                     updates.commit();
                     return Ok(());
                 }
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                if one_record {
+                    super::transactional_replication::forget_outdated_rows(&store, &mut records)?;
+                    records = super::queue_records::join(records);
+                }
+                let logged = self.log_rows_and_records(actions, records, 0)?;
+                *last_lsn = self.finish_logged_records(logged)?;
                 self.publish_turbo_batch(connection_id);
                 if let Some(writer) = &mut graph_writer {
                     writer.commit();
@@ -585,9 +789,45 @@ impl RedDBRuntime {
                 }
                 Ok(())
             });
+        if published.is_err() {
+            self.remove_refused_rows(inserted);
+        }
         self.flush_deferred_cache_invalidation();
         published?;
         result
+    }
+
+    /// Take the rows of a statement out of memory whose log record was
+    /// refused.
+    fn remove_refused_rows(&self, inserted: Vec<(String, Vec<EntityId>)>) {
+        let store = self.db().store();
+        for (collection, ids) in inserted {
+            // Another statement can use a new series as soon as it is listed.
+            if collection == super::impl_timeseries::TIMESERIES_SERIES_COLLECTION {
+                continue;
+            }
+            let topology = self.index_store_ref().collection_topology_lock(&collection);
+            // The topology lock comes before the store lock.
+            let _topology = (!store.vault_publication_lock.is_owned_by_current_thread())
+                .then(|| topology.read());
+            let _publication = store.vault_publication_lock.lock();
+            if let Some(manager) = store.get_collection(&collection) {
+                let removed = self.index_store_ref().index_entity_delete_from_manager(
+                    &collection,
+                    &manager,
+                    &ids,
+                );
+                if let Err(error) = removed {
+                    tracing::error!(%error, collection, "an index keeps a refused row");
+                }
+            }
+            if store.context_index().is_collection_enabled(&collection) {
+                for id in &ids {
+                    store.context_index().remove_entity(*id);
+                }
+            }
+            store.remove_refused_rows(&collection, &ids);
+        }
     }
 
     pub(crate) fn with_graph_insert_for_dml<T>(
@@ -610,7 +850,7 @@ impl RedDBRuntime {
                         c.declared_model == crate::catalog::CollectionModel::Document
                     }));
         if is_document_insert {
-            self.with_insert_writer(Some(query), f)
+            self.with_insert_writer(Some(query), None, f)
         } else if Self::is_vector_batch(query)
             || (matches!(
                 query.entity_type,
@@ -633,6 +873,17 @@ impl RedDBRuntime {
                     .snapshot()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|c| c.declared_model.is_timeseries());
+            if batch_multi_row_wal
+                && self.current_xid().is_none()
+                && !self.vcs_is_versioned(&query.table)?
+            {
+                return self.with_deferred_store_wal_for_dml(true, || {
+                    let writer = GraphInsertWriter::begin(self);
+                    let value = f()?;
+                    writer.keep_for_commit();
+                    Ok(value)
+                });
+            }
             self.with_deferred_store_wal_for_dml(
                 self.insert_may_emit_events(query) || batch_multi_row_wal,
                 f,
@@ -673,6 +924,7 @@ impl RedDBRuntime {
         stamper_xid: crate::storage::transaction::snapshot::Xid,
         previous_xmax: crate::storage::transaction::snapshot::Xid,
         branch_epoch: Option<u64>,
+        replaced: ReplacedVersion,
     ) {
         self.inner
             .pending_tombstones
@@ -685,6 +937,7 @@ impl RedDBRuntime {
                 stamper_xid,
                 previous_xmax,
                 branch_epoch,
+                replaced,
             ));
     }
 
@@ -696,6 +949,7 @@ impl RedDBRuntime {
         new_id: crate::storage::unified::entity::EntityId,
         stamper_xid: crate::storage::transaction::snapshot::Xid,
         previous_xmax: crate::storage::transaction::snapshot::Xid,
+        replaced: ReplacedVersion,
     ) {
         self.inner
             .pending_versioned_updates
@@ -708,6 +962,7 @@ impl RedDBRuntime {
                 new_id,
                 stamper_xid,
                 previous_xmax,
+                replaced,
             ));
     }
 
@@ -715,15 +970,23 @@ impl RedDBRuntime {
         &self,
         conn_id: u64,
         queue: &str,
+        tenant: Option<&str>,
         dedup_key: &str,
         metadata_id: crate::storage::unified::entity::EntityId,
     ) {
+        let writer = self.inner.transaction_state.writer_xid(conn_id);
         self.inner
             .pending_queue_dedup
             .write()
             .entry(conn_id)
             .or_default()
-            .push((queue.to_string(), dedup_key.to_string(), metadata_id));
+            .push(PushedKey {
+                queue: queue.to_string(),
+                tenant: tenant.map(str::to_string),
+                key: dedup_key.to_string(),
+                row: metadata_id,
+                writer: writer.unwrap_or_default(),
+            });
     }
 
     pub(crate) fn with_deferred_store_wal_if_transaction<T>(
@@ -741,12 +1004,21 @@ impl RedDBRuntime {
             .lock()
             .get(&conn_id)
             .map_or(0, |pending| pending.len());
+        let changes_start = self
+            .inner
+            .pending_changes
+            .lock()
+            .get(&conn_id)
+            .map_or(0, |pending| pending.received());
         let capture = DmlWalCapture::begin(self, true);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
             graph_writer,
+            ..
         } = capture.finish();
+        // A rollback hides these rows, so nothing has to remember them.
+        drop(actions.take_inserted());
         if graph_writer.is_some() {
             return Err(RedDBError::InvalidOperation(
                 "autocommit graph writer cannot join a transaction WAL capture".to_string(),
@@ -761,6 +1033,9 @@ impl RedDBRuntime {
             Err(err) => {
                 if let Some(records) = self.inner.pending_logical_records.lock().get_mut(&conn_id) {
                     records.truncate(logical_start);
+                }
+                if let Some(changes) = self.inner.pending_changes.lock().get_mut(&conn_id) {
+                    changes.back_to(changes_start);
                 }
                 Err(err)
             }
@@ -808,15 +1083,65 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, CheckpointBoundary::Statement, f)
+        self.with_deferred_store_wal_and_records(capture_autocommit_events, None, f)
+    }
+
+    /// A `DELETE` with events keeps its row locks until everything is written,
+    /// and that step needs the topology. So the topology comes first and stays.
+    pub(crate) fn with_deferred_store_wal_for_delete<T>(
+        &self,
+        query: &DeleteQuery,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        self.with_deferred_store_wal_and_records(
+            self.delete_may_emit_events(query),
+            Some(&query.table),
+            f,
+        )
+    }
+
+    /// The same choice as in `execute_delete`.
+    fn locks_to_delete_from(&self, table: &str) -> RedDBResult<LocksOfDelete> {
+        Ok(
+            if self.vcs_is_versioned(table)? || self.needs_constraint_publication(table) {
+                LocksOfDelete::All(self.locks_to_change(table))
+            } else {
+                LocksOfDelete::Rows(self.locks_before_keys(table))
+            },
+        )
+    }
+
+    /// A whole statement, and then its records for the replicas.
+    fn with_deferred_store_wal_and_records<T>(
+        &self,
+        capture_autocommit_events: bool,
+        deletes_from: Option<&str>,
+        f: impl FnOnce() -> RedDBResult<T>,
+    ) -> RedDBResult<T> {
+        let mut last_lsn = 0;
+        let result = self.with_deferred_store_wal(
+            capture_autocommit_events,
+            CheckpointBoundary::Statement,
+            deletes_from,
+            &mut last_lsn,
+            f,
+        );
+        let sent = self.send_logged_records(last_lsn);
+        let value = result?;
+        sent?;
+        Ok(value)
     }
 
     /// One chunk of a statement that is already running. The statement took
     /// its checkpoint by volume, if one was due, before it began; between its
     /// chunks only memory can ask for another, unless the statement said the
     /// collection is one a checkpoint should not be left to copy.
+    ///
+    /// Sets `last_lsn` to the last record that was logged with the chunk. The
+    /// statement sends the records after its indexes have the new rows.
     pub(crate) fn with_deferred_store_wal_for_dml_chunk<T>(
         &self,
+        last_lsn: &mut u64,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let boundary = if CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get()) {
@@ -824,7 +1149,7 @@ impl RedDBRuntime {
         } else {
             CheckpointBoundary::Growth
         };
-        self.with_deferred_store_wal(true, boundary, f)
+        self.with_deferred_store_wal(true, boundary, None, last_lsn, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -843,6 +1168,8 @@ impl RedDBRuntime {
         &self,
         capture_autocommit_events: bool,
         boundary: CheckpointBoundary,
+        deletes_from: Option<&str>,
+        last_lsn: &mut u64,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
@@ -854,33 +1181,76 @@ impl RedDBRuntime {
             return f();
         }
 
+        let locks = match deletes_from {
+            Some(table) => Some(self.locks_to_delete_from(table)?),
+            None => None,
+        };
+        let _locks = locks.as_ref().map(LocksOfDelete::lock);
         let _event_pushes = EventPushes(self);
         let deletions = super::delete_publication::DeletePublicationScope::begin();
         let updates = DeferredUpdates::begin();
         let capture = DmlWalCapture::begin(self, false);
         let result = f();
         let CapturedDmlWal {
-            actions,
+            mut actions,
+            mut records,
             mut graph_writer,
         } = capture.finish();
-        if result.is_err() && (deletions.has_pending() || graph_writer.is_some()) {
+        let has_private_rows = deletions.has_pending() || graph_writer.is_some();
+        // A chunk that fails has not handed over its records. Take its rows
+        // back too, or the replicas would miss them.
+        let chunk_without_records =
+            boundary != CheckpointBoundary::Statement && self.primary_replication().is_some();
+        if result.is_err() && (has_private_rows || chunk_without_records) {
+            self.remove_refused_rows(actions.take_inserted());
             self.flush_deferred_cache_invalidation();
             return result;
         }
-        let published = deletions.publish(self, || {
-            updates.prepare()?;
-            self.inner
-                .db
-                .snapshot()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if let Some(writer) = &mut graph_writer {
-                writer.commit();
-            }
-            updates.commit();
-            Ok(())
-        });
+        let inserted = if result.is_ok() {
+            actions.take_inserted()
+        } else {
+            // What else the statement changed stands in memory and needs its
+            // log record; its rows can go.
+            let series = super::impl_timeseries::TIMESERIES_SERIES_COLLECTION;
+            let refused = actions.leave_out_inserted(series);
+            leave_out_records(&mut records, &refused);
+            self.remove_refused_rows(refused);
+            Vec::new()
+        };
+        let waits_inside = has_private_rows || records.is_empty();
+        let mut waiting = None;
+        let published = deletions
+            .publish(self, || {
+                updates.prepare()?;
+                let logged = self.log_rows_and_records(actions, records, 0)?;
+                if waits_inside {
+                    *last_lsn = self.finish_logged_records(logged)?;
+                    if let Some(writer) = &mut graph_writer {
+                        writer.commit();
+                    }
+                    updates.commit();
+                } else {
+                    updates.note_logged(&self.snapshot_manager());
+                    waiting = Some(logged);
+                }
+                Ok(())
+            })
+            .and_then(|()| {
+                // Without the fence, so that other writers share the disk write.
+                if let Some(logged) = waiting {
+                    *last_lsn = self.finish_logged_records(logged)?;
+                    #[cfg(test)]
+                    self.index_store_ref().mutation_test_hook(
+                        "",
+                        crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                    );
+                    updates.commit();
+                }
+                Ok(())
+            });
+        if published.is_err() {
+            self.remove_refused_rows(inserted);
+        }
         self.flush_deferred_cache_invalidation();
         published?;
         result
@@ -933,11 +1303,29 @@ impl RedDBRuntime {
         if actions.is_empty() {
             return;
         }
+        let xid = self.current_xid().map(OpenXid::for_bookkeeping);
+        // The check covers every collection that has or can have an index. A
+        // system collection can't get one from `CREATE INDEX`, and some of
+        // its rows change at once, whatever the transaction does.
+        let unindexed = |name: &str| {
+            super::impl_ddl::is_system_schema_name(name)
+                && self.index_store_ref().list_indices(name).is_empty()
+        };
+        debug_assert_eq!(
+            xid.and_then(|xid| {
+                let manager = self.snapshot_manager();
+                actions.changed_collection(|name| {
+                    !unindexed(name) && !manager.counts_as_writer_of(xid, name)
+                })
+            }),
+            None,
+            "a transaction changed rows without `write_xid`"
+        );
         let mut guard = self.inner.pending_store_wal_actions.write();
         guard
             .entry(conn_id)
             .or_default()
-            .push((self.current_xid().unwrap_or(0), actions));
+            .push((xid.unwrap_or(0), actions));
     }
 
     pub(crate) fn flush_pending_store_wal_actions(&self, conn_id: u64) -> RedDBResult<()> {
@@ -1009,77 +1397,218 @@ impl RedDBRuntime {
         ))
     }
 
-    /// The resident versions of the rows a transaction wrote, by collection
-    /// and logical row, from one walk of each collection. A walk for each
-    /// written row made the commit of n rows cost n walks of the collection,
-    /// each copying every row it passed.
-    fn written_row_versions<'a>(
-        &self,
-        written: impl Iterator<Item = (&'a str, crate::storage::unified::entity::EntityId)>,
-    ) -> WrittenRowVersions {
-        let mut rows = HashMap::<&str, HashSet<crate::storage::unified::entity::EntityId>>::new();
-        for (collection, logical_id) in written {
-            rows.entry(collection).or_default().insert(logical_id);
-        }
-        let store = self.inner.db.snapshot().store();
-        let mut versions = WrittenRowVersions::new();
-        for (collection, rows) in rows {
-            let Some(manager) = store.get_collection(collection) else {
-                continue;
-            };
-            #[cfg(test)]
-            COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
-            let of_collection = versions.entry(collection.to_string()).or_default();
-            for candidate in manager.query_all(|entity| rows.contains(&entity.logical_id())) {
-                of_collection
-                    .entry(candidate.logical_id())
-                    .or_default()
-                    .push(RowVersion {
-                        id: candidate.id,
-                        xmin: candidate.xmin,
-                        xmax: candidate.xmax,
-                        branch_origin: candidate.branch_version().map(|version| version.origin),
-                    });
-            }
-        }
-        versions
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn check_logical_row_conflict(
+    /// The versions of the table `collection` that other writers closed since
+    /// `snapshot`, each with its writer. `None` if that is not known.
+    ///
+    /// Whoever makes a new version of a row closes the one before it, and the
+    /// snapshot manager lists what is closed in a table. There is no list for
+    /// documents, keys and everything else, nor on a server that has applied
+    /// changes of another one.
+    fn closed_in_table_since(
         &self,
         collection: &str,
-        logical_id: crate::storage::unified::entity::EntityId,
-        excluded_ids: &[crate::storage::unified::entity::EntityId],
-        versions: &WrittenRowVersions,
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
-        branch_epoch: Option<u64>,
-    ) -> RedDBResult<()> {
-        let candidates = versions
-            .get(collection)
-            .and_then(|rows| rows.get(&logical_id))
-            .map_or(&[][..], Vec::as_slice);
-        for candidate in candidates {
-            if let Some(epoch) = branch_epoch {
-                if candidate
-                    .branch_origin
-                    .is_some_and(|origin| origin != epoch)
-                {
-                    continue;
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+    ) -> Option<
+        Vec<(
+            crate::storage::transaction::snapshot::Xid,
+            crate::storage::transaction::snapshot::ClosedVersion,
+        )>,
+    > {
+        self.db()
+            .collection_contract_arc(collection)
+            .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TABLE)?;
+        self.snapshot_manager().closed_by_others_since(
+            snapshot,
+            own_xids,
+            collection,
+            crate::storage::transaction::snapshot::CLOSED_ROWS_MAX,
+        )
+    }
+
+    /// What the open transactions found on the versions of `collection` that
+    /// they marked: by version and transaction, the mark before.
+    fn marks_found_by_open_writers(
+        &self,
+        collection: &str,
+    ) -> HashMap<
+        (
+            crate::storage::EntityId,
+            crate::storage::transaction::snapshot::Xid,
+        ),
+        crate::storage::transaction::snapshot::Xid,
+    > {
+        let mut found = HashMap::new();
+        for updates in self.inner.pending_versioned_updates.read().values() {
+            for (name, old_id, _, xid, previous, _) in updates {
+                if name == collection {
+                    found.entry((*old_id, *xid)).or_insert(*previous);
                 }
             }
-            if excluded_ids.contains(&candidate.id) {
-                continue;
-            }
-            if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                return Err(Self::conflict_error(collection, logical_id, candidate.xmin));
-            }
-            if self.xid_conflicts_with_snapshot(candidate.xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(collection, logical_id, candidate.xmax));
+        }
+        for tombstones in self.inner.pending_tombstones.read().values() {
+            for (name, id, xid, previous, ..) in tombstones {
+                if name == collection {
+                    found.entry((*id, *xid)).or_insert(*previous);
+                }
             }
         }
-        Ok(())
+        found
+    }
+
+    /// Fails if somebody else has changed one of the `written` rows of
+    /// `collection` and committed since `snapshot`. The answer does not depend
+    /// on which versions a checkpoint has moved to the disk.
+    ///
+    /// Every version but the first closed the one before it, so the version
+    /// that the transaction replaced knows who came after it. If the last one to
+    /// mark it is still open, that one has noted which mark it found. The other
+    /// versions of a row are looked for only if such a note is missing, because
+    /// an undo is running, and on a branch.
+    fn check_rows_written_by_others(
+        &self,
+        collection: &str,
+        written: &[&WrittenRow],
+        snapshot: &crate::storage::transaction::snapshot::Snapshot,
+        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(collection) else {
+            return Ok(());
+        };
+        for row in written {
+            let maker = row
+                .replaced
+                .replaced_another
+                .then_some(row.replaced.made_by);
+            for xid in maker.into_iter().chain([row.previous_xmax]) {
+                if self.xid_conflicts_with_snapshot(xid, snapshot, own_xids) {
+                    return Err(Self::conflict_error(collection, row.replaced.row, xid));
+                }
+            }
+        }
+
+        let on_branch = written.iter().any(|row| row.branch.is_some());
+        let closed = if on_branch {
+            None
+        } else {
+            self.closed_in_table_since(collection, snapshot, own_xids)
+        };
+        // Rows of which a committed writer said that it closes a version. It
+        // can have failed before it did: the version itself decides.
+        let mut touched = HashSet::new();
+        if let Some(closed) = &closed {
+            let mut rows = HashSet::with_capacity(written.len());
+            let mut versions = HashMap::with_capacity(written.len());
+            for row in written {
+                rows.insert(row.replaced.row);
+                versions.insert(row.old_id, row.replaced.row);
+            }
+            for (writer, version) in closed {
+                let row = version
+                    .row
+                    .or_else(|| versions.get(&version.id).copied())
+                    .filter(|row| rows.contains(row));
+                if let Some(row) = row {
+                    if self.xid_is_committed(*writer) {
+                        touched.insert(row);
+                    }
+                }
+            }
+            if touched.is_empty() {
+                return Ok(());
+            }
+        }
+
+        let mut unsure = HashSet::new();
+        let mut marks_found = None;
+        for row in written {
+            if closed.is_some() && !touched.contains(&row.replaced.row) {
+                continue;
+            }
+            let mark = |version: &crate::storage::UnifiedEntity| {
+                row.branch
+                    .map_or(version.xmax, |epoch| version.branch_xmax(epoch))
+            };
+            let mut xmax = match manager.get_with(row.old_id, mark) {
+                Some(xmax) => xmax,
+                None => match manager.try_get(row.old_id, usize::MAX)? {
+                    Some(version) => mark(&version),
+                    None if row.replaced.is_state || own_xids.contains(&row.replaced.made_by) => {
+                        continue
+                    }
+                    // A TRUNCATE or a DELETE that keeps no old versions.
+                    None => {
+                        return Err(RedDBError::Query(format!(
+                            "serialization conflict: table row {collection}/{} was removed by another client",
+                            row.replaced.row.raw()
+                        )))
+                    }
+                },
+            };
+            let mut seen = HashSet::new();
+            loop {
+                if self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
+                    return Err(Self::conflict_error(collection, row.replaced.row, xmax));
+                }
+                if xmax == 0 || own_xids.contains(&xmax) || self.xid_is_committed(xmax) {
+                    break;
+                }
+                let found =
+                    marks_found.get_or_insert_with(|| self.marks_found_by_open_writers(collection));
+                match found.get(&(row.old_id, xmax)) {
+                    Some(previous) if seen.insert(xmax) => xmax = *previous,
+                    _ => {
+                        unsure.insert(row.replaced.row);
+                        break;
+                    }
+                }
+            }
+        }
+        if on_branch {
+            unsure = written.iter().map(|row| row.replaced.row).collect();
+        }
+        if unsure.is_empty() {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        COMMIT_CONFLICT_WALKS.with(|walks| walks.set(walks.get() + 1));
+        let mut own_versions = HashSet::with_capacity(written.len() * 2);
+        let mut branches = HashMap::new();
+        for row in written {
+            own_versions.insert(row.old_id);
+            own_versions.extend(row.new_id);
+            branches.insert(row.replaced.row, row.branch);
+        }
+        let conflict = |version: &crate::storage::UnifiedEntity| {
+            let row = version.logical_id();
+            if !unsure.contains(&row) || own_versions.contains(&version.id) {
+                return None;
+            }
+            let of_other_branch = branches[&row].is_some_and(|epoch| {
+                version
+                    .branch_version()
+                    .is_some_and(|version| version.origin != epoch)
+            });
+            [version.xmin, version.xmax]
+                .into_iter()
+                .find(|xid| {
+                    !of_other_branch && self.xid_conflicts_with_snapshot(*xid, snapshot, own_xids)
+                })
+                .map(|xid| Self::conflict_error(collection, row, xid))
+        };
+        let mut found = None;
+        let visit = |version: &crate::storage::UnifiedEntity| {
+            found = conflict(version);
+            found.is_none()
+        };
+        if on_branch {
+            manager.for_each_entity(visit);
+        } else {
+            manager.try_for_each_entity(usize::MAX, visit)?;
+        }
+        found.map_or(Ok(()), Err)
     }
 
     pub(crate) fn check_table_row_write_conflicts(
@@ -1089,113 +1618,56 @@ impl RedDBRuntime {
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
         isolation: crate::storage::transaction::IsolationLevel,
     ) -> RedDBResult<()> {
-        let versioned_updates = self
-            .inner
-            .pending_versioned_updates
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-        let tombstones = self
-            .inner
-            .pending_tombstones
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let mut serializable_write_set = std::collections::HashSet::new();
+        let mut written = Vec::new();
         let store = self.inner.db.snapshot().store();
-        // Resolve what was written first, so that the other versions of every
-        // written row come from one walk of its collection.
-        let versioned_updates = versioned_updates
-            .into_iter()
-            .filter_map(|(collection, old_id, new_id, xid, previous_xmax)| {
-                let manager = store.get_collection(&collection)?;
-                let old = manager.get(old_id)?;
-                let epoch = manager
-                    .get(new_id)
-                    .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                let old_xmax = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
-                Some((
-                    collection,
-                    old.logical_id(),
-                    old_id,
-                    new_id,
-                    xid,
-                    previous_xmax,
-                    old_xmax,
-                    epoch,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let tombstones = tombstones
-            .into_iter()
-            .filter_map(|(collection, id, xid, previous_xmax, epoch)| {
-                let entity = store.get_collection(&collection)?.get(id)?;
-                let xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
-                Some((
-                    collection,
-                    entity.logical_id(),
-                    id,
-                    xid,
-                    previous_xmax,
-                    xmax,
-                    epoch,
-                ))
-            })
-            .collect::<Vec<_>>();
-        let versions = self.written_row_versions(
-            versioned_updates
-                .iter()
-                .map(|update| (update.0.as_str(), update.1))
-                .chain(
-                    tombstones
-                        .iter()
-                        .map(|tombstone| (tombstone.0.as_str(), tombstone.1)),
-                ),
-        );
-        for (collection, logical_id, old_id, new_id, xid, previous_xmax, old_xmax, epoch) in
-            versioned_updates
-        {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
+        if let Some(updates) = self.inner.pending_versioned_updates.read().get(&conn_id) {
+            for (collection, old_id, new_id, _, previous_xmax, replaced) in updates {
+                let branch = store.get_collection(collection).and_then(|manager| {
+                    manager
+                        .get_with(*new_id, |version| {
+                            version.branch_version().map(|version| version.origin)
+                        })
+                        .flatten()
+                });
+                written.push(WrittenRow {
+                    collection: collection.clone(),
+                    replaced: *replaced,
+                    old_id: *old_id,
+                    new_id: Some(*new_id),
+                    previous_xmax: *previous_xmax,
+                    branch,
+                });
             }
-            if old_xmax != xid && self.xid_conflicts_with_snapshot(old_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, old_xmax));
+        }
+        if let Some(tombstones) = self.inner.pending_tombstones.read().get(&conn_id) {
+            for (collection, id, _, previous_xmax, branch, replaced) in tombstones {
+                written.push(WrittenRow {
+                    collection: collection.clone(),
+                    replaced: *replaced,
+                    old_id: *id,
+                    new_id: None,
+                    previous_xmax: *previous_xmax,
+                    branch: *branch,
+                });
             }
-            self.check_logical_row_conflict(
-                &collection,
-                logical_id,
-                &[old_id, new_id],
-                &versions,
-                snapshot,
-                own_xids,
-                epoch,
-            )?;
+        }
+        let mut by_collection = std::collections::BTreeMap::<&str, Vec<&WrittenRow>>::new();
+        for row in &written {
+            by_collection.entry(&row.collection).or_default().push(row);
+        }
+        for (collection, rows) in &mut by_collection {
+            // Neighbours are on the same page, if they have to be read.
+            rows.sort_unstable_by_key(|row| row.old_id);
+            self.check_rows_written_by_others(collection, rows, snapshot, own_xids)?;
         }
 
-        for (collection, logical_id, id, xid, previous_xmax, xmax, epoch) in tombstones {
-            serializable_write_set.insert((collection.clone(), logical_id));
-            if self.xid_conflicts_with_snapshot(previous_xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, previous_xmax));
-            }
-            if xmax != xid && self.xid_conflicts_with_snapshot(xmax, snapshot, own_xids) {
-                return Err(Self::conflict_error(&collection, logical_id, xmax));
-            }
-            self.check_logical_row_conflict(
-                &collection,
-                logical_id,
-                &[id],
-                &versions,
-                snapshot,
-                own_xids,
-                epoch,
-            )?;
-        }
-
-        if isolation == crate::storage::transaction::IsolationLevel::Serializable
+        let serializable = isolation == crate::storage::transaction::IsolationLevel::Serializable;
+        let serializable_write_set: HashSet<_> = written
+            .iter()
+            .filter(|_| serializable)
+            .map(|row| (row.collection.clone(), row.replaced.row))
+            .collect();
+        if serializable
             && self
                 .inner
                 .transaction_state
@@ -1219,7 +1691,7 @@ impl RedDBRuntime {
         collection: &str,
         keys: impl Iterator<Item = &'k str>,
     ) {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.current_xid().map(OpenXid::for_bookkeeping) else {
             return;
         };
         self.inner
@@ -1307,64 +1779,40 @@ impl RedDBRuntime {
         snapshot: &crate::storage::transaction::snapshot::Snapshot,
         own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
     ) -> RedDBResult<()> {
-        let pending = self
-            .inner
-            .pending_queue_dedup
-            .read()
-            .get(&conn_id)
-            .cloned()
-            .unwrap_or_default();
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(crate::runtime::impl_queue::QUEUE_META_COLLECTION)
-        else {
-            return Ok(());
-        };
-
-        for (queue, dedup_key, metadata_id) in pending {
-            // With row policies, tenants don't share keys, see
-            // `find_queue_duplicate`.
-            let tenant = |row: &crate::storage::unified::entity::RowData| {
-                crate::runtime::impl_queue::row_text(row, "tenant")
-            };
-            let own_tenant = manager
-                .get(metadata_id)
-                .and_then(|entity| entity.data.as_row().and_then(tenant));
-            for candidate in manager.query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    crate::runtime::impl_queue::row_text(row, "kind").as_deref()
-                        == Some(crate::runtime::impl_queue::KIND_QUEUE_PUSH_DEDUP)
-                        && crate::runtime::impl_queue::row_text(row, "queue").as_deref()
-                            == Some(&queue)
-                        && crate::runtime::impl_queue::row_text(row, "dedup_key").as_deref()
-                            == Some(&dedup_key)
-                        && tenant(row) == own_tenant
-                })
-            }) {
-                if candidate.id == metadata_id
-                    || self
-                        .inner
-                        .transaction_state
-                        .snapshot_manager()
-                        .is_aborted(candidate.xmin)
-                {
-                    continue;
-                }
-                if self.xid_conflicts_with_snapshot(candidate.xmin, snapshot, own_xids) {
-                    return Err(RedDBError::Query(format!(
-                        "serialization conflict: queue dedup key {queue}/{dedup_key} was modified by concurrent transaction {}",
-                        candidate.xmin
-                    )));
-                }
+        let pending = self.inner.pending_queue_dedup.read();
+        for pushed in pending.get(&conn_id).into_iter().flatten() {
+            let other = self.snapshot_manager().key_committed_since(
+                snapshot,
+                own_xids,
+                crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+                &pushed.name(),
+            );
+            if let Some(xid) = other {
+                return Err(RedDBError::Query(format!(
+                    "serialization conflict: queue dedup key {}/{} was modified by concurrent transaction {xid}",
+                    pushed.queue, pushed.key
+                )));
             }
         }
         Ok(())
     }
 
-    pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) {
+    /// The transaction `xid` has stored its pushes with a key. Call it before
+    /// anybody can see them.
+    pub(crate) fn note_pushed_keys(&self, conn_id: u64, xid: u64) {
+        let pending = self.inner.pending_queue_dedup.read();
+        if let Some(pushed) = pending.get(&conn_id).filter(|pushed| !pushed.is_empty()) {
+            self.snapshot_manager().note_committed_keys(
+                xid,
+                crate::runtime::impl_queue::QUEUE_META_COLLECTION,
+                pushed.iter().map(PushedKey::name),
+            );
+        }
+    }
+
+    /// Marks what the transaction replaced and closed as closed by it. Somebody
+    /// who was rolled back in the meantime can have marked it in between.
+    pub(crate) fn restore_pending_write_stamps(&self, conn_id: u64) -> RedDBResult<()> {
         let versioned_updates = self
             .inner
             .pending_versioned_updates
@@ -1382,12 +1830,12 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        for (collection, old_id, new_id, xid, _previous_xmax) in versioned_updates {
+        for (collection, old_id, new_id, xid, ..) in versioned_updates {
             if let Some(manager) = store.get_collection(&collection) {
                 let epoch = manager
                     .get(new_id)
                     .and_then(|entity| entity.branch_version().map(|version| version.origin));
-                if let Some(mut entity) = manager.get(old_id) {
+                if let Some(mut entity) = manager.try_get(old_id, usize::MAX)? {
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, xid);
                     } else {
@@ -1397,9 +1845,9 @@ impl RedDBRuntime {
                 }
             }
         }
-        for (collection, id, xid, _previous_xmax, epoch) in tombstones {
+        for (collection, id, xid, _, epoch, _) in tombstones {
             if let Some(manager) = store.get_collection(&collection) {
-                if let Some(mut entity) = manager.get(id) {
+                if let Some(mut entity) = manager.try_get(id, usize::MAX)? {
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, xid);
                     } else {
@@ -1409,13 +1857,21 @@ impl RedDBRuntime {
                 }
             }
         }
+        Ok(())
     }
 
     pub(crate) fn finalize_pending_versioned_updates(&self, conn_id: u64) {
-        self.inner
+        let committed = self
+            .inner
             .pending_versioned_updates
             .write()
             .remove(&conn_id);
+        self.index_store_ref().forget_moved_keys(
+            committed
+                .into_iter()
+                .flatten()
+                .map(|(_, old_id, ..)| old_id),
+        );
     }
 
     pub(crate) fn finalize_pending_queue_dedup(&self, conn_id: u64) {
@@ -1427,12 +1883,31 @@ impl RedDBRuntime {
             return;
         };
         let store = self.inner.db.snapshot().store();
-        for (_queue, _dedup_key, metadata_id) in pending {
+        for pushed in pending {
             let _ = store.delete(
                 crate::runtime::impl_queue::QUEUE_META_COLLECTION,
-                metadata_id,
+                pushed.row,
             );
         }
+    }
+
+    /// The collections with updates of the open transaction, sorted by name.
+    pub(crate) fn topologies_of_updates(
+        &self,
+        conn_id: u64,
+    ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+        let updates = self.inner.pending_versioned_updates.read();
+        let collections: std::collections::BTreeSet<&String> = updates
+            .get(&conn_id)
+            .into_iter()
+            .flatten()
+            .map(|(collection, ..)| collection)
+            .collect();
+        let indexes = self.index_store_ref();
+        collections
+            .into_iter()
+            .map(|collection| indexes.collection_topology_lock(collection))
+            .collect()
     }
 
     pub(crate) fn revive_pending_versioned_updates(&self, conn_id: u64) -> RedDBResult<()> {
@@ -1445,25 +1920,42 @@ impl RedDBRuntime {
             return Ok(());
         };
         // Undo newest versions first so repeated writes restore the original chain.
-        for (collection, old_id, new_id, xid, previous_xmax) in pending.into_iter().rev() {
+        // The journal is gone: an error in one row must not leave out the rest.
+        let mut failure = None;
+        for (collection, old_id, new_id, xid, previous_xmax, _) in pending.into_iter().rev() {
             let topology_lock = self.index_store_ref().collection_topology_lock(&collection);
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &collection,
                 super::index_store::MutationTestPhase::BeforeUndoTopology,
             );
-            self.revive_versioned_update(
+            if let Err(error) = self.revive_versioned_update(
                 &collection,
                 old_id,
                 new_id,
                 xid,
                 previous_xmax,
                 topology_lock.read(),
-            )?;
+            ) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
+    /// The mark that the undo of a later writer puts back on a row: the one it
+    /// found there, unless the writer of that one is undone as well.
+    pub(crate) fn mark_before(&self, previous_xmax: u64) -> u64 {
+        if previous_xmax != 0 && self.snapshot_manager().is_undone(previous_xmax) {
+            0
+        } else {
+            previous_xmax
+        }
+    }
+
+    /// Undoes one versioned UPDATE. The old version and its index entries are
+    /// back before the new version and its entries go: at no moment does an
+    /// INSERT that checks a unique key find the key without a version.
     pub(crate) fn revive_versioned_update(
         &self,
         collection: &str,
@@ -1471,25 +1963,58 @@ impl RedDBRuntime {
         new_id: crate::storage::EntityId,
         xid: u64,
         previous_xmax: u64,
-        _topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        _topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<()> {
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(collection);
+        let _indexed_mutation = self.begin_row_mutation(collection);
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        let epoch = store
-            .get(collection, new_id)
+        self.snapshot_manager().note_undoing(xid);
+        let new = store.get(collection, new_id);
+        let epoch = new
+            .as_ref()
             .and_then(|entity| entity.branch_version().map(|version| version.origin));
-        if let Some(new) = store.get(collection, new_id) {
-            let fields = crate::application::ports::entity_row_fields_snapshot(&new);
-            self.index_store_ref()
-                .index_entity_delete(collection, new_id, &fields)
-                .map_err(RedDBError::Internal)?;
-            #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                collection,
-                super::index_store::MutationTestPhase::UndoIndexRemoved,
-            );
+        let mut old_fields = None;
+        if let Some(manager) = store.get_collection(collection) {
+            if let Some(mut old) = manager.get(old_id) {
+                let mut closed_by = epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch));
+                if closed_by == xid {
+                    closed_by = self.mark_before(previous_xmax);
+                    if let Some(epoch) = epoch {
+                        old.set_branch_xmax(epoch, closed_by);
+                    } else {
+                        old.set_xmax(closed_by);
+                    }
+                    manager
+                        .update(old.clone())
+                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    store.context_index().index_entity(collection, &old);
+                    super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
+                }
+                // Another writer may have marked the old version after this
+                // one did. Its undo takes back the mark and does not know that
+                // this UPDATE removed the entries: they are put back here
+                // unless that writer has committed.
+                if !self.xid_is_committed(closed_by) {
+                    old_fields = Some(crate::application::ports::entity_row_fields_snapshot(&old));
+                }
+            }
         }
+        let new_fields = new
+            .as_ref()
+            .map(crate::application::ports::entity_row_fields_snapshot);
+        let indexed = self
+            .index_store_ref()
+            .index_entity_undo_version(
+                collection,
+                new_fields.as_deref().map(|fields| (new_id, fields)),
+                old_fields.as_deref().map(|fields| (old_id, fields)),
+            )
+            .map_err(RedDBError::Internal);
+        #[cfg(test)]
+        self.index_store_ref().mutation_test_hook(
+            collection,
+            super::index_store::MutationTestPhase::UndoIndexRemoved,
+        );
         store
             .delete_batch(collection, &[new_id])
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
@@ -1498,27 +2023,7 @@ impl RedDBRuntime {
             collection,
             super::index_store::MutationTestPhase::UndoVersionRemoved,
         );
-        if let Some(manager) = store.get_collection(collection) {
-            if let Some(mut old) = manager.get(old_id) {
-                if epoch.map_or(old.xmax, |epoch| old.branch_xmax(epoch)) == xid {
-                    if let Some(epoch) = epoch {
-                        old.set_branch_xmax(epoch, previous_xmax);
-                    } else {
-                        old.set_xmax(previous_xmax);
-                    }
-                    manager
-                        .update(old.clone())
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                    store.context_index().index_entity(collection, &old);
-                    super::impl_kv::restore_kv_tag_index_for_entity(self, &store, collection, &old);
-                    let fields = crate::application::ports::entity_row_fields_snapshot(&old);
-                    self.index_store_ref()
-                        .index_entity_insert(collection, old_id, &fields)
-                        .map_err(RedDBError::Internal)?;
-                }
-            }
-        }
-        Ok(())
+        indexed
     }
 
     /// Flush tombstones on COMMIT. The xmax stamp is already the durable
@@ -1527,6 +2032,7 @@ impl RedDBRuntime {
     /// snapshots can still resolve the pre-delete row version.
     pub(crate) fn finalize_pending_tombstones(&self, conn_id: u64) {
         self.keep_queue_changes(conn_id);
+        self.log_transaction_changes(conn_id);
         let Some(pending) = self.inner.pending_tombstones.write().remove(&conn_id) else {
             return;
         };
@@ -1535,7 +2041,7 @@ impl RedDBRuntime {
         }
 
         let store = self.inner.db.snapshot().store();
-        for (collection, id, _xid, _previous_xmax, _epoch) in pending {
+        for (collection, id, ..) in pending {
             if let Some(manager) = store.get_collection(&collection) {
                 manager.remove_metadata_expiry(id);
             }
@@ -1544,12 +2050,9 @@ impl RedDBRuntime {
             // Primary CDC identities are allocated before the durable outbox
             // captures their restart frontier.
             if self.primary_replication().is_none() {
-                self.inner.cdc.emit(
-                    crate::replication::cdc::ChangeOperation::Delete,
-                    &collection,
-                    id.raw(),
-                    "entity",
-                );
+                let delete = crate::replication::cdc::ChangeOperation::Delete;
+                self.note_deleted_tenants(delete, &collection, &[id]);
+                self.inner.cdc.emit(delete, &collection, id.raw(), "entity");
             }
         }
     }
@@ -1568,12 +2071,14 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
-        for (collection, id, xid, previous_xmax, epoch) in pending {
+        for (collection, id, xid, previous_xmax, epoch, _) in pending {
+            self.snapshot_manager().note_undoing(xid);
             let Some(manager) = store.get_collection(&collection) else {
                 continue;
             };
             if let Some(mut entity) = manager.get(id) {
                 if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == xid {
+                    let previous_xmax = self.mark_before(previous_xmax);
                     if let Some(epoch) = epoch {
                         entity.set_branch_xmax(epoch, previous_xmax);
                     } else {
@@ -1660,6 +2165,7 @@ impl RedDBRuntime {
     pub(crate) fn discard_pending_kv_watch_events(&self, conn_id: u64) {
         self.inner.pending_kv_keys.write().remove(&conn_id);
         self.inner.pending_kv_watch_events.write().remove(&conn_id);
+        self.discard_transaction_changes(conn_id);
     }
 
     /// Phase 1.1 MVCC universal: post-save hook that stamps `xmin` on a
@@ -1681,7 +2187,7 @@ impl RedDBRuntime {
         collection: &str,
         id: crate::storage::unified::entity::EntityId,
     ) {
-        let Some(xid) = self.current_xid() else {
+        let Some(xid) = self.write_xid(collection) else {
             return;
         };
         let store = self.inner.db.snapshot().store();
@@ -1703,6 +2209,10 @@ impl RedDBRuntime {
     /// Returns the number of tuples whose `xmax` was wiped back to 0.
     pub(crate) fn revive_tombstones_since(&self, conn_id: u64, stamper_xid: u64) -> usize {
         self.undo_queue_changes(conn_id, stamper_xid);
+        // A VERSIONED queue keeps the row of the key. The key is free again.
+        if let Some(keys) = self.inner.pending_queue_dedup.write().get_mut(&conn_id) {
+            keys.retain(|key| key.writer < stamper_xid);
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut guard = self.inner.pending_tombstones.write();
@@ -1711,18 +2221,20 @@ impl RedDBRuntime {
         };
 
         let mut revived = 0usize;
-        pending.retain(|(collection, id, xid, previous_xmax, epoch)| {
+        pending.retain(|(collection, id, xid, previous_xmax, epoch, _)| {
             if *xid < stamper_xid {
                 // Stamped before the savepoint — keep in queue.
                 return true;
             }
+            self.snapshot_manager().note_undoing(*xid);
             if let Some(manager) = store.get_collection(collection) {
                 if let Some(mut entity) = manager.get(*id) {
                     if epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch)) == *xid {
+                        let previous_xmax = self.mark_before(*previous_xmax);
                         if let Some(epoch) = epoch {
-                            entity.set_branch_xmax(*epoch, *previous_xmax);
+                            entity.set_branch_xmax(*epoch, previous_xmax);
                         } else {
-                            entity.set_xmax(*previous_xmax);
+                            entity.set_xmax(previous_xmax);
                         }
                         let _ = manager.update(entity.clone());
                         store.context_index().index_entity(collection, &entity);
@@ -1758,19 +2270,96 @@ impl RedDBRuntime {
             .current_snapshot(current_connection_id())
     }
 
-    /// Xid of the current connection's active transaction, or `None` when
-    /// running outside a BEGIN/COMMIT block. Write paths call this to
-    /// decide whether to stamp `xmin`/`xmax` on tuples.
+    /// The active transaction of the current connection, or `None` when
+    /// running outside a BEGIN/COMMIT block. A write path that stamps
+    /// `xmin`/`xmax` on tuples gets the number from
+    /// [`write_xid`](Self::write_xid) instead.
     /// Phase 2.3.2e: when a savepoint is open, `writer_xid` returns the
     /// sub-xid so new writes can be selectively rolled back. Otherwise
     /// the parent txn's xid is returned, matching pre-savepoint
     /// behaviour. Callers that need the enclosing *transaction* xid
     /// (e.g. VACUUM min-active calculations) should read `ctx.xid`
     /// directly.
-    pub fn current_xid(&self) -> Option<crate::storage::transaction::snapshot::Xid> {
+    pub fn current_xid(&self) -> Option<OpenXid> {
         self.inner
             .transaction_state
             .writer_xid(current_connection_id())
+            .map(OpenXid)
+    }
+
+    /// The number with which the current connection's transaction changes rows
+    /// of `collection`, or `None` outside of one. From here on the
+    /// transaction counts as a writer of `collection`, so take the number
+    /// before the first row or index entry changes; see
+    /// [`SnapshotManager::will_change`](crate::storage::transaction::snapshot::SnapshotManager::will_change).
+    pub(crate) fn write_xid(
+        &self,
+        collection: &str,
+    ) -> Option<crate::storage::transaction::snapshot::Xid> {
+        let xid = self
+            .inner
+            .transaction_state
+            .writer_xid(current_connection_id())?;
+        self.snapshot_manager().will_change(xid, collection);
+        Some(xid)
+    }
+
+    /// [`write_xid`](Self::write_xid) for a change that closes the row
+    /// versions `closes` and no other, or none at all. A reader that still
+    /// needs one of them finds it although the indexes have lost it.
+    pub(crate) fn write_xid_closing<I>(
+        &self,
+        collection: &str,
+        closes: I,
+    ) -> Option<crate::storage::transaction::snapshot::Xid>
+    where
+        I: IntoIterator<Item = crate::storage::transaction::snapshot::ClosedVersion>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let xid = self
+            .inner
+            .transaction_state
+            .writer_xid(current_connection_id())?;
+        let manager = self.snapshot_manager();
+        manager.will_change_listed(xid, collection);
+        manager.will_close(xid, collection, closes);
+        Some(xid)
+    }
+
+    /// Marks `collection` while one of its writers that lists what it closes
+    /// changes its index entries. Only the rows of a table are listed.
+    pub(crate) fn begin_row_mutation(
+        &self,
+        collection: &str,
+    ) -> super::index_store::IndexedMutationGuard<'_> {
+        let indexes = self.index_store_ref();
+        if self
+            .db()
+            .collection_contract_arc(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
+            })
+        {
+            indexes.begin_listed_mutation(collection)
+        } else {
+            indexes.begin_indexed_mutation(collection)
+        }
+    }
+
+    /// Marks the time between the commit of the first of `applied` and the
+    /// last of their index entries, for autocommit UPDATEs.
+    pub(crate) fn begin_update_publication(
+        &self,
+        collection: &str,
+        applied: &[crate::application::entity::AppliedEntityMutation],
+    ) -> Option<super::index_store::IndexedMutationGuard<'_>> {
+        let first = applied
+            .iter()
+            .find_map(|item| item.autocommit_update.as_ref())?;
+        Some(
+            self.index_store_ref()
+                .begin_update_publication(collection, first.xid),
+        )
     }
 
     pub(crate) fn own_transaction_xids(&self) -> std::collections::HashSet<u64> {

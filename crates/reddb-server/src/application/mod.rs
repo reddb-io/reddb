@@ -12,6 +12,7 @@ pub mod migration_graph;
 pub mod migration_inference;
 pub mod native;
 pub mod operation_context;
+pub(crate) mod patch_payload;
 pub mod ports;
 pub mod query;
 pub(crate) mod query_payload;

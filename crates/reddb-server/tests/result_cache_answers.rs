@@ -119,6 +119,30 @@ fn a_cached_answer_never_misses_a_write() {
             "SELECT val FROM t GROUP BY val HAVING COUNT(*) < (SELECT COUNT(*) FROM other)",
             ROW,
         ),
+        (
+            "SELECT DISTINCT ON (CASE WHEN (SELECT COUNT(*) FROM other) > 1 THEN id ELSE 0 END) id FROM t",
+            ROW,
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY GROUPING SETS ((CASE WHEN (SELECT COUNT(*) FROM other) > 1 THEN id ELSE 0 END))",
+            ROW,
+        ),
+        (
+            "SELECT id, val + (SELECT COUNT(*) FROM other) AS n FROM t",
+            ROW,
+        ),
+        (
+            "SELECT id, SUM(val + (SELECT COUNT(*) FROM other)) OVER (PARTITION BY val) AS n FROM t",
+            ROW,
+        ),
+        (
+            "SELECT COUNT(*) FROM t GROUP BY CASE WHEN (SELECT COUNT(*) FROM other) > 1 THEN id ELSE 0 END",
+            ROW,
+        ),
+        (
+            "SELECT id FROM t ORDER BY CASE WHEN (SELECT COUNT(*) FROM other) > 1 THEN id ELSE 0 - id END LIMIT 1",
+            ROW,
+        ),
         ("SELECT id FROM filtered", ROW),
         ("SELECT id FROM t WHERE id IN (SELECT o_id FROM ids)", ROW),
         ("SELECT * FROM any", ROW),

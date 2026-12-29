@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use super::cost::{ColumnStats, TableStats};
 use super::histogram::{Bucket, ColumnValue, Histogram, MostCommonValues};
-use crate::api::CatalogSnapshot;
 use crate::storage::unified::entity::{EntityId, RowData};
 use crate::storage::UnifiedStore;
 use crate::storage::{EntityData, EntityKind, StoreError, UnifiedEntity};
@@ -41,11 +40,13 @@ pub(crate) struct AnalyzedTableStats {
     pub columns: Vec<AnalyzedColumnStats>,
 }
 
+/// What the planner knows of one table. The two maps go by column.
 #[derive(Default)]
-pub(crate) struct PersistedPlannerStats {
-    pub tables: HashMap<String, TableStats>,
-    pub histograms: HashMap<(String, String), Histogram>,
-    pub mcvs: HashMap<(String, String), MostCommonValues>,
+pub(crate) struct PersistedTableStats {
+    /// `None` if the table does not exist and `ANALYZE` never saw it.
+    pub table: Option<TableStats>,
+    pub histograms: HashMap<String, Histogram>,
+    pub mcvs: HashMap<String, MostCommonValues>,
 }
 
 /// Reads every stored row, also those that a restart left only on disk.
@@ -298,23 +299,20 @@ pub(crate) fn clear_table_stats(store: &UnifiedStore, table: &str) {
     clear_existing_table_stats(store, table);
 }
 
-pub(crate) fn load_persisted_stats(
-    store: &UnifiedStore,
-    snapshot: &CatalogSnapshot,
-) -> PersistedPlannerStats {
-    let mut loaded = PersistedPlannerStats::default();
-    for (name, cstats) in &snapshot.stats_by_collection {
-        let row_count = cstats.entities as u64;
-        loaded.tables.insert(
-            name.clone(),
-            TableStats {
-                row_count,
-                avg_row_size: 128,
-                page_count: (row_count / DEFAULT_ROWS_PER_PAGE).max(1),
-                columns: Vec::new(),
-            },
-        );
-    }
+/// The number of rows is the present one, the rest is what `ANALYZE` stored.
+pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTableStats {
+    let rows = store
+        .get_collection(table)
+        .map(|manager| manager.count() as u64);
+    let mut loaded = PersistedTableStats {
+        table: rows.map(|row_count| TableStats {
+            row_count,
+            avg_row_size: 128,
+            page_count: (row_count / DEFAULT_ROWS_PER_PAGE).max(1),
+            columns: Vec::new(),
+        }),
+        ..Default::default()
+    };
 
     let Some(manager) = store.get_collection(STATS_COLLECTION) else {
         return loaded;
@@ -327,16 +325,22 @@ pub(crate) fn load_persisted_stats(
         let Some(kind) = text_field(row, "kind") else {
             return true;
         };
-        let Some(table_name) = text_field(row, "table") else {
+        if text_field(row, "table") != Some(table) {
             return true;
-        };
+        }
         match kind {
             "table" => {
-                let entry = loaded.tables.entry(table_name.to_string()).or_default();
-                entry.row_count = u64_field(row, "row_count").unwrap_or(entry.row_count);
+                let entry = loaded.table.get_or_insert_with(TableStats::default);
+                if rows.is_none() {
+                    entry.row_count = u64_field(row, "row_count").unwrap_or(entry.row_count);
+                }
                 entry.avg_row_size =
                     u64_field(row, "avg_row_size").unwrap_or(u64::from(entry.avg_row_size)) as u32;
-                entry.page_count = u64_field(row, "page_count").unwrap_or(entry.page_count);
+                let pages = u64_field(row, "page_count").unwrap_or(entry.page_count);
+                entry.page_count = match rows {
+                    Some(rows) => pages.max(rows / DEFAULT_ROWS_PER_PAGE).max(1),
+                    None => pages,
+                };
             }
             "column" => {
                 let Some(column_name) = text_field(row, "column") else {
@@ -345,7 +349,7 @@ pub(crate) fn load_persisted_stats(
                 let min_value = row.get_field("min_value").and_then(non_null_value);
                 let max_value = row.get_field("max_value").and_then(non_null_value);
 
-                let entry = loaded.tables.entry(table_name.to_string()).or_default();
+                let entry = loaded.table.get_or_insert_with(TableStats::default);
                 // An `ANALYZE` after a restart used to add a second set of
                 // entries. The newest one counts.
                 entry.columns.retain(|column| column.name != column_name);
@@ -361,18 +365,14 @@ pub(crate) fn load_persisted_stats(
                 if let Some(bounds) = array_field(row, "hist_bounds") {
                     let total = u64_field(row, "hist_total_count").unwrap_or(0);
                     if let Some(histogram) = histogram_from_bounds(&bounds, total) {
-                        loaded
-                            .histograms
-                            .insert((table_name.to_string(), column_name.to_string()), histogram);
+                        loaded.histograms.insert(column_name.to_string(), histogram);
                     }
                 }
 
                 let values = array_field(row, "mcv_values").unwrap_or_default();
                 let freqs = array_field(row, "mcv_freqs").unwrap_or_default();
                 if let Some(mcv) = mcv_from_arrays(&values, &freqs) {
-                    loaded
-                        .mcvs
-                        .insert((table_name.to_string(), column_name.to_string()), mcv);
+                    loaded.mcvs.insert(column_name.to_string(), mcv);
                 }
             }
             _ => {}

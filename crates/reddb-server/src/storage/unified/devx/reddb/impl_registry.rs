@@ -1,45 +1,6 @@
 use super::*;
 
 impl RedDB {
-    pub(crate) fn write_column_block_page(
-        &self,
-        bytes: &[u8],
-    ) -> Result<crate::storage::engine::PageLocation, Box<dyn std::error::Error>> {
-        use crate::storage::engine::{Page, PageType};
-        let length = u32::try_from(bytes.len())?;
-
-        let store = self.store();
-        let Some(pager) = store.pager() else {
-            return Ok(crate::storage::engine::PageLocation::new(0, 0, length));
-        };
-        let content_size = crate::storage::engine::page::CONTENT_SIZE;
-        let page_count = bytes.len().max(1).div_ceil(content_size);
-        // A PageLocation records a single extent. Individual allocations
-        // from a fragmented freelist need not be adjacent.
-        let first_page_id = if page_count == 1 {
-            pager.allocate_page(PageType::ColumnBlock)?.page_id()
-        } else {
-            pager
-                .reserve_contig_extent(u32::try_from(page_count)?)?
-                .start_page
-        };
-        for page_index in 0..page_count {
-            let page_id = first_page_id + page_index as u32;
-            let mut page = Page::new(PageType::ColumnBlock, page_id);
-            let start = page_index * content_size;
-            let end = (start + content_size).min(bytes.len());
-            if start < end {
-                page.content_mut()[..end - start].copy_from_slice(&bytes[start..end]);
-            }
-            pager.write_page_encrypted(page_id, page)?;
-        }
-        Ok(crate::storage::engine::PageLocation::new(
-            first_page_id,
-            0,
-            length,
-        ))
-    }
-
     pub(crate) fn read_column_block_page(
         &self,
         loc: crate::storage::engine::PageLocation,
@@ -80,14 +41,17 @@ impl RedDB {
             .unwrap_or_default()
     }
 
-    pub fn tree_definition(
+    /// Every definition with this name. There is more than one while a
+    /// transaction that dropped a tree and made it again can still go back.
+    pub fn tree_definitions_named(
         &self,
         collection: &str,
         name: &str,
-    ) -> Option<crate::physical::PhysicalTreeDefinition> {
-        self.tree_definitions()
-            .into_iter()
-            .find(|definition| definition.collection == collection && definition.name == name)
+    ) -> Vec<crate::physical::PhysicalTreeDefinition> {
+        let mut definitions = self.tree_definitions();
+        definitions
+            .retain(|definition| definition.collection == collection && definition.name == name);
+        definitions
     }
 
     pub fn save_tree_definition(
@@ -96,7 +60,9 @@ impl RedDB {
     ) -> Result<crate::physical::PhysicalTreeDefinition, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             if let Some(existing) = metadata.tree_definitions.iter_mut().find(|existing| {
-                existing.collection == definition.collection && existing.name == definition.name
+                existing.collection == definition.collection
+                    && existing.name == definition.name
+                    && existing.root_id == definition.root_id
             }) {
                 *existing = definition.clone();
             } else {
@@ -113,15 +79,16 @@ impl RedDB {
 
     pub fn remove_tree_definition(
         &self,
-        collection: &str,
-        name: &str,
+        removed: &crate::physical::PhysicalTreeDefinition,
     ) -> Result<Option<crate::physical::PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             metadata
                 .tree_definitions
                 .iter()
                 .position(|definition| {
-                    definition.collection == collection && definition.name == name
+                    definition.collection == removed.collection
+                        && definition.name == removed.name
+                        && definition.root_id == removed.root_id
                 })
                 .map(|index| metadata.tree_definitions.remove(index))
         })
@@ -205,6 +172,15 @@ impl RedDB {
             .is_owned_by_current_thread();
         self.collection_contract_cache
             .has_foreign_keys_or_bypass(table, bypass, || self.load_collection_contracts())
+    }
+
+    pub(crate) fn has_graph_rules(&self) -> bool {
+        let bypass = self
+            .store
+            .vault_publication_lock
+            .is_owned_by_current_thread();
+        self.collection_contract_cache
+            .has_graph_rules_or_bypass(bypass, || self.load_collection_contracts())
     }
 
     pub(crate) fn invalidate_collection_contract_cache(&self) {
@@ -551,11 +527,33 @@ impl RedDB {
         Ok(())
     }
 
+    /// Save a contract. The first one of a collection also stores the tenant
+    /// that creates it, however it does: with a statement or a first row.
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
     ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
-        let saved = self.save_received_contract(contract)?;
+        let name = &contract.name;
+        let saved = {
+            let _publication = self.store.vault_publication_lock.lock();
+            // Old collections can have rows and no contract. Whoever writes to
+            // one now did not create it.
+            let created = self.collection_contract_arc(name).is_none()
+                && self
+                    .store
+                    .get_collection(name)
+                    .is_none_or(|rows| rows.count() == 0);
+            if created {
+                // Before the contract, so that a server that stops in between
+                // leaves no collection that its creator cannot change.
+                let tenant = crate::runtime::tenant_of_new_collection(name);
+                let created_at = contract.created_at_unix_ms;
+                crate::storage::UnifiedStore::outside_deferred_capture(|| {
+                    crate::runtime::set_collection_tenant(&self.store, name, tenant, created_at)
+                })?;
+            }
+            self.save_received_contract(contract)?
+        };
         crate::runtime::access_rules::contract_saved(self, &saved.name);
         Ok(saved)
     }
@@ -1056,7 +1054,9 @@ impl RedDB {
 
     /// List graph projections declared in the catalog view.
     pub fn declared_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
-        self.catalog_model_snapshot().declared_graph_projections
+        self.physical_metadata()
+            .map(|metadata| metadata.graph_projections)
+            .unwrap_or_default()
     }
 
     /// List graph projections currently observed in the operational view.
@@ -1083,7 +1083,9 @@ impl RedDB {
 
     /// List analytics jobs declared in the catalog view.
     pub fn declared_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
-        self.catalog_model_snapshot().declared_analytics_jobs
+        self.physical_metadata()
+            .map(|metadata| metadata.analytics_jobs)
+            .unwrap_or_default()
     }
 
     /// List analytics jobs currently observed in the operational view.
@@ -1102,25 +1104,26 @@ impl RedDB {
 
     /// List indexes declared in the catalog view.
     pub fn declared_indexes(&self) -> Vec<PhysicalIndexState> {
-        self.catalog_model_snapshot().declared_indexes
+        self.index_view().declared.clone()
     }
 
     /// List indexes currently observed in the operational view.
     pub fn operational_indexes(&self) -> Vec<PhysicalIndexState> {
-        self.catalog_model_snapshot().operational_indexes
+        self.index_view().operational.clone()
     }
 
     /// List reconciled index status entries from the catalog snapshot.
     pub fn index_statuses(&self) -> Vec<CatalogIndexStatus> {
-        self.catalog_model_snapshot().index_statuses
+        self.index_view().statuses.clone()
     }
 
     /// Resolve one index status entry from the catalog snapshot.
     pub fn index_status(&self, name: &str) -> Option<CatalogIndexStatus> {
-        self.catalog_model_snapshot()
-            .index_statuses
-            .into_iter()
+        self.index_view()
+            .statuses
+            .iter()
             .find(|status| status.name == name)
+            .cloned()
     }
 
     /// Upsert a named graph projection in the persisted physical metadata.

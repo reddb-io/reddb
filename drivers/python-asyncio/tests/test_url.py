@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
+from reddb_asyncio import connect
 from reddb_asyncio.errors import InvalidUri, UnsupportedScheme
 from reddb_asyncio.url import default_port_for, parse_uri
 
@@ -61,9 +64,16 @@ def test_invalid_auth_choice_raises():
         parse_uri("red://host?auth=garbage")
 
 
-def test_query_sslmode_promotes_to_tls():
-    p = parse_uri("red://host?sslmode=require")
-    assert p.kind == "redwire-tls"
+@pytest.mark.parametrize("mode", ["require", "verify-ca", "verify-full", "Verify-Full"])
+def test_query_sslmode_promotes_to_tls(mode):
+    assert parse_uri(f"red://host?sslmode={mode}").kind == "redwire-tls"
+    assert parse_uri(f"red://host?proto=red&sslmode={mode}").kind == "redwire-tls"
+
+
+def test_query_sslmode_disable_and_unknown():
+    assert parse_uri("red://host?sslmode=disable").kind == "redwire"
+    with pytest.raises(InvalidUri):
+        parse_uri("red://host?sslmode=verify_full")
 
 
 def test_query_timeout_ms_int():
@@ -145,3 +155,34 @@ def test_original_uri_preserved():
 def test_proto_override_unknown():
     with pytest.raises(UnsupportedScheme):
         parse_uri("red://host?proto=ftp")
+
+
+@pytest.mark.parametrize("name", ["ca", "cert", "key"])
+def test_tls_files_need_tls(name):
+    for scheme in ("red", "http"):
+        with pytest.raises(InvalidUri):
+            parse_uri(f"{scheme}://host:1?{name}=/x.pem")
+        with pytest.raises(InvalidUri):
+            asyncio.run(connect(f"{scheme}://127.0.0.1:1", **{name: "/x.pem"}))
+    assert parse_uri(f"red://host:1?{name}=/x.pem&tls=true").kind == "redwire-tls"
+
+
+def test_proto_of_every_scheme():
+    assert parse_uri("http://host:1?proto=https").kind == "https"
+    for scheme in ("red", "reds", "http"):
+        with pytest.raises(UnsupportedScheme):
+            parse_uri(f"{scheme}://host:1?proto=redss")
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "1"])
+def test_tls_parameter_means_the_tls_scheme(value):
+    assert parse_uri(f"red://host:1?tls={value}").kind == "redwire-tls"
+    assert parse_uri(f"http://host:1?tls={value}").kind == "https"
+    assert parse_uri("reds://host:1?tls=false").kind == "redwire-tls"
+    assert parse_uri("red://host:1?tls=false").kind == "redwire"
+
+
+@pytest.mark.parametrize("value", ["yes", "ture", ""])
+def test_unknown_tls_value_is_refused(value):
+    with pytest.raises(InvalidUri):
+        parse_uri(f"red://host:1?tls={value}")

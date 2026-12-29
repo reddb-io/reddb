@@ -18,7 +18,7 @@ use crate::physical::{
     SnapshotDescriptor,
 };
 use crate::serde_json::Value as JsonValue;
-use crate::storage::engine::pathfinding::{AStar, BellmanFord, Dijkstra, BFS, DFS};
+use crate::storage::engine::pathfinding::{BellmanFord, DFS};
 use crate::storage::engine::{
     BetweennessCentrality, ClosenessCentrality, ClusteringCoefficient, ConnectedComponents,
     CycleDetector, DegreeCentrality, EigenvectorCentrality, GraphStore, IvfConfig, IvfIndex,
@@ -651,6 +651,34 @@ pub struct RuntimeQueryExplain {
     /// inlined Table node verbatim). This list lets renderers prepend
     /// `CteScan` markers so operators see which CTEs were resolved.
     pub cte_materializations: Vec<String>,
+}
+
+impl RuntimeQueryExplain {
+    /// Drop the estimates: they come from the number of stored rows. Answers
+    /// show them as `null`.
+    fn leave_out_estimates(&mut self) {
+        fn of_node(node: &mut crate::storage::query::planner::CanonicalLogicalNode) {
+            node.estimated_rows = f64::NAN;
+            node.estimated_selectivity = f64::NAN;
+            node.operator_cost = f64::NAN;
+            node.details.retain(|name, _| !name.starts_with("chunks_"));
+            node.children.iter_mut().for_each(of_node);
+        }
+        let cost = &mut self.plan_cost;
+        for number in [
+            &mut cost.cpu,
+            &mut cost.io,
+            &mut cost.network,
+            &mut cost.memory,
+            &mut cost.startup_cost,
+            &mut cost.total,
+            &mut self.estimated_rows,
+            &mut self.estimated_selectivity,
+        ] {
+            *number = f64::NAN;
+        }
+        of_node(&mut self.logical_plan.root);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1321,6 +1349,8 @@ impl ScrubRuntimeState {
 }
 
 struct RuntimeInner {
+    #[cfg(test)]
+    short_ways: impl_fast_path::ShortWays,
     legacy_uuid_conflicts: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
     functions: parking_lot::RwLock<function_catalog::FunctionCatalog>,
     db: crate::replication::swap_db::SwapDb<RedDB>,
@@ -1339,6 +1369,10 @@ struct RuntimeInner {
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
+    pub(crate) memory_line: memory_line::MemoryLine,
+    memory_count: memory_accounting::LastCount,
+    probe_answers: probe_answers::ProbeAnswers,
+    room_on_disk: room_on_disk::RoomOnDisk,
     last_accounting_fingerprint: AtomicU64,
     accounting_has_pending_reservations: std::sync::atomic::AtomicBool,
     mvcc_maintenance: parking_lot::Mutex<mvcc_maintenance::MvccMaintenance>,
@@ -1460,8 +1494,11 @@ struct RuntimeInner {
     ///
     /// This is in-memory only in Phase 2.1 — view definitions do not
     /// survive a restart. Persistence is a Phase 3 follow-up.
-    views: parking_lot::RwLock<HashMap<String, Arc<reddb_rql::ast::CreateViewQuery>>>,
+    views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
+    /// Views whose collection may have the contract of a table by mistake, and
+    /// whose rows nobody has looked at yet.
+    altered_views: parking_lot::Mutex<HashSet<String>>,
     /// Per-collection retention sweeper state (issue #584 slice 12).
     /// Tracks `last_sweep_at_ms`, row/segment retirement totals, and
     /// the latest pending-rows estimate that feeds `red.retention`.
@@ -1516,9 +1553,9 @@ struct RuntimeInner {
     foreign_tables: Arc<crate::storage::fdw::ForeignTableRegistry>,
     /// Per-connection list of tuples marked for deletion by the current
     /// transaction (Phase 2.3.2b MVCC tombstones + 2.3.2e savepoints).
-    /// Each entry is `(collection, entity_id, stamper_xid, previous_xmax)`
-    /// — the xid that stamped xmax on the tuple plus the value it
-    /// replaced. For a plain transaction the
+    /// Each entry is `(collection, entity_id, stamper_xid, previous_xmax,
+    /// branch_epoch, replaced)` — the xid that stamped xmax on the tuple plus
+    /// the value it replaced. For a plain transaction the
     /// stamper equals `ctx.xid`; with savepoints the stamper equals
     /// the innermost open sub-xid so ROLLBACK TO SAVEPOINT can revive
     /// only the matching subset. COMMIT drains the whole conn list
@@ -1534,12 +1571,13 @@ struct RuntimeInner {
                 crate::storage::transaction::snapshot::Xid,
                 crate::storage::transaction::snapshot::Xid,
                 Option<u64>,
+                mvcc_lifecycle::ReplacedVersion,
             )>,
         >,
     >,
     /// Per-connection table-row UPDATE versions created by an open
     /// transaction. Each entry is `(collection, old_entity_id,
-    /// new_entity_id, stamper_xid, previous_xmax)`. COMMIT keeps both physical
+    /// new_entity_id, stamper_xid, previous_xmax, replaced)`. COMMIT keeps both physical
     /// versions and drops the pending marker; ROLLBACK revives the old
     /// version and removes the new uncommitted version.
     pending_versioned_updates: parking_lot::RwLock<
@@ -1551,15 +1589,15 @@ struct RuntimeInner {
                 crate::storage::unified::entity::EntityId,
                 crate::storage::transaction::snapshot::Xid,
                 crate::storage::transaction::snapshot::Xid,
+                mvcc_lifecycle::ReplacedVersion,
             )>,
         >,
     >,
     /// Per-connection push idempotency keys written by an open transaction.
-    /// Each entry is `(queue, dedup_key, metadata_entity_id)`. COMMIT checks
-    /// the queue/key subject for first-committer-wins conflicts; ROLLBACK
+    /// COMMIT checks each of them for first-committer-wins conflicts; ROLLBACK
     /// removes the uncommitted metadata row so later producer retries enqueue
     /// normally.
-    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<(String, String, EntityId)>>>,
+    pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<mvcc_lifecycle::PushedKey>>>,
     /// Per-connection changes to queue deliveries, each with its transaction
     /// or savepoint. ROLLBACK undoes them, the newest first.
     pending_queue_changes:
@@ -1575,10 +1613,19 @@ struct RuntimeInner {
     >,
     pending_logical_records:
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
+    pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
+    /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
+    /// Held while logged records go into the log for the replicas, after the
+    /// two locks above if a thread needs them too. A writer that only logs its
+    /// rows holds `vault_publication_lock` and must not wait for this one.
+    logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    /// Rows of running statements that are logged and get their change event
+    /// afterwards. See `cdc_lsn_to_keep`.
+    changes_to_announce: std::sync::atomic::AtomicU64,
     pending_outbox_cv: parking_lot::Condvar,
     outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
     /// Transaction-scoped table UPDATE CLAIM ownership.
@@ -1695,6 +1742,9 @@ struct RuntimeInner {
     /// runtime-local; persistent accounting belongs in catalog stats.
     kv_stats: KvStatsCounters,
     metrics_ingest_stats: MetricsIngestCounters,
+    last_rollups: parking_lot::Mutex<Option<metrics_sums::LastRollups>>,
+    reconciled_rollups:
+        parking_lot::Mutex<std::collections::HashMap<String, metrics_sums::Reconciled>>,
     metrics_tenant_activity_stats: MetricsTenantActivityCounters,
     /// Issue #1457 — Concurrent claim counters rendered onto `/metrics`.
     /// Process-local; counters reset on restart by design.
@@ -2149,11 +2199,15 @@ pub mod audit_query;
 pub mod authorized_search;
 pub(crate) mod authz;
 pub(crate) use authz::denied_columns::DENIED_COLUMN;
+pub(crate) use authz::privilege::ASK_ADMINISTRATOR;
 mod background_tasks;
 mod backup_schedule;
 pub mod batch_insert;
 pub mod blockchain_kind;
+mod body_fields;
+mod change_by_id;
 pub(crate) mod chunk_list;
+pub(crate) mod closed_rows;
 mod collection_contract;
 mod collection_description_enrichment;
 mod concurrent_index;
@@ -2172,7 +2226,9 @@ mod directed_path;
 pub mod disk_space_monitor;
 mod dml_target_scan;
 mod dump;
+mod durability_setting;
 pub(crate) mod engine_config_keys;
+mod enum_lists;
 pub use dump::{RestoredOwners, RowExpiry};
 mod event_filter;
 pub mod evidence_export;
@@ -2186,6 +2242,10 @@ mod graph_dsl;
 mod graph_tvf;
 mod having_exists;
 mod health_connection;
+mod identity_columns;
+#[cfg(test)]
+mod identity_tests;
+pub(crate) use identity_columns::note_restore;
 mod impl_audit_control;
 mod impl_backup;
 mod impl_catalog_accessors;
@@ -2198,12 +2258,22 @@ mod impl_core_result_cache_scopes;
 mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
+mod insert_select;
+pub(crate) mod insert_table_lock;
+#[cfg(test)]
+mod locked_rows_tests;
 mod row_reservation;
+#[cfg(test)]
+mod rows_after_begin_tests;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod statement_tables;
+#[cfg(not(target_family = "wasm"))]
+mod subquery_tables;
 mod view_select;
 pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
+#[cfg(test)]
+mod entity_events_tests;
 mod impl_dml;
 mod impl_dml_batch;
 mod impl_dml_chain;
@@ -2219,6 +2289,9 @@ mod impl_ec;
 pub mod impl_ephemeral;
 mod impl_events;
 mod impl_failover;
+mod insert_wait;
+#[cfg(test)]
+mod row_by_id_tests;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
 pub(crate) use impl_fast_path::{ClusterFastKey, FastParamInsertPlan};
@@ -2232,7 +2305,9 @@ mod impl_native;
 mod impl_physical;
 mod impl_primary_replica_file;
 mod impl_probabilistic;
-pub(crate) use impl_probabilistic::SKETCHES_STATE_COLLECTION;
+pub(crate) use impl_probabilistic::{sketch_of_state_row, SKETCHES_STATE_COLLECTION};
+#[cfg(test)]
+mod definitions_order_tests;
 pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;
@@ -2246,11 +2321,17 @@ mod impl_tenant_registry;
 mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
-mod transactional_replication;
+mod transaction_changes;
+#[cfg(test)]
+mod transaction_events_tests;
+mod transaction_text;
+pub(crate) mod transactional_replication;
 pub(crate) use impl_queue::{QueueCaller, RedwireWaitOutcome};
 pub(crate) mod claim_telemetry;
 #[cfg(test)]
 mod evaluator_differential;
+#[cfg(test)]
+mod failed_read_tests;
 #[cfg(test)]
 mod full_read_tests;
 mod function_budget;
@@ -2261,6 +2342,8 @@ pub(crate) use function_validation::validate_statement as validate_statement_eff
 mod foreign_key;
 mod function_access;
 mod graph_contract;
+#[cfg(test)]
+mod graph_update_tests;
 mod hybrid_search;
 pub(crate) use hybrid_search::search_field_value;
 pub(crate) use record_search::StoredRows;
@@ -2273,36 +2356,63 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner, TimeseriesSeriesCache,
+    TimeseriesBatchInterner, TimeseriesSeriesCache, TimeseriesTagCache,
 };
-pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
+#[cfg(test)]
+mod failed_write_tests;
+pub(crate) use table_projection::{
+    key as table_projection_key, pages as table_projection_pages, verify_table_projection,
+    KEY_PREFIX as TABLE_PROJECTION_PREFIX,
+};
 mod impl_tree;
 mod impl_vcs;
+mod index_columns;
+mod index_rights;
 mod index_store;
 #[cfg(test)]
 mod insert_admission_tests;
+pub(crate) mod lock_order;
 #[cfg(test)]
 mod repair_secrets_tests;
 #[cfg(test)]
 mod secret_storage_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod short_way_tests;
+#[cfg(test)]
+mod short_write_tests;
 mod side_values;
-pub(crate) use index_store::value_to_bytes_cow;
+mod single_table_fields;
+mod spatial_read;
+#[cfg(test)]
+mod spatial_read_tests;
+#[cfg(test)]
+mod unique_update_tests;
+pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
+mod not_null_rows;
+mod old_index_entries;
 mod paged_btree_index;
 mod paged_count;
 mod paged_hash_index;
 mod sealed_timeseries;
+pub(crate) use sealed_timeseries::{
+    pages as sealed_timeseries_pages, ARCHIVE_KEY_PREFIX as SEALED_TIMESERIES_PREFIX,
+};
 #[cfg(test)]
 mod startup_io_budget;
 #[cfg(test)]
-pub(crate) use impl_fast_path::FAST_UPDATE_LOGGED;
+pub(crate) use impl_fast_path::{FAST_UPDATE_LOGGED, FAST_UPDATE_READ};
 #[cfg(test)]
 pub(crate) use index_store::{IndexMethodKind as QualificationIndexMethodKind, MutationTestPhase};
+#[cfg(test)]
+mod closed_rows_tests;
 #[cfg(test)]
 mod cold_keyed_models;
 #[cfg(test)]
 mod concurrent_end_tests;
 mod definition_list;
 mod hash_candidate_memory;
+#[cfg(test)]
+mod index_columns_tests;
 #[cfg(test)]
 mod index_intersection_memory;
 #[cfg(test)]
@@ -2313,6 +2423,7 @@ pub mod integrity_tombstone;
 mod join_filter;
 mod join_own_columns;
 mod keyed_spine;
+pub(crate) mod keyword_columns;
 mod kv_counter_queue;
 pub(crate) mod kv_read;
 pub mod kv_watch;
@@ -2333,31 +2444,49 @@ pub(crate) mod materialization_limit;
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
+#[cfg(test)]
+mod memory_count_tests;
+pub(crate) mod memory_line;
 pub(crate) mod metric_descriptor_catalog;
+mod metrics_reset;
+pub(crate) mod metrics_sums;
 pub(crate) mod mutation;
 #[cfg(test)]
 mod mutation_index_topology_tests;
 #[cfg(test)]
 mod mutation_memory_tests;
 pub(crate) mod mvcc_lifecycle;
+#[cfg(test)]
+mod transaction_index_tests;
+#[cfg(test)]
+mod transaction_writers_tests;
+pub use mvcc_lifecycle::OpenXid;
 pub(crate) mod mvcc_maintenance;
 #[cfg(test)]
 mod nested_document_field_tests;
+mod nested_from;
+mod new_rows;
 pub(crate) mod node_load_telemetry;
 mod null_comparison;
 pub(crate) mod occupancy_sampler;
 pub(crate) mod owned_query_result;
 #[cfg(test)]
 mod page_integrity_faults;
+mod policy_objects;
 #[cfg(test)]
 mod recovery_io_faults;
+#[cfg(test)]
+mod saved_views_tests;
 pub mod serverless_snapshot_publication;
 pub mod serverless_wal_archive;
+#[cfg(test)]
+mod session_policy_index_tests;
 #[cfg(test)]
 mod view_name_tests;
 pub use owned_query_result::OwnedQueryResult;
 pub(crate) mod primary_queue_store;
 mod probabilistic_store;
+pub(crate) mod probe_answers;
 pub mod query_audit;
 pub(crate) mod query_budget;
 pub(crate) mod query_exec;
@@ -2367,19 +2496,30 @@ pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_policies;
 #[cfg(test)]
+mod queue_pop_tests;
+#[cfg(test)]
 mod queue_progress_tests;
+mod queue_records;
 mod queue_storage_index;
 pub(crate) mod queue_striped_volatile;
 pub(crate) mod queue_telemetry;
 mod queue_transactions;
 pub(crate) mod queue_wait_registry;
+#[cfg(all(test, unix))]
+mod queue_wait_tests;
 pub mod quota_bucket;
 pub(crate) mod ranking_descriptor_catalog;
 mod record_search;
 mod red_schema;
 pub mod repair_secrets;
+#[cfg(not(target_family = "wasm"))]
+mod replica_saves;
 pub(crate) mod request_connection;
-pub(crate) use red_schema::{render_filter_for_catalog, set_collection_tenant};
+mod room_on_disk;
+mod tree_writer;
+pub(crate) use red_schema::{
+    render_filter_for_catalog, set_collection_tenant, tenant_of_new_collection, view_names,
+};
 pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
@@ -2390,6 +2530,7 @@ pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;
 mod rule_columns;
+mod saved_views;
 pub mod schema_diff;
 pub mod schema_vocabulary;
 pub(crate) mod score_sketch;
@@ -2409,17 +2550,23 @@ mod table_row_mvcc_resolver;
 mod text_comparison;
 pub(crate) mod transaction_state;
 pub mod turbo_crash_inject;
+#[cfg(test)]
+mod undone_writers_tests;
 mod unique_index_admission;
+#[cfg(test)]
+pub(crate) use unique_index_admission::{KEY_IS_FREE, ROWS_UNLOCKED, SAVED_KEYS_READ};
 mod vcs_command;
 mod vcs_queue;
 mod vector_index;
 pub mod vector_turbo_kind;
 pub(crate) mod where_subquery;
+mod whole_list;
 pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
 
 pub use self::allocator_pressure::register_allocator_trim_hook;
+pub(crate) use self::allocator_pressure::release_unused_pages_now;
 pub use self::claim_telemetry::ClaimTelemetrySnapshot;
 pub use self::graph_dsl::*;
 use self::join_filter::*;

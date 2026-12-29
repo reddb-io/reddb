@@ -175,7 +175,16 @@ pub(super) fn ensure_graph_insert_contract(
     collection: &str,
 ) -> RedDBResult<()> {
     let db = runtime.db();
-    if let Some(contract) = db.collection_contract_arc(collection) {
+    let store = db.store();
+    let mut contract = db.collection_contract_arc(collection);
+    // Two first nodes at once make one contract, with one creator.
+    let _publication = contract
+        .is_none()
+        .then(|| store.vault_publication_lock.lock());
+    if contract.is_none() {
+        contract = db.collection_contract_arc(collection);
+    }
+    if let Some(contract) = contract {
         let advisory_implicit_dynamic = matches!(
             (&contract.origin, &contract.schema_mode),
             (

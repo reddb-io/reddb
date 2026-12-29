@@ -11,6 +11,8 @@ pub struct SegmentKeyLookup {
     entries: HashMap<u64, Vec<EntityId>>,
     ids_bytes: usize,
     mutated: HashSet<EntityId>,
+    /// A row without column names came in. Its key can't be found here.
+    positional: bool,
     queue_expirations: BTreeSet<(u64, u64, EntityId)>,
 }
 
@@ -27,6 +29,7 @@ impl SegmentKeyLookup {
 
     pub(super) fn insert(&mut self, entity: &UnifiedEntity) {
         self.mutated.remove(&entity.id);
+        self.note_positional(entity);
         if let Some((queue, key, expires)) = Self::queue_dedup(entity) {
             let queue_hash = self.fingerprints.hash_one(queue);
             self.queue_expirations
@@ -39,6 +42,18 @@ impl SegmentKeyLookup {
         let Some(key) = Self::key(entity) else { return };
         let fingerprint = self.fingerprints.hash_one(key);
         self.insert_fingerprint(fingerprint, entity.id);
+    }
+
+    pub(super) fn note_positional(&mut self, entity: &UnifiedEntity) {
+        self.positional |= entity
+            .data
+            .as_row()
+            .is_some_and(super::entity::RowData::is_positional);
+    }
+
+    /// True also after such a row was removed or replaced.
+    pub(super) fn may_miss_positional_rows(&self) -> bool {
+        self.positional
     }
 
     fn insert_fingerprint(&mut self, fingerprint: u64, id: EntityId) {
@@ -127,7 +142,7 @@ impl SegmentKeyLookup {
         self.mutated.insert(entity.id);
     }
 
-    pub(super) fn mutated_candidates(&self) -> impl Iterator<Item = &EntityId> {
+    pub(super) fn mutated_candidates(&self) -> impl ExactSizeIterator<Item = &EntityId> {
         self.mutated.iter()
     }
 

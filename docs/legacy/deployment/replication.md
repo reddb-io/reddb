@@ -7,22 +7,6 @@
 > enabled, and validate failover/recovery in staging before calling
 > this production-grade multi-writer infrastructure.
 
-> [!IMPORTANT]
-> Upgrade from v1.62.23 to v1.62.24 in this order:
->
-> 1. Update the replicas. They keep following the v1.62.23 primary.
-> 2. Update the primary.
-> 3. Copy every replica again, one at a time: stop it, and start it with an
->    empty data directory. A replica made with an older version misses earlier
->    changes of users, rights, definitions and settings, and drops. They are
->    not sent again.
->
-> A v1.62.23 replica stops following as soon as a v1.62.24 primary starts. It
-> still answers reads, with old data. `/health/ready` answers `503` with the
-> reason `replica_apply_error`, and `/replication/status` shows `apply_error`
-> and "invalid ChangeRecord binary operation byte 10". Its server log shows
-> nothing. Update the replica, then copy it again.
-
 RedDB supports primary-replica replication for read scaling and high availability.
 
 ## Architecture
@@ -49,14 +33,32 @@ red server \
 ```
 
 **Use an empty folder, or one that a primary created.** A database that a single server
-created with v1.60.6 or later can't be started with `--role primary`. Its rows aren't lost.
+created can't be started with `--role primary`. Its rows aren't lost.
 See [how to move them to a primary](../reference/limitations.md#known-issues),
 "A database created by a single server can't be started as a primary".
 
+### Memory of the primary
+
+A primary keeps all rows and indexes in memory. With a memory limit, for example of a container,
+it accepts new rows, updates and new indexes until it uses 85% of the limit. Then it refuses them
+with `the server is at its memory limit`, over HTTP with status `507`. Reads, `DELETE`,
+`TRUNCATE`, `DROP` and `VACUUM` still work. Delete rows and run `VACUUM`, or raise the limit. When
+there is memory again, the primary accepts new rows without a restart.
+
+`/metrics` shows the state:
+
+| Metric | Meaning |
+|---|---|
+| `reddb_resource_memory_real_bytes` | memory in use |
+| `reddb_resource_memory_limit_bytes` | the limit |
+| `reddb_resource_memory_write_line_bytes` | new rows are refused from here on |
+| `reddb_resource_memory_writes_refused` | `1` while new rows are refused |
+| `reddb_resource_memory_restart_bytes` | memory that the next start may need |
+
 ### Before you start a new replica
 
-**Use v1.62.27 or later on both servers.** The new replica then gets the database in
-pieces, so its size isn't limited by the size of one message, and no setting is needed.
+The new replica gets the database in pieces, so its size isn't limited by the size of one
+message, and no setting is needed.
 
 > **Don't copy the primary's data folder to make a replica.** Rows that were deleted can
 > come back on it, without an error. This is only about replicas: a
@@ -78,18 +80,6 @@ computer. The primary's memory hardly grew while it sent the copy:
 | 200 MB | 8 s | 601 MB | 643 MB | 358 MB |
 | 1 GB | 33 s | 2.7 GB | 2.7 GB | 1.4 GB |
 | 2 GB | 64 s | 5.3 GB | 5.4 GB | 2.7 GB |
-
-**With v1.62.26 or older on one of the servers,** the whole database has to fit in one
-message. Without a setting, that works with up to 8 MB of rows. With more, the replica stops
-with this error:
-
-```text
-encoded message length too large: found … bytes, the limit is: 33554432 bytes
-```
-
-Upgrade both servers. If you can't, set `REDDB_GRPC_MAX_MESSAGE_BYTES=4000000000` on both and
-restart the primary once. This works with up to 700 MB of rows, and the primary needs free
-memory of about 11 times the size of the rows.
 
 ### Replica
 
@@ -176,8 +166,8 @@ collection was dropped is not sent.
 
 The complete definition of a collection reaches the replicas, also while the
 collection is empty: its columns, options, retention, versioning, events, queue
-mode and materialized view. A replica shows the rows of the last `REFRESH` on
-the primary, and does not refresh a view itself.
+mode and materialized view. Regular views reach them too. A replica shows the rows
+of the last `REFRESH` on the primary, and does not refresh a view itself.
 
 Settings changed with `SET CONFIG`, the HTTP API or the AI provider endpoints
 reach the replicas too. The ones that can hold a key or a password (`ai`,
@@ -189,9 +179,9 @@ not sent, and the primary logs a warning.
   `replication`, `routing`, `runtime`, `storage`, `system`, `timeline` or `wal`.
 - A replica uses changed login limits at once. Other settings that are read at
   the start need a restart of the replica.
-- These do not reach the replicas: normal views, SQL functions, sequences,
-  metrics collections, analytics sources, checkpoints and branches. Create them
-  again after a failover.
+- These do not reach the replicas: SQL functions, sequences, metrics
+  collections, analytics sources, checkpoints and branches. Create them again
+  after a failover.
 - A restore from the archived log cannot read encrypted settings. It skips
   the ones that start with `ai`, `auth`, `iam`, `acl` or `secret` and logs a
   warning. Set them again after such a restore.
@@ -272,13 +262,9 @@ Replica status includes operational fields beyond role and LSN:
 
 **A replica that reports `stalled_gap` has stopped.** Check `GET /replication/status` on
 each replica. A replica in this state gets no more changes, and it can miss changes that the
-primary confirmed. The primary keeps them all. **Don't promote this replica.** Do this, in
-this order:
-
-1. Make sure that the primary has free disk space.
-2. Restart the primary.
-3. Build every replica again from an empty folder. See
-   [Before you start a new replica](#before-you-start-a-new-replica).
+primary confirmed. The primary keeps them all. **Don't promote this replica.** Make sure
+that the primary has free disk space, and then build the replica again from an empty folder. See
+[Before you start a new replica](#before-you-start-a-new-replica).
 
 ### Replication Snapshot
 
@@ -335,22 +321,16 @@ before you send the write again.
 
 With `ack_n` or `quorum`, these writes wait for the replicas:
 
-- SQL `INSERT`, `UPDATE`, `DELETE` and `COMMIT` over HTTP `/query`, RedWire and gRPC
+- SQL `INSERT`, `UPDATE`, `DELETE` and `COMMIT` over HTTP `/query`, RedWire, gRPC and the
+  Postgres protocol, and `COPY ... FROM STDIN`
 - `CREATE TABLE` over HTTP `/query`
-- the REST API
-- the gRPC calls that create or delete
+- the REST API, also the calls that write to a collection without SQL, and `/streams/input`
+- the gRPC calls that create, change or delete
 - Prometheus remote write
-- typed and binary bulk inserts over RedWire
-- over the Postgres protocol, only `INSERT`, `UPDATE` and `DELETE` with separately sent
-  values (`$1`)
+- the `insert`, bulk insert, `delete` and queue calls of the drivers over RedWire
 
-These writes do **not** wait yet. Success means that the primary has stored them:
+These writes do **not** wait. Success means that the primary has stored them:
 
-- statements sent as plain text over the Postgres protocol, for example from `psql`, and
-  its `COPY` and `COMMIT`
-- HTTP calls that write to a collection without SQL, and `/streams/input`
-- gRPC `PatchEntity`
-- the `insert`, `delete` and queue calls of the drivers over RedWire
 - `DROP`, `ALTER` and `TRUNCATE`
 - users, rights and settings
 - the embedded library and MCP

@@ -604,7 +604,7 @@ impl fmt::Display for StorageTier {
 pub struct StorageHardwareProbe {
     pub fs: FsProfile,
     pub tier: StorageTier,
-    /// Median preallocated 4 KiB `sync_data()` latency in microseconds (`0` for
+    /// Fastest preallocated 4 KiB `sync_data()` in microseconds (`0` for
     /// volatile / in-memory / read-only mounts where no probe ran).
     pub baseline_fsync_us: u64,
     /// Detected hardware I/O queue count (e.g. NVMe multi-queue count on Linux).
@@ -638,10 +638,14 @@ impl StorageHardwareProbe {
         if fs.is_volatile {
             return StorageTier::Tmpfs;
         }
-        if !fs.is_local || is_mmc_or_sd || is_rotational == Some(true) {
+        let quick = baseline_fsync_us > 0 && baseline_fsync_us < 800;
+        // Virtual disks often call themselves rotational. A real one needs
+        // several milliseconds for a write.
+        let rotational = is_rotational == Some(true);
+        if !fs.is_local || is_mmc_or_sd || (rotational && !quick) {
             return StorageTier::SdOrNetwork;
         }
-        if is_nvme || (baseline_fsync_us > 0 && baseline_fsync_us < 800) {
+        if is_nvme || (quick && !rotational) {
             return StorageTier::Nvme;
         }
         if baseline_fsync_us >= 3_000 {
@@ -651,7 +655,7 @@ impl StorageHardwareProbe {
     }
 
     /// Probe filesystem, block-device queues, free space, and (optionally)
-    /// median preallocated 4 KiB `sync_data()` latency for `path`.
+    /// fastest preallocated 4 KiB `sync_data()` for `path`.
     pub fn probe_path(path: &Path, run_fsync_probe: bool) -> Self {
         let fs = FsProfile::probe_path(path);
         let existing = nearest_existing_dir(path);
@@ -710,7 +714,28 @@ fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Measure median preallocated 4 KiB `sync_data()` latency in microseconds.
+/// The fastest of a few writes, in microseconds. The server keeps the result
+/// until its next start. Other work on the disk makes a write slower, never
+/// faster, so one quick write is enough to show a fast disk (B-1023).
+#[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
+fn fastest_write_us(mut write: impl FnMut(u64) -> Option<std::time::Duration>) -> Option<u64> {
+    use std::time::Duration;
+
+    let mut fastest = Duration::MAX;
+    let mut total = Duration::ZERO;
+    for number in 1..=8 {
+        let took = write(number)?;
+        fastest = fastest.min(took);
+        total += took;
+        // A slow disk must not hold up the start.
+        if number >= 3 && total >= Duration::from_millis(100) {
+            break;
+        }
+    }
+    Some(u64::try_from(fastest.as_micros()).map_or(u64::MAX, |us| us.max(1)))
+}
+
+/// Measure the fastest preallocated 4 KiB `sync_data()` in microseconds.
 /// Uses a temporary hidden file in `dir` that is always unlinked before return.
 ///
 /// Results are cached per directory within the process (bounded to 64 entries;
@@ -770,7 +795,7 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         .open(&probe_path)
         .ok()?;
 
-    // Preallocate 16 KiB once so the 3 timed overwrites measure steady-state
+    // Preallocate 16 KiB once so the timed overwrites measure steady-state
     // preallocated WAL `sync_data()` rather than fresh inode block allocation.
     let page = [0xA5u8; 4096];
     for _ in 0..4 {
@@ -778,17 +803,13 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
     }
     file.sync_data().ok()?;
 
-    let mut samples = [0u64; 3];
-    for (idx, slot) in samples.iter_mut().enumerate() {
-        file.seek(SeekFrom::Start((idx as u64) * 4096)).ok()?;
+    let fastest_us = fastest_write_us(|number| {
+        file.seek(SeekFrom::Start(number % 4 * 4096)).ok()?;
         let started = Instant::now();
         file.write_all(&page).ok()?;
         file.sync_data().ok()?;
-        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        *slot = elapsed_us.max(1);
-    }
-    samples.sort_unstable();
-    let median_us = samples[1];
+        Some(started.elapsed())
+    })?;
 
     if cache_enabled {
         let cache = FSYNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -796,10 +817,10 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
             if guard.len() >= MAX_CACHED_DIRS && !guard.contains_key(dir) {
                 guard.clear();
             }
-            guard.insert(dir.to_path_buf(), median_us);
+            guard.insert(dir.to_path_buf(), fastest_us);
         }
     }
-    Some(median_us)
+    Some(fastest_us)
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "espidf"))]
@@ -934,6 +955,33 @@ fn probe_block_device_info(_dir: &Path) -> BlockDeviceInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_busy_moment_does_not_make_a_disk_slow() {
+        let tier = |times_us: &[u64]| {
+            let mut writes = 0;
+            let fastest = fastest_write_us(|_| {
+                let took = times_us[writes % times_us.len()];
+                writes += 1;
+                Some(Duration::from_micros(took))
+            })
+            .expect("measured");
+            let fs = FsProfile::from_kind(FsKind::Ext4, "ext4", 4096);
+            let tier = StorageHardwareProbe::classify_tier(&fs, false, None, false, fastest);
+            (tier, writes)
+        };
+        // Other work delays most of the writes.
+        assert_eq!(
+            tier(&[9_000, 7_000, 12_000, 400, 8_000]),
+            (StorageTier::Nvme, 8)
+        );
+        assert_eq!(tier(&[9_000, 1_500, 12_000, 7_000]), (StorageTier::Ssd, 8));
+        // Each write is slow. The start doesn't wait for all of them.
+        assert_eq!(tier(&[6_000]), (StorageTier::SdOrNetwork, 8));
+        assert_eq!(tier(&[60_000]), (StorageTier::SdOrNetwork, 3));
+        assert_eq!(fastest_write_us(|_| None), None);
+    }
 
     #[test]
     fn linux_magic_classification_sets_expected_capabilities() {
@@ -1028,6 +1076,14 @@ mod tests {
         assert_eq!(
             StorageHardwareProbe::classify_tier(&ext4, false, Some(true), false, 2_000),
             StorageTier::SdOrNetwork
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(true), false, 0),
+            StorageTier::SdOrNetwork
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(true), false, 177),
+            StorageTier::Ssd
         );
         assert_eq!(
             StorageHardwareProbe::classify_tier(&ext4, true, Some(false), false, 450),

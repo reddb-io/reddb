@@ -774,9 +774,10 @@ mod tests {
 
     /// Only table rows had a proof in the log, so every checkpoint copied a
     /// collection of vectors, nodes or edges again, whatever its size (B-772).
-    /// Points still are: only a whole copy packs them into blocks.
+    /// Committed point appends can also pack new blocks without copying the
+    /// published samples, including the first append after a restart.
     #[test]
-    fn a_checkpoint_writes_only_the_changed_vectors_nodes_and_edges() {
+    fn a_checkpoint_writes_only_changed_vectors_nodes_edges_and_appended_points() {
         use crate::storage::unified::store::take_republished_collections;
         // More than the rows below which a checkpoint always copies.
         const BATCH: usize = 700;
@@ -888,6 +889,18 @@ mod tests {
                 "100",
                 "values of samples {when}"
             );
+            let last = total - 1;
+            assert_eq!(
+                count(
+                    runtime,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM samples WHERE timestamp = {} AND value = {last}",
+                        1_000 + last
+                    ),
+                ),
+                "1",
+                "last appended sample {when}"
+            );
             assert_eq!(
                 count(runtime, "SELECT COUNT(*) AS n FROM people WHERE n = 777777"),
                 "1",
@@ -935,7 +948,7 @@ mod tests {
             }
             runtime.checkpoint().unwrap();
             let copied = copied();
-            assert_eq!(copied, ["samples"], "round {round}");
+            assert!(copied.is_empty(), "round {round} copied {copied:?}");
             check(&runtime, total, "before a restart");
         }
         drop(runtime);
@@ -953,7 +966,7 @@ mod tests {
         copied();
         runtime.checkpoint().unwrap();
         let copied = copied();
-        assert_eq!(copied, ["samples"], "after a restart");
+        assert!(copied.is_empty(), "copied after a restart: {copied:?}");
         drop(runtime);
         check(&open(), total, "after the second restart");
     }
@@ -1479,11 +1492,8 @@ mod tests {
         );
     }
 
-    /// A checkpoint waits for a scan of a large table it is about to write
-    /// before it holds any writer. It used to wait only with the writers
-    /// held, for 25 microseconds a row, and then copied the table.
     #[test]
-    fn a_commit_walks_each_collection_it_wrote_once() {
+    fn a_commit_walks_no_collection_it_wrote() {
         use crate::runtime::mvcc::set_current_connection_id;
         use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
@@ -1508,8 +1518,10 @@ mod tests {
         };
 
         // Four hundred rows of one table and a hundred of another, updated
-        // and deleted: the commit looks for other versions of those rows with
-        // one walk of each table, not one for each row.
+        // and deleted. Meanwhile somebody else changes other rows of one of
+        // them, and an index is built on the other, which counts as a change
+        // that nobody listed: the commit asks the versions it replaced who
+        // came after them, and reads neither table for others.
         set_current_connection_id(41);
         runtime.execute_query("BEGIN").unwrap();
         runtime
@@ -1521,9 +1533,20 @@ mod tests {
         runtime
             .execute_query("UPDATE audit SET grp = 1 WHERE id < 100")
             .unwrap();
+        set_current_connection_id(42);
+        for change in [
+            "UPDATE ledger SET grp = 0 WHERE id = 400",
+            "UPDATE ledger SET grp = 0 WHERE id > 400 AND id < 420",
+            "DELETE FROM ledger WHERE id = 499",
+            "INSERT INTO ledger (id, grp) VALUES (600, 0)",
+        ] {
+            runtime.execute_query(change).unwrap();
+        }
+        runtime.snapshot_manager().index_built("audit");
+        set_current_connection_id(41);
         let before = walks();
         runtime.execute_query("COMMIT").unwrap();
-        assert_eq!(walks() - before, 2, "one walk for each written table");
+        assert_eq!(walks() - before, 0, "the COMMIT walked a table");
         set_current_connection_id(42);
         assert_eq!(
             count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 1"),
@@ -1564,6 +1587,230 @@ mod tests {
         set_current_connection_id(42);
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 7"), "1");
         assert_eq!(count("SELECT COUNT(*) AS n FROM ledger WHERE grp = 8"), "0");
+    }
+
+    /// Two transactions change the same row, each finding it in another way.
+    /// The second one is refused, whether or not the list of closed versions
+    /// can tell its commit about the first and whether or not the versions are
+    /// still in memory.
+    #[test]
+    fn the_second_writer_of_a_row_is_refused_whatever_way_it_found_it() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        const FIRST: u64 = 51;
+        const SECOND: u64 = 52;
+        const OTHER: u64 = 53;
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("writers.rdb"))
+                .with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.stop_background_tasks_for_test();
+        let on = |connection: u64, query: &str| {
+            set_current_connection_id(connection);
+            runtime.execute_query(query)
+        };
+        on(
+            OTHER,
+            "CREATE TABLE pairs (id INTEGER PRIMARY KEY, code INTEGER, name TEXT, n INTEGER)",
+        )
+        .unwrap();
+        on(OTHER, "CREATE INDEX pairs_code ON pairs (code) USING BTREE").unwrap();
+        let values = (0..600)
+            .map(|id| format!("({id}, {id}, 'row {id}', 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        on(
+            OTHER,
+            &format!("INSERT INTO pairs (id, code, name, n) VALUES {values}"),
+        )
+        .unwrap();
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Between {
+            Nothing,
+            /// Counts as a change that nobody listed.
+            IndexBuilt,
+            Checkpoint,
+            /// The list is full and knows nothing any more.
+            ManyRows,
+            /// What a server that was a replica does: it never uses the list.
+            Replayed,
+        }
+        // The primary key, another index, and a read of the whole table.
+        let ways = |row: usize| {
+            [
+                format!("id = {row}"),
+                format!("code = {row}"),
+                format!("name = 'row {row}'"),
+            ]
+        };
+        let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+        let (mut row, mut commits) = (0, 0);
+        for between in [
+            Between::Nothing,
+            Between::IndexBuilt,
+            Between::Checkpoint,
+            Between::ManyRows,
+            Between::Replayed,
+        ] {
+            if between == Between::Replayed {
+                let manager = runtime.snapshot_manager();
+                manager.allocate_replayed_xid();
+                let now = manager.fresh_read_snapshot();
+                let closed = manager.closed_since(&now, &Default::default(), "pairs", 1_000);
+                assert_eq!(closed, None, "this case is about a server without the list");
+            }
+            for first_way in 0..3 {
+                for second_way in 0..3 {
+                    // The first writer is a statement without a transaction, a
+                    // transaction that ends before the second one writes, or
+                    // one that ends after it.
+                    for first in ["statement", "delete", "ended", "open"] {
+                        row += 1;
+                        let case = format!(
+                            "row {row}, {between:?}, first {first} by way {first_way}, \
+                             second by way {second_way}"
+                        );
+                        let mut change =
+                            format!("UPDATE pairs SET n = 1 WHERE {}", ways(row)[first_way]);
+                        if first == "delete" {
+                            change = format!("DELETE FROM pairs WHERE {}", ways(row)[first_way]);
+                        }
+                        on(SECOND, "BEGIN").unwrap();
+                        let in_transaction = matches!(first, "ended" | "open");
+                        if in_transaction {
+                            on(FIRST, "BEGIN").unwrap();
+                        }
+                        on(FIRST, &change).unwrap_or_else(|error| panic!("{case}: {error}"));
+                        if first == "ended" {
+                            on(FIRST, "COMMIT").unwrap();
+                        }
+                        match between {
+                            Between::Nothing => {}
+                            Between::IndexBuilt => runtime.snapshot_manager().index_built("pairs"),
+                            Between::ManyRows => {
+                                runtime.snapshot_manager().forget_closed("pairs");
+                                set_current_connection_id(OTHER);
+                                runtime.checkpoint().unwrap();
+                            }
+                            Between::Checkpoint | Between::Replayed => {
+                                set_current_connection_id(OTHER);
+                                runtime.checkpoint().unwrap();
+                            }
+                        }
+                        let second = on(
+                            SECOND,
+                            &format!("UPDATE pairs SET n = 2 WHERE {}", ways(row)[second_way]),
+                        );
+                        if first == "open" {
+                            on(FIRST, "COMMIT").unwrap();
+                        }
+                        let refused = match second {
+                            Err(error) => error.to_string(),
+                            Ok(_) => {
+                                let before = walks();
+                                let end = on(SECOND, "COMMIT");
+                                commits += 1;
+                                assert_eq!(walks() - before, 0, "{case}: a walk");
+                                match end {
+                                    Err(error) => error.to_string(),
+                                    Ok(_) => panic!("{case}: both changes were stored"),
+                                }
+                            }
+                        };
+                        assert!(refused.contains("conflict"), "{case}: {refused}");
+                        let _ = on(SECOND, "ROLLBACK");
+                        for way in ways(row) {
+                            let found = on(OTHER, &format!("SELECT n FROM pairs WHERE {way}"))
+                                .unwrap()
+                                .result
+                                .records
+                                .iter()
+                                .map(|record| record.get("n").unwrap().display_string())
+                                .collect::<Vec<_>>();
+                            let expected: &[&str] = if first == "delete" { &[] } else { &["1"] };
+                            assert_eq!(found, expected, "{case}, read by {way}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(row, 180);
+        assert!(commits > 0, "no second writer came as far as its COMMIT");
+    }
+
+    /// On a server with a memory limit, a checkpoint writes the old versions of
+    /// changed rows to the disk and gives their memory back. A COMMIT that has
+    /// to find out whether one of them was a version of its own rows used to
+    /// walk the table for that, once for each COMMIT.
+    #[test]
+    fn a_commit_needs_no_walk_when_old_versions_left_the_memory() {
+        use crate::runtime::mvcc::set_current_connection_id;
+        use crate::runtime::mvcc_lifecycle::COMMIT_CONFLICT_WALKS;
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("left.rdb")).with_bounded_disk_residency(true),
+        )
+        .unwrap();
+        runtime.stop_background_tasks_for_test();
+        let on = |connection: u64, query: &str| {
+            set_current_connection_id(connection);
+            runtime
+                .execute_query(query)
+                .unwrap_or_else(|error| panic!("{query}: {error}"))
+        };
+        on(63, "CREATE TABLE pairs (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values = (0..600)
+            .map(|id| format!("({id}, 0)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        on(63, &format!("INSERT INTO pairs (id, n) VALUES {values}"));
+        runtime.checkpoint().unwrap();
+
+        let before = runtime.snapshot_manager().fresh_read_snapshot();
+        on(61, "BEGIN");
+        // Every way in which somebody else closes versions. The transaction has
+        // not written yet: a checkpoint keeps the changed rows of a table in
+        // memory while one of its writers is open.
+        for change in [
+            "UPDATE pairs SET n = 2 WHERE id = 100",
+            "UPDATE pairs SET n = 2 WHERE id > 100 AND id < 120",
+            "DELETE FROM pairs WHERE id = 200",
+            "DELETE FROM pairs WHERE id > 200 AND id < 220",
+        ] {
+            on(62, change);
+        }
+        on(62, "BEGIN");
+        on(62, "UPDATE pairs SET n = 2 WHERE id = 300");
+        on(62, "DELETE FROM pairs WHERE id = 301");
+        on(62, "COMMIT");
+        set_current_connection_id(63);
+        runtime.checkpoint().unwrap();
+        let manager = runtime.db().store().get_collection("pairs").unwrap();
+        let closed = runtime
+            .snapshot_manager()
+            .closed_since(&before, &Default::default(), "pairs", 1_000)
+            .expect("the list");
+        let left = |version: &&crate::storage::transaction::snapshot::ClosedVersion| {
+            manager.get_with(version.id, |_| ()).is_none()
+        };
+        let left = closed.iter().filter(left).count();
+        println!("{left} of {} old versions left the memory", closed.len());
+        assert!(left > 0, "this test needs one that left the memory");
+        assert!(closed.iter().all(|version| version.row.is_some()));
+
+        on(61, "UPDATE pairs SET n = 1 WHERE id = 1");
+        on(61, "UPDATE pairs SET n = 1 WHERE id = 2");
+        let walks = || COMMIT_CONFLICT_WALKS.with(|walks| walks.get());
+        let walked = walks();
+        on(61, "COMMIT");
+        assert_eq!(walks() - walked, 0, "the COMMIT walked the table");
+        for (condition, rows) in [("n = 1", 2), ("n = 2", 21), ("n = 0", 556)] {
+            let found = on(63, &format!("SELECT id FROM pairs WHERE {condition}"));
+            assert_eq!(found.result.records.len(), rows, "{condition}");
+        }
     }
 
     #[test]

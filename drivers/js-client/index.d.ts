@@ -26,8 +26,8 @@ export interface ConnectOptions {
   WebSocketImpl?: new (url: string, protocols?: string | string[]) => object
   /** Authentication credentials for remote transports. */
   auth?: AuthOptions
-  /** TLS options for `reds://` / `grpcs://` connections. */
-  tls?: TlsOptions
+  /** Use TLS, also when the address has no TLS scheme. An object sets the certificates. */
+  tls?: TlsOptions | true
   /** Connection access mode (`'read-only'` defaults `allowPrimaryFallback` to `false`). */
   mode?: ConnectionMode
   /** Topology routing mode (`'auto'`, `'direct'`, or `'single-endpoint'`). */
@@ -57,6 +57,7 @@ export type QueryParam =
   | null
   | boolean
   | number
+  | bigint
   | string
   | Uint8Array
   | Buffer
@@ -200,6 +201,13 @@ export interface KvWatchEvent {
   dropped_event_count: number
 }
 
+export interface KvWatchOptions {
+  collection?: string
+  sinceLsn?: number | bigint
+  limit?: number
+  onCursor?: (nextLsn: bigint) => void | Promise<void>
+}
+
 export class KvClient {
   put(
     key: string,
@@ -216,14 +224,8 @@ export class KvClient {
     items: Array<{ key: string; value: unknown }>
   }>
   invalidateTags(tags: string[], options?: { collection?: string }): Promise<number>
-  watch(
-    key: string,
-    options?: { collection?: string; sinceLsn?: number; limit?: number },
-  ): AsyncIterable<KvWatchEvent>
-  watchPrefix(
-    prefix: string,
-    options?: { collection?: string; sinceLsn?: number; limit?: number },
-  ): AsyncIterable<KvWatchEvent>
+  watch(key: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
+  watchPrefix(prefix: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
 }
 
 export interface DocumentInsertResult<T extends Record<string, unknown> = Record<string, unknown>> {
@@ -438,7 +440,7 @@ export class RowReadable extends Readable implements AsyncIterable<Row> {
   readonly endInfo: StreamEndEnvelope | null
   /** Terminate the stream; rejects pending iterations with a cancellation error. */
   cancel(reason?: string): Promise<void>
-  [Symbol.asyncIterator](): AsyncIterableIterator<Row>
+  [Symbol.asyncIterator](): AsyncGenerator<Row, undefined, void>
 }
 
 /**
@@ -642,7 +644,7 @@ export interface ParsedUri {
   originalUri: string
 }
 
-export function parseUri(uri: string): ParsedUri
+export function parseUri(uri: string, tls?: boolean): ParsedUri
 export function deriveLoginUrl(parsed: ParsedUri): string
 
 export const HASH_SLOT_COUNT: 16384

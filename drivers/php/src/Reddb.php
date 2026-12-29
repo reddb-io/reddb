@@ -34,6 +34,9 @@ final class Reddb
         $url = Url::parse($uri);
         $options = Options::fromArray($opts);
         if ($url->isEmbedded()) return EmbeddedConn::open($url->path);
+        if ($options->ssl !== [] && !$url->isTls()) {
+            throw new \InvalidArgumentException('Options.ssl needs TLS: use reds:// or https://, or tls=true');
+        }
         $protocol = match ($url->kind) {
             Url::KIND_REDWIRE => 'red', Url::KIND_REDWIRE_TLS => 'reds',
             Url::KIND_HTTP => 'http', Url::KIND_HTTPS => 'https',

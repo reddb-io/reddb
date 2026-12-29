@@ -1,11 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HttpClient;
 import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart' show IOClient;
 
 import '../conn.dart';
 import '../errors.dart';
+import '../options.dart' show TlsOptions;
 import '../redwire/value_codec.dart';
 import '../routing.dart' show TopologySource;
 
@@ -17,15 +20,24 @@ class HttpConn implements Conn, TopologySource {
     required this.baseUrl,
     String? token,
     http.Client? client,
+    TlsOptions? tls,
     this.timeout = const Duration(seconds: 30),
   })  : _token = token,
-        _client = client ?? http.Client();
+        _client = client ?? (tls == null ? http.Client() : _tlsClient(tls));
 
   final String baseUrl;
   final http.Client _client;
   final Duration timeout;
   String? _token;
   bool _closed = false;
+
+  static http.Client _tlsClient(TlsOptions tls) {
+    final inner = HttpClient(context: tls.context);
+    if (tls.allowInsecure) {
+      inner.badCertificateCallback = (_, __, ___) => true;
+    }
+    return IOClient(inner);
+  }
 
   String? get token => _token;
   @override

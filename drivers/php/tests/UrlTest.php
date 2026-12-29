@@ -196,8 +196,60 @@ final class UrlTest extends TestCase
 
     public function test_unknown_query_param_kept_in_params(): void
     {
-        $u = Url::parse('red://host?proto=ignored&extra=yes');
+        $u = Url::parse('red://host?mode=ignored&extra=yes');
         $this->assertSame('yes', $u->params['extra']);
-        $this->assertSame('ignored', $u->params['proto']);
+        $this->assertSame('ignored', $u->params['mode']);
+    }
+
+    public function test_tls_parameter_means_the_tls_scheme(): void
+    {
+        foreach (['true', 'TRUE', '1'] as $value) {
+            $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse("red://host:1?tls=$value")->kind);
+            $this->assertSame(Url::KIND_HTTPS, Url::parse("http://host:1?tls=$value")->kind);
+        }
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('red://host:1?proto=redwires')->kind);
+        $this->assertSame(Url::KIND_HTTPS, Url::parse('red://host:1?proto=https')->kind);
+        $this->assertSame(Url::KIND_REDWIRE, Url::parse('red://host:1?proto=grpc')->kind);
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('red://host:1?proto=grpcs')->kind);
+        $this->assertSame(Url::KIND_REDWIRE, Url::parse('red://host:1?tls=false')->kind);
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('reds://host:1?tls=false')->kind);
+    }
+
+    public function test_sslmode_means_the_tls_scheme(): void
+    {
+        foreach (['require', 'verify-ca', 'Verify-Full'] as $mode) {
+            $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse("red://host:1?sslmode=$mode")->kind);
+            $this->assertSame(Url::KIND_HTTPS, Url::parse("http://host:1?sslmode=$mode")->kind);
+        }
+        $this->assertSame(Url::KIND_REDWIRE, Url::parse('red://host:1?sslmode=disable')->kind);
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('reds://host:1?sslmode=disable')->kind);
+        $this->assertSame(Url::KIND_HTTPS, Url::parse('http://host:1?proto=https')->kind);
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('reds://host:1?ca=/x.pem')->kind);
+        $this->assertSame(Url::KIND_REDWIRE_TLS, Url::parse('red://host:1?cert=/x.pem&tls=true')->kind);
+    }
+
+    public function test_an_address_that_cannot_have_tls_is_refused(): void
+    {
+        $attempts = [static fn () => \Reddb\Reddb::connect('red://127.0.0.1:1', ['ssl' => ['cafile' => '/x.pem']])];
+        foreach (['red://host:1?sslmode=verify_full', 'red://host:1?proto=redss', 'reds://host:1?proto=redss',
+            'http://host:1?proto=redss', 'red://host:1?ca=/x.pem', 'http://host:1?cert=/x.pem',
+            'red://host:1?key=/x.pem'] as $uri) {
+            $attempts[] = static fn () => Url::parse($uri);
+        }
+        foreach ($attempts as $i => $attempt) {
+            $refused = false;
+            try {
+                $attempt();
+            } catch (\InvalidArgumentException) {
+                $refused = true;
+            }
+            $this->assertTrue($refused, "case $i");
+        }
+    }
+
+    public function test_unknown_tls_value_is_refused(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        Url::parse('red://host:1?tls=yes');
     }
 }

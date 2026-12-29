@@ -6,6 +6,7 @@ use reddb_server::auth::{
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
 /// `clerk` reads and writes every table, but may not read `frozen.reason`,
@@ -217,12 +218,16 @@ fn a_subquery_in_any_clause_needs_the_right_to_what_it_reads() {
     }
     assert!(kept.is_empty(), "not refused:\n{}", kept.join("\n"));
     for user in ["guest", "clerk"] {
-        for sql in [
-            "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)",
-            "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id",
-        ] {
-            assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
-        }
+        let sql = "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)";
+        assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
+        // Not for a missing right: a join has no window functions yet (B-885).
+        let sql =
+            "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id";
+        let error = run(&runtime, user, sql).expect_err(sql);
+        assert!(
+            error.contains("a window function in the select list"),
+            "{user}: {error}"
+        );
     }
 }
 
@@ -636,6 +641,34 @@ fn a_path_in_a_document_counts_as_its_field() {
     );
 }
 
+/// A field inside an object can have the name of a denied column, and a row
+/// without that object must not show the column instead.
+#[test]
+fn a_field_of_an_object_does_not_show_a_denied_column_of_the_same_name() {
+    let runtime = runtime();
+    for sql in [
+        "ALTER TABLE pay ADD COLUMN deep JSON",
+        r#"UPDATE pay SET deep = {"n":1} WHERE id = 1"#,
+    ] {
+        runtime.execute_query(sql).expect(sql);
+    }
+    assert_refused(
+        &runtime,
+        &[
+            "SELECT deep.salary FROM pay",
+            "SELECT LOWER(deep.salary) AS x FROM pay",
+            "SELECT LOWER(p.deep.salary) AS x FROM pay p",
+            "SELECT CONCAT(deep.salary, '') AS x FROM pay",
+            "SELECT MAX(LOWER(deep.salary)) AS x FROM pay",
+            "SELECT CASE WHEN LOWER(deep.salary) = '9000' THEN 1 ELSE 0 END AS x FROM pay",
+            "SELECT id FROM pay WHERE LOWER(deep.salary) = '9000'",
+            "SELECT id FROM pay ORDER BY LOWER(deep.salary)",
+            "SELECT LOWER(p.deep.salary) AS x FROM pay p JOIN stock s ON s.id = p.id",
+        ],
+    );
+    assert_rows(&runtime, &[("SELECT deep.n FROM pay", 2)]);
+}
+
 #[test]
 fn a_whole_row_with_a_denied_column_is_refused() {
     let runtime = runtime();
@@ -948,6 +981,23 @@ fn an_object_with_a_denied_field_inside_is_refused() {
     assert!(wrong.is_empty(), "wrong result:\n{}", wrong.join("\n"));
 }
 
+/// The values of a result as text. JSON prints as a list of numbers with
+/// `{:?}`, and nothing is found in that.
+fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
+    let records = result.result.records.iter();
+    records
+        .flat_map(|record| record.iter_fields())
+        .map(|(_, value)| match value {
+            Value::Json(bytes) => match decode_container_to_json(bytes) {
+                Some(json) => json.to_string_compact(),
+                None => String::from_utf8_lossy(bytes).into_owned(),
+            },
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// `ALTER TABLE` leaves the old values in the rows, so the type of a column
 /// that came later does not tell what they hold.
 #[test]
@@ -995,6 +1045,7 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
     };
     let check = |runtime: &RedDBRuntime, when: &str| {
         let mut wrong = Vec::new();
+        let mut still_there = 0;
         for table in [
             "as_int",
             "as_text",
@@ -1014,15 +1065,19 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
                 set_current_auth_identity("any".to_string(), Role::Write);
                 let seen = runtime.execute_query(&sql);
                 clear_current_auth_identity();
-                if seen.is_ok_and(|seen| format!("{:?}", seen.result.records).contains("9000")) {
+                if seen.is_ok_and(|seen| values_of(&seen).contains("9000")) {
                     wrong.push(format!("{when}: {sql}"));
                 }
+                // Without a login the value is there, so this test can find it.
+                let all = runtime.execute_query(&sql);
+                still_there += usize::from(all.is_ok_and(|all| values_of(&all).contains("9000")));
             }
             let sql = format!("SELECT n, other FROM {table}");
             if table != "renamed" && run(runtime, "any", &sql) != Ok(1) {
                 wrong.push(format!("{when}: {sql} does not work"));
             }
         }
+        assert!(still_there > 0, "{when}: no statement shows the old value");
         // A new column without old values keeps working.
         for sql in ["SELECT late FROM plain", "SELECT * FROM plain"] {
             if run(runtime, "any", sql) != Ok(1) {
@@ -1201,4 +1256,41 @@ fn a_row_policy_may_use_a_column_that_the_user_cannot_read() {
             ),
         ],
     );
+}
+
+/// `RETURNING` needs the right to read, for tables and documents.
+#[test]
+fn returning_everything_needs_the_right_to_read() {
+    let runtime = runtime();
+    let store = runtime.auth_store().expect("users");
+    store.create_user("blind", "p", Role::Write).expect("user");
+    let policy = r#"{"id":"blind","version":1,"statements":[{"effect":"allow",
+        "actions":["insert","update","delete"],
+        "resources":["database:*","table:*","collection:*"]}]}"#;
+    store
+        .put_policy(Policy::from_json_str(policy).expect("policy"))
+        .expect("store policy");
+    store
+        .attach_policy(PrincipalRef::User(UserId::platform("blind")), "blind")
+        .expect("attach policy");
+    for sql in [
+        "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING *",
+        "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING word",
+        "DELETE FROM clean WHERE n = 1 RETURNING *",
+        "UPDATE stock SET amount = 1 WHERE id = 1 RETURNING *",
+    ] {
+        let answer = run(&runtime, "blind", sql);
+        assert!(answer.is_err(), "{sql}: {answer:?}");
+    }
+    assert_rows(
+        &runtime,
+        &[
+            ("SELECT n FROM clean WHERE word = 'a'", 1),
+            ("SELECT id FROM stock WHERE amount = 10", 2),
+        ],
+    );
+    let changed = run(&runtime, "blind", "UPDATE clean SET word = 'x' WHERE n = 1");
+    assert_eq!(changed, Ok(1));
+    let read_back = "UPDATE clean SET word = 'y' WHERE n = 1 RETURNING *";
+    assert_eq!(clerk(&runtime, read_back), Ok(2));
 }

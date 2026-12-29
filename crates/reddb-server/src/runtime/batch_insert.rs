@@ -285,7 +285,7 @@ pub(crate) fn insert_receipt_by_digest(
             schema: None,
         }),
     );
-    if let Some(xid) = runtime.current_xid() {
+    if let Some(xid) = runtime.write_xid(RECEIPT_COLLECTION) {
         entity.set_xmin(xid);
     }
     let id = store

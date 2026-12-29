@@ -24,6 +24,9 @@ http_requests_in_flight
 
 histogram_quantile(0.95, rate(http_request_duration_seconds_bucket[5m]))</code></pre>
 
+<p>Use <code>avg_over_time(http_requests_in_flight{job="api"}[5m])</code> to chart the mean for each matching series. At each step, RedDB gives equal weight to raw samples from the last five minutes. It includes the sample at the evaluation time and excludes one exactly five minutes earlier. Stale markers are ignored. An empty window leaves a gap.</p>
+<p>Use <code>min_over_time</code> or <code>max_over_time</code> for extremes, <code>sum_over_time</code> for the sum of sample values and <code>count_over_time</code> for the number of samples.</p>
+
 <h2 id="chunks">Shards for metrics</h2>
 <p>A <strong>chunk</strong> groups records from a time interval so queries can skip unrelated periods. A <strong>shard key</strong> determines which <a href="{{page:deploy-cluster}}#ownership">range owner</a> handles a write. In a cluster, the tenant and namespace route a Prometheus remote write batch together. Varying a label can create more series without changing that routing key.</p>
 <p>Choose a <strong>hypertable</strong> for timestamped rows with several fields when you need explicit time chunks and a separate partition key. Pick a key with enough distinct values to spread concurrent writes.</p>

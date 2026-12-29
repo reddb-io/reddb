@@ -307,8 +307,19 @@ pub struct AuthzContext<'a> {
     pub principal: &'a str,
     /// The principal's effective role (legacy fast-path input).
     pub effective_role: Role,
-    /// Tenant the request runs under. `None` = global/platform tenant.
+    /// Tenant of the principal, also when the request works for another one.
+    /// `None` = global/platform tenant.
     pub tenant: Option<&'a str>,
+}
+
+impl<'a> AuthzContext<'a> {
+    pub fn of(account: &'a UserId, role: Role) -> Self {
+        Self {
+            principal: &account.username,
+            effective_role: role,
+            tenant: account.tenant.as_deref(),
+        }
+    }
 }
 
 /// Privilege-check error.

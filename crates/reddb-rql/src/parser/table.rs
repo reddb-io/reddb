@@ -112,7 +112,7 @@ fn unquoted_name(expr: &Expr, source: &str) -> Option<String> {
 }
 
 /// Every column of `expr`, but not those of a subquery or a window function.
-fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+pub fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
     match expr {
         Expr::Column { .. } => visit(expr),
         Expr::BinaryOp { lhs, rhs, .. } => {
@@ -869,6 +869,8 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::As)?
                 || (matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
                     && !self.is_clause_keyword()
+                    && !self.is_latest_on()?
+                    && !self.unaliased_asof_join()?
                     && !self.is_fetch_clause()?)
             {
                 Some(self.expect_ident()?)
@@ -930,7 +932,8 @@ impl<'a> Parser<'a> {
             }
         };
 
-        if self.is_join_keyword() {
+        let asof = self.at_asof_join()?;
+        if self.is_join_keyword() || asof {
             if !query.distinct_on.is_empty() {
                 return Err(ParseError::new(
                     "DISTINCT ON across JOIN inputs is not supported",
@@ -950,7 +953,11 @@ impl<'a> Parser<'a> {
                 join.return_items = return_items;
                 join.return_ = return_;
             }
-            return Ok(expr);
+            if asof {
+                super::joined_select::project_asof_lookup(&mut expr)
+                    .map_err(|message| ParseError::new(message, self.position()))?;
+            }
+            return self.with_checked_selects(expr);
         }
 
         // SESSIONIZE BY <ident> GAP <duration> [ORDER BY <ident>]
@@ -969,7 +976,13 @@ impl<'a> Parser<'a> {
 
         // Parse optional clauses
         if !self.check(&Token::Eof) {
-            self.parse_table_clauses(&mut query)?;
+            self.parse_table_clauses_inner(&mut query, has_from && first)?;
+        }
+        if !distinct && !query.distinct_on.is_empty() && self.select_set_operator().is_some() {
+            return Err(ParseError::new(
+                "Use a subquery for LATEST ON in a set operation",
+                self.position(),
+            ));
         }
         if !has_from {
             // One level for the statement and one for its `SELECT`. The parts
@@ -1132,6 +1145,21 @@ impl<'a> Parser<'a> {
                     Expr::Column { field, .. } => {
                         clause.field = field.clone();
                         clause.expr = None;
+                        if let FieldRef::TableColumn { table, column } = field {
+                            if table.is_empty()
+                                && items.iter().any(|item| {
+                                    matches!(
+                                        item,
+                                        SelectItem::Expr {
+                                            expr: Expr::Column { field: other, .. },
+                                            alias: Some(alias),
+                                        } if alias == column.as_str() && other != field
+                                    )
+                                })
+                            {
+                                clause.expr = Some(expr.clone());
+                            }
+                        }
                     }
                     _ => clause.expr = Some(expr.clone()),
                 }
@@ -1228,6 +1256,9 @@ impl<'a> Parser<'a> {
         if contains_nested_aggregate(&expr)
             && !is_plain_aggregate_expr(&expr)
             && !is_computed_array_aggregate(&expr)
+            && !matches!(&expr, Expr::FunctionCall { name, args, .. }
+                if (name.eq_ignore_ascii_case("LOCF") || name.eq_ignore_ascii_case("INTERPOLATE"))
+                    && matches!(args.as_slice(), [arg] if is_plain_aggregate_expr(arg)))
             && conditional_max_condition(&expr).is_none_or(contains_nested_aggregate)
         {
             return Err(ParseError::new(
@@ -1407,6 +1438,14 @@ fn queue_projection_columns(columns: &[Projection]) -> Result<Vec<String>, Parse
 impl<'a> Parser<'a> {
     /// Parse table query clauses (AS OF, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET)
     pub fn parse_table_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
+        self.parse_table_clauses_inner(query, false)
+    }
+
+    fn parse_table_clauses_inner(
+        &mut self,
+        query: &mut TableQuery,
+        allow_latest: bool,
+    ) -> Result<(), ParseError> {
         // AS OF clause — time-travel anchor. Must come before WHERE
         // so the executor can bind the snapshot before filter eval.
         if self.check(&Token::As) {
@@ -1468,13 +1507,109 @@ impl<'a> Parser<'a> {
             query.having = Some(having);
         }
 
+        let latest = self.is_latest_on()?;
+        if latest {
+            if !allow_latest {
+                return Err(ParseError::new(
+                    "LATEST ON requires a SELECT with FROM. Use a subquery in a set operation",
+                    self.position(),
+                ));
+            }
+            self.parse_latest_on(query)?;
+        }
         self.parse_select_output_clauses(query)?;
 
         // WITH EXPAND clause
         if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
+            if latest {
+                return Err(ParseError::new(
+                    "LATEST ON cannot be combined with EXPAND",
+                    self.position(),
+                ));
+            }
             query.expand = Some(self.parse_expand_options()?);
         }
 
+        Ok(())
+    }
+
+    fn is_latest_on(&mut self) -> Result<bool, ParseError> {
+        Ok(
+            matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("latest"))
+                && matches!(self.peek_next()?, Token::On),
+        )
+    }
+
+    fn parse_latest_column(&mut self, query: &TableQuery) -> Result<FieldRef, ParseError> {
+        let pos = self.position();
+        let Expr::Column { mut field, .. } = self.parse_expr()? else {
+            return Err(ParseError::new("LATEST ON requires a column", pos));
+        };
+        if let FieldRef::TableColumn { table, .. } = &mut field {
+            if table.is_empty() {
+                table.clone_from(query.alias.as_ref().unwrap_or(&query.table));
+            }
+        }
+        Ok(field)
+    }
+
+    fn parse_latest_on(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
+        if query.distinct
+            || query.sessionize.is_some()
+            || !query.group_by_exprs.is_empty()
+            || !query.grouping_sets.is_empty()
+            || query.having.is_some()
+        {
+            return Err(ParseError::new(
+                "LATEST ON cannot be combined with DISTINCT, SESSIONIZE, GROUP BY or HAVING",
+                self.position(),
+            ));
+        }
+        self.advance()?;
+        self.expect(Token::On)?;
+        let time = self.parse_latest_column(query)?;
+        self.expect(Token::Partition)?;
+        self.expect(Token::By)?;
+        query.distinct = true;
+        loop {
+            let field = self.parse_latest_column(query)?;
+            let key = Expr::FunctionCall {
+                name: "COALESCE".into(),
+                args: vec![
+                    Expr::Column {
+                        field: field.clone(),
+                        span: Span::synthetic(),
+                    },
+                    Expr::Literal {
+                        value: Value::Null,
+                        span: Span::synthetic(),
+                    },
+                ],
+                span: Span::synthetic(),
+            };
+            query.distinct_on.push(key.clone());
+            query.order_by.push(OrderByClause {
+                field,
+                expr: Some(key),
+                ascending: true,
+                nulls_first: false,
+            });
+            if !self.consume(&Token::Comma)? {
+                break;
+            }
+        }
+        query.order_by.push(OrderByClause {
+            field: time,
+            expr: None,
+            ascending: false,
+            nulls_first: false,
+        });
+        if self.check(&Token::Order) {
+            return Err(ParseError::new(
+                "Use an outer SELECT to order the results of LATEST ON",
+                self.position(),
+            ));
+        }
         Ok(())
     }
 
@@ -1925,6 +2060,38 @@ mod tests {
     }
 
     #[test]
+    fn latest_on_partitions_source_columns_before_pagination() {
+        let q = parse_table("SELECT value AS \"metric\" FROM ts t WHERE value > 0 LATEST ON timestamp PARTITION BY metric, tags.host LIMIT 4 OFFSET 1");
+        assert!(q.distinct && q.filter.is_some());
+        assert_eq!(q.distinct_on.len(), 2);
+        assert_eq!(q.order_by.len(), 3);
+        assert_eq!(q.order_by[0].field, FieldRef::column("t", "metric"));
+        assert_eq!(q.order_by[1].field, FieldRef::column("tags", "host"));
+        assert_eq!(q.order_by[2].field, FieldRef::column("t", "timestamp"));
+        assert!(!q.order_by[2].ascending && !q.order_by[2].nulls_first);
+        assert_eq!((q.limit, q.offset), (Some(4), Some(1)));
+        assert_eq!(
+            parse_table("SELECT latest.value FROM ts latest")
+                .alias
+                .as_deref(),
+            Some("latest")
+        );
+        for sql in [
+            "SELECT * FROM ts LATEST ON timestamp",
+            "SELECT * FROM ts LATEST ON timestamp PARTITION BY",
+            "SELECT * FROM ts LATEST ON timestamp PARTITION BY 1",
+            "SELECT * FROM ts LATEST ON timestamp PARTITION BY metric ORDER BY value",
+            "SELECT DISTINCT value FROM ts LATEST ON timestamp PARTITION BY metric",
+            "SELECT metric FROM ts GROUP BY metric LATEST ON timestamp PARTITION BY metric",
+            "SELECT 1 LATEST ON timestamp PARTITION BY metric",
+            "SELECT value FROM a UNION ALL SELECT value FROM b LATEST ON timestamp PARTITION BY metric",
+            "SELECT value FROM a LATEST ON timestamp PARTITION BY metric UNION ALL SELECT value FROM b",
+        ] {
+            assert!(crate::parser::parse(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn session_names_are_functions_only_without_a_source() {
         let reads_a_field = |sql: &str| {
             let mut found = false;
@@ -2311,6 +2478,30 @@ mod tests {
         }));
 
         assert!(crate::parser::parse("SELECT SUM(COUNT(id)) FROM t").is_err());
+    }
+
+    #[test]
+    fn positional_order_by_does_not_rebind_the_source_as_another_alias() {
+        for from in ["d", "d AS doc"] {
+            let query = parse_table(&format!(
+                "SELECT x AS output_key, y AS x, info.n FROM {from} ORDER BY 1 DESC, 2, x LIMIT 1"
+            ));
+            let fields: Vec<_> = query
+                .order_by
+                .iter()
+                .map(|order| {
+                    let FieldRef::TableColumn { table, column } = &order.field else {
+                        panic!("expected table field");
+                    };
+                    (table.as_str(), column.as_str())
+                })
+                .collect();
+            assert_eq!(fields, [("", "x"), ("", "y"), ("", "x")]);
+            assert!(matches!(&query.order_by[0].expr,
+                Some(Expr::Column { field, .. }) if field == &query.order_by[0].field));
+            assert!(query.order_by[2].expr.is_none());
+            assert!(!query.order_by[0].ascending);
+        }
     }
 
     #[test]

@@ -52,9 +52,9 @@ impl StoredRows {
             self.store.as_ref(),
             entity,
         );
-        match self.documents.then(|| binary_body(&row)).flatten() {
-            Some(body) => std::borrow::Cow::Owned(with_body(row.into_owned(), body)),
-            None => row,
+        match self.documents.then(|| binary_body(&row)) {
+            Some(Ok(Some(body))) => std::borrow::Cow::Owned(with_body(row.into_owned(), body)),
+            _ => row,
         }
     }
 
@@ -67,19 +67,45 @@ impl StoredRows {
     }
 }
 
+/// A document whose body is kept as JSON text, with the fields that a condition
+/// can name. `None` for every other row: it can be tested as it is.
+pub(super) fn document_from_text(
+    db: &RedDB,
+    entity: &UnifiedEntity,
+) -> Result<Option<UnifiedEntity>, UnreadableBody> {
+    let row = entity.data.as_row();
+    let Some(Value::Json(bytes)) = row.and_then(|row| row.get_field("body")) else {
+        return Ok(None);
+    };
+    if crate::document_body::is_binary_container(bytes)
+        || !StoredRows::of(db, entity.kind.collection()).are_documents()
+    {
+        return Ok(None);
+    }
+    Ok(binary_body(entity)?.map(|body| with_body(entity.clone(), body)))
+}
+
+/// The body of a document is not JSON, so nobody knows its fields.
+pub(super) struct UnreadableBody;
+
 /// The body of a document kept as JSON text, in the form that every field
-/// lookup reads. `None` for a body that has it already or is no object.
-fn binary_body(entity: &UnifiedEntity) -> Option<Vec<u8>> {
-    let Some(Value::Json(bytes)) = entity.data.as_row()?.get_field("body") else {
-        return None;
+/// lookup reads. `None` for a body that has it already or is no object: a list
+/// or a plain value has no fields.
+fn binary_body(entity: &UnifiedEntity) -> Result<Option<Vec<u8>>, UnreadableBody> {
+    let row = entity.data.as_row();
+    let Some(Value::Json(bytes)) = row.and_then(|row| row.get_field("body")) else {
+        return Ok(None);
     };
     if crate::document_body::is_binary_container(bytes) {
-        return None;
+        return Ok(None);
     }
-    let body @ crate::json::Value::Object(_) = crate::json::from_slice(bytes).ok()? else {
-        return None;
-    };
-    crate::document_body::serialize_document_body(&body, true).ok()
+    let body: crate::json::Value = crate::json::from_slice(bytes).map_err(|_| UnreadableBody)?;
+    if !matches!(body, crate::json::Value::Object(_)) {
+        return Ok(None);
+    }
+    crate::document_body::serialize_document_body(&body, true)
+        .map(Some)
+        .map_err(|_| UnreadableBody)
 }
 
 fn with_body(mut entity: UnifiedEntity, body: Vec<u8>) -> UnifiedEntity {
@@ -112,6 +138,24 @@ pub(super) fn set_source_collection(record: &mut UnifiedRecord, collection: &str
         || (prev_rcollection.is_some() && current_collection == prev_rcollection.as_ref())
     {
         record.set_arc(sys_key_collection(), val);
+    }
+}
+
+pub(super) fn record_document_scan(db: &RedDB, table: &str, materialized: usize, rejected: usize) {
+    use reddb_engine::storage::scan_metrics::{self, DocumentScan};
+
+    if scan_metrics::active()
+        && db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::Document
+        })
+    {
+        scan_metrics::record_document_scan(DocumentScan {
+            borrowed: false,
+            scanned: materialized as u64 + rejected as u64,
+            materialized: materialized as u64,
+            fully_decoded: None,
+            rejected_before_materialization: rejected as u64,
+        });
     }
 }
 
@@ -208,6 +252,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
         if let Some(err) = cancel_err.lock().take() {
             return Err(err);
         }
+        record_document_scan(db, table, records.len(), 0);
         return Ok(records);
     }
 
@@ -217,12 +262,14 @@ pub(super) fn scan_runtime_table_source_records_limited(
     // while giving streaming consumers an O(chunk) resident set. The
     // limited path above keeps its early-stop loop so `SELECT * … LIMIT N`
     // still stops scanning as soon as it has N rows.
-    stream_runtime_table_source_scan(
+    let records = stream_runtime_table_source_scan(
         db,
         table,
         crate::runtime::query_exec::DEFAULT_HIGH_WATER_MARK,
     )?
-    .collect_records()
+    .collect_records()?;
+    record_document_scan(db, table, records.len(), 0);
+    Ok(records)
 }
 
 /// Materialize only the requested visible window. Skipped rows are visited in
@@ -270,6 +317,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
     let schema = manager.column_schema();
     let stored = StoredRows::of(db, table);
     let mut remaining_offset = offset;
+    let mut materialized = 0;
     crate::runtime::function_budget::try_scan_result(
         |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
         |entity| {
@@ -282,6 +330,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             {
                 crate::runtime::masking::mask_record_in_place(table, &mut record);
                 set_source_collection(&mut record, table);
+                materialized += 1;
                 if !matches(&record)? {
                     return Ok(true);
                 }
@@ -297,6 +346,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             Ok(true)
         },
     )?;
+    record_document_scan(db, table, materialized, 0);
     Ok(records)
 }
 
@@ -1469,6 +1519,8 @@ impl<'a> JoinRecordMerger<'a> {
                     let k: &str = key;
                     if !k.starts_with('_')
                         || k == JOIN_LEFT_AGGREGATE_INPUTS
+                        || k.starts_with(join_own_columns::HIDDEN)
+                        || self.own.iter().any(|own| own.has_name(k))
                         || (copy_absent && k.starts_with(JOIN_ABSENT_RELATION))
                     {
                         merged.set_arc(Arc::clone(key), value.clone());
@@ -1494,9 +1546,9 @@ impl<'a> JoinRecordMerger<'a> {
                     }
                 }
             }
-            for (name, value) in join_own_columns::named(&self.own, self.left_table_alias, &merged)
+            for (own, value) in join_own_columns::values(&self.own, self.left_table_alias, &merged)
             {
-                merged.set(&name, value);
+                own.set(&mut merged, &value);
             }
         } else if !self.left_table_alias.is_empty() {
             merged.set(
@@ -1508,7 +1560,9 @@ impl<'a> JoinRecordMerger<'a> {
         if let Some(right_record) = right {
             for (key, value) in right_record.iter_fields() {
                 let key_str: &str = key;
-                if key_str.starts_with(JOIN_ABSENT_RELATION) {
+                if key_str.starts_with(JOIN_ABSENT_RELATION)
+                    || key_str.starts_with(join_own_columns::HIDDEN)
+                {
                     merged.set_arc(Arc::clone(key), value.clone());
                 } else if merged.contains_column(key_str) {
                     if let Some(prefix) = self.right_prefix {
@@ -1523,8 +1577,8 @@ impl<'a> JoinRecordMerger<'a> {
                 }
             }
             if let Some(prefix) = self.right_prefix {
-                for (name, value) in join_own_columns::named(&self.own, prefix, right_record) {
-                    merged.set(&name, value);
+                for (own, value) in join_own_columns::values(&self.own, prefix, right_record) {
+                    own.set(&mut merged, &value);
                 }
             }
 

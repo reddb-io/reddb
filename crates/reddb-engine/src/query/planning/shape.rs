@@ -501,6 +501,7 @@ fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Opt
         source: None,
         on_conflict: None,
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         ttl_ms: None,
         expires_at_ms: None,
         with_metadata: Vec::new(),
@@ -540,6 +541,7 @@ fn bind_insert_query(query: &InsertQuery, binds: &[Value]) -> Option<InsertQuery
         source: None,
         on_conflict: None,
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         ttl_ms: None,
         expires_at_ms: None,
         with_metadata: Vec::new(),
@@ -592,6 +594,7 @@ fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Opt
         expires_at_ms: None,
         with_metadata: Vec::new(),
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         claim_limit: None,
         claim_exact: false,
         order_by: Vec::new(),
@@ -631,6 +634,7 @@ fn bind_update_query(query: &UpdateQuery, binds: &[Value]) -> Option<UpdateQuery
         expires_at_ms: None,
         with_metadata: Vec::new(),
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         claim_limit: None,
         claim_exact: false,
         order_by: Vec::new(),
@@ -659,6 +663,7 @@ fn parameterize_delete_query(query: &DeleteQuery, next_index: &mut usize) -> Opt
         where_expr,
         filter: None,
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
     })
 }
@@ -672,6 +677,7 @@ fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery
         where_expr,
         filter,
         returning: None,
+        keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
     })
 }

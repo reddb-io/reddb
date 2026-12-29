@@ -375,6 +375,9 @@ impl LiveClusterCoordinator {
         let mut total = 0u64;
         let mut uncertain = false;
         let mut blocked = None;
+        // No part runs on this thread, and the caller's rights count for all.
+        let caller = crate::runtime::execution_context::snapshot_bundle();
+        let forwarded_caller = self.capture_forwarded_identity_snapshot();
         loop {
             if let Some(end) = deadline {
                 if Instant::now() >= end {
@@ -442,9 +445,10 @@ impl LiveClusterCoordinator {
                     let cid = coll.clone();
                     if owner == self.local_identity {
                         let key = keys[indices[0]].clone();
+                        let caller = caller.clone();
                         set.spawn_blocking(move || {
-                            let result = coord
-                                .execute_local_single_key(
+                            let insert = || {
+                                coord.execute_local_single_key(
                                     &cid,
                                     &key,
                                     range_id,
@@ -455,28 +459,28 @@ impl LiveClusterCoordinator {
                                     true,
                                     policy,
                                 )
-                                .map(|r| r.affected_rows);
-                            (indices, result)
+                            };
+                            let result = crate::runtime::execution_context::with_snapshot_bundle(
+                                &caller, insert,
+                            );
+                            (indices, result.map(|r| r.affected_rows))
                         });
                     } else {
+                        let mut request = ClusterForwardRequest {
+                            sql,
+                            hop: u32::from(hops.saturating_add(1)),
+                            commit_policy: policy
+                                .map(CommitPolicy::detail_label)
+                                .unwrap_or_default(),
+                            collection: cid.as_str().into(),
+                            expected_range_id: range_id.value(),
+                            expected_epoch: epoch.value(),
+                            ..Default::default()
+                        };
+                        forwarded_caller.apply_to(&mut request);
                         set.spawn(async move {
                             let result = coord
-                                .forward_insert_group(
-                                    &owner,
-                                    ClusterForwardRequest {
-                                        sql,
-                                        hop: u32::from(hops.saturating_add(1)),
-                                        commit_policy: policy
-                                            .map(CommitPolicy::detail_label)
-                                            .unwrap_or_default(),
-                                        collection: cid.as_str().into(),
-                                        expected_range_id: range_id.value(),
-                                        expected_epoch: epoch.value(),
-                                        ..Default::default()
-                                    },
-                                    deadline,
-                                    keyed,
-                                )
+                                .forward_insert_group(&owner, request, deadline, keyed)
                                 .await;
                             (indices, result)
                         });

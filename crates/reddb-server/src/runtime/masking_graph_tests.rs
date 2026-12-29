@@ -3,7 +3,7 @@
 use super::tests::{as_user, seen, setup_auth_runtime, MASKED, RAW};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
-use crate::runtime::RedDBRuntime;
+use crate::runtime::{RedDBRuntime, RuntimeGraphComponentsMode, RuntimeGraphProjection};
 use std::sync::Arc;
 
 fn run(runtime: &RedDBRuntime, name: &str, statement: &str) -> Result<String, String> {
@@ -199,6 +199,172 @@ fn a_masked_label_is_hidden_and_cannot_be_looked_up() {
     let lookup = "GRAPH PROPERTIES 'alice@example.com'";
     ok(&runtime, "admin", lookup);
     run(&runtime, "writer", lookup).expect_err("a guess of the label");
+}
+
+/// Both searches, with the ends given by number and every row in memory.
+#[test]
+fn a_shortest_path_shows_the_mask() {
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE GRAPH net",
+        "ALTER TABLE net ADD COLUMN label TEXT MASKED WITH EMAIL",
+        "ALTER TABLE net ADD COLUMN node_type TEXT MASKED WITH EMAIL",
+        "ALTER TABLE net ADD COLUMN weight FLOAT MASKED WITH DEFAULT",
+        "INSERT INTO net NODE (label, node_type) VALUES ('alice@example.com', 'kind@example.com')",
+        "INSERT INTO net NODE (label, node_type) VALUES ('zoe@example.org', 'kind@example.com')",
+        "INSERT INTO net EDGE (label, from, to, weight) VALUES ('link@example.com', 'alice@example.com', 'zoe@example.org', 7.5)",
+    ] {
+        ok(&runtime, "admin", statement);
+    }
+    let id = |label: &str| {
+        crate::runtime::graph_dsl::resolve_graph_node_properties(&runtime, label)
+            .expect(label)
+            .logical_id()
+            .raw()
+    };
+    let (source, target) = (id(RAW), id("zoe@example.org"));
+    let server = crate::server::RedDBServer::new(runtime.clone());
+    let path = |name: &str, role: Role, algorithm: &str, filter: &str| {
+        let body = format!(
+            r#"{{"source":"{source}","target":"{target}","algorithm":"{algorithm}"{filter}}}"#
+        );
+        let answer = as_user(name, role, || {
+            server.handle_graph_shortest_path(body.into_bytes())
+        });
+        assert_eq!(answer.status, 200, "{algorithm}{filter}");
+        String::from_utf8(answer.body.to_vec()).expect("JSON answer")
+    };
+    for algorithm in ["bfs", "bidirectional_bfs"] {
+        let hidden = path("writer", Role::Write, algorithm, "");
+        assert!(hidden.contains(r#""path_found":true"#), "{hidden}");
+        let shown = path("admin", Role::Admin, algorithm, "");
+        // The answer shows a node type without its punctuation.
+        for secret in [RAW, "zoe@example.org", "kind", "link@example.com", "7.5"] {
+            assert!(!hidden.contains(secret), "{algorithm} {secret}: {hidden}");
+            assert!(shown.contains(secret), "{algorithm} {secret}: {shown}");
+        }
+
+        // A right guess of the edge label must look like a wrong one.
+        let guess = |name, role, label: &str| {
+            let filter = format!(r#","edge_labels":["{label}"]"#);
+            path(name, role, algorithm, &filter)
+        };
+        assert_eq!(
+            guess("writer", Role::Write, "link@example.com"),
+            guess("writer", Role::Write, "nothing@example.com"),
+            "{algorithm}"
+        );
+        // The label that the caller sees does work.
+        let seen = guess("writer", Role::Write, "l***@example.com");
+        assert!(seen.contains(r#""path_found":true"#), "{algorithm}: {seen}");
+        assert_ne!(
+            guess("admin", Role::Admin, "link@example.com"),
+            guess("admin", Role::Admin, "nothing@example.com"),
+            "{algorithm}"
+        );
+
+        let sql = format!(
+            "GRAPH SHORTEST_PATH '{source}' TO '{target}' ALGORITHM {algorithm} DIRECTION outgoing"
+        );
+        let hidden = ok(&runtime, "writer", &sql);
+        assert!(
+            hidden.contains("path_found=true") && !hidden.contains("7.5"),
+            "{hidden}"
+        );
+        assert!(ok(&runtime, "admin", &sql).contains("7.5"), "{sql}");
+    }
+}
+
+#[test]
+fn a_filter_on_labels_compares_what_the_caller_sees() {
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE GRAPH net",
+        "INSERT INTO net NODE (label, name) VALUES ('alice@example.com', 'Ana')",
+        "INSERT INTO net NODE (label, name) VALUES ('zoe@example.org', 'Zoe')",
+        "INSERT INTO net EDGE (label, from, to) VALUES ('alice@example.com', 'alice@example.com', 'zoe@example.org')",
+        "ALTER TABLE net ADD COLUMN label TEXT MASKED WITH EMAIL",
+    ] {
+        ok(&runtime, "admin", statement);
+    }
+    let list = |text: &str| Some(vec![text.to_string()]);
+    let nodes = |name: &str, projection: RuntimeGraphProjection| {
+        let role = if name == "admin" {
+            Role::Admin
+        } else {
+            Role::Write
+        };
+        let read =
+            || runtime.graph_components(RuntimeGraphComponentsMode::Connected, 1, Some(projection));
+        let found = as_user(name, role, read).expect("components");
+        let nodes: usize = found.components.iter().map(|one| one.nodes.len()).sum();
+        (nodes, found.count)
+    };
+    // (filter, nodes and components for the administrator, the same for the writer)
+    for (text, admin, writer) in [(RAW, 1, 0), (MASKED, 0, 1), ("nobody", 0, 0)] {
+        for projection in [
+            RuntimeGraphProjection {
+                node_labels: list(text),
+                ..Default::default()
+            },
+            // Without a type of its own a node repeats its label there.
+            RuntimeGraphProjection {
+                node_types: list(text),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(nodes("admin", projection.clone()), (admin, admin), "{text}");
+            assert_eq!(nodes("writer", projection), (writer, writer), "{text}");
+        }
+        // An edge that passes the filter joins the two nodes.
+        let edges = RuntimeGraphProjection {
+            edge_labels: list(text),
+            ..Default::default()
+        };
+        assert_eq!(nodes("admin", edges.clone()), (2, 2 - admin), "{text}");
+        assert_eq!(nodes("writer", edges), (2, 2 - writer), "{text}");
+    }
+}
+
+#[test]
+fn listings_leave_out_masked_labels_and_metrics() {
+    let (runtime, _auth) = setup_auth_runtime();
+    for statement in [
+        "CREATE GRAPH net",
+        "INSERT INTO net NODE (label, name) VALUES ('alice@example.com', 'Ana')",
+        "INSERT INTO net NODE (label, name) VALUES ('zoe@example.org', 'Zoe')",
+        "INSERT INTO net EDGE (label, from, to) VALUES ('alice@example.com', 'alice@example.com', 'zoe@example.org')",
+        "ALTER TABLE net ADD COLUMN label TEXT MASKED WITH EMAIL",
+        "CREATE TIMESERIES points RETENTION 700 d",
+        "INSERT INTO points (metric, value, timestamp) VALUES ('alice@example.com', 1.5, 100)",
+        // Without quotes this name is a keyword.
+        "ALTER TABLE points ADD COLUMN \"metric\" TEXT MASKED WITH EMAIL",
+    ] {
+        ok(&runtime, "admin", statement);
+    }
+    for statement in [
+        "SELECT * FROM red.graphs",
+        "SELECT * FROM red.stats WHERE collection = 'net'",
+        "SELECT * FROM red.stats WHERE collection = 'points'",
+    ] {
+        assert!(
+            ok(&runtime, "admin", statement).contains(RAW),
+            "{statement}"
+        );
+        // Without a tenant only an administrator reads these listings.
+        let listed = as_user("writer", Role::Write, || {
+            crate::runtime::impl_core::set_current_tenant("a".to_string());
+            let listed = runtime.execute_query(statement);
+            crate::runtime::impl_core::clear_current_tenant();
+            listed
+        });
+        let listed = seen(&listed.expect(statement));
+        assert!(!listed.contains(RAW), "{statement}: {listed}");
+        assert!(
+            listed.contains("net") || listed.contains("points"),
+            "{statement}: {listed}"
+        );
+    }
 }
 
 #[test]

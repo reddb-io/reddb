@@ -1,5 +1,83 @@
 # @reddb-io/browser-example
 
+## 0.0.68
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.63.0
+
+## 0.0.67
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.37
+
+## 0.0.66
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.36
+
+## 0.0.65
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.35
+
+## 0.0.64
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.34
+
+## 0.0.63
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.33
+
+## 0.0.62
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.32
+
+## 0.0.61
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.31
+
+## 0.0.60
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.30
+
+## 0.0.59
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.29
+
+## 0.0.58
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.28
+
+## 0.0.57
+
+### Patch Changes
+
+- @reddb-io/browser@1.62.27
+
 ## 0.0.56
 
 ### Patch Changes

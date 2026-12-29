@@ -170,7 +170,42 @@ pub(super) fn write_unpublished_pages_with_buf<F: VfsFile>(
     Ok(())
 }
 
+/// Repeats a read that the disk did not answer three times more, within 0.4 s.
+/// For reads whose failure stops all later writes.
+pub(super) fn ask_again<T, E>(
+    mut read: impl FnMut() -> Result<T, E>,
+    io_error: impl Fn(&E) -> Option<&io::Error>,
+) -> Result<T, E> {
+    let mut result = read();
+    for pause_ms in [5, 50, 350] {
+        match result.as_ref().err().and_then(&io_error) {
+            Some(error) if error.kind() != io::ErrorKind::UnexpectedEof => {}
+            _ => break,
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        #[cfg(target_arch = "wasm32")]
+        let _ = pause_ms;
+        result = read();
+    }
+    result
+}
+
+/// Every write of a superblock or of the double-write zone reads this first, so
+/// it asks a disk that does not answer again.
 pub fn read_superblock_zone<F: VfsFile>(
+    file: &mut F,
+) -> Result<[u8; PAGED_SUPERBLOCK_ZONE_SIZE], PagerIoError> {
+    ask_again(
+        || read_superblock_zone_once(file),
+        |error| match error {
+            PagerIoError::Io(error) => Some(error),
+            _ => None,
+        },
+    )
+}
+
+fn read_superblock_zone_once<F: VfsFile>(
     file: &mut F,
 ) -> Result<[u8; PAGED_SUPERBLOCK_ZONE_SIZE], PagerIoError> {
     let len = file.file_len()?;

@@ -181,6 +181,8 @@ public sealed class RedUrl
                 $"URI is missing a host: '{uri}'",
                 nameof(uri));
         }
+        var queryParams = ParseQuery(parsed.Query);
+        kind = KindFromParams(kind, queryParams);
         // System.Uri fills in scheme defaults (80 for http, 443 for https).
         // We want RedDB defaults whenever the user didn't write one.
         int port = HasExplicitPort(uri, host) ? parsed.Port : DefaultPortFor(kind);
@@ -202,7 +204,6 @@ public sealed class RedUrl
             }
         }
 
-        var queryParams = ParseQuery(parsed.Query);
         queryParams.TryGetValue("token", out string? token);
         string? apiKey = null;
         if (queryParams.TryGetValue("apiKey", out string? a)) apiKey = a;
@@ -289,6 +290,52 @@ public sealed class RedUrl
         "https" => Kind.Https,
         _ => null,
     };
+
+    /// <summary>
+    /// An address that asks for TLS gets it or is an error. <c>proto=</c> picks the transport of
+    /// <c>red://</c>. A TLS transport there, <c>tls=true|1</c> and every <c>sslmode=</c> except
+    /// <c>disable</c> mean the same as the TLS scheme. TLS always checks the certificate and the
+    /// host name. <c>ca</c>, <c>cert</c> and <c>key</c> need TLS.
+    /// </summary>
+    private static Kind KindFromParams(Kind kind, Dictionary<string, string> queryParams)
+    {
+        string name = queryParams.GetValueOrDefault("proto", string.Empty).ToLowerInvariant();
+        Kind proto = name switch
+        {
+            "" or "redwire" or "grpc" => Kind.Redwire,
+            "redwires" or "grpcs" => Kind.RedwireTls,
+            _ => KindFromScheme(name)
+                ?? throw new ArgumentException($"unknown proto='{name}'. Supported: red, reds, http, https, grpc, grpcs"),
+        };
+        string tlsValue = queryParams.GetValueOrDefault("tls", "false").ToLowerInvariant();
+        bool tls = tlsValue switch
+        {
+            "true" or "1" => true,
+            "false" or "0" => false,
+            _ => throw new ArgumentException($"tls='{tlsValue}' must be true or false"),
+        };
+        string mode = queryParams.GetValueOrDefault("sslmode", string.Empty).ToLowerInvariant();
+        bool sslmode = mode switch
+        {
+            "require" or "verify-ca" or "verify-full" => true,
+            "" or "disable" => false,
+            _ => throw new ArgumentException($"unknown sslmode='{mode}'"),
+        };
+        if (kind == Kind.Redwire) kind = proto;
+        if (kind != Kind.Redwire && kind != Kind.Http) return kind;
+        if (tls || sslmode || proto == Kind.RedwireTls || proto == Kind.Https)
+        {
+            return kind == Kind.Http ? Kind.Https : Kind.RedwireTls;
+        }
+        foreach (string file in new[] { "ca", "cert", "key" })
+        {
+            if (queryParams.ContainsKey(file))
+            {
+                throw new ArgumentException($"{file} needs TLS: use reds:// or https://, or tls=true");
+            }
+        }
+        return kind;
+    }
 
     private static Dictionary<string, string> ParseQuery(string raw)
     {

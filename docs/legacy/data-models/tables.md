@@ -150,7 +150,8 @@ key has ties and `rid` is not already in the order list, RedDB appends
 `rid ASC` as the deterministic tie-breaker. Multi-row updates are atomic: if
 any candidate fails authorization, RLS, arithmetic, or write, no candidate is
 changed. Compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) requires an
-existing, non-null numeric field.
+existing, non-null numeric field. If `age` can be `NULL`, write `age = age + 1`
+to keep it unknown. See [Updating nullable values](../query/update.md#updating-nullable-values).
 
 ## Deleting Rows
 

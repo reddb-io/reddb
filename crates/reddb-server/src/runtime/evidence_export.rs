@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use crate::api::{RedDBError, RedDBResult};
-use crate::auth::policies::{EvalContext, ResourceRef};
-use crate::auth::UserId;
+use crate::auth::policies::ResourceRef;
+use crate::runtime::authz::policy_columns::runtime_iam_context;
 use crate::runtime::control_events::{EventKind, Outcome, Sensitivity, CONTROL_EVENTS_COLLECTION};
+use crate::runtime::execution_context::caller_account;
 use crate::runtime::impl_core::{current_auth_identity, current_tenant};
 use crate::storage::EntityData;
 use crate::RedDBRuntime;
@@ -139,21 +140,13 @@ impl RedDBRuntime {
         let auth_store = self.inner.auth_store.read().clone().ok_or_else(|| {
             RedDBError::Query(format!("{EVIDENCE_EXPORT_ACTION} requires an auth store"))
         })?;
-        let principal = UserId::from_parts(tenant.as_deref(), &username);
+        let principal = caller_account(&username);
         let mut resource =
             ResourceRef::new(EVIDENCE_EXPORT_RESOURCE_KIND, EVIDENCE_EXPORT_RESOURCE_NAME);
         if let Some(tenant) = tenant.as_deref() {
             resource = resource.with_tenant(tenant.to_string());
         }
-        let ctx = EvalContext {
-            principal_tenant: tenant.clone(),
-            current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
-            now_ms: crate::auth::now_ms(),
-            principal_is_admin_role: role == crate::auth::Role::Admin,
-            principal_is_platform_scoped: principal.tenant.is_none(),
-        };
+        let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
         if auth_store.check_policy_authz_with_role(
             &principal,
             EVIDENCE_EXPORT_ACTION,

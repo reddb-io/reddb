@@ -36,8 +36,13 @@ impl<'a> Parser<'a> {
         // Parse column list: (col1 [ASC|DESC] [NULLS FIRST|LAST], ...)
         self.expect(Token::LParen)?;
         let mut columns = Vec::new();
+        let mut keyword_columns = Vec::new();
         loop {
-            columns.push(self.parse_index_column_path()?);
+            let (column, is_keyword) = self.parse_index_column_path()?;
+            if is_keyword {
+                keyword_columns.push(column.clone());
+            }
+            columns.push(column);
             let _ = self.consume(&Token::Asc)? || self.consume(&Token::Desc)?;
             if (self.consume(&Token::Nulls)? || self.consume_ident_ci("NULLS")?)
                 && !self.consume(&Token::First)?
@@ -95,6 +100,7 @@ impl<'a> Parser<'a> {
             name,
             table,
             columns,
+            keyword_columns,
             method,
             unique,
             if_not_exists,
@@ -205,13 +211,26 @@ impl<'a> Parser<'a> {
         Ok(resolution)
     }
 
-    fn parse_index_column_path(&mut self) -> Result<String, ParseError> {
-        let mut column = self.expect_ident_or_keyword()?;
+    /// The column, and whether it starts with a keyword without quotes.
+    fn parse_index_column_path(&mut self) -> Result<(String, bool), ParseError> {
+        let (mut column, is_keyword) = self.parse_index_column_segment()?;
         while self.consume(&Token::Dot)? {
             column.push('.');
-            column.push_str(&self.expect_ident_or_keyword()?);
+            column.push_str(&self.parse_index_column_segment()?.0);
         }
-        Ok(column)
+        Ok((column, is_keyword))
+    }
+
+    /// A keyword arrives in capitals, but a condition reads it in lower case.
+    /// An index on another name finds no row, and UNIQUE refuses nothing.
+    fn parse_index_column_segment(&mut self) -> Result<(String, bool), ParseError> {
+        let is_name = matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_));
+        let name = self.expect_ident_or_keyword()?;
+        let lower = name.to_ascii_lowercase();
+        if is_name || name == lower {
+            return Ok((name, false));
+        }
+        Ok((lower, true))
     }
 }
 
@@ -312,6 +331,30 @@ mod tests {
         assert_eq!(query.table, "docs");
         assert_eq!(query.columns, vec!["body.service.tier"]);
         assert_eq!(query.method, IndexMethod::BTree);
+    }
+
+    #[test]
+    fn a_keyword_without_quotes_is_named_as_in_a_condition() {
+        let query = parse_create_index(
+            r#"CREATE UNIQUE INDEX i ON t (level, KEY, "LEVEL", "path", code, Meta.Data, data.Code)"#,
+        );
+        assert_eq!(
+            query.columns,
+            [
+                "level",
+                "key",
+                "LEVEL",
+                "path",
+                "code",
+                "Meta.data",
+                "data.Code"
+            ]
+        );
+        assert_eq!(query.keyword_columns, ["level", "key", "data.Code"]);
+        // These keep their spelling in every statement.
+        let query = parse_create_index("CREATE INDEX i ON t (count, hash)");
+        assert_eq!(query.columns, ["count", "hash"]);
+        assert!(query.keyword_columns.is_empty());
     }
 
     #[test]

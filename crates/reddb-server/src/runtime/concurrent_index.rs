@@ -239,6 +239,7 @@ impl RedDBRuntime {
         // Publication below only moves completed in-memory backings.
         self.append_runtime_index_descriptor(&descriptor)?;
         live.bind_uuid_columns(table, &self.db());
+        self.snapshot_manager().index_built(table);
         live.publish_concurrent_btree(table, prepared);
         self.invalidate_plan_cache();
         self.schema_vocabulary_apply(super::schema_vocabulary::DdlEvent::CreateIndex {

@@ -482,9 +482,13 @@ GRANT SELECT ON TABLE orders TO PUBLIC;
 -- attaches the inline policy to RedDB's implicit public policy group.
 
 REVOKE SELECT ON TABLE orders FROM alice;
--- removes the matching statement; if the policy ends up empty it is
--- detached and dropped.
+-- takes SELECT out of the matching statement; if the policy ends up
+-- empty it is detached and dropped.
 ```
+
+`REVOKE` takes away only the rights that it names. Taking one right out of
+`GRANT ALL` leaves the other rights that a `GRANT` can name, so rights that only
+`ALL` gives, such as `alter` and `drop`, go too.
 
 > [!WARNING]
 > Auto-generated `_grant_<ulid>` policy ids are **not stable across
@@ -923,7 +927,7 @@ Old DDL still works. Internally:
 | `GRANT SELECT ON orders TO alice;` | Inline policy `_grant_<ulid>` with `{"effect":"allow","actions":["select"],"resources":["table:orders"]}`, attached to `alice`. |
 | `GRANT SELECT ON orders TO PUBLIC;` | Inline policy attached to RedDB's implicit public policy group. |
 | `GRANT ALL ON SCHEMA billing TO ops;` | `{"effect":"allow","actions":["*"],"resources":["schema:billing.*"]}` |
-| `REVOKE SELECT ON orders FROM alice;` | Removes the matching `select` statement; if the policy is empty, detaches + drops it. |
+| `REVOKE SELECT ON orders FROM alice;` | Takes `select` out of the matching statement; if the policy is empty, detaches + drops it. |
 
 To migrate:
 
@@ -1125,7 +1129,7 @@ A. The gate checks table access first (`table:[schema.]table`). If the table
 decision allows, projected columns inherit that allow unless a matching
 `column:[schema.]table.column` statement explicitly denies them. Explicit
 column allows are recorded, but they do not bypass a missing or denied table
-allow.
+allow, and they do not hide the other columns. To hide a column, deny it.
 
 **Q. Can I version policies?**
 A. Yes — every `policy:put` returns an etag. The previous version is kept in

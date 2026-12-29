@@ -264,6 +264,13 @@ pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
     runtime.inner.rls_enabled_tables.read().contains(table)
 }
 
+/// Whether the caller reads only a part of the rows of `table`. Listings and
+/// plans then leave out what they count or take from all its rows: counting
+/// with the policy would read the whole table each time.
+pub(crate) fn caller_reads_a_part(runtime: &RedDBRuntime, table: &str) -> bool {
+    !super::authz::privilege::caller_is_platform_admin() && rls_is_enabled(runtime, table)
+}
+
 pub(crate) fn entity_passes_rls_action(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -639,7 +646,7 @@ fn collect_join_side_policy(
             let Some(combined) = select_policy(runtime, &t.table, role_str.as_deref())? else {
                 return Ok(false);
             };
-            if super::rule_columns::tests_other_spellings(&combined) {
+            if super::rule_columns::needs_own_row(&combined) {
                 fold_policy(t, combined);
             } else {
                 out.push(combined);
@@ -665,7 +672,7 @@ pub(crate) fn apply_foreign_table_filters(
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
     query: &reddb_rql::ast::TableQuery,
 ) -> crate::storage::query::unified::UnifiedResult {
-    use crate::storage::query::unified::UnifiedResult;
+    use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 
     let filter = effective_table_filter(query);
@@ -699,10 +706,20 @@ pub(crate) fn apply_foreign_table_filters(
     // Step 3 — columns list. `SELECT *` (no explicit projections) keeps
     // the wrapper's column set; an explicit list trims to those names.
     let columns: Vec<String> = if projections.is_empty() {
-        filtered
-            .first()
-            .map(|r| r.column_names().iter().map(|k| k.to_string()).collect())
-            .unwrap_or_default()
+        // The columns of the first row in its order, then those that only
+        // later rows have.
+        let first = filtered.first().map(|row| row.column_names());
+        let mut columns: Vec<String> = first
+            .iter()
+            .flatten()
+            .map(|name| name.to_string())
+            .collect();
+        for name in UnifiedRecord::names_of_all(&filtered) {
+            if !columns.contains(&name) {
+                columns.push(name);
+            }
+        }
+        columns
     } else {
         projections
             .iter()
@@ -966,6 +983,23 @@ impl RedDBRuntime {
         self.inner.rls_enabled_tables.read().contains(table)
     }
 
+    /// Whether the tenant column alone decides which rows of `table` can be read.
+    pub(super) fn only_the_tenant_limits_reads(&self, table: &str) -> bool {
+        !self.inner.rls_requires_policy.read().contains(table)
+            && self
+                .inner
+                .rls_policies
+                .read()
+                .iter()
+                .all(|((name, _), policy)| {
+                    name != table
+                        || policy.name == "__tenant_iso"
+                        || policy
+                            .action
+                            .is_some_and(|action| action != PolicyAction::Select)
+                })
+    }
+
     /// Collect the USING predicates that apply to this `(table, role, action)`.
     ///
     /// Returned filters should be OR-combined (a row passes RLS when *any*
@@ -1030,9 +1064,13 @@ impl RedDBRuntime {
             }
             let mut using = self.resolved_rls_policy(policy, binds_exists)?;
             super::rule_columns::with_statement_names(&self.db(), table, &policy.name, &mut using);
+            // With the type of a virtual column, while the policy still names it.
+            super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
+            let mut using = super::virtual_columns::expand_in_policy(self, table, using)?;
             // Paths that test one row at a time don't know the column types.
             super::query_exec::bind_typed_filter(&self.db(), table, table, &mut using);
-            Ok(using)
+            let using = super::policy_objects::with_its_objects(&self.db(), table, using);
+            Ok(super::rule_columns::guarded(using))
         })?;
         Ok(any_of(policies)
             .map(|policy| super::rule_columns::with_other_spellings(&self.db(), table, policy))
@@ -1064,7 +1102,10 @@ impl RedDBRuntime {
             }
             if (policy.target_kind == kind || policy.target_kind == PolicyTargetKind::Table)
                 && policy.action.is_none_or(|a| a == action)
-                && policy.role.as_deref().is_none_or(|r| Some(r) == role)
+                && policy
+                    .role
+                    .as_deref()
+                    .is_none_or(|r| Some(r) == role || r.eq_ignore_ascii_case("public"))
             {
                 allowed.push(Arc::clone(policy));
             }

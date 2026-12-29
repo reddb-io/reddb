@@ -38,10 +38,54 @@ import { RedDBError } from './errors.js'
  * Accepts `red://`, `ws(s)://`, `memory://`, `file://`, `grpc://`
  * (the latter three for backwards compat).
  *
+ * An address that asks for TLS gets a TLS kind or is an error: `proto=` with a
+ * TLS transport, `tls=true|1`, `sslmode=` except `disable`. TLS always checks
+ * the certificate and the host name. `ca`, `cert` and `key` need TLS.
+ *
  * @param {string} uri
+ * @param {boolean} [tls] Use TLS, whatever the address says.
  * @returns {ParsedUri}
  */
-export function parseUri(uri) {
+export function parseUri(uri, tls = false) {
+  const parsed = parseByScheme(uri)
+  if (parsed.kind === 'embedded') return parsed
+  const { params } = parsed
+  const proto = resolveKind((params.get('proto') ?? '').toLowerCase())
+  const asked = [
+    asksForTls(params, 'tls', ['true', '1'], ['false', '0']),
+    asksForTls(params, 'sslmode', ['require', 'verify-ca', 'verify-full'], ['', 'disable']),
+  ]
+  if (tls || asked.includes(true) || Object.values(TLS_KIND).includes(proto)) return withTls(parsed)
+  const file = ['ca', 'cert', 'key'].find((name) => params.has(name))
+  if (file && TLS_KIND[parsed.kind]) {
+    throw new RedDBError('INVALID_URI', `${file} needs TLS: use a TLS scheme such as reds://, or tls=true`)
+  }
+  return parsed
+}
+
+const TLS_KIND = { red: 'reds', redws: 'redwss', grpc: 'grpcs', http: 'https' }
+
+/** The same address over TLS. An address that uses TLS already stays as it is. */
+function withTls(parsed) {
+  const kind = TLS_KIND[parsed.kind]
+  if (!kind) return parsed
+  const authority = parsed.originalUri.split('://')[1]?.split(/[/?#]/)[0] ?? ''
+  const port = /:\d+$/.test(authority) ? parsed.port : defaultPortFor(kind)
+  return { ...parsed, kind, port, ...('tls' in parsed ? { tls: true } : {}) }
+}
+
+/** True for a value in `yes`, false for one in `no` or none. Anything else is an error. */
+function asksForTls(params, name, yes, no) {
+  const value = params.get(name)?.toLowerCase()
+  if (value === undefined || no.includes(value)) return false
+  if (yes.includes(value)) return true
+  throw new RedDBError(
+    'INVALID_URI',
+    `unknown ${name}='${value}'. Supported: ${[...yes, ...no].filter(Boolean).join(' | ')}`,
+  )
+}
+
+function parseByScheme(uri) {
   if (typeof uri !== 'string' || uri.length === 0) {
     throw new TypeError(
       "connect() requires a URI string (e.g. 'red://localhost:5050' or 'red:///data.rdb')",
@@ -267,8 +311,10 @@ function resolveKind(protoQueryParam) {
   switch (protoQueryParam) {
     case '':
     case 'red':
+    case 'redwire':
       return 'red'
     case 'reds':
+    case 'redwires':
       return 'reds'
     case 'grpc':
       return 'grpc'

@@ -271,6 +271,8 @@ struct PreparedStatement {
     parameter_count: usize,
     binding: ParamBinding,
     ddl_epoch: u64,
+    /// The user who prepared it, where one registry serves several users.
+    owner: Option<crate::auth::UserId>,
 }
 
 /// Connection-owned prepared-statement state. A registry must not be shared
@@ -321,7 +323,7 @@ impl PreparedRegistry {
         self.ensure_enabled()?;
         #[cfg(test)]
         self.parse_count.fetch_add(1, Ordering::Relaxed);
-        self.insert(runtime, sql, ParamBinding::UserPlaceholders)
+        self.insert(runtime, sql, ParamBinding::UserPlaceholders, None)
     }
 
     /// Honor explicit `$N` placeholders. For statements without placeholders,
@@ -337,7 +339,33 @@ impl PreparedRegistry {
         sql: &str,
     ) -> RedDBResult<PreparedQuery> {
         self.ensure_enabled()?;
-        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals)
+        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, None)
+    }
+
+    /// The same for `owner` alone. `None` is everyone without a login. The
+    /// transport asks [`Self::check_owner`] before it runs the statement.
+    pub(crate) fn prepare_for(
+        &self,
+        runtime: &RedDBRuntime,
+        sql: &str,
+        owner: Option<crate::auth::UserId>,
+    ) -> RedDBResult<PreparedQuery> {
+        self.ensure_enabled()?;
+        self.insert(runtime, sql, ParamBinding::AutoParameterizedLiterals, owner)
+    }
+
+    /// For anyone but the owner of `id`, it is not there.
+    pub(crate) fn check_owner(
+        &self,
+        id: PreparedId,
+        caller: Option<&crate::auth::UserId>,
+    ) -> RedDBResult<()> {
+        self.ensure_enabled()?;
+        if self.get(id)?.owner.as_ref() == caller {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
     }
 
     /// Read `sql` into a shape with parameter slots.
@@ -352,6 +380,8 @@ impl PreparedRegistry {
         // Each run applies the scope of a `WITHIN` prefix from the text.
         let statement = super::within_clause::inner_statement(sql).map_err(RedDBError::Query)?;
         let (parsed, vectors) = super::impl_core::parse_for_binding(statement)?;
+        // Here too: PostgreSQL clients ask for the column types of the shape.
+        let parsed = runtime.resolve_keyword_columns(parsed);
         let mut indices = user_params::collect_indices(&parsed);
         indices.extend(vectors.indices());
         if binding == ParamBinding::UserPlaceholders || !indices.is_empty() {
@@ -365,6 +395,7 @@ impl PreparedRegistry {
                 parameter_count,
                 binding: ParamBinding::UserPlaceholders,
                 ddl_epoch,
+                owner: None,
             });
         }
         // Runtime-side view rewrite runs at execute time, not prepare — view
@@ -384,6 +415,7 @@ impl PreparedRegistry {
             parameter_count,
             binding,
             ddl_epoch,
+            owner: None,
         })
     }
 
@@ -392,8 +424,10 @@ impl PreparedRegistry {
         runtime: &RedDBRuntime,
         sql: &str,
         binding: ParamBinding,
+        owner: Option<crate::auth::UserId>,
     ) -> RedDBResult<PreparedQuery> {
-        let statement = Self::plan(runtime, sql, binding)?;
+        let mut statement = Self::plan(runtime, sql, binding)?;
+        statement.owner = owner;
         let parameter_count = statement.parameter_count;
         let mut statements = self.statements.write();
         let id = PreparedId(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -418,7 +452,10 @@ impl PreparedRegistry {
             }
             #[cfg(test)]
             self.parse_count.fetch_add(1, Ordering::Relaxed);
-            statement = Self::plan(runtime, &statement.sql, statement.binding)?;
+            statement = PreparedStatement {
+                owner: statement.owner,
+                ..Self::plan(runtime, &statement.sql, statement.binding)?
+            };
             if let Some(stored) = self.statements.write().get_mut(&id) {
                 *stored = statement.clone();
             }
@@ -440,6 +477,37 @@ impl PreparedRegistry {
     /// own wire error text instead of inheriting an execution error's.
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether the statement reads whole rows of one table: `SELECT *`.
+    pub(crate) fn reads_whole_rows(&self, id: PreparedId) -> bool {
+        let statements = self.statements.read();
+        let shape = statements.get(&id).map(|statement| &statement.shape);
+        matches!(shape, Some(QueryExpr::Table(query))
+            if reddb_rql::sql_lowering::effective_table_projections(query)
+                .iter()
+                .any(|column| matches!(column, reddb_rql::ast::Projection::All)))
+    }
+
+    /// Runs a prepared `SELECT ... WHERE key = $1` on the short way that the
+    /// same text takes unprepared. `None` if it can't: then run it as usual.
+    pub(crate) fn try_point_read(
+        &self,
+        runtime: &RedDBRuntime,
+        id: PreparedId,
+        params: &[ParamValue],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let [param] = params else {
+            return None;
+        };
+        let statements = self.statements.read();
+        let statement = statements.get(&id)?;
+        if statement.binding != ParamBinding::UserPlaceholders
+            || !matches!(statement.shape, QueryExpr::Table(_))
+        {
+            return None;
+        }
+        runtime.try_fast_param_indexed_lookup(&statement.sql, &[Value::from(param.clone())])
     }
 
     /// Inspect the parsed statement for transport metadata without reparsing SQL.
@@ -492,7 +560,7 @@ impl PreparedRegistry {
             .read()
             .get(&id)
             .cloned()
-            .ok_or_else(|| RedDBError::Query("prepared statement not found or expired".to_string()))
+            .ok_or_else(not_found)
     }
 
     fn ensure_enabled(&self) -> RedDBResult<()> {
@@ -504,6 +572,10 @@ impl PreparedRegistry {
             ))
         }
     }
+}
+
+fn not_found() -> RedDBError {
+    RedDBError::Query("prepared statement not found or expired".to_string())
 }
 
 /// `REDDB_DISABLE_PREPARED=1` forces clients onto the plain query path by
@@ -542,6 +614,9 @@ enum BoundStatement {
         sql: String,
         expr: Box<QueryExpr>,
         params: Vec<Value>,
+        /// Whether `sql` with `params` says all that `expr` does. It doesn't
+        /// when `params` replace values that are written in `sql`.
+        text_says_all: bool,
     },
 }
 
@@ -689,11 +764,14 @@ impl<'a> QueryRequestExecutor<'a> {
                     self.runtime
                         .validated_request_commit_policy(commit_policy)?;
                 }
+                let text_says_all =
+                    prepared.binding == ParamBinding::UserPlaceholders || params.is_empty();
                 (
                     BoundStatement::Prepared {
                         sql: prepared.sql,
                         expr: Box::new(expr),
                         params,
+                        text_says_all,
                     },
                     kind,
                 )
@@ -777,7 +855,9 @@ impl<'a> QueryRequestExecutor<'a> {
                     BoundStatement::Sql { sql, params, .. } => {
                         (sql.as_str(), params.as_slice(), None)
                     }
-                    BoundStatement::Prepared { sql, expr, params } => {
+                    BoundStatement::Prepared {
+                        sql, expr, params, ..
+                    } => {
                         let expr = (!names_a_scope).then_some(expr.as_ref());
                         (sql.as_str(), params.as_slice(), expr)
                     }
@@ -804,8 +884,14 @@ impl<'a> QueryRequestExecutor<'a> {
                 });
                 self.runtime.execute_bound_params(&sql, &params)
             }
-            BoundStatement::Prepared { sql, expr, .. } => {
-                self.runtime.execute_prepared_query(&sql, *expr)
+            BoundStatement::Prepared {
+                sql,
+                expr,
+                params,
+                text_says_all,
+            } => {
+                let values = text_says_all.then_some(params.as_slice());
+                self.runtime.execute_prepared(&sql, *expr, values)
             }
         };
         let still_in_transaction = self.runtime.current_xid().is_some();

@@ -195,9 +195,19 @@ impl DeletePublication {
         // Before the transaction opens: a reader of the collection scans for
         // as long as one it cannot see is open.
         let admission = runtime.index_store_ref().admit_mutation();
-        let autocommit_xid = active_xid
-            .is_none()
-            .then(|| runtime.snapshot_manager().begin_in(collection));
+        let autocommit_xid = active_xid.is_none().then(|| {
+            let manager = runtime.snapshot_manager();
+            let xid = manager.begin_listed_in(collection);
+            let closes =
+                preimages
+                    .iter()
+                    .map(|row| crate::storage::transaction::snapshot::ClosedVersion {
+                        id: row.id,
+                        row: Some(row.logical_id()),
+                    });
+            manager.will_close(xid, collection, closes);
+            xid
+        });
         Self {
             runtime: runtime.clone(),
             collection: collection.into(),
@@ -344,6 +354,7 @@ impl DeletePublication {
                 self.stamp,
                 previous,
                 self.branch_epoch,
+                super::mvcc_lifecycle::ReplacedVersion::of(original, self.branch_epoch),
             );
         }
         self.finished = true;
@@ -414,10 +425,7 @@ impl DeletePublication {
     }
 
     fn commit(mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         self.runtime
@@ -450,18 +458,19 @@ impl DeletePublication {
     }
 
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
-        let _indexed_mutation = self
-            .runtime
-            .index_store_ref()
-            .begin_indexed_mutation(&self.collection);
+        let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         let mut failure = None;
+        if let Some(xid) = self.autocommit_xid {
+            self.runtime.snapshot_manager().note_undoing(xid);
+        }
         for original in self.preimages[..self.published].iter().rev() {
             if let Some(epoch) = self.branch_epoch {
                 match self.manager.try_get(original.id, usize::MAX) {
                     Ok(Some(mut current)) if current.branch_xmax(epoch) == self.stamp => {
-                        current.set_branch_xmax(epoch, original.branch_xmax(epoch));
+                        let mark = self.runtime.mark_before(original.branch_xmax(epoch));
+                        current.set_branch_xmax(epoch, mark);
                         if let Err(error) = self.manager.update(current) {
                             failure.get_or_insert(RedDBError::Internal(error.to_string()));
                         }
@@ -478,7 +487,9 @@ impl DeletePublication {
                 .get_with(original.id, |entity| entity.xmax == self.stamp)
                 == Some(true)
             {
-                if let Err(error) = self.manager.update(original.clone()) {
+                let mut restored = original.clone();
+                restored.set_xmax(self.runtime.mark_before(original.xmax));
+                if let Err(error) = self.manager.update(restored) {
                     failure.get_or_insert(RedDBError::Internal(format!(
                         "delete rollback failed: {error}"
                     )));
@@ -526,7 +537,10 @@ impl DeletePublicationScope {
 
     /// Take topology readers only after callbacks finish. Hold them and the
     /// checkpoint fence through validation, WAL append and visibility/index
-    /// publication. Any failure drops the rollback owner inside that fence.
+    /// publication. Any failure drops the rollback owner inside that fence, and
+    /// with it the captured updates, so their collections are among them. The
+    /// captured deletions still hold their row locks: the statement has their
+    /// topology already (`with_deferred_store_wal_for_delete`).
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,
@@ -545,12 +559,15 @@ impl DeletePublicationScope {
                             .collection_topology_lock(&deletion.collection)
                     });
             }
+            for collection in super::mvcc_lifecycle::captured_update_collections() {
+                let topology = runtime
+                    .index_store_ref()
+                    .collection_topology_lock(&collection);
+                topologies.entry(collection).or_insert(topology);
+            }
             topologies.into_values().collect::<Vec<_>>()
         });
-        let _topology_guards: Vec<_> = topologies
-            .iter()
-            .map(|lock| lock.read_recursive())
-            .collect();
+        let _topology_guards: Vec<_> = topologies.iter().map(|lock| lock.read()).collect();
         let store = runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         (|| {

@@ -229,6 +229,131 @@ fn a_row_policy_on_a_nested_field_limits_writes() {
     }
 }
 
+/// Most of these have no `deep.org`. Each has an `org` of its own.
+const WITHOUT_OBJECT: [(&str, &str); 7] = [
+    ("only_x", r#""org":"x""#),
+    ("only_y", r#""org":"y""#),
+    ("null", r#""org":"x","deep":null"#),
+    ("text", r#""org":"x","deep":"x""#),
+    ("other", r#""org":"x","deep":{"n":1}"#),
+    ("deep_x", r#""org":"y","deep":{"org":"x"}"#),
+    ("deep_y", r#""org":"x","deep":{"org":"y"}"#),
+];
+
+#[test]
+fn a_field_of_a_missing_object_has_no_value() {
+    let directory = tempfile::tempdir().expect("folder");
+    let runtime = open(directory.path());
+    let absent = &["only_x", "only_y", "null", "text", "other"][..];
+    let mut n = 0;
+    for policy in [false, true] {
+        for (condition, expected) in [
+            ("deep.org = 'x'", &["deep_x"][..]),
+            ("deep.org IN ('x', 'z')", &["deep_x"]),
+            ("LOWER(deep.org) = 'x'", &["deep_x"]),
+            ("deep.org ILIKE 'X%'", &["deep_x"]),
+            ("deep.org || '' = 'x'", &["deep_x"]),
+            ("COALESCE(deep.org, 'none') = 'x'", &["deep_x"]),
+            ("COALESCE(deep.org, 'none') = 'none'", absent),
+            ("deep.org IS NULL", absent),
+            ("NOT (deep.org IS NOT NULL)", absent),
+            ("LOWER(body.deep.org) = 'x'", &["deep_x"]),
+            // The object that holds all fields is the document itself.
+            ("LOWER(body.org) = 'y'", &["only_y", "deep_x"]),
+        ] {
+            n += 1;
+            let table = format!("d{n}");
+            create(&runtime, &table, &WITHOUT_OBJECT);
+            for (verb, rows) in ["SELECT", "UPDATE", "DELETE"].into_iter().zip(hits(
+                &runtime,
+                &table,
+                condition,
+                &[],
+                policy,
+            )) {
+                assert_eq!(rows, set(expected), "{verb}, {policy}, {condition}");
+            }
+        }
+    }
+}
+
+#[test]
+fn select_shows_no_value_for_a_field_of_a_missing_object() {
+    let directory = tempfile::tempdir().expect("folder");
+    let mut runtime = open(directory.path());
+    create(&runtime, "d", &WITHOUT_OBJECT);
+    run(&runtime, "CREATE TABLE t (code TEXT, org TEXT, deep JSON)");
+    for (code, org, deep) in [
+        ("only_x", "x", "NULL"),
+        ("other", "x", r#"{"n":1}"#),
+        ("deep_x", "y", r#"{"org":"x"}"#),
+        ("deep_y", "x", r#"{"org":"y"}"#),
+    ] {
+        run(
+            &runtime,
+            &format!("INSERT INTO t (code, org, deep) VALUES ('{code}', '{org}', {deep})"),
+        );
+    }
+    // A row that does not name the column at all.
+    run(&runtime, "INSERT INTO t (code, org) VALUES ('only_y', 'y')");
+    for restart in [false, true] {
+        if restart {
+            runtime.checkpoint().expect("checkpoint");
+            drop(runtime);
+            runtime = open(directory.path());
+        }
+        for table in ["d", "t"] {
+            for sql in [
+                "SELECT code, deep.org AS g FROM {t}",
+                "SELECT code, a.deep.org AS g FROM {t} a",
+                "SELECT code, {t}.deep.org AS g FROM {t}",
+                "SELECT code, LOWER(deep.org) AS g FROM {t}",
+                "SELECT code, CASE WHEN deep.org = 'x' THEN 'x' WHEN deep.org = 'y' THEN 'y' END AS g FROM {t}",
+                "SELECT code, org, deep.org AS g FROM {t} WHERE org IN ('x', 'y')",
+                "SELECT code, org, deep.org AS g FROM {t} ORDER BY code",
+                "SELECT DISTINCT code, deep.org AS g FROM {t}",
+            ] {
+                let sql = sql.replace("{t}", table);
+                let records = run(&runtime, &sql).result.records;
+                assert_eq!(records.len(), if table == "d" { 7 } else { 5 }, "{sql}");
+                for record in records {
+                    let text = |name: &str| match record.get(name) {
+                        Some(Value::Text(text)) => Some(text.to_string()),
+                        None | Some(Value::Null) => None,
+                        other => panic!("{sql}: {other:?}"),
+                    };
+                    let code = text("code").expect("code");
+                    let expected = match code.as_str() {
+                        "deep_x" => Some("x"),
+                        "deep_y" => Some("y"),
+                        _ => None,
+                    };
+                    let place = format!("{sql}, {restart}, {code}");
+                    assert_eq!(text("g").as_deref(), expected, "{place}");
+                }
+            }
+            // The same for one row that is read by its number.
+            for (code, expected) in [("deep_x", Some("x")), ("only_x", None)] {
+                let find = format!("SELECT rid FROM {table} WHERE code = '{code}'");
+                let found = run(&runtime, &find).result.records;
+                let rid = match found[0].get("rid") {
+                    Some(Value::Integer(rid)) => *rid as u64,
+                    Some(Value::UnsignedInteger(rid)) => *rid,
+                    other => panic!("{find}: {other:?}"),
+                };
+                let sql = format!("SELECT code, deep.org AS g FROM {table} WHERE rid = {rid}");
+                let records = run(&runtime, &sql).result.records;
+                assert_eq!(records.len(), 1, "{sql}");
+                let shown = records[0].get("g").and_then(Value::as_text);
+                assert_eq!(shown, expected, "{sql}, {restart}, {code}");
+            }
+            // One row for `x`, one for `y` and one for all the others.
+            let sql = format!("SELECT DISTINCT ON (deep.org) code FROM {table}");
+            assert_eq!(run(&runtime, &sql).result.records.len(), 3, "{sql}");
+        }
+    }
+}
+
 const WITH_BOTH: [(&str, &str); 4] = [
     ("top_x", r#""org":"x","n":1,"deep":{"org":"y","n":4}"#),
     ("deep_x", r#""org":"y","n":2,"deep":{"org":"x","n":3}"#),
@@ -256,39 +381,46 @@ fn index(runtime: &RedDBRuntime, table: &str, number: usize, columns: &str) {
 /// An index on `org` says nothing about `deep.org`.
 #[test]
 fn an_index_on_a_field_of_the_same_name_changes_no_answer() {
+    index_on_a_field_of_the_same_name(false);
+}
+
+#[test]
+fn an_index_on_a_field_of_the_same_name_changes_no_answer_under_a_policy() {
+    index_on_a_field_of_the_same_name(true);
+}
+
+fn index_on_a_field_of_the_same_name(policy: bool) {
     let directory = tempfile::tempdir().expect("folder");
     let runtime = open(directory.path());
     let mut n = 0;
     for columns in INDEXES {
-        for policy in [false, true] {
-            for (condition, expected) in [
-                ("deep.org = 'x'", vec!["deep_x", "both_x"]),
-                ("deep.org IN ('x', 'z')", vec!["deep_x", "both_x"]),
-                ("deep.org NOT IN ('x', 'z')", vec!["top_x", "no_x"]),
-                ("NOT (deep.org = 'x')", vec!["top_x", "no_x"]),
-                ("deep.org = 'x' AND n > 2", vec!["both_x"]),
-                ("org = 'x' AND deep.org = 'x'", vec!["both_x"]),
-                (
-                    "deep.org = 'x' OR org = 'x'",
-                    vec!["top_x", "deep_x", "both_x"],
-                ),
-                ("deep.n BETWEEN 1 AND 2", vec!["both_x", "no_x"]),
-                ("deep.n > 2", vec!["top_x", "deep_x"]),
-            ] {
-                n += 1;
-                let table = format!("d{n}");
-                create(&runtime, &table, &WITH_BOTH);
-                index(&runtime, &table, 0, columns);
-                let expected = set(&expected);
-                for (verb, rows) in ["SELECT", "UPDATE", "DELETE"].into_iter().zip(hits(
-                    &runtime,
-                    &table,
-                    condition,
-                    &[],
-                    policy,
-                )) {
-                    assert_eq!(rows, expected, "{verb}, {columns}, {policy}, {condition}");
-                }
+        for (condition, expected) in [
+            ("deep.org = 'x'", vec!["deep_x", "both_x"]),
+            ("deep.org IN ('x', 'z')", vec!["deep_x", "both_x"]),
+            ("deep.org NOT IN ('x', 'z')", vec!["top_x", "no_x"]),
+            ("NOT (deep.org = 'x')", vec!["top_x", "no_x"]),
+            ("deep.org = 'x' AND n > 2", vec!["both_x"]),
+            ("org = 'x' AND deep.org = 'x'", vec!["both_x"]),
+            (
+                "deep.org = 'x' OR org = 'x'",
+                vec!["top_x", "deep_x", "both_x"],
+            ),
+            ("deep.n BETWEEN 1 AND 2", vec!["both_x", "no_x"]),
+            ("deep.n > 2", vec!["top_x", "deep_x"]),
+        ] {
+            n += 1;
+            let table = format!("d{n}");
+            create(&runtime, &table, &WITH_BOTH);
+            index(&runtime, &table, 0, columns);
+            let expected = set(&expected);
+            for (verb, rows) in ["SELECT", "UPDATE", "DELETE"].into_iter().zip(hits(
+                &runtime,
+                &table,
+                condition,
+                &[],
+                policy,
+            )) {
+                assert_eq!(rows, expected, "{verb}, {columns}, {policy}, {condition}");
             }
         }
     }
@@ -534,6 +666,206 @@ fn a_column_called_body_is_no_document() {
             false,
         )) {
             assert_eq!(rows, expected, "{verb}, {condition}");
+        }
+    }
+}
+
+/// The result is the same whatever index finds the rows (B-557).
+#[test]
+fn groups_and_aggregates_of_a_field_inside_an_object() {
+    struct Row {
+        org: &'static str,
+        n: i64,
+        deep: String,
+        deep_org: Option<&'static str>,
+        deep_n: Option<i64>,
+        /// The object has the field, even if it holds NULL.
+        stored: bool,
+    }
+    let mut rows: Vec<Row> = (0..40)
+        .map(|i| {
+            let (org, n) = (["p", "q", "r", "s"][i % 4], (i % 5) as i64);
+            Row {
+                org: ["x", "y", "z"][i % 3],
+                n: (i % 4) as i64,
+                deep: format!(r#"{{"org":"{org}","n":{n}}}"#),
+                deep_org: Some(org),
+                deep_n: Some(n),
+                stored: true,
+            }
+        })
+        .collect();
+    for (deep, stored) in [
+        ("", false),
+        (r#"{"other":1}"#, false),
+        (r#"{"org":null}"#, true),
+    ] {
+        rows.push(Row {
+            org: "x",
+            n: 3,
+            deep: deep.into(),
+            deep_org: None,
+            deep_n: None,
+            stored,
+        });
+    }
+    type Test = fn(&Row) -> bool;
+    let conditions: [(&str, Test); 8] = [
+        ("deep.org = 'p' AND org = 'x'", |r| {
+            r.deep_org == Some("p") && r.org == "x"
+        }),
+        ("org = 'x'", |r| r.org == "x"),
+        ("org IN ('x', 'y')", |r| r.org != "z"),
+        ("org >= 'y'", |r| r.org >= "y"),
+        ("deep.n = 1 AND org = 'x'", |r| {
+            r.deep_n == Some(1) && r.org == "x"
+        }),
+        ("n = 3 AND org = 'x'", |r| r.n == 3 && r.org == "x"),
+        ("n = 3", |r| r.n == 3),
+        ("n >= 0", |_| true),
+    ];
+    let indexes = [
+        &[][..],
+        &["(org) USING HASH"],
+        &["(org) USING BTREE"],
+        &["(org) USING HASH", "(n) USING HASH"],
+        &["(org) USING BTREE", "(n) USING BTREE"],
+    ];
+    let text = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => "NULL".to_string(),
+        Some(Value::Array(items)) => items.len().to_string(),
+        Some(Value::Text(text)) => text.to_string(),
+        Some(value) => value.display_string(),
+    };
+    let ask = |runtime: &RedDBRuntime, sql: &str, names: &[&str]| -> Vec<Vec<String>> {
+        let mut shown: Vec<Vec<String>> = run(runtime, sql)
+            .result
+            .records
+            .iter()
+            .map(|record| names.iter().map(|name| text(record.get(name))).collect())
+            .collect();
+        shown.sort();
+        shown
+    };
+
+    let directory = tempfile::tempdir().expect("folder");
+    let mut runtime = open(directory.path());
+    let mut tables = Vec::new();
+    for (n, columns) in indexes.into_iter().enumerate() {
+        let documents: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let deep = if r.deep.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#","deep":{}"#, r.deep)
+                };
+                format!(r#"({{"org":"{}","n":{}{deep}}})"#, r.org, r.n)
+            })
+            .collect();
+        let values: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                let deep = if r.deep.is_empty() { "NULL" } else { &r.deep };
+                format!("('{}', {}, {deep})", r.org, r.n)
+            })
+            .collect();
+        for sql in [
+            format!("CREATE DOCUMENT d{n}"),
+            format!("CREATE TABLE t{n} (org TEXT, n INT, deep JSON)"),
+            format!("INSERT INTO d{n} DOCUMENT VALUES {}", documents.join(",")),
+            format!(
+                "INSERT INTO t{n} (org, n, deep) VALUES {}",
+                values.join(",")
+            ),
+        ] {
+            run(&runtime, &sql);
+        }
+        for table in [format!("d{n}"), format!("t{n}")] {
+            for (number, columns) in columns.iter().enumerate() {
+                index(&runtime, &table, number, columns);
+            }
+            tables.push((table, columns));
+        }
+    }
+    for restart in [false, true] {
+        if restart {
+            runtime.checkpoint().expect("checkpoint");
+            drop(runtime);
+            runtime = open(directory.path());
+        }
+        for (table, columns) in &tables {
+            for (condition, test) in conditions {
+                let found: Vec<_> = rows.iter().filter(|row| test(row)).collect();
+                let place = format!("{table}, {columns:?}, {restart}, {condition}");
+
+                let mut groups = std::collections::BTreeMap::new();
+                for row in &found {
+                    *groups.entry(row.deep_org.unwrap_or("NULL")).or_insert(0) += 1;
+                }
+                let mut expected: Vec<_> = groups
+                    .iter()
+                    .map(|(org, count)| vec![org.to_string(), count.to_string()])
+                    .collect();
+                expected.sort();
+                let sql = format!(
+                    "SELECT deep.org AS g, COUNT(*) AS c FROM {table} WHERE {condition} GROUP BY deep.org"
+                );
+                assert_eq!(ask(&runtime, &sql, &["g", "c"]), expected, "{place}");
+
+                // The groups of a column, with aggregates of nested fields that
+                // have the names of other columns.
+                let mut groups = std::collections::BTreeMap::new();
+                for row in &found {
+                    let (sum, last) = groups.entry(row.org).or_insert((0, "NULL"));
+                    *sum += row.deep_n.unwrap_or_default();
+                    *last = row
+                        .deep_org
+                        .max((*last != "NULL").then_some(*last))
+                        .unwrap_or("NULL");
+                }
+                let sql = format!(
+                    "SELECT org, SUM(deep.n) AS c FROM {table} WHERE {condition} GROUP BY org"
+                );
+                let sums: Vec<_> = ask(&runtime, &sql, &["org", "c"])
+                    .into_iter()
+                    .map(|row| (row[0].clone(), row[1].parse::<f64>().expect("a sum")))
+                    .collect();
+                let expected: Vec<_> = groups
+                    .iter()
+                    .map(|(org, (sum, _))| (org.to_string(), *sum as f64))
+                    .collect();
+                assert_eq!(sums, expected, "{place}, sum");
+                let sql = format!(
+                    "SELECT org, MAX(deep.org) AS c FROM {table} WHERE {condition} GROUP BY org"
+                );
+                let expected: Vec<_> = groups
+                    .iter()
+                    .map(|(org, (_, last))| vec![org.to_string(), last.to_string()])
+                    .collect();
+                assert_eq!(ask(&runtime, &sql, &["org", "c"]), expected, "{place}, max");
+
+                let orgs: BTreeSet<_> = found.iter().filter_map(|row| row.deep_org).collect();
+                let count = |test: Test| found.iter().filter(|row| test(row)).count().to_string();
+                let expected = vec![vec![
+                    orgs.first().unwrap_or(&"NULL").to_string(),
+                    orgs.last().unwrap_or(&"NULL").to_string(),
+                    orgs.len().to_string(),
+                    count(|row| row.deep_n.is_some()),
+                    count(|row| row.deep_org == Some("p")),
+                    // A stored NULL is in the list, a row without the field
+                    // is not.
+                    count(|row| row.stored),
+                ]];
+                let sql = format!(
+                    "SELECT MIN(deep.org) AS lo, MAX(deep.org) AS hi, COUNT(DISTINCT deep.org) AS d, COUNT(deep.n) AS n, SUM(CASE WHEN deep.org = 'p' THEN 1 ELSE 0 END) AS p, ARRAY_AGG(deep.org) AS l FROM {table} WHERE {condition}"
+                );
+                assert_eq!(
+                    ask(&runtime, &sql, &["lo", "hi", "d", "n", "p", "l"]),
+                    expected,
+                    "{place}"
+                );
+            }
         }
     }
 }

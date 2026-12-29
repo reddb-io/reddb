@@ -27,7 +27,7 @@ from .params import normalize_params
 from .queue import QueueClient
 from .secrets import SecretsClient
 from .redwire import RedwireClient, RedwireOptions
-from .url import ParsedUri, parse_uri
+from .url import ParsedUri, parse_uri, refuse_tls_files_without_tls
 from .routing import RoutingClient, endpoint
 
 __all__ = ["connect", "Reddb", "KvClient", "DocumentClient", "QueueClient", "SecretsClient"]
@@ -59,6 +59,7 @@ async def connect(uri: str, **opts: Any) -> "Reddb":
             "embedded mode is not supported by reddb-asyncio; install the "
             "maturin `reddb` package for in-process databases."
         )
+    refuse_tls_files_without_tls(parsed.kind, opts)
 
     protocol = {"redwire": "red", "redwire-tls": "reds"}.get(parsed.kind, parsed.kind)
     host = f"[{parsed.host}]" if ":" in (parsed.host or "") else parsed.host

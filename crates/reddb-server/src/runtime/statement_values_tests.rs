@@ -150,8 +150,8 @@ fn a_statement_with_a_secret_lets_a_write_in_progress_finish() {
             let (writer, write_finished) = (server_runtime.clone(), finished.clone());
             let (begun, wait_for_begin) = channel();
             std::thread::spawn(move || {
-                let store = writer.db().store();
-                let _write = store.vault_publication_lock.lock();
+                let locks = writer.locks_to_change("t");
+                let _write = locks.lock();
                 begun.send(()).unwrap();
                 std::thread::sleep(Duration::from_millis(300));
                 writer

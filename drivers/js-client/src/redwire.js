@@ -127,6 +127,8 @@ async function openSocket(host, port, signal) {
 
 async function openTlsSocket(host, port, tlsOpts, signal) {
   const tls = await import('node:tls')
+  const { isIP } = await import('node:net')
+  const name = host.replace(/^\[|\]$/g, '')
   const fs = await import('node:fs/promises')
   const resolveBytes = async (input) => {
     if (input == null) return undefined
@@ -144,7 +146,7 @@ async function openTlsSocket(host, port, tlsOpts, signal) {
       ca,
       cert,
       key,
-      servername: tlsOpts.servername ?? host,
+      servername: tlsOpts.servername ?? (isIP(name) ? undefined : name),
       rejectUnauthorized: tlsOpts.rejectUnauthorized !== false,
       ALPNProtocols: ['redwire/1'],
       signal,

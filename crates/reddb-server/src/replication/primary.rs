@@ -504,7 +504,7 @@ struct LogicalWalSpoolState {
     /// `SEEK_INDEX_INTERVAL` records apart.
     record_count: u64,
     /// Cached append handle so steady-state writes avoid repeated OS
-    /// open/close calls. Cleared before `prune_through` rewrites the file so
+    /// open/close calls. Cleared before a cleanup replaces the file so
     /// Windows renames never encounter an open-handle sharing violation.
     writer: Option<File>,
     /// True when buffered (outbox-backed) bytes have been written to `writer`
@@ -513,6 +513,9 @@ struct LogicalWalSpoolState {
     /// A write failed, so the file can end with a part of a record. Readers
     /// stop there, and nothing may be written behind it.
     cut_before_append: bool,
+    /// The primary was shut down. After a new promotion the file belongs to
+    /// another instance, and a cleanup of this one must not replace it.
+    closed: bool,
 }
 
 impl LogicalWalSpoolState {
@@ -553,6 +556,39 @@ pub struct LogicalWalSpool {
     path: PathBuf,
     // File contents and seek offsets must cross the same publication boundary.
     state: Mutex<LogicalWalSpoolState>,
+    // One cleanup at a time. Locked before `state`.
+    cleanup: Mutex<()>,
+}
+
+/// Bytes that a cleanup copies before it syncs them and looks again whether
+/// the log is still open.
+const CLEANUP_STEP_BYTES: u64 = 64 * 1024 * 1024;
+/// A cleanup copies beside the writers until no more than this is left.
+const CLEANUP_LAST_STEP_BYTES: u64 = 1024 * 1024;
+/// Bytes that a cleanup may copy while writers wait. If more is left, it copies
+/// on beside them and tries again.
+const CLEANUP_HELD_BYTES_MAX: u64 = 4 * 1024 * 1024;
+/// A cleanup gives up when too much was left this many times.
+const CLEANUP_TRIES: u32 = 6;
+/// A cleanup makes the log shorter by at least this. Each one syncs a new file
+/// and stops the writers for a moment, so it must not run for a few records.
+const CLEANUP_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A finished copy of the records that a cleanup keeps, except for what was
+/// written since. The log is unchanged until [`LogicalWalSpool::finish_prune`].
+struct KeptRecords<'a> {
+    copy: reddb_file::LogicalWalCopy,
+    upto_lsn: u64,
+    _turn: std::sync::MutexGuard<'a, ()>,
+}
+
+/// Records of versions 1 and 2 have no term, and version 1 has no time of
+/// writing. Consumers that need the time of the change read it in the payload.
+fn complete_legacy_entry(entry: &mut reddb_file::LogicalWalEntry) {
+    entry.term = logical_wal_entry_term(entry);
+    if entry.timestamp_ms == 0 {
+        entry.timestamp_ms = crate::utils::now_unix_millis();
+    }
 }
 
 impl LogicalWalSpool {
@@ -572,12 +608,14 @@ impl LogicalWalSpool {
         // from the previous process exit (power loss, OOM kill, ENOSPC
         // mid-write) is silently dropped; the warning surfaces to the
         // operator log but the spool stays open.
-        let entries = reddb_file::read_and_repair_logical_wal_entries(&path)?;
-        let current_lsn = entries.last().map(|entry| entry.lsn).unwrap_or(0);
-        // Rebuild the sparse seek index from the (now repaired) file so
-        // a post-restart resume is sub-linear from the first pull.
-        let (seek_index, write_offset, record_count) =
-            reddb_file::build_logical_wal_seek_index(&path)?;
+        // The same pass rebuilds the sparse seek index, so a post-restart
+        // resume is sub-linear from the first pull.
+        let reddb_file::LogicalWalSpoolIndex {
+            last_lsn: current_lsn,
+            seek_index,
+            write_offset,
+            record_count,
+        } = reddb_file::repair_and_index_logical_wal(&path)?;
         Ok(Self {
             path,
             state: Mutex::new(LogicalWalSpoolState {
@@ -588,7 +626,9 @@ impl LogicalWalSpool {
                 writer: None,
                 dirty: false,
                 cut_before_append: false,
+                closed: false,
             }),
+            cleanup: Mutex::new(()),
         })
     }
 
@@ -640,6 +680,7 @@ impl LogicalWalSpool {
         // A later promotion opens and repairs the file itself. This offset is
         // then out of date and must not shorten the file any more.
         state.cut_before_append = false;
+        state.closed = true;
     }
 
     pub fn append(&self, lsn: u64, data: &[u8]) -> io::Result<()> {
@@ -891,50 +932,92 @@ impl LogicalWalSpool {
     }
 
     pub fn prune_through(&self, upto_lsn: u64) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        // Drop any cached append handle before renaming over `self.path`
-        // (required on Windows to avoid sharing violations).
-        Self::sync_written(&self.path, &mut state)?;
-        state.writer = None;
-        let previous_lsn = state.current_lsn;
-        let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
-            .into_iter()
-            .filter(|entry| entry.lsn > upto_lsn)
-            .collect();
-        for entry in &mut retained {
-            entry.term = logical_wal_entry_term(entry);
+        if let Some(kept) = self.copy_kept(upto_lsn)? {
+            self.finish_prune(kept)?;
         }
-        let temp_path = reddb_file::layout::logical_wal_temp_path(&self.path);
-        for entry in &mut retained {
-            // Re-frame as v3 so the spool only ever contains current records
-            // after a prune. Legacy v1 records are upgraded by carrying
-            // their original LSN and default term forward; the framing timestamp is
-            // re-stamped to wall-clock-now because the original v1
-            // record didn't carry one — downstream consumers that need
-            // the operation's logical timestamp continue to use the
-            // payload's own ChangeRecord::timestamp field.
-            let timestamp_ms = if entry.timestamp_ms > 0 {
-                entry.timestamp_ms
-            } else {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0)
-            };
-            entry.timestamp_ms = timestamp_ms;
-        }
-        let current_lsn =
-            reddb_file::rewrite_logical_wal_entries(&self.path, &temp_path, &retained)?;
-
-        // The rewrite shifted every record's byte offset, so the old
-        // seek index is stale — rebuild it from the compacted file.
-        let (seek_index, write_offset, record_count) =
-            reddb_file::build_logical_wal_seek_index(&self.path)?;
-        state.current_lsn = previous_lsn.max(current_lsn).max(upto_lsn);
-        state.seek_index = seek_index;
-        state.write_offset = write_offset;
-        state.record_count = record_count;
         Ok(())
+    }
+
+    /// Bytes in front of the records after `upto_lsn`, and bytes from there on.
+    fn split_at(&self, upto_lsn: u64) -> (u64, u64) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let removable = state.seek_floor_offset(upto_lsn);
+        (removable, state.write_offset.saturating_sub(removable))
+    }
+
+    /// The long part of a cleanup. Readers and writers go on meanwhile. `None`
+    /// if another cleanup is running. Don't wait for that one: the caller can
+    /// hold a lock that it needs for its end.
+    fn copy_kept(&self, upto_lsn: u64) -> io::Result<Option<KeptRecords<'_>>> {
+        let turn = match self.cleanup.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+        };
+        let start_offset = self.open_state()?.seek_floor_offset(upto_lsn);
+        let copy = reddb_file::LogicalWalCopy::begin(
+            &self.path,
+            &reddb_file::layout::logical_wal_temp_path(&self.path),
+            start_offset,
+            upto_lsn,
+        )?;
+        let mut kept = KeptRecords {
+            copy,
+            upto_lsn,
+            _turn: turn,
+        };
+        self.copy_on(&mut kept)?;
+        Ok(Some(kept))
+    }
+
+    /// Copies what was written since, beside readers and writers.
+    fn copy_on(&self, kept: &mut KeptRecords<'_>) -> io::Result<()> {
+        let copy = &mut kept.copy;
+        // What is written during one pass is copied by the next, much shorter
+        // one. The number is limited in case that writers are faster.
+        for _ in 0..4 {
+            let end_offset = self.open_state()?.write_offset;
+            if end_offset.saturating_sub(copy.copied_to()) <= CLEANUP_LAST_STEP_BYTES {
+                break;
+            }
+            while copy.copied_to() < end_offset {
+                copy.copy_until(end_offset, CLEANUP_STEP_BYTES, complete_legacy_entry)?;
+                drop(self.open_state()?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts the short log in the place of the long one. Returns the copy
+    /// instead when too much was written since.
+    fn finish_prune<'a>(&self, kept: KeptRecords<'a>) -> io::Result<Option<KeptRecords<'a>>> {
+        let mut state = self.open_state()?;
+        if state.write_offset.saturating_sub(kept.copy.copied_to()) > CLEANUP_HELD_BYTES_MAX {
+            return Ok(Some(kept));
+        }
+        let KeptRecords {
+            mut copy, upto_lsn, ..
+        } = kept;
+        copy.copy_until(state.write_offset, u64::MAX, complete_legacy_entry)?;
+        // Windows can't replace a file that is open.
+        state.writer = None;
+        let index = copy.replace_log()?;
+        // The new file is synced and ends with a whole record.
+        state.dirty = false;
+        state.cut_before_append = false;
+        state.current_lsn = state.current_lsn.max(upto_lsn);
+        state.seek_index = index.seek_index;
+        state.write_offset = index.write_offset;
+        state.record_count = index.record_count;
+        Ok(None)
+    }
+
+    fn open_state(&self) -> io::Result<std::sync::MutexGuard<'_, LogicalWalSpoolState>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(io::Error::other("this primary was shut down"));
+        }
+        Ok(state)
     }
 }
 
@@ -1056,8 +1139,16 @@ pub struct PrimaryReplication {
     slots_last_persisted_lsn: Arc<std::sync::atomic::AtomicU64>,
     slots_last_persisted_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     last_pruned_wal_segment: std::sync::atomic::AtomicU64,
-    last_spool_pruned_lsn: std::sync::atomic::AtomicU64,
+    /// How far the replicas were when the last cleanup of the spool looked.
+    last_spool_check_lsn: std::sync::atomic::AtomicU64,
+    /// [`CLEANUP_MIN_BYTES`], less in tests.
+    cleanup_min_bytes: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
+    /// Snapshot position of each replica that lost its place and is being
+    /// rebuilt. Locked after `slots`.
+    rebuild_pins: parking_lot::Mutex<BTreeMap<String, u64>>,
+    /// Snapshot positions of the running online backups.
+    backup_pins: Arc<parking_lot::Mutex<Vec<u64>>>,
     slot_timeline: reddb_file::TimelineId,
     slot_retention_max_lag_lsn: u64,
     slot_idle_timeout_ms: u64,
@@ -1100,6 +1191,10 @@ pub struct PrimaryReplication {
     /// Batches that the background worker has not finished yet. Changed and
     /// read under the publication lock, except when the worker finishes one.
     waiting_projections: Arc<std::sync::atomic::AtomicUsize>,
+    /// The bytes of their records.
+    waiting_projection_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Writes of the background worker that failed, since the server started.
+    projection_failures_total: Arc<std::sync::atomic::AtomicU64>,
     /// Number of outbox-backed projection records written since the last
     /// `sync_durable_projections()` barrier.
     unsynced_projection_records: Arc<std::sync::atomic::AtomicU64>,
@@ -1117,11 +1212,7 @@ pub struct PrimaryReplication {
     /// ordered outbox reconciliation once the underlying storage recovers.
     last_projection_error: Arc<Mutex<Option<String>>>,
     /// Number of currently connected streaming WAL replicas (`StreamWal` /
-    /// `StreamWalBidi`). Background projection offload activates when at least
-    /// one streaming replica is active (overlapping primary secondary disk
-    /// projection with TCP + replica `fdatasync`); standalone primaries with 0
-    /// active streams project inline (still amortizing `sync_data` every 256
-    /// records) so local WAL files and I/O errors are observed immediately.
+    /// `StreamWalBidi`).
     active_wal_streams: Arc<std::sync::atomic::AtomicUsize>,
     /// Ordered background projection writer for outbox-backed logical records
     /// (`M-07` Part 5): lets primary writer threads publish immediately to
@@ -1160,7 +1251,33 @@ impl Drop for BackgroundPruneGuard {
     }
 }
 
+/// Keeps the log behind the snapshot of a running online backup.
+pub(crate) struct BackupLogHold {
+    pins: Arc<parking_lot::Mutex<Vec<u64>>>,
+    lsn: u64,
+}
+
+impl Drop for BackupLogHold {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock();
+        if let Some(index) = pins.iter().position(|lsn| *lsn == self.lsn) {
+            pins.swap_remove(index);
+        }
+    }
+}
+
+/// The parts of the replication log to clean up. The next cleanup can start
+/// when this is dropped.
+pub(crate) struct DueLogCleanup {
+    pub(crate) segments: bool,
+    pub(crate) spool: bool,
+    _turn: BackgroundPruneGuard,
+}
+
 const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 2_048;
+/// A statement whose records would take more than this waits until the
+/// background worker has written what is before them.
+const WAITING_PROJECTION_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 fn primary_wal_prune_keep_tail() -> u64 {
     static KEEP_TAIL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1185,6 +1302,10 @@ fn primary_wal_prune_stride() -> u64 {
 
 const SLOT_PERSIST_STRIDE_LSN: u64 = 1_024;
 const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
+
+fn records_len(records: &[(u64, bytes::Bytes)]) -> usize {
+    records.iter().map(|(_, bytes)| bytes.len()).sum()
+}
 
 enum ProjectionMsg {
     Append(Vec<(u64, bytes::Bytes)>),
@@ -1426,6 +1547,9 @@ impl PrimaryReplication {
             pinned_snapshots: Mutex::new(HashMap::new()),
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
+            rebuild_pins: Default::default(),
+            backup_pins: Default::default(),
+            cleanup_min_bytes: std::sync::atomic::AtomicU64::new(CLEANUP_MIN_BYTES),
             slots: Arc::new(RwLock::new(slots)),
             slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1433,7 +1557,7 @@ impl PrimaryReplication {
                 u64::try_from(now_ms).unwrap_or(u64::MAX),
             )),
             last_pruned_wal_segment: std::sync::atomic::AtomicU64::new(0),
-            last_spool_pruned_lsn: std::sync::atomic::AtomicU64::new(0),
+            last_spool_check_lsn: std::sync::atomic::AtomicU64::new(0),
             // Legacy JSON cannot encode a timeline. Native catalogs are
             // rebound to authoritative history by new_with_store instead.
             slot_timeline: reddb_file::TimelineId::initial(),
@@ -1447,6 +1571,8 @@ impl PrimaryReplication {
             written_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
             projection_broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             waiting_projections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            waiting_projection_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            projection_failures_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             unsynced_projection_records: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             boot_projection_reconcile_needed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             projection_syncs_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1533,6 +1659,16 @@ impl PrimaryReplication {
             if stored_catalog.as_deref() != Some(bytes.as_slice()) {
                 super::metadata::write(&store, super::metadata::SLOTS, &bytes)?;
             }
+            for slot in slots.values().filter(|s| s.invalidation_reason.is_some()) {
+                let key = replica_rebootstrap_proof_key(&slot.replica_id);
+                let stored = super::metadata::read(&store, &key)?.filter(|b| !b.is_empty());
+                // A damaged proof only means that this replica starts again.
+                let proof = stored.and_then(|b| ReplicaRebootstrapProof::decode(&b).ok());
+                if let Some(proof) = proof.filter(|p| p.timeline == primary.slot_timeline.0) {
+                    let pins = primary.rebuild_pins.get_mut();
+                    pins.insert(slot.replica_id.clone(), proof.checkpoint_lsn);
+                }
+            }
         }
         for path in [&primary.slot_catalog_path, &primary.slot_path]
             .into_iter()
@@ -1570,6 +1706,19 @@ impl PrimaryReplication {
             self.projection_records_total
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// How often the background worker could not write the files that replicas
+    /// read, since the server started.
+    pub fn projection_failures_total(&self) -> u64 {
+        self.projection_failures_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The replication log on disk, with every record that has been sent.
+    pub(crate) fn complete_logical_spool(&self) -> io::Result<Option<&LogicalWalSpool>> {
+        self.drain_async_projections(false)?;
+        Ok(self.logical_wal_spool.as_deref())
     }
 
     /// Returns `true` once on boot so recovery reconciles any unretired outbox
@@ -1738,6 +1887,8 @@ impl PrimaryReplication {
         let written_projection_lsn = Arc::clone(&self.written_projection_lsn);
         let projection_broken = Arc::clone(&self.projection_broken);
         let waiting_projections = Arc::clone(&self.waiting_projections);
+        let waiting_projection_bytes = Arc::clone(&self.waiting_projection_bytes);
+        let projection_failures_total = Arc::clone(&self.projection_failures_total);
         let unsynced_projection_records = Arc::clone(&self.unsynced_projection_records);
         let projection_syncs_total = Arc::clone(&self.projection_syncs_total);
         let projection_records_total = Arc::clone(&self.projection_records_total);
@@ -1871,6 +2022,14 @@ impl PrimaryReplication {
                     Ok(())
                 };
 
+                // Seen at once, also when no later statement comes.
+                let failed = |error: &io::Error| {
+                    warn!(%error, "background primary WAL projection failed");
+                    if let Ok(mut latched) = last_projection_error.lock() {
+                        *latched = Some(error.to_string());
+                    }
+                    projection_failures_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                };
                 let mut coalesced: Vec<(u64, bytes::Bytes)> = Vec::new();
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -1909,15 +2068,16 @@ impl PrimaryReplication {
                             let res = write_batch(&coalesced, force_sync);
                             waiting_projections
                                 .fetch_sub(batches, std::sync::atomic::Ordering::AcqRel);
+                            waiting_projection_bytes.fetch_sub(
+                                records_len(&coalesced),
+                                std::sync::atomic::Ordering::AcqRel,
+                            );
                             coalesced.clear();
                             if coalesced.capacity() > 1024 {
                                 coalesced.shrink_to_fit();
                             }
                             if let Err(error) = &res {
-                                warn!(%error, "background primary WAL projection failed");
-                                if let Ok(mut latched) = last_projection_error.lock() {
-                                    *latched = Some(error.to_string());
-                                }
+                                failed(error);
                             }
                             // Reply to foreground `Flush` callers BEFORE running
                             // opportunistic background slot persistence (`B-55`) so
@@ -1929,9 +2089,7 @@ impl PrimaryReplication {
                                     Ok(()) if sync_disk => {
                                         let sync_res = sync_now();
                                         if let Err(error) = &sync_res {
-                                            if let Ok(mut latched) = last_projection_error.lock() {
-                                                *latched = Some(error.to_string());
-                                            }
+                                            failed(error);
                                             boot_projection_reconcile_needed
                                                 .store(true, std::sync::atomic::Ordering::Release);
                                         }
@@ -1952,9 +2110,7 @@ impl PrimaryReplication {
                             let res = if sync_disk {
                                 let sync_res = sync_now();
                                 if let Err(error) = &sync_res {
-                                    if let Ok(mut latched) = last_projection_error.lock() {
-                                        *latched = Some(error.to_string());
-                                    }
+                                    failed(error);
                                     boot_projection_reconcile_needed
                                         .store(true, std::sync::atomic::Ordering::Release);
                                 }
@@ -2042,66 +2198,66 @@ impl PrimaryReplication {
         if let Some(error) = self.take_latched_projection_error() {
             return Err(io::Error::other(error));
         }
-        // Only offload disk projections asynchronously when at least one
-        // streaming replica (`StreamWal` / `StreamWalBidi`) is connected so
-        // overlapping primary secondary writes with TCP + replica `fdatasync`
-        // wins latency. Standalone primaries with 0 active streams project
-        // inline (still amortizing `sync_data` every 256 records) so local WAL
-        // files and spool I/O errors are observed synchronously.
-        if self
-            .active_wal_streams
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0
-        {
-            if let Some(tx) = self.ensure_async_projection_tx() {
-                let bounded = self.logical_wal_spool.is_some();
-                // B-62: Transfer each owned Vec<u8> into `bytes::Bytes` ONCE
-                // (with bounded slack) on the active-stream path so cloning
-                // handles into the ring, projection worker, and every streaming
-                // replica avoids per-recipient `Bytes::from_owner` allocations.
-                let shared: Vec<(u64, bytes::Bytes)> = records
-                    .iter_mut()
-                    .map(|(lsn, encoded)| {
-                        (*lsn, owned_vec_to_bounded_bytes(std::mem::take(encoded)))
-                    })
-                    .collect();
-                // Publish to RAM ring and wake StreamWalBidi BEFORE disk
-                // projection so synchronous `ack_n` / `quorum` commits overlap
-                // TCP streaming + replica WAL staging with primary
-                // secondary-projection writes.
-                self.wal_buffer.append_bytes_batch(&shared, bounded);
-                {
-                    let (lock, cvar) = &self.wal_appended;
-                    let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
-                    if last_lsn > *latest {
-                        *latest = last_lsn;
-                        cvar.notify_all();
-                        self.wal_published.notify_waiters();
-                    }
+        // The records are safe in the log, so nobody has to wait for the two
+        // files. An error of the worker comes with a later statement, and it
+        // is in the server's log and in its metrics at once.
+        if let Some(tx) = self.ensure_async_projection_tx() {
+            let bytes: usize = records.iter().map(|(_, encoded)| encoded.len()).sum();
+            let waiting = self
+                .waiting_projection_bytes
+                .load(std::sync::atomic::Ordering::Acquire);
+            if waiting > 0 && waiting.saturating_add(bytes) > WAITING_PROJECTION_BYTES_MAX {
+                self.drain_async_projections(false)?;
+            }
+            let bounded = self.logical_wal_spool.is_some();
+            // B-62: Transfer each owned Vec<u8> into `bytes::Bytes` ONCE
+            // (with bounded slack) on the active-stream path so cloning
+            // handles into the ring, projection worker, and every streaming
+            // replica avoids per-recipient `Bytes::from_owner` allocations.
+            let shared: Vec<(u64, bytes::Bytes)> = records
+                .iter_mut()
+                .map(|(lsn, encoded)| (*lsn, owned_vec_to_bounded_bytes(std::mem::take(encoded))))
+                .collect();
+            // Publish to RAM ring and wake StreamWalBidi BEFORE disk
+            // projection so synchronous `ack_n` / `quorum` commits overlap
+            // TCP streaming + replica WAL staging with primary
+            // secondary-projection writes.
+            self.wal_buffer.append_bytes_batch(&shared, bounded);
+            {
+                let (lock, cvar) = &self.wal_appended;
+                let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
+                if last_lsn > *latest {
+                    *latest = last_lsn;
+                    cvar.notify_all();
+                    self.wal_published.notify_waiters();
                 }
-                self.waiting_projections
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if tx.send(ProjectionMsg::Append(shared)).is_ok() {
-                    return Ok(());
-                }
-                self.waiting_projections
-                    .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                // Channel closed unexpectedly: recover owned payloads from RAM
-                // ring and project inline.
-                let cached = self.wal_buffer.read_since_bytes_bounded(
-                    records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
-                    records.len(),
-                    usize::MAX,
-                );
-                let mut owned: Vec<(u64, Vec<u8>)> = cached
-                    .into_iter()
-                    .map(|(lsn, data)| (lsn, data.to_vec()))
-                    .collect();
-                if !owned.is_empty() {
-                    return self.try_append_logical_records_with_mode(&mut owned, false);
-                }
+            }
+            self.waiting_projections
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.waiting_projection_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
+            if tx.send(ProjectionMsg::Append(shared)).is_ok() {
                 return Ok(());
             }
+            self.waiting_projections
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.waiting_projection_bytes
+                .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+            // Channel closed unexpectedly: recover owned payloads from RAM
+            // ring and project inline.
+            let cached = self.wal_buffer.read_since_bytes_bounded(
+                records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
+                records.len(),
+                usize::MAX,
+            );
+            let mut owned: Vec<(u64, Vec<u8>)> = cached
+                .into_iter()
+                .map(|(lsn, data)| (lsn, data.to_vec()))
+                .collect();
+            if !owned.is_empty() {
+                return self.try_append_logical_records_with_mode(&mut owned, false);
+            }
+            return Ok(());
         }
         self.try_append_logical_records_with_mode(records, false)
     }
@@ -2739,88 +2895,105 @@ impl PrimaryReplication {
             .map(|plan| plan.segment_bytes)
     }
 
+    /// What may be cleaned up after a replica confirmed its position. `None`
+    /// when there is nothing to do or another cleanup is still running.
+    pub(crate) fn begin_due_log_cleanup(&self, current_lsn: u64) -> Option<DueLogCleanup> {
+        // The turn comes first: a cleanup that can't start now must not mark
+        // its segments as checked.
+        let turn = self.try_begin_background_prune()?;
+        let segments = self
+            .wal_segment_bytes()
+            .is_some_and(|bytes| self.should_check_wal_segment_prune(current_lsn, bytes));
+        let spool = self.spool_prune_candidate();
+        (segments || spool).then_some(DueLogCleanup {
+            segments,
+            spool,
+            _turn: turn,
+        })
+    }
+
     pub(crate) fn spool_prune_candidate(&self) -> bool {
-        if self
-            .prune_in_flight
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.logical_wal_spool.is_none() {
             return false;
         }
-        let Some(spool) = &self.logical_wal_spool else {
-            return false;
-        };
         let Some(floor) = self.retention_floor_lsn() else {
             return false;
         };
-        let keep_tail = primary_wal_prune_keep_tail();
-        let stride = primary_wal_prune_stride();
-        let target = floor.saturating_sub(keep_tail);
-        if target == 0 {
-            return false;
-        }
-        let prev_pruned = self
-            .last_spool_pruned_lsn
+        // Every confirmation comes here, also those that must not wait for the
+        // lock of the log file. So the cleanup itself looks whether it is worth
+        // it, and only once per stride (`B-39`).
+        let checked = self
+            .last_spool_check_lsn
             .load(std::sync::atomic::Ordering::Acquire);
-        // Fast lock-free stride gate: avoids locking `LogicalWalSpool` on
-        // every inline binary ACK when fewer than `stride` LSNs have advanced
-        // since the last prune (`B-39`).
-        if target < prev_pruned.saturating_add(stride) {
-            return false;
+        floor >= checked.saturating_add(primary_wal_prune_stride())
+    }
+
+    /// Lets a cleanup run for fewer bytes, so that a test needs no large log.
+    #[doc(hidden)]
+    pub fn set_cleanup_min_bytes_for_test(&self, bytes: u64) {
+        self.cleanup_min_bytes
+            .store(bytes, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The next online backup continues after `lsn`. Call it under the
+    /// publication lock that gave the backup its snapshot.
+    pub(crate) fn hold_log_for_backup(&self, lsn: u64) -> BackupLogHold {
+        self.backup_pins.lock().push(lsn);
+        BackupLogHold {
+            pins: Arc::clone(&self.backup_pins),
+            lsn,
         }
-        let Ok(Some(oldest)) = spool.oldest_lsn() else {
+    }
+
+    /// Last record that may leave `logical.wal` now, if a rewrite is worth it.
+    fn spool_prune_target(&self, floor: u64) -> Option<u64> {
+        let target = floor.saturating_sub(primary_wal_prune_keep_tail());
+        self.is_cleanup_worth_it(target).then_some(target)
+    }
+
+    fn is_cleanup_worth_it(&self, target: u64) -> bool {
+        let Some(spool) = &self.logical_wal_spool else {
             return false;
         };
-        target >= oldest.saturating_add(stride)
+        // A cleanup writes the kept part again. It never writes more than it
+        // removes, also when a replica is far behind.
+        let (removable, kept) = spool.split_at(target);
+        let least = self
+            .cleanup_min_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        removable >= least.max(kept).max(1)
     }
 
     /// Bounded automatic pruning of `logical_wal_spool` + `wal_buffer` once
-    /// every active replica slot, pg slot, and fork has safely moved past a
-    /// stride + safety tail. Controlled optionally by
-    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) and
-    /// `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048).
+    /// every active replica slot, pg slot, and position in `held_lsns` has
+    /// safely moved past a safety tail, when that makes the log shorter by
+    /// [`CLEANUP_MIN_BYTES`]. `RED_PRIMARY_WAL_PRUNE_STRIDE` (default 2048) is
+    /// the number of records between two looks at it, and
+    /// `RED_PRIMARY_WAL_PRUNE_KEEP_TAIL` (default 1024) the safety tail.
     pub(crate) fn maybe_prune_logical_wal_spool(
         &self,
-        fork_lsns: &[u64],
+        held_lsns: &[u64],
     ) -> io::Result<Option<u64>> {
-        let Some(spool) = &self.logical_wal_spool else {
+        if self.logical_wal_spool.is_none() {
             return Ok(None);
-        };
+        }
         let _ = self.drain_async_projections(false);
         let Some(mut floor) = self.retention_floor_lsn() else {
             return Ok(None);
         };
-        if let Some(&min_fork) = fork_lsns.iter().min() {
-            floor = floor.min(min_fork);
+        self.last_spool_check_lsn
+            .store(floor, std::sync::atomic::Ordering::Release);
+        if let Some(&held) = held_lsns.iter().min() {
+            floor = floor.min(held);
         }
-        let keep_tail = primary_wal_prune_keep_tail();
-        let stride = primary_wal_prune_stride();
-        let target = floor.saturating_sub(keep_tail);
-        if target == 0 {
-            return Ok(None);
-        }
-        let Some(oldest) = spool.oldest_lsn()? else {
+        let Some(target) = self.spool_prune_target(floor) else {
             return Ok(None);
         };
-        if target < oldest.saturating_add(stride) {
-            return Ok(None);
-        }
-        let prev_pruned = self
-            .last_spool_pruned_lsn
-            .load(std::sync::atomic::Ordering::Acquire);
-        if target <= prev_pruned {
-            return Ok(None);
-        }
         // Persist any buffered slot advances BEFORE pruning WAL so restart
         // recovery never sees a slot floor older than the pruned spool.
         self.flush_dirty_slots();
-        let pruned = self.prune_retained_wal_through(target)?;
-        if pruned > 0 {
-            self.last_spool_pruned_lsn
-                .store(pruned, std::sync::atomic::Ordering::Release);
-            Ok(Some(pruned))
-        } else {
-            Ok(None)
-        }
+        let pruned = self.prune_released_wal_through(target)?;
+        Ok((pruned > 0).then_some(pruned))
     }
 
     /// Snapshot of all currently registered replicas, for /metrics +
@@ -2856,31 +3029,153 @@ impl PrimaryReplication {
         }
         slots
             .values()
-            .filter(|slot| slot.invalidation_reason.is_none())
-            .map(|slot| slot.restart_lsn)
+            .filter_map(|slot| match slot.invalidation_reason {
+                None => Some(slot.restart_lsn),
+                Some(_) => self.rebuild_pins.lock().get(&slot.replica_id).copied(),
+            })
             .chain(self.pg_slots.lock().floor())
+            .chain(self.backup_pins.lock().iter().copied())
             .min()
     }
 
-    pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
-        self.sync_durable_projections()?;
-        // A snapshot slot can claim an earlier retained position until pruning starts.
-        let _publication = self
-            .metadata_store
-            .as_ref()
-            .map(|store| store.vault_publication_lock.lock());
-        self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
-        let prune_lsn = self
-            .retention_floor_lsn()
-            .map(|floor| floor.min(archived_lsn))
-            .unwrap_or(archived_lsn);
-        if prune_lsn > 0 {
-            if let Some(spool) = &self.logical_wal_spool {
-                spool.prune_through(prune_lsn)?;
-            }
-            self.wal_buffer.prune_through(prune_lsn);
+    /// From now on the errors of a full disk can say what this log holds.
+    pub(crate) fn tell_the_disk_room(
+        self: &Arc<Self>,
+        store: &crate::storage::unified::UnifiedStore,
+    ) {
+        if self.logical_wal_spool.is_some() {
+            let primary = Arc::downgrade(self);
+            store.has_log_for_replicas(Arc::new(move |missing| {
+                primary.upgrade()?.what_the_log_holds(missing)
+            }));
         }
-        Ok(prune_lsn)
+    }
+
+    /// The space of the log for the replicas and the replica that is furthest
+    /// behind, if the log holds at least `missing` bytes. Waits for no other
+    /// thread: a statement can hold locks when it runs out of room.
+    pub(crate) fn what_the_log_holds(
+        &self,
+        missing: u64,
+    ) -> Option<crate::storage::unified::store::disk_room::HeldByLog> {
+        let spool = self
+            .logical_wal_spool
+            .as_ref()
+            .and_then(|spool| fs::metadata(&spool.path).ok())
+            .map_or(0, |file| file.len());
+        let segments = self
+            .primary_replica_file_plan
+            .as_ref()
+            .map_or(0, |plan| plan.wal_bytes_on_disk().unwrap_or(0));
+        let bytes = spool.saturating_add(segments);
+        if bytes == 0 || bytes < missing {
+            return None;
+        }
+        let mut text = format!(
+            "The log for the replicas holds {} MB, and each DELETE adds to it",
+            bytes.div_ceil(1 << 20)
+        );
+        let now = self
+            .wal_buffer
+            .current_lsn()
+            .max(self.durable_projection_lsn());
+        let mut replica = None;
+        if let Ok(slots) = self.slots.try_read() {
+            let last = slots
+                .values()
+                .filter(|slot| slot.invalidation_reason.is_none())
+                .min_by_key(|slot| slot.restart_lsn);
+            // So many are kept for each replica.
+            if let Some(slot) = last
+                .filter(|slot| now.saturating_sub(slot.restart_lsn) > primary_wal_prune_keep_tail())
+            {
+                text.push_str(&format!(
+                    ". A replica is {} changes behind",
+                    now - slot.restart_lsn
+                ));
+                replica = Some(slot.replica_id.clone());
+            }
+        }
+        Some(crate::storage::unified::store::disk_room::HeldByLog { text, replica })
+    }
+
+    pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
+        self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
+        self.prune_released_wal_through(archived_lsn)
+    }
+
+    /// The same after a backup has archived the records, but only when it makes
+    /// the log shorter by [`CLEANUP_MIN_BYTES`].
+    pub(crate) fn prune_archived_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
+        self.enforce_retention_limits(crate::utils::now_unix_millis() as u128);
+        self.sync_durable_projections()?;
+        let released = self
+            .retention_floor_lsn()
+            .map_or(archived_lsn, |floor| floor.min(archived_lsn));
+        if self.logical_wal_spool.is_some() && !self.is_cleanup_worth_it(released) {
+            return Ok(0);
+        }
+        self.prune_released_wal_through(released)
+    }
+
+    /// Removes only what every replica has. A replica that is far behind keeps
+    /// its place, also while it catches up.
+    fn prune_released_wal_through(&self, upto_lsn: u64) -> io::Result<u64> {
+        self.sync_durable_projections()?;
+        let released = || {
+            self.retention_floor_lsn()
+                .map_or(upto_lsn, |floor| floor.min(upto_lsn))
+        };
+        let prune_lsn = released();
+        if prune_lsn == 0 {
+            return Ok(0);
+        }
+        let mut kept = match &self.logical_wal_spool {
+            Some(spool) => match spool.copy_kept(prune_lsn)? {
+                Some(kept) => Some((spool, kept)),
+                None => return Ok(0),
+            },
+            None => None,
+        };
+        for attempt in 0..CLEANUP_TRIES {
+            // The wait for the lock was long, or the writers are fast. What is
+            // copied stays, so each try has much less to do.
+            if let Some((spool, kept)) = kept.as_mut().filter(|_| attempt > 0) {
+                spool.copy_on(kept)?;
+            }
+            #[cfg(test)]
+            tests::kept_records_copied(self);
+            {
+                // A snapshot slot can claim an earlier retained position until
+                // the records are gone, also while they were copied.
+                let _publication = self
+                    .metadata_store
+                    .as_ref()
+                    .map(|store| store.vault_publication_lock.lock());
+                if released() < prune_lsn {
+                    return Ok(0);
+                }
+                kept = match kept {
+                    Some((spool, kept)) => spool.finish_prune(kept)?.map(|kept| (spool, kept)),
+                    None => None,
+                };
+                if kept.is_none() {
+                    self.wal_buffer.prune_through(prune_lsn);
+                    return Ok(prune_lsn);
+                }
+            }
+        }
+        // This work was for nothing. The next cleanup waits until the log has
+        // twice as much to remove.
+        if let Some(oldest) = kept.and_then(|(spool, _)| spool.oldest_lsn().ok().flatten()) {
+            let removable = prune_lsn.saturating_sub(oldest);
+            self.last_spool_check_lsn.store(
+                prune_lsn.saturating_add(removable),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        tracing::warn!("writers are faster than the cleanup of the replication log; it is tried again when the log is longer");
+        Ok(0)
     }
 
     pub fn replica_count(&self) -> usize {
@@ -3211,6 +3506,11 @@ impl PrimaryReplication {
         }
         let bytes = proof.encode()?;
         super::metadata::write(store, &key, &bytes)?;
+        // From here on the log keeps what follows this snapshot. Otherwise a
+        // replica that is rebuilt during many writes would never catch up.
+        self.rebuild_pins
+            .lock()
+            .insert(replica_id.to_string(), checkpoint_lsn);
         Ok(true)
     }
 
@@ -3297,6 +3597,7 @@ impl PrimaryReplication {
             .map_err(io::Error::other)?;
         super::metadata::write(store, super::metadata::SLOTS, &bytes)?;
         *slots = repaired;
+        self.rebuild_pins.lock().remove(replica_id);
         drop(slots);
         self.set_replica_rebootstrapping(replica_id, false);
         Ok(true)
@@ -3563,7 +3864,7 @@ mod b55_deadlock_tests {
     }
 
     #[test]
-    fn b62_active_stream_bytes_handoff_preserves_zero_stream_path_and_bounds_capacity() {
+    fn b62_shared_bytes_are_handed_over_once_and_bound_their_capacity() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("b62_primary.rdb");
         let rt = RedDBRuntime::with_options(
@@ -3574,13 +3875,13 @@ mod b55_deadlock_tests {
         // A primary sends the rules of its vault when it opens.
         let opened = primary.current_logical_lsn();
 
-        // 1. With 0 active streams, outbox-backed appends stay on the exact
-        //    no-stream `Arc<[u8]>` path without converting to `bytes::Bytes`.
+        // 1. The background worker shares the bytes with the ring, also when no
+        //    replica is connected.
         let mut no_stream_rec = [(opened + 1, vec![0x11u8; 256])];
         primary
             .try_append_logical_records_outbox_backed(&mut no_stream_rec)
             .expect("append without streams");
-        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(false));
+        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
 
         // 2. With an active stream, tightly-sized Vec<u8> transfers into
         //    `bytes::Bytes` ONCE with zero reallocation and identical pointer

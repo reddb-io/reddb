@@ -438,6 +438,10 @@ fn patch_payload(
 fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
     for sealed in [false, true] {
         let runtime = seeded_runtime(4 * 1024 * 1024, false);
+        // Every 200 ms it would remove the versions that this test counts.
+        runtime
+            .execute_query("SET CONFIG runtime.mvcc.autovacuum.enabled = false")
+            .expect("no automatic cleaning");
         let manager = runtime
             .db()
             .store()
@@ -455,13 +459,17 @@ fn mutation_memory_native_patch_updates_growing_and_sealed_counters() {
             "sealed={sealed}: {before} -> {grown}"
         );
         patch_payload(&runtime, id, "small").expect("shrink");
+        // The first, small version may be gone by now.
+        let shrunk = manager.resident_bytes();
+        assert!(
+            shrunk >= 64 * 1024,
+            "sealed={sealed}: the large version stays until a VACUUM: \
+             {before} -> {grown} -> {shrunk}"
+        );
+        runtime.execute_query("VACUUM growth").expect("vacuum");
         assert!(
             manager.resident_bytes() < grown,
-            "in-place payload was released"
-        );
-        assert!(
-            manager.resident_bytes() > before,
-            "zone bounds still retain the larger payload"
+            "sealed={sealed}: the large version was released"
         );
     }
 }
@@ -700,7 +708,7 @@ fn mutation_memory_wal_recovery_preserves_success_and_excludes_denied_update() {
 }
 
 #[test]
-fn mutation_memory_late_constraint_error_finishes_published_indexes() {
+fn mutation_memory_late_constraint_error_changes_no_row() {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024))
             .expect("runtime");
@@ -720,7 +728,8 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
             .expect("seed");
     }
     // The first chunk has distinct new keys; the last target collides with
-    // its first published key. Preparing everything must preserve this check.
+    // its first key. The rows are compared before the first chunk is stored, so
+    // the refused statement changes neither a row nor an index (B-1125).
     let error = runtime
         .execute_query(
             "UPDATE growth SET record_key = CASE WHEN id = 2999 THEN 10000 ELSE id + 10000 END",
@@ -731,15 +740,15 @@ fn mutation_memory_late_constraint_error_finishes_published_indexes() {
         "{error}"
     );
     let rows = runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 10000")
-        .expect("published index remains readable")
+        .execute_query("SELECT id FROM growth WHERE record_key = 0")
+        .expect("the index has the old key")
         .result
         .records;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(0)));
     assert!(runtime
-        .execute_query("SELECT id FROM growth WHERE record_key = 0")
-        .expect("old version hidden")
+        .execute_query("SELECT id FROM growth WHERE record_key = 10000")
+        .expect("the index has no new key")
         .result
         .records
         .is_empty());
@@ -913,6 +922,8 @@ fn bulk_update_wal_child() {
         let store = runtime.inner.db.snapshot().store();
         store.embedded_wal_overflow_checkpoint_count()
     };
+    // The worker that removes the replaced rows logs that, too.
+    let _no_removal = runtime.inner.mvcc_maintenance.lock();
     let (frames_before, checkpoints_before) = (log_frames(), checkpoints());
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")

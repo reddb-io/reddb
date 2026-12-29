@@ -517,7 +517,13 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
         "ops.replication.snapshot",
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
     ),
-    binding!("SubmitAskSideEffects", "ai.ask", GrpcAuthClass::Read),
+    // Replicas send the answers and audit entries of their users here. Any other
+    // caller could store an answer that everybody then gets.
+    binding!(
+        "SubmitAskSideEffects",
+        "ai.ask",
+        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+    ),
     binding!(
         "AckReplicaLsn",
         "ops.replication.snapshot",
@@ -606,12 +612,10 @@ where
                 GrpcAuthClass::Replication(_) => resolve_peer_auth(&request)?,
                 _ => None,
             };
-            authorize_binding(
-                &self.runtime,
-                binding,
-                &MetadataMap::from_headers(request.headers().clone()),
-                peer_auth,
-            )
+            let metadata = MetadataMap::from_headers(request.headers().clone());
+            let context = authorize_binding(&self.runtime, binding, &metadata, peer_auth)?;
+            count_call(&self.runtime, binding, &context, &metadata)?;
+            Ok(context)
         });
         match authorization {
             Ok(context) => {
@@ -662,6 +666,34 @@ fn binding_for_path(path: &str) -> Result<&'static GrpcCommandBinding, Status> {
         .ok_or_else(|| Status::unimplemented(format!("undeclared gRPC method {rpc}")))
 }
 
+/// The quota per caller, as over HTTP. Health probes and the other servers of
+/// a cluster don't count.
+fn count_call(
+    runtime: &GrpcRuntime,
+    binding: &GrpcCommandBinding,
+    context: &GrpcDispatchContext,
+    metadata: &MetadataMap,
+) -> Result<(), Status> {
+    use crate::runtime::quota_bucket::{token_caller, user_caller, ANONYMOUS_CALLER};
+
+    if matches!(binding.auth, GrpcAuthClass::Replication(_))
+        || matches!(binding.rpc, "Health" | "Ready" | "Topology")
+    {
+        return Ok(());
+    }
+    let caller = match (&context.identity, grpc_token(metadata)) {
+        // Without a login nobody has checked the token.
+        (None, _) => ANONYMOUS_CALLER.to_string(),
+        (Some(_), Some(token)) => token_caller(token),
+        (Some((user, _)), None) => user_caller(user.tenant.as_deref(), &user.username),
+    };
+    runtime
+        .runtime
+        .quota_bucket()
+        .admit(&caller)
+        .map_err(Status::resource_exhausted)
+}
+
 fn authorize_binding(
     runtime: &GrpcRuntime,
     binding: &GrpcCommandBinding,
@@ -709,10 +741,8 @@ fn authorize_binding(
         && crate::server::route_catalog::reaches_beyond_a_tenant(binding.command_id)
     {
         match &resolved.identity {
-            // These work on the files of the server, with the rows of every
-            // tenant.
             None if runtime.auth_store.is_enabled()
-                && binding.command_id.starts_with("physical.") =>
+                && crate::server::route_catalog::needs_a_login(binding.command_id) =>
             {
                 return Err(Status::unauthenticated("log in first"))
             }
@@ -851,6 +881,11 @@ fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>
 /// a user with the role `read`.
 const ONLY_READS: [&str; 2] = ["serverless.attach", "ai.embeddings"];
 
+/// Commands that carry a statement. The engine checks the rights that the
+/// statement needs, as over HTTP, so a user with a `GRANT` needs no second one
+/// for the command. A policy can still deny the command.
+const CHECKED_BY_STATEMENT: [&str; 2] = ["query.execute", "query.explain"];
+
 struct GrpcCommandPolicyEngine<'a> {
     auth_store: &'a AuthStore,
     auth: &'a AuthResult,
@@ -903,6 +938,7 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
             policies::Decision::Allow { .. } => true,
             policies::Decision::DefaultDeny | policies::Decision::AdminBypass => {
                 default_allow
+                    || CHECKED_BY_STATEMENT.contains(&command.id)
                     || (self.auth_store.enforcement_mode() == PolicyEnforcementMode::LegacyRbac
                         && legacy_rbac_decision(*role, action))
             }
@@ -1181,7 +1217,7 @@ mod tests {
         guard!("StreamWalBidi", ReplicationStream),
         guard!("PullWalRecords", ReplicationStream),
         guard!("ReplicationSnapshot", ReplicationStream),
-        guard!("SubmitAskSideEffects", Read),
+        guard!("SubmitAskSideEffects", ReplicationStream),
         guard!("AckReplicaLsn", ReplicationAck),
         guard!("CreateCollection", Write),
         guard!("DropCollection", Admin),
@@ -1659,6 +1695,7 @@ mod tests {
             "StreamWalBidi",
             "PullWalRecords",
             "ReplicationSnapshot",
+            "SubmitAskSideEffects",
         ] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
@@ -1678,6 +1715,62 @@ mod tests {
         assert_eq!(
             harness.decide(binding("AckReplicaLsn"), Principal::Read),
             Outcome::PermissionDenied,
+        );
+    }
+
+    /// The engine checks the rights of a statement. A second right for the
+    /// command that carries it would make a `GRANT` useless over gRPC.
+    #[test]
+    fn b290_a_statement_needs_no_second_right_for_its_command() {
+        let harness = Harness::new();
+        let store = &harness.grpc.auth_store;
+        store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        for rpc in [
+            "Query",
+            "QueryCausal",
+            "BatchQuery",
+            "PrepareQuery",
+            "ExecutePrepared",
+            "ExplainQuery",
+        ] {
+            for user in [Principal::Read, Principal::Write] {
+                assert_eq!(
+                    harness.decide(binding(rpc), user),
+                    Outcome::Allow,
+                    "{rpc}: {user:?}"
+                );
+            }
+            assert_eq!(
+                harness.decide(binding(rpc), Principal::Anonymous),
+                Outcome::Unauthenticated,
+                "{rpc}"
+            );
+        }
+        for rpc in ["Scan", "Stats", "CreateRow", "BulkInsertBinary"] {
+            assert_eq!(
+                harness.decide(binding(rpc), Principal::Write),
+                Outcome::Unauthenticated,
+                "{rpc}"
+            );
+        }
+        // A policy can still close it.
+        let policy = r#"{"id":"no_queries","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["command:client:query.execute"]}]}"#;
+        store
+            .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect("policy"))
+            .expect("put policy");
+        store
+            .attach_policy(
+                crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("writer")),
+                "no_queries",
+            )
+            .expect("attach policy");
+        assert_eq!(
+            harness.decide(binding("Query"), Principal::Write),
+            Outcome::Unauthenticated,
+        );
+        assert_eq!(
+            harness.decide(binding("Query"), Principal::Read),
+            Outcome::Allow,
         );
     }
 
@@ -1702,6 +1795,7 @@ mod tests {
             "StreamWalBidi",
             "PullWalRecords",
             "ReplicationSnapshot",
+            "SubmitAskSideEffects",
             "AckReplicaLsn",
         ] {
             let context = authorize_binding(&grpc, binding(rpc), &MetadataMap::new(), None)
@@ -1728,6 +1822,7 @@ mod tests {
                 "StreamWalBidi",
                 "PullWalRecords",
                 "ReplicationSnapshot",
+                "SubmitAskSideEffects",
                 "AckReplicaLsn",
             ]
         );

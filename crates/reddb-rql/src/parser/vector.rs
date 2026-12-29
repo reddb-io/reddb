@@ -320,6 +320,14 @@ impl<'a> Parser<'a> {
             let values = self.parse_metadata_value_list()?;
             self.expect(Token::RParen)?;
             Ok(MetadataFilter::NotIn(field, values))
+        } else if self.consume(&Token::Is)? {
+            let has_value = self.consume(&Token::Not)?;
+            self.expect(Token::Null)?;
+            Ok(if has_value {
+                MetadataFilter::Exists(field)
+            } else {
+                MetadataFilter::NotExists(field)
+            })
         } else if self.consume(&Token::Contains)? {
             let value = match self.filter_parameter()? {
                 true => String::new(),
@@ -328,7 +336,9 @@ impl<'a> Parser<'a> {
             Ok(MetadataFilter::Contains(field, value))
         } else {
             Err(ParseError::expected(
-                vec!["=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "CONTAINS"],
+                vec![
+                    "=", "<>", "<", "<=", ">", ">=", "IN", "NOT IN", "IS", "CONTAINS",
+                ],
                 self.peek(),
                 self.position(),
             ))
@@ -513,6 +523,26 @@ mod tests {
             .expect_err("a sign before a text")
             .to_string();
         assert!(error.contains("number after sign"), "{error}");
+    }
+
+    #[test]
+    fn a_vector_condition_can_ask_for_a_missing_value() {
+        let sql = "VECTOR SEARCH v SIMILAR TO [1.0] WHERE a IS NULL OR b IS NOT NULL";
+        let QueryExpr::Vector(query) = parse_query(sql).unwrap() else {
+            panic!("expected a vector query");
+        };
+        let expected = MetadataFilter::Or(vec![
+            MetadataFilter::NotExists("a".into()),
+            MetadataFilter::Exists("b".into()),
+        ]);
+        assert_eq!(
+            format!("{:?}", query.filter),
+            format!("{:?}", Some(expected))
+        );
+        for condition in ["a IS", "a IS NOT", "a IS 1", "a IS NOT 'x'"] {
+            let sql = format!("VECTOR SEARCH v SIMILAR TO [1.0] WHERE {condition}");
+            assert!(parse_query(&sql).is_err(), "{sql}");
+        }
     }
 
     #[test]

@@ -14,21 +14,21 @@ DROP INDEX [IF EXISTS] <name> ON <table>
 
 ### BTREE (Default)
 
-Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`).
+Balanced tree index. Best for range queries (`<`, `>`, `BETWEEN`) and for the first or last rows
+in an order.
 
 ```sql
 CREATE INDEX idx_created ON events (created_at)
 CREATE INDEX idx_price ON products (price) USING BTREE
 ```
 
-**Best for:** Conditions with a range that fits a small part of the rows.
-**Limit:** `ORDER BY` with `LIMIT` and no such condition reads the whole table, also with this
-index. [Add a lower limit](./make-queries-fast.md#the-newest-rows-of-a-table).
+**Best for:** Conditions with a range that fits a small part of the rows, `IS NULL`, and
+`ORDER BY` with `LIMIT`. Some statements of the last kind
+[still read the whole table](./make-queries-fast.md#the-newest-rows-of-a-table).
+**Rows without a value** are in the index too. If an index was created by an older version and
+the table has such rows, drop the index and create it again. Until then the answers are right,
+but some queries read the whole table.
 **Complexity:** O(log n) lookup, insert, delete.
-
-> **v1.60.6 to v1.62.23:** restart the server after you create a `BTREE` or
-> `UNIQUE` index on one column. Until then, conditions on that column can miss
-> rows. See [Known Issues](/reference/limitations.md#known-issues).
 
 ### HASH
 
@@ -36,11 +36,8 @@ Hash table index for exact matches (`=` and `IN`).
 
 ```sql
 CREATE INDEX idx_email ON users (email) USING HASH
-CREATE UNIQUE INDEX idx_api_key ON tokens ("key") USING HASH
+CREATE UNIQUE INDEX idx_api_key ON tokens (key) USING HASH
 ```
-
-Put names like `key` in quotes. Without them, the `UNIQUE` index
-[accepts duplicates](/reference/limitations.md#known-issues).
 
 **Best for:** `WHERE col = value` queries, primary key lookups, unique constraints.
 **Complexity:** O(1) average lookup.
@@ -79,6 +76,8 @@ Indexes `GEOPOINT` columns and document fields holding a `{lat, lon}` object or 
 |:--------------|:-----------|
 | `WHERE id = 42` | none for a `PRIMARY KEY`, otherwise HASH |
 | `WHERE price > 100` | BTREE |
+| `WHERE paid_at IS NULL`, a small part of the rows | BTREE |
+| `ORDER BY created_at DESC LIMIT 10` | BTREE |
 | `WHERE status = 'refunded'`, a small part of the rows | HASH |
 | `SEARCH SPATIAL RADIUS 48.85 2.35 10.0 ...` | H3 |
 | `GROUP BY category` | none needed |
@@ -98,10 +97,14 @@ CREATE INDEX IF NOT EXISTS idx_email ON users (email) USING HASH
 DROP INDEX IF EXISTS idx_email ON users
 ```
 
+`CREATE INDEX` with the name of an index that the table already has is an error. With
+`IF NOT EXISTS`, the old index stays as it is. To change an index, drop it first.
+
 ## Indexes and transactions
 
-**While a transaction is open, queries don't use indexes.** Run single statements without
-`BEGIN`. [Keep transactions short](./make-queries-fast.md#keep-transactions-short)
+Queries inside `BEGIN ... COMMIT` use the same indexes as outside. With
+`BEGIN ISOLATION LEVEL SERIALIZABLE` they read the whole table.
+[Keep transactions short](./make-queries-fast.md#keep-transactions-short)
 
 ## See Also
 

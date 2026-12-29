@@ -779,15 +779,16 @@ impl RedDBRuntime {
 
         // A MATCH leaves out the properties that the caller may not read. The
         // statement gate has refused a MATCH that names one of them.
-        let readable = |denied: &Option<super::authz::denied_columns::DeniedColumns>,
-                        properties: &HashMap<String, reddb_types::Value>| {
-            let mut properties = properties.clone();
-            if let Some(denied) = denied {
+        let readable =
+            |denied: &Option<super::authz::denied_columns::DeniedColumns>,
+             mut properties: HashMap<String, reddb_types::Value>| {
+                if let Some(denied) = denied {
+                    properties.retain(|name, value| {
+                        denied.check_fields([(name.as_str(), &*value)]).is_ok()
+                    });
+                }
                 properties
-                    .retain(|name, value| denied.check_fields([(name.as_str(), &*value)]).is_ok());
-            }
-            properties
-        };
+            };
 
         // First pass — gather nodes.
         for collection in &collections {
@@ -807,12 +808,16 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
-                    if !matches_graph_node_projection(
-                        &node.label,
-                        &node.node_type,
-                        node_labels.as_ref(),
-                        node_types.as_ref(),
-                    ) {
+                    let selected = |node: &crate::storage::unified::GraphNodeKind| {
+                        matches_graph_node_projection(
+                            &node.label,
+                            &node.node_type,
+                            node_labels.as_ref(),
+                            node_types.as_ref(),
+                        )
+                    };
+                    // With a mask the filter has to wait until after it.
+                    if mask.is_none() && !selected(node) {
                         return Ok(());
                     }
                     if !node_passes_rls(self, collection, role.as_deref(), &mut node_rls, &entity)?
@@ -827,6 +832,9 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
+                    if mask.is_some() && !selected(node) {
+                        return Ok(());
+                    }
                     let id_str = entity.logical_id().raw().to_string();
                     graph
                         .add_node_with_label(
@@ -837,9 +845,8 @@ impl RedDBRuntime {
                         .map_err(|err| RedDBError::Query(err.to_string()))?;
                     allowed_nodes.insert(id_str.clone());
                     if collect_properties {
-                        if let EntityData::Node(node_data) = &entity.data {
-                            node_properties
-                                .insert(id_str, readable(&denied, &node_data.properties));
+                        if let EntityData::Node(node_data) = entity.data {
+                            node_properties.insert(id_str, readable(&denied, node_data.properties));
                         }
                     }
                     Ok(())
@@ -867,7 +874,9 @@ impl RedDBRuntime {
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
-                    if !matches_graph_edge_projection(&edge.label, edge_labels.as_ref()) {
+                    if mask.is_none()
+                        && !matches_graph_edge_projection(&edge.label, edge_labels.as_ref())
+                    {
                         return Ok(());
                     }
                     if !edge_passes_rls(self, collection, role.as_deref(), &mut edge_rls, &entity)?
@@ -880,6 +889,11 @@ impl RedDBRuntime {
                     let EntityKind::GraphEdge(ref edge) = entity.kind else {
                         return Ok(());
                     };
+                    if mask.is_some()
+                        && !matches_graph_edge_projection(&edge.label, edge_labels.as_ref())
+                    {
+                        return Ok(());
+                    }
                     let Some(from_node) = resolve_materialized_graph_endpoint(
                         &edge.from_node,
                         &allowed_nodes,
@@ -909,10 +923,10 @@ impl RedDBRuntime {
                         .add_edge_with_label(from_node, to_node, &edge_label, weight)
                         .map_err(|err| RedDBError::Query(err.to_string()))?;
                     if collect_properties {
-                        if let EntityData::Edge(edge_data) = &entity.data {
+                        if let EntityData::Edge(edge_data) = entity.data {
                             edge_properties.insert(
                                 (from_node.to_string(), edge_label, to_node.to_string()),
-                                readable(&denied, &edge_data.properties),
+                                readable(&denied, edge_data.properties),
                             );
                         }
                     }
@@ -957,7 +971,7 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
                 })?;
                 // A stopped probe must propagate the sticky budget error.
                 super::function_budget::charge(0)?;
-                if let Some((identity, _)) = identity {
+                if let Some((identity, ..)) = identity {
                     logical = Some(identity.raw().to_string());
                     break;
                 }

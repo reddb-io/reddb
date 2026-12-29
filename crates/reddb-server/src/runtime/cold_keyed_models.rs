@@ -1494,6 +1494,7 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
     const CHILD_BYTES: &str = "REDDB_DISK_FULL_BYTES";
     const CHILD_BATCH: &str = "REDDB_DISK_FULL_BATCH";
     const CHILD_BOUNDED: &str = "REDDB_DISK_FULL_BOUNDED";
+    const CHILD_KILLED: &str = "REDDB_DISK_FULL_KILLED";
     let open = |path: std::path::PathBuf, mode, bounded| {
         let create = || {
             RedDBRuntime::with_options(
@@ -1598,6 +1599,10 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         assert!(runtime.execute_query(sql).is_err());
         assert!(runtime.checkpoint().is_err());
         assert_rows(&runtime, false);
+        if std::env::var(CHILD_KILLED).expect("end") == "true" {
+            // As a kill does: no destructor runs.
+            std::process::abort();
+        }
         // Exercise Drop as well: it must not flush the rejected batch. Exiting
         // then ensures the parent validates a genuinely cold recovery.
         drop(runtime);
@@ -1608,9 +1613,17 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
         ("strict", DurabilityMode::Strict),
         ("grouped", DurabilityMode::WalDurableGrouped),
     ] {
-        for (bytes, batch, bounded) in [false, true].into_iter().flat_map(|bounded| {
-            [(0, false), (17, false), (0, true), (17, true)]
-                .map(|(bytes, batch)| (bytes, batch, bounded))
+        // The write stops before, inside of and behind the mark at its beginning.
+        for (bytes, batch, killed, bounded) in [false, true].into_iter().flat_map(|bounded| {
+            [
+                (0, false, false),
+                (17, false, false),
+                (0, true, false),
+                (17, true, false),
+                (17, false, true),
+                (50, true, true),
+            ]
+            .map(|(bytes, batch, killed)| (bytes, batch, killed, bounded))
         }) {
             let directory = tempfile::tempdir().expect("disk full fixture");
             let path = directory.path().join("disk-full.rdb");
@@ -1634,11 +1647,17 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
                 .env(CHILD_BYTES, bytes.to_string())
                 .env(CHILD_BATCH, batch.to_string())
                 .env(CHILD_BOUNDED, bounded.to_string())
+                .env(CHILD_KILLED, killed.to_string())
                 .output().expect("disk full child");
-            assert_eq!(
-                output.status.code(),
-                Some(197),
-                "{mode_name}/{bytes}/batch={batch}/bounded={bounded}: {}\n{}",
+            // 101 is a failed assertion in the child, 0 a child that ran no test.
+            let ended = match output.status.code() {
+                Some(197) => !killed,
+                Some(0 | 101) => false,
+                _ => killed,
+            };
+            assert!(
+                ended,
+                "{mode_name}/{bytes}/batch={batch}/killed={killed}/bounded={bounded}: {}\n{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -1734,6 +1753,7 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
             runtime.execute_query(sql).expect(sql);
         }
         let prefix = std::env::var(CHILD_PREFIX).expect("prefix");
+        let faults = runtime.db().store().pager().expect("pager").faults.clone();
         match std::env::var(CHILD_TARGET).expect("target").as_str() {
             // The catalog is published to a newly allocated root on each generation.
             "catalog" => std::env::set_var("REDDB_TEST_CATALOG_HOME_IO_PREFIX", &prefix),
@@ -1747,15 +1767,12 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
                     .expect("collection")
                     .backing_root_page()
                     .expect("leaf");
-                crate::storage::engine::pager::test_fail_next_pager_write(
+                faults.fail_next_write(
                     Some(u64::from(leaf) * crate::storage::engine::PAGE_SIZE as u64),
                     prefix.parse().expect("prefix bytes"),
                 );
             }
-            "seal" => crate::storage::engine::pager::test_fail_next_pager_write(
-                None,
-                prefix.parse().expect("prefix bytes"),
-            ),
+            "seal" => faults.fail_next_write(None, prefix.parse().expect("prefix bytes")),
             target => panic!("unknown checkpoint target {target}"),
         }
         let error = runtime
@@ -1886,10 +1903,8 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
             .expect("page")
             .parse()
             .expect("page id");
-        crate::storage::engine::pager::test_fail_next_pager_write(
-            Some(page * crate::storage::engine::PAGE_SIZE as u64),
-            17,
-        );
+        let faults = runtime.db().store().pager().expect("pager").faults.clone();
+        faults.fail_next_write(Some(page * crate::storage::engine::PAGE_SIZE as u64), 17);
         let error = runtime
             .checkpoint()
             .expect_err("the torn write must fail the checkpoint");
@@ -4311,7 +4326,14 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
             .persist()
             .expect("publish captured delete");
         install_indexed_cold(&runtime, "cold_dml_probe", 4096);
-        let visible = || observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2");
+        // Only the column of the answer. The ways to read a row differ in the
+        // internal fields that a record carries along.
+        let visible = || -> Vec<_> {
+            observe(&runtime, "SELECT id FROM cold_dml_probe WHERE id = 2")
+                .into_iter()
+                .map(|mut row| row.remove("id"))
+                .collect()
+        };
         let expected = visible();
         let scope = super::delete_publication::DeletePublicationScope::begin();
         UnifiedStore::begin_deferred_store_wal_capture();
@@ -4885,6 +4907,9 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let (release_first_tx, release_first_rx) = mpsc::channel();
             let first_runtime = Arc::clone(&runtime);
             let first = std::thread::spawn(move || {
+                // As a DELETE with events does.
+                let locks = first_runtime.locks_before_keys("cold_dml_probe");
+                let _locks = locks.lock();
                 first_runtime.with_deferred_store_wal_for_dml(true, || {
                     let deleted =
                         first_runtime.execute_query("DELETE FROM cold_dml_probe WHERE id = 2")?;
@@ -4908,6 +4933,8 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let (release_second_tx, release_second_rx) = mpsc::channel();
             let second_runtime = Arc::clone(&runtime);
             let second = std::thread::spawn(move || {
+                let locks = second_runtime.locks_before_keys("cold_dml_probe");
+                let _locks = locks.lock();
                 second_runtime.with_deferred_store_wal_for_dml(true, || {
                     second_attempt_tx.send(()).expect("second attempt");
                     let deleted =
@@ -4927,9 +4954,9 @@ fn cold_dml_delete_serializes_same_row_until_captured_wal_commits() {
             let early = second_ready_rx
                 .recv_timeout(Duration::from_millis(500))
                 .ok();
-            // Queue a DDL writer behind the second writer's topology reader.
-            // A predecessor waiting behind DDL for its final index maintenance
-            // would otherwise form a topology -> row -> topology wait cycle.
+            // Queue a DDL writer behind the topology readers of both. The
+            // first must not wait behind it for its final index maintenance:
+            // the second waits for the row of the first.
             let topology = runtime
                 .index_store_ref()
                 .collection_topology_lock("cold_dml_probe");

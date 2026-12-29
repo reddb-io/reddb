@@ -163,6 +163,8 @@ const FINDS_NOTHING: &[&str] = &[
     "JSON_ARRAY_LENGTH('{}')",
     "JSON_EXTRACT('{}', '$.a')",
     "JSON_EXTRACT_TEXT('{}', '$.a')",
+    "JSON_EXTRACT_PATH_TEXT('{}', 'a')",
+    "JSONB_EXTRACT_PATH_TEXT('{}', 'a')",
     "JSON_SET('[]', '$[4294967296]', n)",
     "KV('red.config', 'none')",
     "NULLIF(n, n)",

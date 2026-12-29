@@ -17,12 +17,15 @@ pub(crate) struct AutocommitUpdate {
 }
 
 impl AutocommitUpdate {
-    /// An autocommit update of rows of `collection` and of nothing else.
+    /// An autocommit update of the row version `closes` of `collection` and of
+    /// nothing else.
     pub(crate) fn new(
         manager: Arc<crate::storage::transaction::snapshot::SnapshotManager>,
         collection: &str,
+        closes: Option<crate::storage::transaction::snapshot::ClosedVersion>,
     ) -> Arc<Self> {
-        let xid = manager.begin_cache_coherent_update_in(collection);
+        let xid = manager.begin_cache_coherent_listed_in(collection);
+        manager.will_close(xid, collection, closes);
         Arc::new(Self {
             manager,
             xid,
@@ -434,10 +437,14 @@ pub(crate) fn apply_patch_operations_to_storage_map(
         return Ok(());
     }
 
+    // Only the fields that an operation names become JSON. JSON can't give
+    // every value back, so the others must not go through it.
+    let named: std::collections::HashSet<&String> =
+        operations.iter().filter_map(|op| op.path.first()).collect();
     let mut patch_target = JsonValue::Object(
-        fields
+        named
             .iter()
-            .map(|(key, value)| (key.clone(), value.to_json()))
+            .filter_map(|key| Some(((*key).clone(), fields.get(*key)?.to_stored_json())))
             .collect(),
     );
     apply_patch_operations_to_json(&mut patch_target, operations)
@@ -449,11 +456,12 @@ pub(crate) fn apply_patch_operations_to_storage_map(
         ));
     };
 
-    let mut merged = HashMap::with_capacity(object.len());
+    let mut changed = Vec::with_capacity(object.len());
     for (key, value) in object {
-        merged.insert(key, json_to_storage_value(&value)?);
+        changed.push((key, json_to_storage_value(&value)?));
     }
-    *fields = merged;
+    fields.retain(|key, _| !named.contains(key));
+    fields.extend(changed);
     Ok(())
 }
 

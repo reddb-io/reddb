@@ -11,10 +11,11 @@ use crate::replication::cdc::{
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
 use crate::runtime::continuous_materialized_view as materialized_view;
+use crate::runtime::keyword_columns;
 use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
-use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
+use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
 // Checkpoints upgrade each peer independently. The range payload must carry
@@ -216,7 +217,10 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
                 )?;
             }
             if let Some(runtime) = &runtime {
-                runtime.install_tenant_policy(name, column);
+                // The definition of the table comes after this.
+                let declared = keyword_columns::column_names(&contract);
+                let column = keyword_columns::declared_tenant_column(declared, column);
+                runtime.install_tenant_policy(name, &column);
             }
         }
         if !exists {
@@ -1223,7 +1227,7 @@ impl LogicalChangeApplier {
                         .collect()
                 })
                 .unwrap_or_default();
-            let _topology: Vec<_> = topology.iter().map(|lock| lock.read_recursive()).collect();
+            let _topology: Vec<_> = topology.iter().map(|lock| lock.read()).collect();
             let _storage_publication = store.vault_publication_lock.lock();
             let indexed_collections: Vec<(&str, bool)> = collections
                 .iter()
@@ -1415,24 +1419,11 @@ impl LogicalChangeApplier {
             return Ok((to_apply.len(), None));
         }
 
-        let _storage_publication = store.vault_publication_lock.lock();
-        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-        for rec in &to_apply {
-            Self::apply_record_with_metrics(db, rec, mode, &self.metrics).map_err(|source| {
-                LogicalApplyError::Apply {
-                    lsn: rec.lsn,
-                    source,
-                }
-            })?;
-        }
-        store
-            .append_deferred_store_wal_actions(capture.finish())
-            .map_err(|error| LogicalApplyError::Apply {
-                lsn: last_rec.lsn,
-                source: RedDBError::Internal(error.to_string()),
-            })?;
-        self.publish_applied(last_rec, last_hash);
-        Ok((to_apply.len(), None))
+        // `has_catalog_envelope` sent every other batch the other way.
+        Err(LogicalApplyError::Apply {
+            lsn: last_rec.lsn,
+            source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
+        })
     }
 
     fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {
@@ -1573,9 +1564,7 @@ impl LogicalChangeApplier {
         } else {
             None
         };
-        // Transaction apply already holds this read guard. Recursive reads
-        // must not wait behind an index DDL writer waiting for the outer guard.
-        let _topology = topology.as_ref().map(|lock| lock.read_recursive());
+        let _topology = topology.as_ref().map(|lock| lock.read());
         let _storage_publication = if batch_ctx.is_none() {
             Some(store.vault_publication_lock.lock())
         } else {
@@ -1664,6 +1653,26 @@ impl LogicalChangeApplier {
                 .into_iter()
                 .collect(),
         };
+        // A local transaction that is still open may have marked a version. The
+        // mark of this change replaces it: `COMMIT` of that transaction then
+        // finds that somebody came before it, and is refused.
+        let is_open = |xid: u64| {
+            xid != 0
+                && transaction_xid != Some(xid)
+                && runtime.is_some_and(|runtime| runtime.snapshot_manager().is_active(xid))
+        };
+        let is_aborted =
+            |xid: u64| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
+        let can_close = |xmax: u64| xmax == 0 || is_aborted(xmax) || is_open(xmax);
+        let note_contested = |version: &UnifiedEntity| {
+            if let Some(runtime) = runtime.filter(|_| is_open(version.xmax)) {
+                runtime.snapshot_manager().record_contested_predecessor(
+                    version.id,
+                    None,
+                    version.xmax,
+                );
+            }
+        };
         // Perf: fresh `INSERT`s carry a unique `EntityId` with
         // `logical_id == entity.id` (idempotent replay of the same `entity_id`
         // is already captured by the `store.get` lookup above). Skip the O(N)
@@ -1674,12 +1683,13 @@ impl LogicalChangeApplier {
             if matches!(entity.kind, EntityKind::TableRow { .. })
                 && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
-                let is_aborted =
-                    |xid| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
                 // The store knows one live version of a row. Close the others
                 // that an older fault left, or that row stays visible twice.
+                // What an open transaction of this server wrote doesn't count.
                 let mut superseded = store
-                    .try_superseded_open_versions(&record.collection, is_aborted)
+                    .try_superseded_open_versions(&record.collection, |xid| {
+                        is_aborted(xid) || is_open(xid)
+                    })
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 if !superseded.is_empty() {
                     tracing::warn!(
@@ -1695,11 +1705,16 @@ impl LogicalChangeApplier {
                 previous.append(&mut superseded);
                 // The live version can't be used when it comes from an earlier
                 // attempt at this change, because the version before that one is
-                // then live again.
+                // then live again, nor when an open transaction made it.
                 let head = store
                     .try_live_table_row_head(&record.collection, entity.logical_id())
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
-                    .filter(|head| one_version && head.id != entity.id && !is_aborted(head.xmin));
+                    .filter(|head| {
+                        one_version
+                            && head.id != entity.id
+                            && !is_aborted(head.xmin)
+                            && !is_open(head.xmin)
+                    });
                 if let Some(head) = head {
                     previous.push(head);
                 } else {
@@ -1713,9 +1728,7 @@ impl LogicalChangeApplier {
                             &record.collection,
                             entity.logical_id(),
                             |version| {
-                                if version.id != entity.id
-                                    && (version.xmax == 0 || is_aborted(version.xmax))
-                                {
+                                if version.id != entity.id && can_close(version.xmax) {
                                     previous.push(version.clone());
                                 }
                                 true
@@ -1758,34 +1771,33 @@ impl LogicalChangeApplier {
             ChangeOperation::Delete => {
                 // Runtime readers may still hold snapshots of this table row.
                 // Retain a durable tombstone until normal MVCC reclamation.
-                let deletion = if let (Some(runtime), Some(entity)) = (
-                    runtime.as_ref(),
-                    previous
-                        .first()
-                        .filter(|entity| matches!(entity.kind, EntityKind::TableRow { .. })),
-                ) {
-                    let mut tombstone = entity.clone();
-                    if tombstone.xmax == 0 || runtime.snapshot_manager().is_aborted(tombstone.xmax)
-                    {
-                        tombstone.set_xmax(
-                            transaction_xid.unwrap_or_else(|| {
+                let deletion =
+                    if let (Some(runtime), Some(entity)) = (
+                        runtime.as_ref(),
+                        previous
+                            .first()
+                            .filter(|entity| matches!(entity.kind, EntityKind::TableRow { .. })),
+                    ) {
+                        let mut tombstone = entity.clone();
+                        if can_close(tombstone.xmax) {
+                            note_contested(&tombstone);
+                            tombstone.set_xmax(transaction_xid.unwrap_or_else(|| {
                                 runtime.snapshot_manager().allocate_replayed_xid()
-                            }),
-                        );
-                        let manager = store
-                            .get_collection(&record.collection)
-                            .expect("existing row collection");
-                        manager
-                            .update(tombstone.clone())
-                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                        store
-                            .persist_entities_to_pager(&record.collection, &[tombstone])
-                            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                    }
-                    Ok(true)
-                } else {
-                    store.delete(&record.collection, EntityId::new(record.entity_id))
-                };
+                            }));
+                            let manager = store
+                                .get_collection(&record.collection)
+                                .expect("existing row collection");
+                            manager
+                                .update(tombstone.clone())
+                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                            store
+                                .persist_entities_to_pager(&record.collection, &[tombstone])
+                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                        }
+                        Ok(true)
+                    } else {
+                        store.delete(&record.collection, EntityId::new(record.entity_id))
+                    };
                 match deletion {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1930,13 +1942,7 @@ impl LogicalChangeApplier {
                     let superseding_xid = if entity.xmin != 0 { entity.xmin } else { 1 };
                     let stale: Vec<_> = previous
                         .iter()
-                        .filter(|version| {
-                            version.id != new_id
-                                && (version.xmax == 0
-                                    || runtime.is_some_and(|runtime| {
-                                        runtime.snapshot_manager().is_aborted(version.xmax)
-                                    }))
-                        })
+                        .filter(|version| version.id != new_id && can_close(version.xmax))
                         .cloned()
                         .collect();
                     if !stale.is_empty() {
@@ -1945,6 +1951,7 @@ impl LogicalChangeApplier {
                             .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
                         let mut changed = Vec::with_capacity(stale.len());
                         for mut version in stale {
+                            note_contested(&version);
                             version.set_xmax(superseding_xid);
                             manager
                                 .update(version.clone())
@@ -2038,7 +2045,7 @@ impl LogicalChangeApplier {
                         indexes.index_entity_delete(
                             &record.collection,
                             entity.id,
-                            &crate::application::ports::entity_row_fields_snapshot(entity),
+                            &crate::runtime::index_fields_snapshot(entity),
                         )?;
                     }
                     let current = match record.operation {
@@ -2064,7 +2071,7 @@ impl LogicalChangeApplier {
                         indexes.index_entity_insert(
                             &record.collection,
                             entity.id,
-                            &crate::application::ports::entity_row_fields_snapshot(entity),
+                            &crate::runtime::index_fields_snapshot(entity),
                         )?;
                     }
                     Ok(())
@@ -2405,6 +2412,41 @@ mod tests {
         assert_eq!(owners(), [Some("victim".to_string())]);
         apply(6, owned_by(None));
         assert!(owners().is_empty());
+    }
+
+    /// A primary publishes a table that it has made already when an earlier
+    /// write was still open, and a replica can receive one again after a restart.
+    #[test]
+    fn a_table_with_a_primary_key_can_arrive_twice() {
+        let primary =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("primary");
+        let replica = RedDB::new();
+        for turn in 0..20 {
+            let name = format!("made{turn}");
+            primary
+                .execute_query(&format!(
+                    "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
+                ))
+                .expect("create");
+            let contract = primary.db().collection_contract(&name).expect("contract");
+            let record = |contract: crate::physical::CollectionContract| {
+                let mut record = record(1, b"");
+                record.operation = ChangeOperation::CreateTable;
+                record.collection = name.clone();
+                record.entity_id = 0;
+                record.entity_bytes =
+                    Some(crate::physical::serialize_collection_contracts(&[contract]));
+                record.metadata = None;
+                record
+            };
+            for _ in 0..2 {
+                apply_catalog_create(&replica, &record(contract.clone())).expect("same table");
+            }
+            let mut other = contract;
+            other.append_only = !other.append_only;
+            let refused = apply_catalog_create(&replica, &record(other)).expect_err("another one");
+            assert!(refused.to_string().contains("conflicts with"), "{refused}");
+        }
     }
 
     #[test]
@@ -3576,6 +3618,67 @@ mod tests {
             assert_eq!(applier.last_applied_lsn(), 0);
             assert!(store.range_cursor("samples", 4).unwrap().is_none());
             assert!(store.get("samples", point.id).is_none());
+        }
+    }
+
+    #[test]
+    fn a_replica_finds_the_points_through_an_index() {
+        let point = |id: u64, metric: &str| {
+            UnifiedEntity::new(
+                EntityId::new(id),
+                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                    series: "samples".into(),
+                    metric: metric.into(),
+                })),
+                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                    metric: metric.into(),
+                    series_id: None,
+                    timestamp_ns: id * 100,
+                    value: id as f64,
+                    tags: Default::default(),
+                    fields: std::collections::HashMap::from([(
+                        "region".to_string(),
+                        reddb_types::Value::text(format!("r{id}")),
+                    )]),
+                })),
+            )
+        };
+        let points = [point(41, "cpu"), point(42, "ram"), point(43, "cpu")];
+        let conditions = ["metric = 'cpu'", "timestamp_ns > 4150", "region = 'r42'"];
+        let indexes = [
+            "",
+            "metric) USING BTREE",
+            "metric) USING HASH",
+            "timestamp_ns) USING BTREE",
+            "region) USING HASH",
+        ];
+        for index in indexes {
+            let replica = crate::RedDBRuntime::in_memory().unwrap();
+            replica.execute_query("CREATE TIMESERIES samples").unwrap();
+            if !index.is_empty() {
+                let sql = format!("CREATE INDEX i ON samples ({index}");
+                replica.execute_query(&sql).unwrap();
+            }
+            let db = replica.db();
+            let applier = LogicalChangeApplier::new(0);
+            for (lsn, point) in (1..).zip(&points) {
+                let change = change_record_from_entity(
+                    lsn,
+                    1,
+                    ChangeOperation::Insert,
+                    "samples",
+                    "row",
+                    point,
+                    db.store().format_version(),
+                    None,
+                );
+                applier.apply(&db, &change, ApplyMode::Replica).unwrap();
+            }
+            let found = conditions.map(|condition| {
+                let sql = format!("SELECT metric FROM samples WHERE {condition}");
+                replica.execute_query(&sql).unwrap().result.records.len()
+            });
+            assert_eq!(found, [2, 2, 1], "index ({index}");
         }
     }
 

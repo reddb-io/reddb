@@ -1649,6 +1649,9 @@ fn kill_stage(test: &'static str, stage: Option<&'static str>, profile: Profile)
         .chain(std::iter::once("concurrent".to_string()))
         .collect();
     let recovered = open_profile(&path, profile);
+    // Without a checkpoint first (B-1056).
+    let health = recovered.db().health();
+    assert!(health.is_healthy(), "{context}: {:?}", health.issues);
     verify(&recovered, &model, &format!("{context}, recovered"));
     check_invariants(&recovered, &tables, &format!("{context}, recovered"));
     verify_concurrent(

@@ -627,25 +627,6 @@ impl SingleFlightReadCoalescer {
     }
 }
 
-/// Conservative check ensuring only deterministic, non-locking, read-only SQL
-/// queries participate in single-flight coalescing.
-pub(super) fn is_sql_coalesceable(sql: &str) -> bool {
-    let upper = sql.to_ascii_uppercase();
-    const FORBIDDEN: &[&str] = &[
-        "NOW(",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_DATE",
-        "CURRENT_TIME",
-        "RANDOM(",
-        "RAND(",
-        "UUID(",
-        "GEN_RANDOM_UUID(",
-        "FOR UPDATE",
-        "FOR SHARE",
-    ];
-    !FORBIDDEN.iter().any(|needle| upper.contains(needle))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,22 +792,6 @@ mod tests {
         assert!(t1.join().expect("t1").is_err());
         let r2 = t2.join().expect("t2").expect("t2 ok").expect("t2 some");
         assert_eq!(r2.result.records[0].get("v"), Some(&Value::Integer(42)));
-    }
-
-    #[test]
-    fn volatile_sql_is_rejected_from_coalescing() {
-        assert!(is_sql_coalesceable(
-            "SELECT id, balance FROM accounts WHERE id = $1"
-        ));
-        assert!(!is_sql_coalesceable(
-            "SELECT NOW(), id FROM accounts WHERE id = 1"
-        ));
-        assert!(!is_sql_coalesceable(
-            "SELECT random() FROM accounts WHERE id = 1"
-        ));
-        assert!(!is_sql_coalesceable(
-            "SELECT * FROM accounts WHERE id = 1 FOR UPDATE"
-        ));
     }
 
     #[test]

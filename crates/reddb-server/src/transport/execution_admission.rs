@@ -1076,6 +1076,9 @@ struct Inner {
     /// Lock-free mirror of `state.reserve_policy.effective_bulk_limit(active_max)`,
     /// updated under `state.lock()` on every policy change (`B-84b` / `B-105`).
     effective_bulk_limit: PaddedAtomicUsize,
+    /// Slots of statements that wait for another client ([`LentSlot`]). Both
+    /// limits are higher by as many.
+    lent: PaddedAtomicUsize,
     /// Thread-striped immediate-admission counters eliminating cross-core MESI
     /// bouncing on uncontended point-read bursts (`B-105`). Heap-boxed so
     /// `ExecutionAdmission::new` keeps a tiny debug stack frame.
@@ -1208,6 +1211,17 @@ impl Drop for ExecutionPermit {
     }
 }
 
+/// While it exists, one more statement can run. For a statement that waits
+/// until another client ends its transaction: with all slots taken by such
+/// waits, that client could not run the statement that ends them (B-1022).
+pub(crate) struct LentSlot(ExecutionAdmission);
+
+impl Drop for LentSlot {
+    fn drop(&mut self) {
+        self.0.inner.lent.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Removes a waiter synchronously on timeout or disconnect. Once a worker
 /// has taken it, only dropping the execution permit can release the slot.
 pub(crate) struct Registration {
@@ -1305,6 +1319,7 @@ impl ExecutionAdmission {
                 queued_max: queued,
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
+                lent: PaddedAtomicUsize::new(0),
                 admit_stripes: (0..ADMISSION_STAT_STRIPES)
                     .map(|_| AdmitStatStripe::new())
                     .collect::<Vec<_>>()
@@ -1338,6 +1353,7 @@ impl ExecutionAdmission {
                 queued_max,
                 fast_state: PaddedAtomicU64::new(0),
                 effective_bulk_limit: PaddedAtomicUsize::new(initial_bulk_limit),
+                lent: PaddedAtomicUsize::new(0),
                 admit_stripes: (0..ADMISSION_STAT_STRIPES)
                     .map(|_| AdmitStatStripe::new())
                     .collect::<Vec<_>>()
@@ -1720,6 +1736,19 @@ impl ExecutionAdmission {
         self.inner.active_max
     }
 
+    /// Lets another statement run while the caller waits.
+    pub(crate) fn lend_slot(&self) -> LentSlot {
+        let state = self.inner.state.lock();
+        self.inner.lent.0.fetch_add(1, Ordering::AcqRel);
+        self.progress(state);
+        LentSlot(self.clone())
+    }
+
+    #[inline]
+    fn lent(&self) -> usize {
+        self.inner.lent.0.load(Ordering::Acquire)
+    }
+
     pub(crate) fn active(&self) -> usize {
         (self.inner.fast_state.0.load(Ordering::Acquire) & EXEC_ACTIVE_MASK) as usize
     }
@@ -1806,7 +1835,7 @@ impl ExecutionAdmission {
         ExecutionAdmissionMetricsSnapshot {
             active_max: self.active_max(),
             queued_max: self.queued_max(),
-            effective_analytics_max: self.bulk_limit_locked(&state),
+            effective_analytics_max: state.reserve_policy.effective_bulk_limit(self.active_max()),
             policy: state.reserve_policy,
             oltp: AdmissionClassMetrics {
                 active: oltp_active,
@@ -1849,7 +1878,7 @@ impl ExecutionAdmission {
 
     #[inline]
     fn bulk_limit_locked(&self, state: &State) -> usize {
-        state.reserve_policy.effective_bulk_limit(self.active_max())
+        state.reserve_policy.effective_bulk_limit(self.active_max()) + self.lent()
     }
 
     // The only exception to FIFO is the OLTP slot reserve (legacy last-slot
@@ -1862,7 +1891,7 @@ impl ExecutionAdmission {
         bulk_active: usize,
         bulk_limit: usize,
     ) -> Option<usize> {
-        if active >= self.active_max() || state.waiting.is_empty() {
+        if active >= self.active_max() + self.lent() || state.waiting.is_empty() {
             return None;
         }
         // When analytics/bulk is at or above its cap while total active slots
@@ -1914,9 +1943,10 @@ impl ExecutionAdmission {
     }
 
     pub(crate) fn try_acquire_classified(&self, latency: bool) -> Option<ExecutionPermit> {
-        let active_max = self.active_max();
+        let lent = self.lent();
+        let active_max = self.active_max() + lent;
         let delta = Self::permit_delta(latency);
-        let bulk_limit = self.inner.effective_bulk_limit.0.load(Ordering::Acquire);
+        let bulk_limit = self.inner.effective_bulk_limit.0.load(Ordering::Acquire) + lent;
         loop {
             let cur = self.inner.fast_state.0.load(Ordering::Acquire);
             let waiting = (cur >> EXEC_WAITING_SHIFT) as usize;
@@ -2182,6 +2212,36 @@ mod tests {
         assert_eq!(recv.into_iter().collect::<Vec<_>>(), [3, 1, 2]);
         drop(busy);
         assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
+
+    /// Two statements wait for a client that has locked a row. The statement
+    /// that lets them go on gets a slot, also when it queued before the wait.
+    #[tokio::test]
+    async fn a_waiting_statement_lends_its_slot() {
+        let gate = ExecutionAdmission::new(2, 4);
+        let first = gate.try_acquire_classified(false).expect("slot");
+        assert!(gate.try_acquire_classified(false).is_none());
+        let peer = gate.clone();
+        let mut queued = std::pin::pin!(peer.acquire());
+        assert!(poll_once(queued.as_mut()).is_none());
+        let lent = gate.lend_slot();
+        let second = poll_once(queued.as_mut()).expect("lent").expect("slot");
+        let lent_too = gate.lend_slot();
+        let third = gate.try_acquire_classified(false).expect("lent again");
+        assert!(gate.try_acquire_classified(false).is_none());
+        assert_eq!(gate.effective_analytics_max(), 1);
+        drop((lent, lent_too, second, third));
+        assert!(gate.try_acquire_classified(false).is_none());
+        drop(first);
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+        assert!(gate.try_acquire_classified(false).is_some());
+    }
+
+    fn poll_once<T>(future: std::pin::Pin<&mut impl Future<Output = T>>) -> Option<T> {
+        match future.poll(&mut Context::from_waker(Waker::noop())) {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        }
     }
 
     #[tokio::test]

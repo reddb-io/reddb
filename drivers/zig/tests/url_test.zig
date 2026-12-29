@@ -163,3 +163,52 @@ test "embedded URI fails closed when the shared ABI is not linked" {
         reddb.connect(t.allocator, "memory://", null),
     );
 }
+
+test "an address that asks for TLS gets it or is an error" {
+    const cases = .{
+        .{ "red://h:1?sslmode=require", url.Kind.redwire_tls },
+        .{ "red://h:1?sslmode=Verify-Full", url.Kind.redwire_tls },
+        .{ "http://h:1?sslmode=verify-ca", url.Kind.https },
+        .{ "red://h:1?sslmode=disable", url.Kind.redwire },
+        .{ "red://h:1?proto=", url.Kind.redwire },
+        .{ "reds://h:1?sslmode=disable", url.Kind.redwire_tls },
+        .{ "reds://h:1?proto=red", url.Kind.redwire_tls },
+        .{ "https://h:1?proto=http", url.Kind.https },
+        .{ "http://h:1?proto=https", url.Kind.https },
+        .{ "reds://h:1?ca=/x.pem", url.Kind.redwire_tls },
+        .{ "red://h:1?cert=/x.pem&tls=true", url.Kind.redwire_tls },
+    };
+    inline for (cases) |case| {
+        var p = try url.parse(t.allocator, case[0]);
+        defer p.deinit(t.allocator);
+        try t.expectEqual(case[1], p.kind);
+    }
+    inline for (.{ "red", "http", "grpc" }) |scheme| {
+        inline for (.{ "ca=/x.pem", "cert=/x.pem", "key=/x.pem", "sslmode=verify_full" }) |query| {
+            try t.expectError(reddb.Error.UnparseableUri, url.parse(t.allocator, scheme ++ "://h:1?" ++ query));
+        }
+        try t.expectError(reddb.Error.UnsupportedProto, url.parse(t.allocator, scheme ++ "://h:1?proto=redss"));
+        var p = try url.parseWithTls(t.allocator, scheme ++ "://h:1?ca=/x.pem", true);
+        defer p.deinit(t.allocator);
+        try t.expect(p.kind == .redwire_tls or p.kind == .https or p.kind == .grpcs);
+    }
+}
+
+test "tls=true means the TLS scheme" {
+    const cases = .{
+        .{ "red://h:1?tls=true", url.Kind.redwire_tls },
+        .{ "red://h:1?tls=1", url.Kind.redwire_tls },
+        .{ "http://h:1?tls=TRUE", url.Kind.https },
+        .{ "red://h:1?proto=redwires", url.Kind.redwire_tls },
+        .{ "red://h:1?tls=false", url.Kind.redwire },
+        .{ "reds://h:1?tls=false", url.Kind.redwire_tls },
+    };
+    inline for (cases) |case| {
+        var p = try url.parse(t.allocator, case[0]);
+        defer p.deinit(t.allocator);
+        try t.expectEqual(case[1], p.kind);
+    }
+    inline for (.{ "yes", "ture", "" }) |value| {
+        try t.expectError(reddb.Error.UnparseableUri, url.parse(t.allocator, "red://h:1?tls=" ++ value));
+    }
+}

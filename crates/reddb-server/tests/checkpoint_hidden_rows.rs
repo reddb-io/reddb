@@ -293,14 +293,54 @@ fn a_row_maintenance_could_not_remove_does_not_copy_the_collection() {
     assert_eq!(notes(&open(&path), 1, all), committed);
 }
 
-/// Time-series points keep no delta proof. The full copy packs them into
-/// blocks. They exercise the fallback even when vectors have a WAL proof.
+/// The list of changed rows has no room for one very large commit. It then
+/// forgets the rows of that table, but not those of the others (B-1126).
 #[test]
-fn committed_rows_without_a_proof_still_copy_the_collection() {
+fn a_large_commit_does_not_copy_the_other_changed_tables() {
     let _turn = captured();
     let dir = tempfile::tempdir().expect("fixture directory");
-    let path = dir.path().join("unproven.rdb");
-    let runtime = open(&path);
+    let path = dir.path().join("beside.rdb");
+    let runtime = published_table(&path);
+    // Long rows, so that their WAL records are not all kept in memory.
+    let mut noise = 7u64;
+    for first in (PUBLISHED + CHANGED..PUBLISHED + 2 * CHANGED).step_by(128) {
+        let rows: Vec<String> = (first..first + 128)
+            .map(|id| {
+                let text: String = (0..400)
+                    .map(|_| {
+                        noise ^= noise << 13;
+                        noise ^= noise >> 7;
+                        noise ^= noise << 17;
+                        format!("{noise:016x}")
+                    })
+                    .collect();
+                format!("({id}, '{text}')")
+            })
+            .collect();
+        run(
+            &runtime,
+            1,
+            &format!("INSERT INTO c (id, content) VALUES {}", rows.join(",")),
+        );
+    }
+    run(&runtime, 1, "CREATE TABLE large (id INTEGER, n INTEGER)");
+    let rows: Vec<String> = (0..20_000).map(|id| format!("({id}, 1)")).collect();
+    run(
+        &runtime,
+        1,
+        &format!("INSERT INTO large (id, n) VALUES {}", rows.join(",")),
+    );
+
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    let all = "SELECT content FROM c";
+    let committed = notes(&runtime, 1, all);
+    assert_eq!(committed.len() as u64, PUBLISHED + 2 * CHANGED);
+    close_and_scrub(runtime, &path);
+    assert_eq!(notes(&open(&path), 1, all), committed);
+}
+
+fn published_points(path: &std::path::Path) -> RedDBRuntime {
+    let runtime = open(path);
     run(&runtime, 1, "CREATE TIMESERIES c");
     for batch in 0..PUBLISHED / 256 {
         insert_samples(&runtime, batch * 256..batch * 256 + 256);
@@ -309,6 +349,64 @@ fn committed_rows_without_a_proof_still_copy_the_collection() {
     for batch in 0..CHANGED / 256 {
         let first = PUBLISHED + batch * 256;
         insert_samples(&runtime, first..first + 256);
+    }
+    runtime
+}
+
+#[test]
+fn proven_points_append_without_copying_the_collection() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("appended.rdb");
+    let runtime = published_points(&path);
+    assert_eq!(whole_copies(&runtime), Vec::<String>::new());
+    close_and_scrub(runtime, &path);
+    let rows = open(&path)
+        .execute_query("SELECT value FROM c ORDER BY timestamp")
+        .expect("read appended points")
+        .result
+        .records;
+    assert_eq!(rows.len() as u64, PUBLISHED + CHANGED);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.get("value"), Some(&Value::Float(i as f64)));
+    }
+}
+
+#[test]
+fn deleting_a_published_point_stages_the_copy_before_publication() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("removed.rdb");
+    let runtime = published_points(&path);
+    run(&runtime, 1, "ALTER TABLE c SET APPEND_ONLY = false");
+    run(&runtime, 1, "DELETE FROM c WHERE value = 0.0");
+    let copies = whole_copies(&runtime);
+    assert!(
+        copies.iter().any(|line| line.contains("copied ahead")),
+        "{copies:?}"
+    );
+    close_and_scrub(runtime, &path);
+    let result = open(&path)
+        .execute_query("SELECT value FROM c ORDER BY timestamp")
+        .expect("read points after deletion")
+        .result;
+    assert_eq!(result.records.len() as u64, PUBLISHED + CHANGED - 1);
+    assert_eq!(result.records[0].get("value"), Some(&Value::Float(1.0)));
+}
+
+#[test]
+fn committed_rows_without_a_proof_still_copy_the_collection() {
+    let _turn = captured();
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let path = dir.path().join("unproven.rdb");
+    let runtime = published_points(&path);
+    {
+        let store = runtime.db().store();
+        let manager = store.get_collection("c").expect("points");
+        let mut point = manager.query_all(|_| true).pop().expect("committed point");
+        point.id = store.next_entity_id();
+        point.set_logical_id(point.id);
+        manager.insert(point).expect("point without a WAL proof");
     }
     let copies = whole_copies(&runtime);
     assert!(

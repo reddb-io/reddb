@@ -31,7 +31,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::entity::{CrossRef, EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::entity::{
+    CrossRef, EntityData, EntityId, EntityKind, EntityKinds, RefType, UnifiedEntity,
+};
 use super::metadata::{Metadata, MetadataFields, MetadataFilter, MetadataStorage};
 use super::segment_graph_index::SegmentGraphIndex;
 use super::segment_key_lookup::SegmentKeyLookup;
@@ -493,8 +495,17 @@ impl FlatRowHeader {
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
 pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
-/// Stable append-only positions, bounded when a scan opens the segment.
+#[cfg(test)]
+thread_local! {
+    /// Journals this thread read row by row.
+    pub(crate) static CHECKPOINT_JOURNALS_READ: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Stable append-only positions, bounded when a scan opens the segment. VACUUM
+/// moves rows: `layout` tells whether the positions still mean the same rows.
 pub struct SegmentScanCursor {
+    layout: u64,
     flat_end: usize,
     hash_end: usize,
     deleted_end: usize,
@@ -567,6 +578,15 @@ impl RowCount {
     }
 }
 
+/// What the entities in memory show of their collection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResidentSummary {
+    pub kinds: EntityKinds,
+    pub cross_refs: usize,
+    /// How many entities had to be visited for it.
+    pub visited: usize,
+}
+
 /// The sealed part of a collection's count. The writable segment maintains its
 /// contribution under its existing writer lock. Sealing transfers it once.
 #[derive(Default)]
@@ -622,6 +642,8 @@ pub struct GrowingSegment {
     flat_tail_run_idx: Option<usize>,
     /// Whether flat storage is active (bulk insert mode)
     use_flat: bool,
+    /// Changes when rows get other positions.
+    layout: u64,
     /// Deleted entity IDs (tombstones)
     // Ordinals never change or disappear during the segment lifetime. Cursors
     // skip old tombstones but keep IDs relocated after their capture boundary.
@@ -634,11 +656,17 @@ pub struct GrowingSegment {
     unique_key_lookup: parking_lot::RwLock<Vec<SegmentUniqueKey>>,
     unique_key_lookup_bytes: AtomicU64,
     key_lookup: Option<SegmentKeyLookup>,
+    /// Shared by all segments of the collection, see `note_walk`.
+    rows_walked: std::sync::Arc<AtomicU64>,
     /// Type index: homogeneous fast-path tag or lazy per-kind EntityId sets.
     kind_index: SegmentKindIndex,
     /// Conservative physical presence, independent of kind_index and MVCC.
     /// Bits only accumulate; unrestricted mutable access sets both bits.
     graph_kind_mask: u8,
+    /// The kinds, and whether there was a cross reference, of all entities that
+    /// have ever been here. A deletion takes nothing back.
+    kinds_seen: EntityKinds,
+    cross_ref_seen: bool,
     /// Retains every physical graph version until physical reclamation.
     graph_read_index: parking_lot::RwLock<Option<SegmentGraphIndex>>,
     graph_read_index_bytes: AtomicU64,
@@ -769,16 +797,41 @@ impl GrowingSegment {
         self.graph_kind_mask & kind.mask() != 0
     }
 
-    fn observe_graph_kind(&mut self, kind: &EntityKind) {
+    /// The entities are all of the same kind.
+    fn observe_kind(&mut self, entities: &[UnifiedEntity]) {
+        let kind = &entities[0].kind;
         self.graph_kind_mask |= match kind {
             EntityKind::GraphNode(_) => GraphEntityKind::Node.mask(),
             EntityKind::GraphEdge(_) => GraphEntityKind::Edge.mask(),
             _ => 0,
         };
+        self.kinds_seen.insert(EntityKinds::of(kind));
+        self.cross_ref_seen |= entities
+            .iter()
+            .any(|entity| !entity.cross_refs().is_empty());
+    }
+
+    /// Visits the live entities only if one of them may hold a cross reference,
+    /// or if there have been several kinds.
+    pub(crate) fn add_to_summary(&self, summary: &mut ResidentSummary) {
+        if self.live_entity_count() == 0 {
+            return;
+        }
+        if self.kinds_seen.is_one() && !self.cross_ref_seen {
+            summary.kinds.insert(self.kinds_seen);
+            return;
+        }
+        self.for_each_fast(|entity| {
+            summary.visited += 1;
+            summary.kinds.insert(EntityKinds::of(&entity.kind));
+            summary.cross_refs += entity.cross_refs().len();
+            true
+        });
     }
 
     pub fn scan_cursor(&self) -> SegmentScanCursor {
         SegmentScanCursor {
+            layout: self.layout,
             flat_end: self.flat_entities.len(),
             hash_end: self.hash_scan_ids.len(),
             deleted_end: self.deleted.len(),
@@ -795,6 +848,11 @@ impl GrowingSegment {
         before_work: &mut impl FnMut() -> bool,
         visit: &mut impl FnMut(EntityId),
     ) -> bool {
+        // Only maintenance keeps a cursor while rows move, and it may see a row
+        // twice. A query that holds the segment keeps its rows in place.
+        if cursor.layout != self.layout {
+            *cursor = self.scan_cursor();
+        }
         for _ in 0..SCAN_BATCH_SIZE {
             if cursor.finished() {
                 break;
@@ -841,6 +899,7 @@ impl GrowingSegment {
         F: FnMut(&UnifiedEntity) -> bool,
     {
         if self.use_flat {
+            self.note_full_walk();
             let headers = &self.flat_headers;
             let entities = &self.flat_entities;
             let len = headers.len().min(entities.len());
@@ -906,6 +965,7 @@ impl GrowingSegment {
     where
         F: FnMut(&UnifiedEntity) -> bool,
     {
+        self.note_full_walk();
         if self.use_flat {
             // Sequential Vec — best cache locality
             if self.deleted.is_empty() {
@@ -980,15 +1040,19 @@ impl GrowingSegment {
             flat_runs: Vec::new(),
             flat_tail_run_idx: None,
             use_flat: false,
+            layout: 0,
             deleted: HashMap::new(),
             metadata: MetadataStorage::new(),
             unique_key_lookup: parking_lot::RwLock::new(Vec::new()),
             unique_key_lookup_bytes: AtomicU64::new(0),
             key_lookup: Some(SegmentKeyLookup::default()),
+            rows_walked: Default::default(),
             kind_index: SegmentKindIndex::Empty,
             graph_read_index: parking_lot::RwLock::new(Some(SegmentGraphIndex::default())),
             graph_read_index_bytes: AtomicU64::new(0),
             graph_kind_mask: 0,
+            kinds_seen: EntityKinds::default(),
+            cross_ref_seen: false,
             cross_ref_forward: HashMap::new(),
             cross_ref_reverse: HashMap::new(),
             col_zones: HashMap::new(),
@@ -1009,6 +1073,24 @@ impl GrowingSegment {
             max_observed_xid: 0,
             published_flat_len: AtomicUsize::new(0),
         }
+    }
+
+    pub(super) fn count_walks_in(&mut self, rows_walked: &std::sync::Arc<AtomicU64>) {
+        self.rows_walked = std::sync::Arc::clone(rows_walked);
+    }
+
+    /// `rows` in memory are gone through one by one. Counted once for each walk,
+    /// also when it stops early, so a walk pays nothing per row.
+    #[inline]
+    fn note_walk(&self, rows: usize) {
+        if rows != 0 {
+            self.rows_walked.fetch_add(rows as u64, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn note_full_walk(&self) {
+        self.note_walk(self.flat_entities.len() + self.entities.len());
     }
 
     /// Monotonic upper bound of `(xmin, xmax)` across all entities in this segment.
@@ -1108,6 +1190,8 @@ impl GrowingSegment {
         if revision < self.checkpoint_mutation_floor || revision > self.checkpoint_revision {
             return None;
         }
+        #[cfg(test)]
+        CHECKPOINT_JOURNALS_READ.with(|count| count.set(count.get() + 1));
         let mut ids = Vec::new();
         // The journal is in revision order, so skip what is already known.
         let known = self
@@ -1189,6 +1273,9 @@ impl GrowingSegment {
         if invalidate_unique {
             self.invalidate_unique_key_lookup();
         }
+        if let Some(index) = self.key_lookup.as_mut() {
+            index.note_positional(entity);
+        }
         if self.get(entity.id).is_some_and(|old| {
             SegmentKeyLookup::key(old) != SegmentKeyLookup::key(entity)
                 || SegmentKeyLookup::queue_dedup(old) != SegmentKeyLookup::queue_dedup(entity)
@@ -1215,7 +1302,7 @@ impl GrowingSegment {
         }
         // Record before replacement, including forced sealed updates. Failed
         // updates may leave a false positive, never a false negative.
-        self.observe_graph_kind(&entity.kind);
+        self.observe_kind(std::slice::from_ref(entity));
         let old_included = self.get(entity.id).map(RowCount::includes);
         if let Some(included) = old_included {
             if !self.row_count.unavailable {
@@ -1852,7 +1939,7 @@ impl GrowingSegment {
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
             let kind = run[0].kind.storage_type();
-            self.observe_graph_kind(&run[0].kind);
+            self.observe_kind(run);
             if matches!(
                 run[0].kind,
                 EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
@@ -2420,7 +2507,7 @@ impl GrowingSegment {
         if in_hash_map {
             self.hash_scan_ids.push(entity.id);
         }
-        self.observe_graph_kind(&entity.kind);
+        self.observe_kind(std::slice::from_ref(entity));
         if let Some(index) = self.graph_read_index.get_mut() {
             index.insert(entity);
             self.graph_read_index_bytes
@@ -2705,6 +2792,35 @@ impl GrowingSegment {
         self.find_key_candidate(index, key, newest, visible)
     }
 
+    /// Visit every row of `key`. Rows without column names have it in the
+    /// column `position`; only a segment that may hold such rows is read whole.
+    pub(crate) fn for_each_key_entity(
+        &self,
+        key: &str,
+        position: Option<usize>,
+        visit: &mut impl FnMut(&UnifiedEntity),
+    ) {
+        let index = self
+            .key_lookup
+            .as_ref()
+            .expect("segment owns its key index");
+        if let Some(position) = position.filter(|_| index.may_miss_positional_rows()) {
+            self.for_each_fast(|entity| {
+                if let Some(row) = entity.data.as_row().filter(|row| row.is_positional()) {
+                    if matches!(row.columns.get(position), Some(Value::Text(stored)) if stored.as_ref() == key)
+                    {
+                        visit(entity);
+                    }
+                }
+                true
+            });
+        }
+        self.find_key_candidate(index, key, true, &mut |entity| {
+            visit(entity);
+            false
+        });
+    }
+
     fn find_key_candidate(
         &self,
         index: &SegmentKeyLookup,
@@ -2712,6 +2828,7 @@ impl GrowingSegment {
         newest: bool,
         visible: &mut impl FnMut(&UnifiedEntity) -> bool,
     ) -> Option<&UnifiedEntity> {
+        self.note_walk(index.mutated_candidates().len());
         self.select_key_entity(
             index
                 .candidates(key)
@@ -3030,7 +3147,7 @@ impl GrowingSegment {
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
             let kind = run[0].kind.storage_type();
-            self.observe_graph_kind(&run[0].kind);
+            self.observe_kind(run);
             if matches!(
                 run[0].kind,
                 EntityKind::GraphNode(_) | EntityKind::GraphEdge(_)
@@ -3359,50 +3476,132 @@ impl GrowingSegment {
         self.remove_hashmap_entity(id)
     }
 
+    pub(crate) fn has_deleted_rows(&self) -> bool {
+        self.dead_resident_count > 0 || !self.deleted.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_rows_flat(&self) -> bool {
+        self.use_flat && self.entities.is_empty() && self.hash_scan_ids.is_empty()
+    }
+
+    /// Whether the memory of the deleted rows is worth moving the others.
+    pub(crate) fn many_rows_deleted(&self) -> bool {
+        self.dead_resident_count >= 1_000
+            && self.dead_resident_count >= self.resident_entity_count() / 4
+    }
+
+    /// The main run and the further runs of rows with these ascending IDs, or
+    /// `None` if the rows must be in the hash map. A run for every row still
+    /// needs less memory than a hash map, which would exist next to the rows
+    /// until all are moved.
+    fn flat_layout(&self, ids: &[EntityId]) -> Option<(usize, Vec<FlatIdRun>)> {
+        let mut main_len = 0;
+        let mut runs: Vec<FlatIdRun> = Vec::new();
+        let mut offset = 0;
+        for run in ids.chunk_by(|left, right| left.raw().checked_add(1) == Some(right.raw())) {
+            if offset == 0 {
+                main_len = run.len();
+            } else {
+                let twice = ids[offset - 1] == run[0];
+                let only_rows = matches!(self.kind_index, SegmentKindIndex::Homogeneous("table"));
+                if twice || !only_rows {
+                    return None;
+                }
+                runs.push(FlatIdRun {
+                    base_entity_id: run[0].raw(),
+                    flat_offset: offset,
+                    len: run.len(),
+                });
+            }
+            offset += run.len();
+        }
+        runs.shrink_to_fit();
+        (main_len > 0).then_some((main_len, runs))
+    }
+
+    /// Store all rows of the segment in flat storage, with a layout of
+    /// [`flat_layout`](Self::flat_layout) for their IDs.
+    fn store_flat(
+        &mut self,
+        mut rows: Vec<UnifiedEntity>,
+        (main_len, runs): (usize, Vec<FlatIdRun>),
+    ) {
+        rows.sort_unstable_by_key(|entity| entity.id.raw());
+        rows.shrink_to_fit();
+        self.base_entity_id = rows[0].id.raw();
+        self.flat_main_len = main_len;
+        self.flat_tail_run_idx = runs.len().checked_sub(1);
+        self.flat_runs = runs;
+        self.use_flat = true;
+        self.flat_headers = rows.iter().map(FlatRowHeader::from_entity).collect();
+        self.flat_entities = rows;
+        self.published_flat_len
+            .store(self.flat_entities.len(), Ordering::Release);
+    }
+
+    /// Move the rows out of the hash map, which needs a fifth more memory for
+    /// each. The start of a server puts them there one by one.
+    pub(crate) fn move_rows_to_flat(&mut self) {
+        if self.has_deleted_rows() {
+            self.compact_dead_tombstones(false);
+            return;
+        }
+        if self.entities.is_empty() {
+            return;
+        }
+        let mut ids: Vec<EntityId> = self
+            .flat_entities
+            .iter()
+            .map(|entity| entity.id)
+            .chain(self.entities.keys().copied())
+            .collect();
+        ids.sort_unstable_by_key(|id| id.raw());
+        if let Some(layout) = self.flat_layout(&ids) {
+            self.layout += 1;
+            self.hash_scan_ids = Vec::new();
+            let mut rows = std::mem::take(&mut self.flat_entities);
+            rows.reserve_exact(self.entities.len());
+            rows.extend(std::mem::take(&mut self.entities).into_values());
+            self.store_flat(rows, layout);
+        }
+    }
+
     /// Physically reclaim tombstoned flat slots and shrink container excess
     /// capacity (invoked by `VACUUM FULL`). Preserves all live entities,
     /// derived indexes, and memory accounting.
     pub fn compact_dead_tombstones(&mut self, clear_checkpoint_mutations: bool) {
-        if self.dead_resident_count > 0 || !self.deleted.is_empty() {
-            let mut live: Vec<UnifiedEntity> = Vec::with_capacity(self.live_entity_count());
-            for entity in self.flat_entities.drain(..) {
-                if !self.deleted.contains_key(&entity.id) {
-                    live.push(entity);
-                }
-            }
-            for (id, entity) in self.entities.drain() {
-                if !self.deleted.contains_key(&id) {
-                    live.push(entity);
-                }
-            }
-            self.deleted = HashMap::new();
-            self.hash_scan_ids = Vec::new();
-            self.flat_entities = Vec::new();
+        if self.has_deleted_rows() {
+            self.layout += 1;
+            // In place where possible: VACUUM must work on a server that has
+            // little memory left.
+            let deleted = std::mem::take(&mut self.deleted);
+            let mut live = std::mem::take(&mut self.flat_entities);
+            live.retain(|entity| !deleted.contains_key(&entity.id));
+            self.entities.retain(|id, _| !deleted.contains_key(id));
+            drop(deleted);
             self.flat_headers = Vec::new();
-            self.entities = HashMap::new();
             self.dead_entity_bytes = 0;
             self.dead_resident_count = 0;
 
-            live.sort_unstable_by_key(|e| e.id.raw());
-            let total_bytes: usize = live.iter().map(Self::estimate_entity_size).sum();
+            let mut ids: Vec<EntityId> = live
+                .iter()
+                .map(|entity| entity.id)
+                .chain(self.entities.keys().copied())
+                .collect();
+            ids.sort_unstable_by_key(|id| id.raw());
+            let total_bytes: usize = live
+                .iter()
+                .chain(self.entities.values())
+                .map(Self::estimate_entity_size)
+                .sum();
             self.memory_bytes
                 .store(total_bytes as u64, Ordering::Relaxed);
 
-            let contiguous = !live.is_empty()
-                && live
-                    .windows(2)
-                    .all(|w| w[1].id.raw() == w[0].id.raw().wrapping_add(1));
-            if contiguous {
-                self.base_entity_id = live[0].id.raw();
-                self.flat_main_len = live.len();
-                self.flat_runs.clear();
-                self.flat_tail_run_idx = None;
-                self.use_flat = true;
-                live.shrink_to_fit();
-                self.flat_headers = live.iter().map(FlatRowHeader::from_entity).collect();
-                self.flat_entities = live;
-                self.published_flat_len
-                    .store(self.flat_entities.len(), Ordering::Release);
+            self.hash_scan_ids = Vec::new();
+            if let Some(layout) = self.flat_layout(&ids) {
+                live.extend(std::mem::take(&mut self.entities).into_values());
+                self.store_flat(live, layout);
             } else {
                 self.base_entity_id = 0;
                 self.flat_main_len = 0;
@@ -3410,16 +3609,13 @@ impl GrowingSegment {
                 self.flat_tail_run_idx = None;
                 self.use_flat = false;
                 self.published_flat_len.store(0, Ordering::Release);
-                if !live.is_empty() {
-                    self.entities.reserve(live.len());
-                    self.hash_scan_ids.reserve(live.len());
-                    for entity in live {
-                        let id = entity.id;
-                        self.hash_scan_ids.push(id);
-                        self.entities.insert(id, entity);
-                    }
-                    self.hash_scan_ids.shrink_to_fit();
+                self.entities.reserve(live.len());
+                for entity in live {
+                    self.entities.insert(entity.id, entity);
                 }
+                self.entities.shrink_to_fit();
+                ids.dedup();
+                self.hash_scan_ids = ids;
             }
 
             self.invalidate_unique_key_lookup();
@@ -3468,10 +3664,14 @@ impl GrowingSegment {
             self.deleted.shrink_to_fit();
         }
         if clear_checkpoint_mutations || !self.track_checkpoint_mutations {
-            self.checkpoint_mutations = std::collections::VecDeque::new();
-            self.checkpoint_latest_mutations = HashMap::new();
-            self.checkpoint_mutation_floor = self.checkpoint_revision;
+            self.forget_checkpoint_mutations();
         }
+    }
+
+    pub(crate) fn forget_checkpoint_mutations(&mut self) {
+        self.checkpoint_mutations = std::collections::VecDeque::new();
+        self.checkpoint_latest_mutations = HashMap::new();
+        self.checkpoint_mutation_floor = self.checkpoint_revision;
     }
 
     /// Update an entity in this segment regardless of its seal state.
@@ -3596,6 +3796,8 @@ impl UnifiedSegment for GrowingSegment {
         // The caller can replace the kind through this reference. Conservatively
         // disable both graph pruning passes until a new segment is rebuilt.
         self.graph_kind_mask = GraphEntityKind::Node.mask() | GraphEntityKind::Edge.mask();
+        self.kinds_seen = EntityKinds::ANY;
+        self.cross_ref_seen = true;
         if let Some(idx) = self.flat_index(id) {
             return self.flat_entities.get_mut(idx);
         }
@@ -3813,6 +4015,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        self.note_full_walk();
         let base: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
             // Chain flat entities (from bulk_insert) with any entities
             // that landed in the HashMap via per-row `insert()` after
@@ -3829,6 +4032,7 @@ impl UnifiedSegment for GrowingSegment {
     }
 
     fn iter_kind(&self, kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        self.note_full_walk();
         let flat: Box<dyn Iterator<Item = &UnifiedEntity>> = if self.use_flat {
             Box::new(self.flat_entities.iter())
         } else {
@@ -3865,6 +4069,7 @@ impl UnifiedSegment for GrowingSegment {
         &self,
         filters: &[(String, super::metadata::MetadataFilter)],
     ) -> Vec<EntityId> {
+        self.note_full_walk();
         // For growing segments, we iterate and filter. In flat mode the
         // IDs live in `flat_entities`, not `entities`, so chain both.
         let flat_ids: Box<dyn Iterator<Item = EntityId> + '_> = if self.use_flat {

@@ -332,6 +332,19 @@ pub(crate) fn collect_table_refs(expr: &QueryExpr) -> Vec<String> {
     scopes.into_iter().collect()
 }
 
+/// Whether the plan of a statement would show numbers of rows that the caller
+/// can't read.
+pub(super) fn plan_counts_hidden_rows(runtime: &RedDBRuntime, expr: &QueryExpr) -> bool {
+    let scopes = query_expr_result_cache_scopes(expr);
+    if scopes.contains(ANY_COLLECTION) {
+        return !runtime.caller_is_platform_admin()
+            && !runtime.inner.rls_enabled_tables.read().is_empty();
+    }
+    scopes
+        .iter()
+        .any(|table| super::rls_injection::caller_reads_a_part(runtime, table))
+}
+
 /// Whether the statement reads the universal source (`FROM any`), directly,
 /// in a join or in a subquery.
 pub(super) fn reads_universal_source(expr: &QueryExpr) -> bool {

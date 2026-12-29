@@ -362,6 +362,77 @@ fn graph_contract_rejects_commit_write_skew() {
     }
 }
 
+const PEOPLE: &str = "INSERT INTO people NODE (label,node_type,age) VALUES ('alice','Person',30),('acme','Company',NULL)";
+
+/// One transaction deletes the company, another one adds an edge to it. Each
+/// is right alone, so only a COMMIT that checks the rules can refuse the second.
+fn the_second_commit_is_refused(runtime: &RedDBRuntime) {
+    set_current_connection_id(CONNECTION);
+    runtime.execute_query("BEGIN").unwrap();
+    set_current_connection_id(CONNECTION + 1);
+    runtime.execute_query("BEGIN").unwrap();
+    runtime
+        .execute_query("DELETE FROM people WHERE label='acme'")
+        .unwrap();
+    set_current_connection_id(CONNECTION);
+    edge(runtime);
+    runtime.execute_query("COMMIT").unwrap();
+    set_current_connection_id(CONNECTION + 1);
+    let error = match runtime.execute_query("COMMIT") {
+        Ok(_) => panic!("this COMMIT leaves an edge without its company"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("missing endpoint"), "{error}");
+    set_current_connection_id(CONNECTION);
+}
+
+#[test]
+fn the_first_rules_of_a_graph_count_for_the_next_commit() {
+    let runtime = RedDBRuntime::in_memory().unwrap();
+    set_current_connection_id(CONNECTION);
+    runtime.execute_query("CREATE GRAPH people").unwrap();
+    // This COMMIT learns that no graph has rules.
+    for sql in ["BEGIN", PEOPLE, "COMMIT", "BEGIN"] {
+        runtime.execute_query(sql).unwrap();
+    }
+    // Rules wait for open transactions, so none can miss the first ones.
+    set_current_connection_id(CONNECTION + 1);
+    let refused = runtime.set_graph_contract("people", Some(contract()));
+    assert!(refused.unwrap_err().to_string().contains("transactions"));
+    set_current_connection_id(CONNECTION);
+    runtime.execute_query("COMMIT").unwrap();
+    set_current_connection_id(CONNECTION + 1);
+    runtime
+        .set_graph_contract("people", Some(contract()))
+        .unwrap();
+    the_second_commit_is_refused(&runtime);
+    clear_current_connection_id();
+}
+
+#[test]
+fn the_first_commit_after_a_restart_checks_the_rules() {
+    for paged in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.rdb");
+        let open = || {
+            let mut options = RedDBOptions::persistent(&path);
+            if paged {
+                options = options
+                    .with_storage_profile(StorageDeployPreset::Serverless.selection())
+                    .unwrap();
+            }
+            RedDBRuntime::with_options(options).unwrap()
+        };
+        {
+            let runtime = open();
+            setup(&runtime, false);
+            runtime.checkpoint().unwrap();
+        }
+        the_second_commit_is_refused(&open());
+        clear_current_connection_id();
+    }
+}
+
 #[test]
 fn graph_contract_is_durable_for_embedded_and_paged_storage() {
     for paged in [false, true] {

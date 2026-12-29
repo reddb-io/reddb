@@ -21,7 +21,7 @@ use super::indexed_scan::{
 };
 use super::*;
 use crate::runtime::record_search::StoredRows;
-use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::runtime::table_row_mvcc_resolver::{OtherRowVersions, TableRowMvccReadResolver};
 use crate::storage::unified::manager::SegmentScanStats;
 use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
@@ -46,12 +46,12 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
-fn cluster_scatter_read_scoped(table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(table: &str) -> bool {
     crate::cluster::live_coordinator::is_cluster_scatter_read_scoped(table)
 }
 #[cfg(target_family = "wasm")]
 #[inline]
-fn cluster_scatter_read_scoped(_table: &str) -> bool {
+pub(super) fn cluster_scatter_read_scoped(_table: &str) -> bool {
     false
 }
 
@@ -226,6 +226,140 @@ impl Ord for StreamingTopKEntry {
     }
 }
 
+fn matches_tag_series(
+    entity: &UnifiedEntity,
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> bool {
+    let Some(ids) = candidates else {
+        return true;
+    };
+    let EntityData::TimeSeries(point) = &entity.data else {
+        return false;
+    };
+    if !point.series_id.is_some_and(|id| ids.contains(&id)) {
+        return false;
+    }
+    crate::runtime::observe_timeseries_tag_index_point();
+    true
+}
+
+fn latest_tagged_series(
+    query: &TableQuery,
+    projections: &[Projection],
+    candidates: Option<&std::collections::HashSet<u64>>,
+) -> Option<u64> {
+    let candidates = candidates?;
+    let [order] = query.order_by.as_slice() else {
+        return None;
+    };
+    if candidates.len() != 1
+        || query.as_of.is_some()
+        || query.limit != Some(1)
+        || query.offset.unwrap_or_default() != 0
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || query.sessionize.is_some()
+        || order.ascending
+        || order.expr.is_some()
+        || !matches!(&order.field, FieldRef::TableColumn { table, column }
+            if column == "timestamp" && table.is_empty())
+        || projections.iter().any(|projection| {
+            matches!(projection, Projection::Alias(_, alias) | Projection::Field(_, Some(alias))
+                if alias.eq_ignore_ascii_case("timestamp"))
+        })
+        || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
+    {
+        return None;
+    }
+    candidates.iter().next().copied()
+}
+
+fn resident_series_maximum(
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    series: u64,
+) -> RedDBResult<Option<(UnifiedEntity, SegmentScanStats)>> {
+    use crate::storage::{EntityId, SegmentManager};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Weak};
+
+    struct Maxima {
+        owner: Weak<SegmentManager>,
+        revisions: Vec<(u64, u64)>,
+        points: HashMap<u64, (u64, Option<EntityId>)>,
+    }
+    static CACHE: parking_lot::Mutex<Option<Maxima>> = parking_lot::Mutex::new(None);
+    const SERIES_LIMIT: usize = 4096;
+    let revisions = manager.checkpoint_revisions();
+    if revisions.len() > 1024 || manager.has_backing() {
+        return Ok(None);
+    }
+    let cached = CACHE
+        .lock()
+        .as_ref()
+        .filter(|index| {
+            index.owner.as_ptr() == Arc::as_ptr(manager) && index.revisions == revisions
+        })
+        .map(|index| index.points.get(&series).copied());
+    let mut stats = SegmentScanStats::default();
+    let maximum = if let Some(point) = cached {
+        point
+    } else {
+        let mut points = HashMap::new();
+        let Some(scanned) = crate::runtime::function_budget::scan(
+            |visit| manager.scan_resident_if_all_visible(snapshot, visit),
+            |entity| {
+                let EntityData::TimeSeries(point) = &entity.data else {
+                    return true;
+                };
+                let Some(id) = point.series_id else {
+                    return true;
+                };
+                if let Some((time, winner)) = points.get_mut(&id) {
+                    if point.timestamp_ns > *time {
+                        *time = point.timestamp_ns;
+                        *winner = Some(entity.id);
+                    } else if point.timestamp_ns == *time {
+                        *winner = None;
+                    }
+                } else if points.len() < SERIES_LIMIT {
+                    points.insert(id, (point.timestamp_ns, Some(entity.id)));
+                }
+                true
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        stats = scanned;
+        if manager.has_backing() || revisions != manager.checkpoint_revisions() {
+            return Ok(None);
+        }
+        let point = points.get(&series).copied();
+        *CACHE.lock() = Some(Maxima {
+            owner: Arc::downgrade(manager),
+            revisions: revisions.clone(),
+            points,
+        });
+        point
+    };
+    let Some((timestamp, Some(id))) = maximum else {
+        return Ok(None);
+    };
+    let Some(entity) = manager.get(id) else {
+        return Ok(None);
+    };
+    if !matches!(&entity.data, EntityData::TimeSeries(point)
+        if point.series_id == Some(series) && point.timestamp_ns == timestamp)
+        || entity.id != id
+        || manager.has_backing()
+        || revisions != manager.checkpoint_revisions()
+    {
+        return Ok(None);
+    }
+    Ok(Some((entity, stats)))
+}
+
 /// Lazy 256-row physical-block Top-K acceleration for filtered `ORDER BY <time_column> DESC LIMIT K`
 /// queries on backed Hypertables (`B-79b`).
 ///
@@ -252,7 +386,7 @@ fn try_scan_hypertable_filtered_top_k_records(
     explicit_limit: Option<u64>,
     scatter_scoped: bool,
     filter_touches_masked: bool,
-    has_tag_series_candidates: bool,
+    tag_series_candidates: Option<&std::collections::HashSet<u64>>,
     entity_count: usize,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     use super::super::impl_timeseries::hypertable_block_cache as ht_cache;
@@ -265,7 +399,6 @@ fn try_scan_hypertable_filtered_top_k_records(
         || query.sessionize.is_some()
         || scatter_scoped
         || filter_touches_masked
-        || has_tag_series_candidates
         || crate::runtime::function_budget::stored_function_active()
         || crate::runtime::masking::active_table_has_masking(table_name)
         || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
@@ -323,8 +456,7 @@ fn try_scan_hypertable_filtered_top_k_records(
         .and_then(|f| ht_cache::necessary_i64_time_window(f, &spec.time_column, table_alias));
     let stored = StoredRows::of(db, table_name);
 
-    let materialize = |entity: &crate::storage::UnifiedEntity| -> Option<UnifiedRecord> {
-        let hydrated = stored.read(entity);
+    let materialize = |hydrated: std::borrow::Cow<'_, UnifiedEntity>| -> Option<UnifiedRecord> {
         if !select_cols.is_empty() {
             if let Some(idx_map) = schema_col_indices {
                 super::super::record_search::runtime_table_record_with_col_indices(
@@ -339,10 +471,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     )
                 })
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             } else {
                 super::super::record_search::runtime_table_record_from_entity_ref_projected(
@@ -350,26 +479,27 @@ fn try_scan_hypertable_filtered_top_k_records(
                     select_cols,
                 )
                 .or_else(|| {
-                    runtime_table_record_from_entity_projected(
-                        hydrated.as_ref().clone(),
-                        select_cols,
-                    )
+                    runtime_table_record_from_entity_projected(hydrated.into_owned(), select_cols)
                 })
             }
         } else if lean_select_star {
             super::super::record_search::runtime_table_record_lean_in_collection(
-                hydrated.as_ref().clone(),
+                hydrated.into_owned(),
                 &query.table,
             )
         } else {
-            runtime_table_record_from_entity(hydrated.as_ref().clone())
+            runtime_table_record_from_entity(hydrated.into_owned())
         }
     };
 
     let mut cb_err: Option<RedDBError> = None;
+    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
     let outcome = manager.try_with_pinned_backing(|view| {
         let Some(fence) =
-            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view)?
+            ht_cache::get_or_build_fence_for_topk(table_name, &spec.time_column, view, || {
+                cb_err = cancel.check().err();
+                cb_err.is_some()
+            })?
         else {
             return Ok(None);
         };
@@ -413,7 +543,6 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
         let mut seen = 0u32;
 
         // 1. Always inspect dirty resident overlay rows FIRST so uncheckpointed writes
@@ -441,6 +570,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                 }
                 if !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
                     || !db.entity_visible_at_read(&query.table, entity)
+                    || !matches_tag_series(entity, tag_series_candidates)
                 {
                     return true;
                 }
@@ -469,7 +599,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     resident_ok = false;
                     return false;
                 };
-                if let Some(rec) = materialize(entity) {
+                if let Some(rec) = materialize(hydrated) {
                     push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                 }
                 true
@@ -507,13 +637,39 @@ fn try_scan_hypertable_filtered_top_k_records(
                         }
                     }
                 }
-                let Some(mut cursor) = view.source().cursor_from_id(block.first_id.raw()) else {
+                let span = if fence.total_rows == view.total_entities() {
+                    fence.recent_span(block, window_opt.flatten(), tag_series_candidates, top_k)
+                } else {
+                    None
+                };
+                let (first, last) =
+                    span.map_or((block.first_id, block.last_id), |(lo, hi, _)| (lo, hi));
+                let Some(mut cursor) = view.source().cursor_from_id(first.raw()) else {
                     return Ok(None);
                 };
-                while let Some(id) = cursor.peek_id()? {
-                    if id > block.last_id {
+                let mut prefix = false;
+                loop {
+                    let Some(id) =
+                        cursor
+                            .peek_id()?
+                            .filter(|id| if prefix { *id < first } else { *id <= last })
+                    else {
+                        if !prefix
+                            && first > block.first_id
+                            && span.is_some_and(|(_, _, cutoff)| {
+                                top_ts.len() < top_k || top_ts.peek().is_none_or(|v| v.0 < cutoff)
+                            })
+                        {
+                            let Some(older) = view.source().cursor_from_id(block.first_id.raw())
+                            else {
+                                return Ok(None);
+                            };
+                            cursor = older;
+                            prefix = true;
+                            continue;
+                        }
                         break;
-                    }
+                    };
                     if view.is_removed(id) || resident_set.contains(&id) {
                         cursor.skip_record()?;
                         continue;
@@ -536,6 +692,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !crate::storage::unified::SegmentManager::scan_entity_visible(
                         snapshot, &entity,
                     ) || !db.entity_visible_at_read(&query.table, &entity)
+                        || !matches_tag_series(&entity, tag_series_candidates)
                     {
                         continue;
                     }
@@ -570,7 +727,7 @@ fn try_scan_hypertable_filtered_top_k_records(
                     if !matched {
                         continue;
                     }
-                    if let Some(rec) = materialize(&entity) {
+                    if let Some(rec) = materialize(hydrated) {
                         push_match(&mut top_ts, &mut candidates, top_k, ts, entity.id, rec);
                     }
                 }
@@ -580,7 +737,7 @@ fn try_scan_hypertable_filtered_top_k_records(
             }
         }
 
-        if top_ts.len() == top_k {
+        if tag_series_candidates.is_none() && top_ts.len() == top_k {
             fence.record_top_k_selectivity(blocks_skipped);
         }
         ht_cache::note_topk_run(total_blocks, blocks_skipped, early_stopped);
@@ -944,7 +1101,7 @@ pub(super) fn indexed_table_records(
     limit: usize,
     matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches)
+    indexed_table_records_from_rows(db, table, entity_ids, None, columns, limit, matches, None)
 }
 
 /// False when a walk of the table can stop early, at the `LIMIT`.
@@ -982,6 +1139,22 @@ fn visit_index_candidates(
     Ok(())
 }
 
+/// The rows that these index entries belong to. An entry whose version is gone
+/// stands for the row with its own id.
+fn rows_of_entries(
+    manager: &crate::storage::unified::SegmentManager,
+    ids: &[EntityId],
+    rows: Option<&[UnifiedEntity]>,
+) -> RedDBResult<roaring::RoaringTreemap> {
+    let mut wanted: roaring::RoaringTreemap = ids.iter().map(|id| id.raw()).collect();
+    visit_index_candidates(manager, ids, rows, |_, entity| {
+        wanted.insert(entity.logical_id().raw());
+        true
+    })?;
+    Ok(wanted)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn indexed_table_records_from_rows(
     db: &RedDB,
     table: &str,
@@ -990,6 +1163,7 @@ fn indexed_table_records_from_rows(
     columns: &[String],
     limit: usize,
     mut matches: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
+    ordered: Option<&mut std::collections::HashSet<EntityId>>,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     if limit == 0 {
         cluster_scatter_read_mark_enforced(table);
@@ -997,6 +1171,9 @@ fn indexed_table_records_from_rows(
     }
     let store = db.store();
     let Some(manager) = store.get_collection(table) else {
+        if ordered.is_some() {
+            return Ok(None);
+        }
         cluster_scatter_read_mark_enforced(table);
         return Ok(Some(Vec::new()));
     };
@@ -1015,8 +1192,12 @@ fn indexed_table_records_from_rows(
         None
     };
     let resolver = TableRowMvccReadResolver::current_statement();
+    let mut other_versions = OtherRowVersions::new(&resolver, &store, table);
     let mut records = Vec::with_capacity(entity_ids.len().min(limit));
-    let mut seen_logical_ids = std::collections::HashSet::<EntityId>::new();
+    let strict = ordered.is_some();
+    let mut local = std::collections::HashSet::new();
+    let seen_logical_ids = ordered.unwrap_or(&mut local);
+    let before = seen_logical_ids.len();
     let mut failure = None;
     let accepted_count = std::cell::Cell::new(0usize);
     let mut consume_visible = |position, entity: &UnifiedEntity| -> RedDBResult<bool> {
@@ -1120,7 +1301,17 @@ fn indexed_table_records_from_rows(
             }
             let logical_id = unresolved.or_else(|| (!found).then_some(*id));
             if let Some(logical_id) = logical_id {
-                let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+                let entity = other_versions.resolve(logical_id, |walks| {
+                    // The limit may need only a few entries: look a little
+                    // ahead, and further with each walk.
+                    let ahead = 1024usize.saturating_mul(8usize.saturating_pow(walks));
+                    let end = position.saturating_add(ahead).min(entity_ids.len());
+                    rows_of_entries(
+                        &manager,
+                        &entity_ids[position..end],
+                        rows.map(|rows| &rows[position..end]),
+                    )
+                })?;
                 if entity.is_none() && !found {
                     return Ok(None);
                 }
@@ -1164,6 +1355,11 @@ fn indexed_table_records_from_rows(
         if let Some(error) = failure.take() {
             return Err(error);
         }
+        // A missing, invisible or already consumed version cannot establish
+        // ordering. Resolving another version could cross the interval boundary.
+        if strict && seen_logical_ids.len() - before != entity_ids.len() {
+            return Ok(None);
+        }
         unresolved.extend(
             found
                 .into_iter()
@@ -1172,11 +1368,17 @@ fn indexed_table_records_from_rows(
                 .map(|(position, _)| (position, entity_ids[position], true)),
         );
         unresolved.sort_unstable_by_key(|(position, _, _)| *position);
-        for (position, logical_id, missing_posting) in unresolved {
+        for &(position, logical_id, missing_posting) in &unresolved {
             if seen_logical_ids.contains(&logical_id) {
                 continue;
             }
-            let entity = resolver.try_resolve_logical_id(&store, table, logical_id)?;
+            let entity = other_versions.resolve(logical_id, |_| {
+                Ok(unresolved
+                    .iter()
+                    .filter(|(_, row, _)| !seen_logical_ids.contains(row))
+                    .map(|(_, row, _)| row.raw())
+                    .collect())
+            })?;
             if entity.is_none() && missing_posting {
                 return Ok(None);
             }
@@ -1208,7 +1410,7 @@ pub(crate) struct RuntimeTableExecutionContext<'a> {
     pub(crate) candidate_ids: Option<&'a [EntityId]>,
 }
 
-fn resolve_order_by_projection_aliases<'a>(
+pub(super) fn resolve_order_by_projection_aliases<'a>(
     order_by: &'a [OrderByClause],
     projections: &[Projection],
     table_name: &str,
@@ -1269,6 +1471,15 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
         return false;
     }
     let original_len = cols.len();
+    let mut add = |column: String| {
+        // `info.n` is a field inside the column `info`.
+        let object = column.split_once('.').map(|(object, _)| object.to_string());
+        for name in object.into_iter().chain([column]) {
+            if !cols.contains(&name) {
+                cols.push(name);
+            }
+        }
+    };
     let effective_projections = effective_table_projections(query);
     let table_alias = query.alias.as_deref().unwrap_or(query.table.as_str());
     let resolved_order_by = resolve_order_by_projection_aliases(
@@ -1286,15 +1497,84 @@ fn append_order_by_columns(cols: &mut Vec<String>, query: &TableQuery) -> bool {
                 query.alias.as_deref(),
                 &mut referenced,
             );
-            referenced.retain(|column| !cols.contains(column));
-            cols.extend(referenced);
+            referenced.into_iter().for_each(&mut add);
         } else if let FieldRef::TableColumn { column, .. } = &clause.field {
-            if !cols.contains(column) {
-                cols.push(column.clone());
-            }
+            add(column.clone());
         }
     }
     cols.len() > original_len
+}
+
+fn filtered_source_columns(
+    db: &RedDB,
+    query: &TableQuery,
+    projections: &[Projection],
+    filter: &Filter,
+) -> Vec<String> {
+    let table = query.table.as_str();
+    let alias = query.alias.as_deref().unwrap_or(table);
+    if query.sessionize.is_some()
+        || query.expand.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !effective_table_group_by_exprs(query).is_empty()
+        || effective_table_having_filter(query).is_some()
+        || projections.iter().any(|p| match p {
+            Projection::Column(name) | Projection::Alias(name, _) => name.contains('.'),
+            Projection::Field(
+                FieldRef::TableColumn {
+                    table: owner,
+                    column,
+                },
+                _,
+            ) => column.contains('.') || !(owner.is_empty() || owner == table || owner == alias),
+            _ => true,
+        })
+        || query.order_by.iter().any(|clause| {
+            clause.expr.is_some()
+                || !matches!(&clause.field, FieldRef::TableColumn { table: owner, column }
+                if (owner.is_empty() || owner == table || owner == alias) && !column.contains('.'))
+        })
+    {
+        return Vec::new();
+    }
+    let Some(contract) = db.collection_contract_arc(table) else {
+        return Vec::new();
+    };
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        || super::helpers::filters_metadata(filter, table)
+        || contract.declared_columns.iter().any(|column| {
+            column.name == "*"
+                || column.name.contains('.')
+                || reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias(
+                    &column.name,
+                )
+                .is_some()
+        })
+    {
+        return Vec::new();
+    }
+    let mut columns = extract_select_column_names(projections);
+    if columns.is_empty() {
+        return columns;
+    }
+    append_order_by_columns(&mut columns, query);
+    let mut fields = std::collections::BTreeSet::from_iter(columns);
+    crate::runtime::authz::policy_columns::collect_filter_columns(
+        filter,
+        table,
+        Some(alias),
+        &mut fields,
+    );
+    if fields.iter().any(|name| {
+        !contract
+            .declared_columns
+            .iter()
+            .any(|column| column.name == *name)
+    }) {
+        return Vec::new();
+    }
+    fields.into_iter().collect()
 }
 
 fn project_added_order_by_columns(
@@ -1377,25 +1657,48 @@ fn finish_ordered_index_records(
     )
 }
 
+fn projection_requires_runtime_projection(projection: &Projection) -> bool {
+    matches!(
+        projection,
+        Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
+    ) || matches!(
+        projection,
+        Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
+    ) || matches!(
+        // Names no column of the row, and no column would mean all of them.
+        projection,
+        Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
+    )
+}
+
 fn projections_require_runtime_projection(projections: &[Projection]) -> bool {
-    projections.iter().any(|projection| {
-        matches!(
-            projection,
-            Projection::Function(_, _) | Projection::Expression(_, _) | Projection::Window { .. }
-        ) || matches!(
-            projection,
-            Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:")
-        ) || matches!(
-            // Names no column of the row, and no column would mean all of them.
-            projection,
-            Projection::Field(field, _) if !matches!(field, FieldRef::TableColumn { .. })
-        )
+    projections
+        .iter()
+        .any(projection_requires_runtime_projection)
+}
+
+fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
+    if order_by.iter().any(|order| order.expr.is_some()) {
+        return false;
+    }
+    projections.iter().all(|projection| match projection {
+        Projection::Function(name, args) => {
+            let (function, alias) = name.split_once(':').unwrap_or((name, name));
+            matches!(function, "JSON_EXTRACT" | "JSON_EXTRACT_TEXT")
+                && !order_by.iter().any(|order| matches!(&order.field,
+                    FieldRef::TableColumn { table, column }
+                    if table.is_empty() && column.eq_ignore_ascii_case(alias)))
+                && matches!(args.as_slice(),
+                    [Projection::Field(FieldRef::TableColumn { table, column }, _), Projection::Column(path)]
+                    if table.is_empty() && column == "body" && path.starts_with("LIT:"))
+        }
+        _ => !projection_requires_runtime_projection(projection),
     })
 }
 
-/// Which rows a geo predicate is tested on.
+/// Which rows the condition of a candidate scan is tested on.
 #[derive(Clone, Copy)]
-enum GeoRows {
+enum CandidateRows {
     /// Load each candidate.
     ById,
     /// Walk the table past the other rows: cheaper when there are few others.
@@ -1404,14 +1707,16 @@ enum GeoRows {
     All,
 }
 
-/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
-/// index names: every match and rows near it. The whole filter tests each.
-fn execute_geo_candidate_scan(
+/// The rows that `candidates` and the whole filter name. `candidates` are
+/// sorted and hold every match, unless `can_miss_rows` says that a change since
+/// the snapshot can have taken one away. Then the table is read as well.
+fn execute_candidate_scan(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     effective_projections: &[Projection],
     candidates: &[EntityId],
+    can_miss_rows: impl FnOnce() -> bool,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let manager = db
         .store()
@@ -1433,12 +1738,12 @@ fn execute_geo_candidate_scan(
         || runtime_projections_use_document_path(effective_projections, query);
     let mut records = Vec::new();
     let mut matches = Vec::new();
-    let mut scan = |rows: GeoRows| {
+    let mut scan = |rows: CandidateRows| {
         records.clear();
         matches.clear();
-        crate::runtime::function_budget::try_scan(
+        crate::runtime::function_budget::try_scan_result(
             |visit| match rows {
-                GeoRows::ById => {
+                CandidateRows::ById => {
                     manager.try_for_each_sorted_id(candidates, usize::MAX, |_, entity| {
                         !crate::storage::unified::SegmentManager::scan_entity_visible(
                             snapshot.as_ref(),
@@ -1446,18 +1751,18 @@ fn execute_geo_candidate_scan(
                         ) || visit(entity)
                     })
                 }
-                GeoRows::Candidates | GeoRows::All => {
+                CandidateRows::Candidates | CandidateRows::All => {
                     manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit)
                 }
             },
             |entity| {
-                if matches!(rows, GeoRows::Candidates)
+                if matches!(rows, CandidateRows::Candidates)
                     && candidates.binary_search(&entity.id).is_err()
                 {
-                    return true;
+                    return Ok(true);
                 }
                 if !db.entity_visible_at_read(&query.table, entity) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = stored.read(entity);
                 if !cluster_scatter_read_accepts(
@@ -1465,56 +1770,40 @@ fn execute_geo_candidate_scan(
                     hydrated.as_ref(),
                     schema.as_deref().map(Vec::as_slice),
                 ) {
-                    return true;
+                    return Ok(true);
                 }
                 let hydrated = crate::runtime::masking::mask_entity_cow(
                     table_name,
                     hydrated,
                     schema.as_deref().map(Vec::as_slice),
                 );
-                // Most candidates that do not match need no record. Only the
-                // full filter, below, knows the metadata of a vector.
-                if !matches!(hydrated.data, crate::storage::EntityData::Vector(_))
-                    && matches!(
-                        compiled.try_evaluate(hydrated.as_ref()),
-                        Ok(super::CompiledEntityFilterDecision::Reject)
-                    )
-                {
-                    return true;
+                // The same test as in a read of the whole table.
+                if !compiled_entity_filter_matches(
+                    db,
+                    &compiled,
+                    hydrated.as_ref(),
+                    filter,
+                    table_name,
+                    table_alias,
+                )? {
+                    return Ok(true);
                 }
                 if needs_plan {
                     matches.push(entity.id);
-                    return true;
+                } else {
+                    records.extend(runtime_table_record_from_entity(hydrated.into_owned()));
                 }
-                let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
-                    return true;
-                };
-                let Ok(Some(complete)) =
-                    super::helpers::with_vector_metadata(db, &record, table_name)
-                else {
-                    return true;
-                };
-                if super::super::join_filter::evaluate_runtime_filter_with_db(
-                    Some(db),
-                    &complete,
-                    filter,
-                    Some(table_name),
-                    Some(table_alias),
-                ) {
-                    records.push(record);
-                }
-                true
+                Ok(true)
             },
         )
     };
     if candidates.len().saturating_mul(4) < manager.count() {
-        scan(GeoRows::ById)?;
+        scan(CandidateRows::ById)?;
     } else {
-        scan(GeoRows::Candidates)?;
+        scan(CandidateRows::Candidates)?;
     }
-    // A change since the snapshot can have moved a row away from its cell.
-    if crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(table_name) {
-        scan(GeoRows::All)?;
+    if can_miss_rows() {
+        scan(CandidateRows::All)?;
     }
 
     if needs_plan {
@@ -1559,6 +1848,21 @@ fn execute_geo_candidate_scan(
     Ok(records)
 }
 
+/// The rows of a geo predicate. `candidates` are the sorted ids that the H3
+/// index names: every match and rows near it.
+fn execute_geo_candidate_scan(
+    db: &RedDB,
+    query: &TableQuery,
+    filter: &Filter,
+    effective_projections: &[Projection],
+    candidates: &[EntityId],
+) -> RedDBResult<Vec<UnifiedRecord>> {
+    // A change since the snapshot can have moved a row away from its cell.
+    let moved =
+        || crate::runtime::impl_graph_commands::spatial_snapshot_requires_scan(&query.table);
+    execute_candidate_scan(db, query, filter, effective_projections, candidates, moved)
+}
+
 /// How long a statement keeps looking for a moment without writers of its
 /// table before it scans instead.
 const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1571,12 +1875,15 @@ const TABLE_WRITERS_WAIT: std::time::Duration = std::time::Duration::from_millis
 /// Outside a transaction any committed state since the statement began is a
 /// valid answer, so it waits the few milliseconds such a writer takes and
 /// reads again from a snapshot taken after it, for as long as
-/// [`TABLE_WRITERS_WAIT`]. The scan costs far more than the wait.
+/// [`TABLE_WRITERS_WAIT`]. The scan costs far more than the wait. A row found
+/// by its unique key waits for nobody: [`try_row_by_unique_key`].
 pub(crate) fn execute_runtime_canonical_table_query_current(
     db: &RedDB,
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let own = crate::runtime::single_table_fields::own_fields(db, query)?;
+    let query = own.as_ref();
     let queryable = canonical_table_indexes(db, query, index_store);
     let (Some(store), Some(mut snapshot)) = (
         queryable,
@@ -1584,7 +1891,8 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     ) else {
         return execute_runtime_canonical_table_query_indexed(db, query, queryable);
     };
-    // A transaction, AS OF or a branch pins the snapshot: nothing to wait for.
+    // A transaction, AS OF or a branch pins the snapshot: nothing to wait
+    // for, and no newer one to read with.
     if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
         || !indexed_query_can_retry(db, query, store)
         || crate::runtime::function_budget::stored_function_active()
@@ -1592,15 +1900,19 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
         return execute_runtime_canonical_table_query_indexed(db, query, index_store);
     }
     let deadline = std::time::Instant::now() + TABLE_WRITERS_WAIT;
+    let mut writers_ended = true;
     loop {
-        if let Some(result) = try_indexed_table_query(db, query, store, snapshot.clone()) {
+        if let Some(result) = try_index(db, query, store, &snapshot) {
+            return result;
+        }
+        if let Some(result) = try_listed_index_query(db, query, store, &snapshot) {
             return result;
         }
         let now = std::time::Instant::now();
-        if now >= deadline {
+        if now >= deadline || !writers_ended {
             break;
         }
-        snapshot
+        writers_ended = snapshot
             .manager
             .await_real_writers_of(&query.table, deadline - now);
         snapshot.snapshot = snapshot.manager.fresh_read_snapshot();
@@ -1613,6 +1925,83 @@ pub(crate) fn execute_runtime_canonical_table_query_current(
     execute_runtime_canonical_table_query_indexed(db, query, index_store)
 }
 
+/// The row that has the unique key of `query`, whatever other writers do.
+///
+/// While they are in flight an index can miss a row of this snapshot, so it
+/// never proves that there is none: then this is `None`. But no snapshot shows
+/// two rows with the same unique key, so the one that is found is the answer.
+fn try_row_by_unique_key(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<Vec<UnifiedRecord>> {
+    // A transaction, AS OF or a branch has rows of its own.
+    if (snapshot.requires_index_fallback && !snapshot.hidden_writers_only)
+        || snapshot.branch.is_some()
+        || snapshot.serializable_reader.is_some()
+        // A snapshot of a replica can show one half of an UPDATE.
+        || snapshot.manager.replays_changes()
+        || is_universal_query_source(&query.table)
+        || !indexed_query_can_retry(db, query, index_store)
+        || crate::runtime::function_budget::stored_function_active()
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    let (key, index) = find_equality_index(&filter, &query.table, index_store)?;
+    // With a literal of another type, two different keys could equal it.
+    if !index.unique || !super::helpers::hash_miss_answers_filter(db, &query.table, &filter) {
+        return None;
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.requires_index_fallback = false;
+    snapshot.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
+    let ids = index_store
+        .hash_lookup(&query.table, index.hash_lookup_name().as_ref(), &key)
+        .ok()?;
+    // The executor walks the collection for a version that it doesn't see.
+    // It must see one of them, and the others must be the same row.
+    if ids.is_empty() || ids.len() > 1 && query.limit.is_some() {
+        return None;
+    }
+    let manager = db.store().get_collection(&query.table)?;
+    let resolver = TableRowMvccReadResolver::current_statement();
+    let (mut row, mut seen) = (None, false);
+    for id in ids.iter() {
+        let version = manager.try_get(*id, usize::MAX).ok()??;
+        if *row.get_or_insert(version.logical_id()) != version.logical_id() {
+            return None;
+        }
+        seen |= resolver.resolve_candidate(&version).is_some();
+    }
+    if !seen {
+        return None;
+    }
+    let rows = execute_runtime_canonical_table_query_inner(db, query, Some(index_store)).ok()?;
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// The answer of the indexes under `snapshot`, or `None` if they have none.
+fn try_index(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    let by_key = || try_row_by_unique_key(db, query, index_store, snapshot).map(Ok);
+    // The other read waits for the rows that are just being inserted.
+    if snapshot.requires_index_fallback || index_store.has_pending_insert_publications(&query.table)
+    {
+        if let Some(rows) = by_key() {
+            return Some(rows);
+        }
+        return try_indexed_table_query(db, query, index_store, snapshot.clone());
+    }
+    try_indexed_table_query(db, query, index_store, snapshot.clone()).or_else(by_key)
+}
+
 /// One optimistic indexed read under `snapshot`. `None` when a writer raced
 /// it or the indexes of the table are behind the snapshot: the caller scans
 /// or tries again.
@@ -1622,14 +2011,12 @@ fn try_indexed_table_query(
     index_store: &super::index_store::IndexStore,
     mut snapshot: crate::runtime::impl_core::SnapshotContext,
 ) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
-    if crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(
-        &snapshot,
-        &query.table,
-    ) {
+    if snapshot.index_is_behind(&query.table) {
         return None;
     }
-    // Any hidden writers change other collections: for this read the indexes
-    // are current. The executor consults the installed snapshot.
+    // Any hidden writers change other collections, and a transaction's own
+    // changes are in the indexes: for this read they are current. The executor
+    // consults the installed snapshot, which still tells the versions apart.
     snapshot.requires_index_fallback = false;
     snapshot.hidden_writers_only = false;
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot.clone());
@@ -1640,14 +2027,26 @@ fn try_indexed_table_query(
         || crate::runtime::function_budget::stored_function_active()
         || index_store.indexed_mutation_active_for(&query.table)
         || !index_store.await_insert_publications(&query.table, Some(&snapshot.snapshot))
-        || snapshot_index_is_stale(&snapshot, &query.table)
+        || snapshot.writer_began_after(&query.table)
     {
         return None;
     }
-    let result = execute_runtime_canonical_table_query_inner(db, query, Some(index_store));
+    #[cfg(test)]
+    index_store.mutation_test_hook(
+        &query.table,
+        crate::runtime::MutationTestPhase::IndexedReadChecked,
+    );
+    let result = match super::ordered_end::try_read(db, query, index_store) {
+        Ok(Some(records)) => Ok(records),
+        Ok(None) => execute_runtime_canonical_table_query_inner(db, query, Some(index_store)),
+        Err(error) => Err(error),
+    };
+    // The writers come last. An open transaction reports its first change of
+    // the table before it touches an index entry (`write_xid`), so a change
+    // that this read met is reported by now, whatever the generation says.
     if index_store.indexed_mutation_active_for(&query.table)
         || start != index_store.indexed_mutation_generation_for(&query.table)
-        || snapshot_index_is_stale(&snapshot, &query.table)
+        || snapshot.writer_began_after(&query.table)
     {
         return None;
     }
@@ -1659,6 +2058,8 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     query: &TableQuery,
     index_store: Option<&super::index_store::IndexStore>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    let own = crate::runtime::single_table_fields::own_fields(db, query)?;
+    let query = own.as_ref();
     let index_store = canonical_table_indexes(db, query, index_store);
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let Some(mut snapshot) = snapshot else {
@@ -1667,10 +2068,13 @@ pub(crate) fn execute_runtime_canonical_table_query_indexed(
     let Some(index_store) = index_store else {
         return execute_runtime_canonical_table_query_inner(db, query, None);
     };
-    if let Some(result) = try_indexed_table_query(db, query, index_store, snapshot.clone()) {
+    if let Some(result) = try_index(db, query, index_store, &snapshot) {
         return result;
     }
     if let Some(result) = try_geo_index_query(db, query, index_store, &snapshot) {
+        return result;
+    }
+    if let Some(result) = try_listed_index_query(db, query, index_store, &snapshot) {
         return result;
     }
     // The indexes cannot answer for this snapshot: read the collection.
@@ -1709,7 +2113,7 @@ fn try_geo_index_query(
         || query.having_expr.is_some()
         || !effective_table_group_by_exprs(query).is_empty()
         || crate::runtime::function_budget::stored_function_active()
-        || crate::runtime::dml_target_scan::snapshot_requires_index_fallback_for(snapshot, table)
+        || snapshot.index_is_behind(table)
     {
         return None;
     }
@@ -1730,7 +2134,7 @@ fn try_geo_index_query(
     let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
     if index_store.indexed_mutation_active_for(table)
         || !index_store.await_insert_publications(table, Some(&snapshot.snapshot))
-        || snapshot_index_is_stale(snapshot, table)
+        || snapshot.writer_began_after(table)
     {
         return None;
     }
@@ -1745,6 +2149,64 @@ fn try_geo_index_query(
         &filter,
         &effective_table_projections(query),
         &candidates,
+    ))
+}
+
+/// The rows of a table that writers change at the moment, or that this
+/// transaction reads as they were before later changes: through an index and
+/// the list of the row versions that were closed since. `None` if only the
+/// table itself can tell.
+fn try_listed_index_query(
+    db: &RedDB,
+    query: &TableQuery,
+    index_store: &super::index_store::IndexStore,
+    snapshot: &crate::runtime::impl_core::SnapshotContext,
+) -> Option<RedDBResult<Vec<UnifiedRecord>>> {
+    let table = query.table.as_str();
+    if is_universal_query_source(table)
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || !indexed_query_can_retry(db, query, index_store)
+        || crate::runtime::function_budget::stored_function_active()
+        || !db.collection_contract_arc(table).is_some_and(|contract| {
+            contract.declared_model == crate::catalog::CollectionModel::TABLE
+        })
+        || db.hypertables().get(table).is_some()
+    {
+        return None;
+    }
+    let filter = super::bound_table_filter(db, query)?;
+    if runtime_filter_contains_compare_expr(&filter)
+        || extract_point_entity_id(&Some(filter.clone())).is_some()
+        || crate::runtime::masking::filter_references_masked_column(
+            table,
+            query.alias.as_deref(),
+            &filter,
+        )
+    {
+        return None;
+    }
+    let runtime = db.runtime.get()?.upgrade()?;
+    let rows = db.store().get_collection(table)?.count();
+    // The lookups below ask for the entries that the indexes hold now.
+    let mut current = snapshot.clone();
+    current.requires_index_fallback = false;
+    current.hidden_writers_only = false;
+    let _installed = crate::runtime::impl_core::CurrentSnapshotGuard::install(current);
+    let candidates =
+        crate::runtime::closed_rows::candidates(index_store, snapshot, table, rows, || {
+            crate::runtime::dml_target_scan::table_index_candidates(&runtime, table, &filter)
+        })?;
+    if cluster_scatter_read_scoped(table) {
+        cluster_scatter_read_reset(table);
+    }
+    Some(execute_candidate_scan(
+        db,
+        query,
+        &filter,
+        &effective_table_projections(query),
+        &candidates,
+        || false,
     ))
 }
 
@@ -1817,6 +2279,9 @@ fn canonical_table_indexes<'a>(
 
 // The optimistic path may repeat a read when a writer races it. Never repeat
 // arbitrary expressions, subqueries, graph expansion, or metered work.
+// `try_row_by_unique_key` needs this rule to be right, not only to be fast: it
+// reads the index beside open writers, and a subquery would read other tables
+// in the same way.
 fn indexed_query_can_retry(
     db: &RedDB,
     query: &TableQuery,
@@ -2008,17 +2473,6 @@ fn indexed_pure_expr(expr: &reddb_rql::ast::Expr) -> bool {
         } => indexed_pure_expr(target) && indexed_pure_expr(low) && indexed_pure_expr(high),
         _ => false,
     }
-}
-
-/// Whether writers that started after the snapshot was taken may have left
-/// the secondary indexes behind it.
-fn snapshot_index_is_stale(
-    snapshot: &crate::runtime::impl_core::SnapshotContext,
-    table: &str,
-) -> bool {
-    snapshot
-        .manager
-        .real_writer_of_began_after(&snapshot.snapshot, table)
 }
 
 // A plain TEXT prefix has the same byte order in LIKE and in the index.
@@ -2582,6 +3036,7 @@ fn execute_runtime_canonical_table_query_inner(
                             table_alias,
                         )
                     },
+                    None,
                 )
             };
             let mut records = read(
@@ -3277,13 +3732,17 @@ fn execute_runtime_canonical_table_query_inner(
         && effective_having.is_none()
         && query.expand.is_none()
         && query.sessionize.is_none()
-        && !requires_runtime_projection
         && !scatter_scoped
         && !is_universal_query_source(&query.table)
         && (uses_document_projection
-            || effective_filter
-                .as_ref()
-                .is_some_and(|filter| runtime_filter_uses_document_path(filter, query)))
+            || effective_filter.as_ref().is_some_and(|filter| {
+                requires_runtime_projection
+                    || runtime_filter_uses_document_path(filter, query)
+                    || runtime_filter_contains_compare_expr(filter)
+            }))
+        && (!requires_runtime_projection
+            || (effective_filter.is_some()
+                && can_project_filtered_documents(&effective_projections, &query.order_by)))
     {
         if let Some(records) = super::document_scan::try_execute_paged_document_path_select(
             db,
@@ -3528,7 +3987,7 @@ fn execute_runtime_canonical_table_query_inner(
                 explicit_limit,
                 scatter_scoped,
                 filter_touches_masked,
-                tag_series_candidates.is_some(),
+                tag_series_candidates.as_ref(),
                 entity_count,
             )? {
                 records = topk_records;
@@ -3553,14 +4012,8 @@ fn execute_runtime_canonical_table_query_inner(
                     {
                         cancel.check()?;
                     }
-                    if let Some(candidates) = tag_series_candidates.as_ref() {
-                        let EntityData::TimeSeries(point) = &entity.data else {
-                            return Ok(None);
-                        };
-                        if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                            return Ok(None);
-                        }
-                        crate::runtime::observe_timeseries_tag_index_point();
+                    if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                        return Ok(None);
                     }
                     if !db.entity_visible_at_read(&query.table, entity) {
                         return Ok(None);
@@ -3749,8 +4202,47 @@ fn execute_runtime_canonical_table_query_inner(
                 }
             }
             if !bitmap_handled && !borrowed_doc_handled {
+                let mut rejected = 0;
+                let maximum = if residual_filter.is_none()
+                    && !db.collection_has_timed_visibility(table_name)
+                    && !scatter_scoped
+                    && !lean_select_star
+                    && !manager.has_backing()
+                    && !crate::runtime::function_budget::stored_function_active()
+                    && !crate::runtime::masking::any_active_masking()
+                    && !snapshot.as_ref().is_some_and(|ctx| {
+                        ctx.branch.is_some()
+                            || ctx.serializable_reader.is_some()
+                            || !ctx.own_xids.is_empty()
+                            || ctx.index_is_behind(table_name)
+                    }) {
+                    match latest_tagged_series(
+                        query,
+                        &effective_projections,
+                        tag_series_candidates.as_ref(),
+                    ) {
+                        Some(id) => resident_series_maximum(&manager, snapshot.as_ref(), id)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let scan_stats = crate::runtime::function_budget::try_scan_result(
                     |visit| {
+                        if let Some((entity, stats)) = &maximum {
+                            if crate::storage::SegmentManager::scan_entity_visible(
+                                snapshot.as_ref(),
+                                entity,
+                            ) && db
+                                .store()
+                                .get_collection(table_name)
+                                .is_some_and(|current| std::sync::Arc::ptr_eq(&manager, &current))
+                                && db.entity_visible_at_read(table_name, entity)
+                            {
+                                visit(entity);
+                                return Ok(*stats);
+                            }
+                        }
                         manager.try_scan_for_each_zoned_with_stats(
                             snapshot.as_ref(),
                             &zone_preds,
@@ -3766,14 +4258,8 @@ fn execute_runtime_canonical_table_query_inner(
                         if !db.entity_visible_at_read(&query.table, entity) {
                             return Ok(true);
                         }
-                        if let Some(candidates) = tag_series_candidates.as_ref() {
-                            let EntityData::TimeSeries(point) = &entity.data else {
-                                return Ok(true);
-                            };
-                            if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
-                                return Ok(true);
-                            }
-                            crate::runtime::observe_timeseries_tag_index_point();
+                        if !matches_tag_series(entity, tag_series_candidates.as_ref()) {
+                            return Ok(true);
                         }
                         let hydrated = stored.read(entity);
                         if !cluster_scatter_read_accepts(
@@ -3832,10 +4318,18 @@ fn execute_runtime_canonical_table_query_inner(
                             if let Some(record) = record {
                                 records.push(record);
                             }
+                        } else {
+                            rejected += 1;
                         }
                         Ok(true) // continue
                     },
                 )?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 record_segment_scan_stats(scan_stats);
             }
         }
@@ -4279,8 +4773,28 @@ pub(crate) fn execute_runtime_canonical_table_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     context: &RuntimeTableExecutionContext<'_>,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
+    execute_table_node_with_input(db, node, context, None)
+}
+
+/// Each interval runs the normal scan and residual. The final pass consumes
+/// their output once, preserving the original sort, window and projection.
+pub(super) enum OrderedInput<'a> {
+    Interval {
+        seen: &'a std::cell::RefCell<std::collections::HashSet<EntityId>>,
+        incomplete: &'a std::cell::Cell<bool>,
+    },
+    Filtered(std::cell::Cell<Vec<UnifiedRecord>>),
+}
+
+pub(super) fn execute_table_node_with_input(
+    db: &RedDB,
+    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    context: &RuntimeTableExecutionContext<'_>,
+    ordered: Option<OrderedInput<'_>>,
+) -> RedDBResult<Vec<UnifiedRecord>> {
     reddb_engine::query::runtime::table_plan::execute_table_plan_with_host(
         &RuntimeTablePlanHost {
+            ordered,
             db,
             context,
             window_applied: std::cell::Cell::new(false),
@@ -4293,6 +4807,7 @@ pub(crate) fn execute_runtime_canonical_table_node(
 struct RuntimeTablePlanHost<'a, 'b> {
     db: &'a RedDB,
     context: &'a RuntimeTableExecutionContext<'b>,
+    ordered: Option<OrderedInput<'a>>,
     window_applied: std::cell::Cell<bool>,
 }
 impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePlanHost<'_, '_> {
@@ -4301,6 +4816,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         &self,
         _node: &crate::storage::query::planner::CanonicalLogicalNode,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
+        if let Some(OrderedInput::Filtered(records)) = &self.ordered {
+            return Ok(records.take());
+        }
         let db = self.db;
         let context = self.context;
         let effective_filter = super::bound_table_filter(db, context.query);
@@ -4334,6 +4852,23 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 columns = fields.into_iter().collect();
             } else {
                 columns.clear();
+            }
+            if let Some(OrderedInput::Interval { seen, incomplete }) = &self.ordered {
+                let rows = indexed_table_records_from_rows(
+                    db,
+                    context.table_name,
+                    ids,
+                    None,
+                    &columns,
+                    usize::MAX,
+                    |_| Ok(true),
+                    Some(&mut seen.borrow_mut()),
+                )?;
+                // Never append a full-table fallback to earlier intervals.
+                if rows.is_none() {
+                    incomplete.set(true);
+                }
+                return Ok(rows.unwrap_or_default());
             }
             if let Some(rows) =
                 indexed_table_records(db, context.table_name, ids, &columns, usize::MAX, |_| {
@@ -4424,8 +4959,6 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(context.query)
                     .unwrap_or(usize::MAX);
 
-                // The canonical parent still evaluates WHERE, ORDER BY and window
-                // functions before applying aliases. Keep its source fields available.
                 let select_cols = if !context.query.order_by.is_empty()
                     || effective_projections.iter().any(|p| {
                         matches!(
@@ -4436,7 +4969,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         )
                     })
                 {
-                    Vec::new()
+                    filtered_source_columns(db, context.query, &effective_projections, filter)
                 } else {
                     extract_select_column_names(&effective_projections)
                 };
@@ -4474,6 +5007,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
 
                 let mut records: Vec<UnifiedRecord> = Vec::new();
                 let stored = StoredRows::of(db, table_name);
+                let mut rejected = 0;
                 let snapshot = crate::runtime::impl_core::capture_current_snapshot();
                 let hypertable = manager.has_backing()
                     .then(|| db.hypertables().get(table_name))
@@ -4576,9 +5110,17 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                         if let Some(record) = record {
                             records.push(record);
                         }
+                    } else {
+                        rejected += 1;
                     }
                     Ok(true)
                 })?;
+                super::super::record_search::record_document_scan(
+                    db,
+                    table_name,
+                    records.len(),
+                    rejected,
+                );
                 cluster_scatter_read_mark_enforced(table_name);
                 return Ok(records);
             }
@@ -4602,7 +5144,7 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         scan_runtime_table_source_records_limited(db, context.query.table.as_str(), scan_cap)
     }
     fn try_filter_lookup(&self) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
-        if self.context.candidate_ids.is_some() {
+        if self.ordered.is_some() || self.context.candidate_ids.is_some() {
             return Ok(None); // the filter must recheck every calendar candidate
         }
         let db = self.db;
@@ -4661,6 +5203,9 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
         records: Vec<UnifiedRecord>,
         document_gate: bool,
     ) -> RedDBResult<Vec<UnifiedRecord>> {
+        if matches!(&self.ordered, Some(OrderedInput::Filtered(_))) {
+            return Ok(records);
+        }
         let db = self.db;
         let context = self.context;
         let Some(filter) = super::bound_table_filter(db, context.query) else {
@@ -5499,6 +6044,39 @@ mod tests {
     }
 
     #[test]
+    fn filtered_aliases_keep_implicit_and_quoted_predicate_inputs() {
+        let runtime = rt();
+        for sql in [
+            r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT)"#,
+            "INSERT INTO evolving (seq, kind) VALUES (1, 'zeta'), (2, 'alpha')",
+            "ALTER TABLE evolving ADD COLUMN red_kind TEXT",
+            r#"CREATE TABLE named_star (id INTEGER, "*" INTEGER)"#,
+            r#"INSERT INTO named_star (id, "*") VALUES (1, 7), (2, 8)"#,
+            r#"CREATE TABLE typed_items (id INTEGER, "metadata" TEXT, red_entity_type TEXT)"#,
+            "INSERT INTO typed_items (id, metadata, red_entity_type) VALUES (1, NULL, 'vector'), (2, NULL, 'table')",
+            "CREATE TABLE invoices (seq INTEGER, score INTEGER, segment INTEGER, note TEXT)",
+            "INSERT INTO invoices (seq, score, segment, note) VALUES (1, 9, 2, 'A'), (2, 6, 1, 'B'), (3, 5, 2, 'C'), (4, 8, 2, 'D')",
+        ] {
+            exec(&runtime, sql);
+        }
+        for (sql, expected) in [
+            ("SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1", 2),
+            (r#"SELECT id AS n FROM named_star WHERE "*" = 7"#, 1),
+            ("SELECT id AS n FROM typed_items WHERE metadata IS NULL ORDER BY id", 2),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY score DESC LIMIT 1 OFFSET 1", 4),
+            ("SELECT seq AS n FROM invoices WHERE segment = 2 ORDER BY n DESC LIMIT 1", 4),
+        ] {
+            let result = runtime.execute_query(sql).expect(sql);
+            assert_eq!(result.result.records.len(), 1, "{sql}");
+            let row = &result.result.records[0];
+            assert_eq!(row.get("n"), Some(&Value::Integer(expected)), "{sql}");
+            for hidden in ["*", "score", "segment", "note", "metadata", "red_entity_type"] {
+                assert!(row.get(hidden).is_none(), "{sql}: {hidden}");
+            }
+        }
+    }
+
+    #[test]
     fn projected_filtered_scans_do_not_clone_unreturned_payloads() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
         use crate::storage::unified::entity::RowData;
@@ -5571,6 +6149,16 @@ mod tests {
                 ordered.result.records[1].get("id"),
                 Some(&Value::Integer(4094))
             );
+            let aliased = "SELECT cohort AS bucket FROM projected_scan WHERE id > 5 ORDER BY id DESC LIMIT 2 OFFSET 1";
+            runtime.execute_query(aliased).expect("warm alias");
+            runtime.invalidate_result_cache();
+            let (answer, alias_cost) = measure_allocations(|| runtime.execute_query(aliased));
+            let rows = answer.expect("aliased projection").result.records;
+            assert_eq!(rows.len(), 2);
+            for row in &rows {
+                assert_eq!(row.get("bucket"), Some(&Value::Integer(0)));
+                assert!(row.get("id").is_none() && row.get("payload").is_none());
+            }
             let selected = runtime
                 .execute_query("SELECT payload FROM projected_scan WHERE id = 4096")
                 .expect("selected payload");
@@ -5579,11 +6167,13 @@ mod tests {
                 selected.result.records[0].get("payload"),
                 Some(&Value::Blob(vec![7; payload_bytes]))
             );
-            allocations
+            (allocations, alias_cost)
         };
         for columnar in [false, true] {
-            let baseline = observe(0, columnar);
-            let measured = observe(8192, columnar);
+            let (baseline, alias_baseline) = observe(0, columnar);
+            let (measured, alias_measured) = observe(8192, columnar);
+            assert!(alias_measured.allocated_bytes <= alias_baseline.allocated_bytes + 1024 * 1024,
+                "alias with hidden order key copied the payload: {alias_baseline:?} -> {alias_measured:?}");
             eprintln!(
                 "projected scan allocation bytes (columnar={columnar}): {} -> {}",
                 baseline.allocated_bytes, measured.allocated_bytes
@@ -5822,6 +6412,66 @@ mod tests {
         .expect("zero window")
         .expect("zero window is authoritative");
         assert!(zero.is_empty());
+    }
+
+    #[test]
+    fn index_entries_of_deleted_rows_cost_one_walk_for_all() {
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        let runtime = rt();
+        exec(
+            &runtime,
+            "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
+        );
+        exec(&runtime, "CREATE TABLE gone (id INTEGER, v INTEGER)");
+        exec(&runtime, "CREATE INDEX gone_v ON gone (v) USING BTREE");
+        let rows: Vec<String> = (0..600).map(|id| format!("({id}, {id})")).collect();
+        exec(
+            &runtime,
+            &format!("INSERT INTO gone (id, v) VALUES {}", rows.join(", ")),
+        );
+        // Two entries for one row, and both versions have ended.
+        exec(&runtime, "UPDATE gone SET v = v + 1000 WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id < 200");
+        exec(&runtime, "DELETE FROM gone WHERE id >= 200 AND id < 400");
+        // These rows live on under a value that one of the reads leaves out.
+        exec(
+            &runtime,
+            "UPDATE gone SET v = v + 2000 WHERE id >= 400 AND id < 500",
+        );
+        // What a start does: every stored version gets an entry.
+        runtime
+            .rebuild_runtime_indexes_for_table("gone")
+            .expect("rebuild");
+        let read = |sql: &str| {
+            runtime.invalidate_result_cache();
+            ROW_VERSION_WALKS.with(|walks| walks.set(0));
+            let result = runtime.execute_query(sql).expect("read");
+            let mut ids: Vec<i64> = result
+                .result
+                .records
+                .iter()
+                .map(|record| match record.get("id") {
+                    Some(Value::Integer(id)) => *id,
+                    other => panic!("id: {other:?}"),
+                })
+                .collect();
+            ids.sort_unstable();
+            (ids, ROW_VERSION_WALKS.with(|walks| walks.get()))
+        };
+        let live: Vec<i64> = (400..600).collect();
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000");
+        assert_eq!(ids, live);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 1500");
+        assert_eq!(ids, live[100..]);
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 1000 AND v < 2000");
+        assert!(ids.is_empty(), "{ids:?}");
+        assert_eq!(walks, 1);
+        let (ids, walks) = read("SELECT id FROM gone WHERE v >= 0 AND v < 5000 LIMIT 150");
+        assert_eq!(ids.len(), 150);
+        assert!(ids.iter().all(|id| live.contains(id)), "{ids:?}");
+        assert!((1..=2).contains(&walks), "{walks} walks");
     }
 
     #[test]
@@ -6842,6 +7492,400 @@ mod tests {
         let rows = attempt().expect("retry should use the index").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
+    }
+
+    #[test]
+    fn b700_an_open_transaction_blocks_only_the_indexes_of_tables_it_changed() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INT, marker TEXT)",
+            "CREATE TABLE others (id INT, marker TEXT)",
+            "INSERT INTO items (id, marker) VALUES (1, 'match'), (2, 'none')",
+            "INSERT INTO others (id, marker) VALUES (1, 'match')",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_001);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let sql = "SELECT * FROM items WHERE marker = 'match'";
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_index = |context: &crate::runtime::impl_core::SnapshotContext| {
+            super::try_indexed_table_query(&db, &query, store, context.clone())
+                .map(|rows| rows.unwrap().len())
+        };
+        let rows = || runtime.execute_query(sql).unwrap().result.records.len();
+
+        transaction("BEGIN");
+        assert_eq!(by_index(&snapshot().0), Some(1), "nothing changed yet");
+        transaction("UPDATE others SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&snapshot().0), Some(1), "another table changed");
+
+        // The change comes after the snapshot and before the read.
+        let earlier = snapshot();
+        transaction("SAVEPOINT s");
+        transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), None);
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("ROLLBACK TO SAVEPOINT s");
+        assert_eq!(by_index(&earlier.0), None);
+        assert_eq!(by_index(&snapshot().0), Some(1), "the change is undone");
+
+        // The change comes while the read runs.
+        let running = snapshot();
+        let change = std::sync::Mutex::new(Some(transaction.clone()));
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" && phase == crate::runtime::MutationTestPhase::IndexedReadChecked {
+                if let Some(transaction) = change.lock().unwrap().take() {
+                    transaction("UPDATE items SET marker = 'changed' WHERE id = 1");
+                }
+            }
+        }));
+        assert_eq!(by_index(&running.0), None);
+        *store.mutation_hook.lock() = None;
+        assert_eq!(rows(), 1, "the change is not committed");
+        transaction("COMMIT");
+        assert_eq!(rows(), 0);
+        assert_eq!(by_index(&snapshot().0), Some(0));
+        assert_eq!(by_index(&earlier.0), None, "it still sees the old value");
+    }
+
+    /// B-1020: a session with a login reads a row by its key on this way, and
+    /// waited for every UPDATE of the table, or walked the whole table.
+    #[test]
+    fn b1020_a_read_by_unique_key_does_not_wait_for_the_writers_of_its_table() {
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT, marker TEXT)",
+            "CREATE UNIQUE INDEX items_code ON items (code) USING HASH",
+            "CREATE INDEX items_marker ON items (marker) USING HASH",
+            "INSERT INTO items (id, code, marker) VALUES (1, 'a', 'old'), (2, 'b', 'old'), (3, 'c', 'old')",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = {
+            let runtime = runtime.clone();
+            move |sql: &'static str| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    set_current_connection_id(7_020);
+                    exec(&runtime, sql);
+                    clear_current_connection_id();
+                })
+                .join()
+                .unwrap();
+            }
+        };
+        let db = runtime.db();
+        let store = runtime.index_store_ref();
+        let snapshot = || {
+            let (mut context, retention) = runtime.native_read_snapshot().unwrap();
+            let hides = context
+                .manager
+                .snapshot_hides_real_writers(&context.snapshot);
+            context.requires_index_fallback = hides;
+            context.hidden_writers_only = hides;
+            (context, retention)
+        };
+        let by_key = |sql: &str, context: &crate::runtime::impl_core::SnapshotContext| {
+            let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+                panic!("expected a table query")
+            };
+            super::try_row_by_unique_key(&db, &query, store, context).map(|rows| {
+                (rows.iter())
+                    .map(|row| format!("{:?}", row.get("marker")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+        };
+        let old = Some(format!("{:?}", Some(Value::text("old"))));
+        let new = Some(format!("{:?}", Some(Value::text("new"))));
+
+        let earlier = snapshot();
+        transaction("BEGIN");
+        transaction("UPDATE items SET marker = 'new' WHERE id = 1");
+        transaction("UPDATE items SET code = 'z' WHERE id = 2");
+        transaction("DELETE FROM items WHERE id = 3");
+        for context in [&earlier.0, &snapshot().0] {
+            // A row that nobody changes, one that another writer changes, and
+            // rows that another writer is moving or deleting: either the row as
+            // the snapshot shows it, or no answer. Never "there is none".
+            for sql in [
+                "SELECT * FROM items WHERE id = 1",
+                "SELECT * FROM items WHERE code = 'a'",
+                "SELECT * FROM items WHERE id = 1 AND marker = 'old'",
+                "SELECT * FROM items WHERE id = 2",
+                "SELECT * FROM items WHERE code = 'b'",
+                "SELECT * FROM items WHERE id = 3",
+            ] {
+                let found = by_key(sql, context);
+                assert!(found.is_none() || found == old, "{sql}: {found:?}");
+                let rows = runtime.execute_query(sql).unwrap().result.records;
+                assert_eq!(rows.len(), 1, "{sql}");
+                assert_eq!(rows[0].get("marker"), Some(&Value::text("old")), "{sql}");
+            }
+            assert_eq!(
+                by_key("SELECT * FROM items WHERE code = 'z'", context),
+                None
+            );
+            assert_eq!(by_key("SELECT * FROM items WHERE id = 9", context), None);
+            // Two rows can have the same marker.
+            assert_eq!(
+                by_key("SELECT * FROM items WHERE marker = 'old'", context),
+                None
+            );
+        }
+        transaction("COMMIT");
+        let sql = "SELECT * FROM items WHERE id = 1";
+        assert_eq!(by_key(sql, &snapshot().0), new);
+        let found = by_key(sql, &earlier.0);
+        assert!(found.is_none() || found == old, "{found:?}");
+        assert_eq!(
+            by_key("SELECT * FROM items WHERE id = 3", &snapshot().0),
+            None
+        );
+        for sql in [
+            "SELECT * FROM items WHERE id = 3",
+            "SELECT * FROM items WHERE code = 'b'",
+        ] {
+            assert!(
+                runtime
+                    .execute_query(sql)
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty(),
+                "{sql}"
+            );
+        }
+
+        // Another row is open for longer than anybody waits: the read by key
+        // still answers at once, and from the index.
+        transaction("BEGIN");
+        transaction("UPDATE items SET marker = 'open' WHERE id = 2");
+        std::thread::sleep(super::TABLE_WRITERS_WAIT);
+        assert_eq!(by_key(sql, &snapshot().0), new);
+        transaction("ROLLBACK");
+        assert_eq!(
+            by_key("SELECT * FROM items WHERE id = 2", &snapshot().0),
+            old
+        );
+    }
+
+    /// What a read by a unique key finds from a snapshot taken now.
+    fn number_by_key(runtime: &RedDBRuntime, sql: &str) -> Option<Vec<Option<Value>>> {
+        let QueryExpr::Table(query) = reddb_rql::parser::parse(sql).unwrap().query else {
+            panic!("expected a table query")
+        };
+        let (mut context, _retention) = runtime.native_read_snapshot().unwrap();
+        let hides = context
+            .manager
+            .snapshot_hides_real_writers(&context.snapshot);
+        context.requires_index_fallback = hides;
+        context.hidden_writers_only = hides;
+        let store = runtime.index_store_ref();
+        super::try_row_by_unique_key(&runtime.db(), &query, store, &context)
+            .map(|rows| rows.iter().map(|row| row.get("n").cloned()).collect())
+    }
+
+    #[test]
+    fn b1020_a_read_by_unique_key_beside_a_delete_and_a_moving_key() {
+        use crate::runtime::MutationTestPhase;
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO items (id, n) VALUES (1, 10), (2, 20), (3, 30)",
+        ] {
+            exec(&runtime, sql);
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = runtime.index_store_ref();
+        let (probe, phases) = (runtime.clone(), seen.clone());
+        *store.mutation_hook.lock() = Some(std::sync::Arc::new(move |table: &str, phase| {
+            if table == "items" {
+                // On this thread the read would take the snapshot of the write.
+                let (send, answer) = std::sync::mpsc::channel();
+                let probe = probe.clone();
+                std::thread::spawn(move || {
+                    let found = [1, 2, 9].map(|id| {
+                        number_by_key(&probe, &format!("SELECT * FROM items WHERE id = {id}"))
+                    });
+                    send.send(found).unwrap();
+                });
+                let found = answer.recv_timeout(std::time::Duration::from_secs(30));
+                let found = found.expect("the read waits for the write");
+                phases.lock().unwrap().push((phase, found));
+            }
+        }));
+        exec(&runtime, "DELETE FROM items WHERE id = 1");
+        let while_deleting = std::mem::take(&mut *seen.lock().unwrap());
+        exec(&runtime, "UPDATE items SET id = 9 WHERE id = 2");
+        let while_moving = std::mem::take(&mut *seen.lock().unwrap());
+        *store.mutation_hook.lock() = None;
+
+        let row = |n: i64| Some(vec![Some(Value::Integer(n))]);
+        assert!(!while_deleting.is_empty() && !while_moving.is_empty());
+        for (phase, [deleted, other, none]) in &while_deleting {
+            assert!(
+                deleted.is_none() || *deleted == row(10),
+                "{phase:?} {deleted:?}"
+            );
+            assert!(other.is_none() || *other == row(20), "{phase:?} {other:?}");
+            assert_eq!(*none, None, "{phase:?}");
+        }
+        // The deletion counts from this moment, and the index still has the row.
+        assert!(while_deleting.iter().any(|(phase, [deleted, ..])| {
+            *phase == MutationTestPhase::DeleteVisibilityCommitted && deleted.is_none()
+        }));
+        for (phase, [deleted, from, to]) in &while_moving {
+            assert_eq!(*deleted, None, "{phase:?}");
+            assert!(from.is_none() || *from == row(20), "{phase:?} {from:?}");
+            assert!(to.is_none() || *to == row(20), "{phase:?} {to:?}");
+            assert!(from.is_none() || to.is_none(), "{phase:?}: one row twice");
+        }
+        for (id, expected) in [(1, None), (2, None), (3, row(30)), (9, row(20))] {
+            let sql = format!("SELECT * FROM items WHERE id = {id}");
+            assert_eq!(number_by_key(&runtime, &sql), expected, "{sql}");
+            let rows = runtime.execute_query(&sql).unwrap().result.records;
+            assert_eq!(rows.len(), usize::from(expected.is_some()), "{sql}");
+        }
+    }
+
+    #[test]
+    fn b1020_a_read_by_unique_key_still_passes_the_row_policy() {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE plain (id INTEGER PRIMARY KEY, owner TEXT, n INTEGER)",
+            "CREATE TABLE session (id INTEGER PRIMARY KEY, owner TEXT, n INTEGER)",
+            "INSERT INTO plain (id, owner, n) VALUES (1, 'alice', 0), (2, 'bob', 0), (3, 'alice', 0)",
+            "INSERT INTO session (id, owner, n) VALUES (1, 'alice', 0), (2, 'bob', 0), (3, 'alice', 0)",
+            "CREATE POLICY own ON plain FOR SELECT TO read USING (owner = 'alice')",
+            "CREATE POLICY own ON session FOR SELECT TO read USING (owner = CURRENT_USER())",
+            "ALTER TABLE plain ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE session ENABLE ROW LEVEL SECURITY",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = |statements: &'static [&'static str]| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_021);
+                for sql in statements {
+                    exec(&runtime, sql);
+                }
+                clear_current_connection_id();
+            })
+            .join()
+            .unwrap();
+        };
+        let check = |when: &str| {
+            set_current_auth_identity("alice".into(), crate::auth::Role::Read);
+            for table in ["plain", "session"] {
+                for (id, expected) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
+                    let sql = format!("SELECT * FROM {table} WHERE id = {id}");
+                    let rows = runtime.execute_query(&sql).unwrap().result.records;
+                    assert_eq!(rows.len(), expected, "{when}: {sql}");
+                }
+            }
+            clear_current_auth_identity();
+        };
+        check("nobody writes");
+        transaction(&[
+            "BEGIN",
+            "UPDATE plain SET n = 1 WHERE id = 3",
+            "UPDATE session SET n = 1 WHERE id = 3",
+            // Not visible to anybody yet: the row is still the one of Bob.
+            "UPDATE plain SET owner = 'alice' WHERE id = 2",
+            "UPDATE session SET owner = 'alice' WHERE id = 2",
+        ]);
+        check("a transaction is open");
+        transaction(&["ROLLBACK"]);
+        check("it was undone");
+    }
+
+    /// The policy reads a second table that an open transaction changes.
+    #[test]
+    fn b1020_a_read_by_unique_key_beside_a_policy_with_a_subquery() {
+        use crate::runtime::execution_context::{
+            clear_current_auth_identity, set_current_auth_identity,
+        };
+        let runtime = rt();
+        for sql in [
+            "SET CONFIG runtime.result_cache.enabled = false",
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, n INTEGER)",
+            "CREATE TABLE blocked (id INTEGER PRIMARY KEY, n INTEGER)",
+            "INSERT INTO notes (id, n) VALUES (1, 0), (2, 0), (3, 0)",
+            "INSERT INTO blocked (id, n) VALUES (2, 0), (3, 0)",
+            "CREATE POLICY open_notes ON notes FOR SELECT TO read \
+             USING (id NOT IN (SELECT id FROM blocked))",
+            "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+        ] {
+            exec(&runtime, sql);
+        }
+        let transaction = |statements: &'static [&'static str]| {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                set_current_connection_id(7_022);
+                for sql in statements {
+                    exec(&runtime, sql);
+                }
+                clear_current_connection_id();
+            })
+            .join()
+            .unwrap();
+        };
+        let check = |when: &str| {
+            set_current_auth_identity("alice".into(), crate::auth::Role::Read);
+            for (id, expected) in [(1, 1), (2, 0), (3, 0)] {
+                let sql = format!("SELECT * FROM notes WHERE id = {id}");
+                let rows = runtime.execute_query(&sql).unwrap().result.records;
+                assert_eq!(rows.len(), expected, "{when}: {sql}");
+            }
+            clear_current_auth_identity();
+        };
+        check("nobody writes");
+        transaction(&[
+            "BEGIN",
+            // Nobody else sees any of this yet.
+            "DELETE FROM blocked WHERE id = 2",
+            "UPDATE blocked SET id = 9 WHERE id = 3",
+            "UPDATE notes SET n = 1 WHERE id = 1",
+        ]);
+        check("a transaction is open");
+        transaction(&["ROLLBACK"]);
+        check("it was undone");
     }
 
     #[test]

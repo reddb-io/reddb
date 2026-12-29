@@ -159,9 +159,14 @@ impl<'a> UpdatePreImages<'a> {
         ))
     }
 
-    pub(super) fn read(&self, logical_id: EntityId) -> RedDBResult<Option<UnifiedEntity>> {
+    /// `selected` is the physical version that the statement chose as its target.
+    pub(super) fn read(
+        &self,
+        logical_id: EntityId,
+        selected: EntityId,
+    ) -> RedDBResult<Option<UnifiedEntity>> {
         if let Some(shared) = &self.shared {
-            let seen = shared.try_resolve_logical_id(&self.store, self.table, logical_id)?;
+            let seen = shared.try_resolve_version(&self.store, self.table, selected, logical_id)?;
             if let Some(entity) = seen {
                 if entity.xmax == 0 && entity.branch_version().is_none() {
                     return Ok(Some(entity));
@@ -169,7 +174,7 @@ impl<'a> UpdatePreImages<'a> {
             }
             if let Some(fresh) = Self::latest_committed(self.runtime)? {
                 if let Some(entity) =
-                    fresh.try_resolve_logical_id(&self.store, self.table, logical_id)?
+                    fresh.try_resolve_version(&self.store, self.table, selected, logical_id)?
                 {
                     return Ok(Some(entity));
                 }
@@ -180,12 +185,64 @@ impl<'a> UpdatePreImages<'a> {
         {
             return Ok(Some(entity));
         }
-        // Fallback for non-table-row entities (graph nodes/edges, etc.) where
-        // entity_id == logical_id and the MVCC table-row resolver doesn't apply.
+        // Not a row: a node or an edge. In a graph that keeps old versions each
+        // change stores one under a new number, and `logical_id` stays the
+        // number of the first, which is closed.
         Ok(self
             .store
-            .try_get(self.table, logical_id, usize::MAX)?
+            .try_get(self.table, selected, usize::MAX)?
             .filter(|entity| !matches!(entity.kind, EntityKind::TableRow { .. })))
+    }
+}
+
+/// The rows that the running statement of a transaction can see. An `UPDATE`
+/// that computes its values chooses its rows with a newer snapshot, to work on
+/// the last committed version. A row that nobody had stored when the
+/// transaction took its own snapshot stays as it is (B-1043).
+pub(super) struct RowsOfTransaction<'a> {
+    table: &'a str,
+    store: Arc<crate::storage::unified::UnifiedStore>,
+    seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver,
+}
+
+impl<'a> RowsOfTransaction<'a> {
+    /// `None` outside of a transaction, and in one that works on a branch.
+    pub(super) fn of(runtime: &RedDBRuntime, table: &'a str) -> Option<Self> {
+        runtime.current_xid()?;
+        let mut context = crate::runtime::impl_core::capture_current_snapshot()
+            .filter(|context| context.branch.is_none())?;
+        // The UPDATE itself notes what it reads.
+        context.serializable_reader = None;
+        Some(Self {
+            table,
+            store: runtime.inner.db.snapshot().store(),
+            seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(
+                Some(context),
+            ),
+        })
+    }
+
+    /// Whether the row of `version`, its last committed one, was not there yet.
+    pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
+        if self.seen.resolve_candidate(version).is_some() {
+            return Ok(false);
+        }
+        // Somebody has changed the row since then, or stored it. The first
+        // version of a row has the number of the row. It is only removed when
+        // no open transaction is older than its successor.
+        let row = version.logical_id();
+        let Some(mut first) = self.store.try_get(self.table, row, usize::MAX)? else {
+            return Ok(false);
+        };
+        first.set_xmax(0);
+        if self.seen.resolve_candidate(&first).is_some() {
+            return Ok(false);
+        }
+        // A short UPDATE can have written over the first version.
+        Ok(self
+            .seen
+            .try_resolve_logical_id(&self.store, self.table, row)?
+            .is_none())
     }
 }
 
@@ -262,6 +319,8 @@ pub(super) fn ordered_update_target_ids(
     let mut keys = Vec::with_capacity(key_count);
     let mut targets = Vec::with_capacity(entity_ids.len());
     let mut budget_failure = None;
+    // A virtual column was replaced by its expression.
+    let computes = order_by.iter().any(|clause| clause.expr.is_some());
     manager.try_for_each_id(entity_ids, usize::MAX, |_, entity| {
         if let Err(error) = super::query_budget::charge(1) {
             budget_failure = Some(error);
@@ -285,11 +344,15 @@ pub(super) fn ordered_update_target_ids(
             logical_id: entity.logical_id(),
             key_offset: keys.len(),
         });
-        keys.extend(
-            order_by
-                .iter()
-                .map(|clause| update_order_value(entity, &clause.field)),
-        );
+        let record = computes
+            .then(|| runtime_any_record_from_entity_ref(entity))
+            .flatten();
+        keys.extend(order_by.iter().map(|clause| match &clause.expr {
+            Some(expr) => {
+                super::expr_eval::evaluate_runtime_expr(expr, record.as_ref()?, None, None)
+            }
+            None => update_order_value(entity, &clause.field),
+        }));
         true
     })?;
     if let Some(error) = budget_failure {
@@ -599,6 +662,48 @@ mod tests {
         let mut expected = vec![1; 20];
         expected[11] = 8;
         assert_eq!(values(&runtime), expected);
+    }
+
+    #[test]
+    fn an_update_of_replaced_rows_needs_no_hints() {
+        let walks = || crate::storage::unified::store::ROW_VERSION_WALKS.get();
+        let directory = tempfile::tempdir().expect("temporary database");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("data.rdb")))
+                .expect("runtime");
+        let run = |sql: &str| runtime.execute_query(sql).expect(sql);
+        run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)");
+        let values: Vec<_> = (0..200).map(|id| format!("({id}, 0)")).collect();
+        run(&format!(
+            "INSERT INTO counters (id, n) VALUES {}",
+            values.join(",")
+        ));
+        run("UPDATE counters SET n = n + 1");
+        for on_disk in [false, true] {
+            if on_disk {
+                runtime.checkpoint().expect("checkpoint");
+            }
+            let manager = runtime
+                .db()
+                .store()
+                .get_collection("counters")
+                .expect("table");
+            let before = walks();
+            for id in [3, 77, 199] {
+                manager.forget_live_row_versions();
+                let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
+                assert_eq!(run(&sql).affected_rows, 1, "on disk: {on_disk}");
+            }
+            manager.forget_live_row_versions();
+            assert_eq!(run("UPDATE counters SET n = n + 1").affected_rows, 200);
+            assert_eq!(walks(), before, "on disk: {on_disk}");
+            let changed = if on_disk { 5 } else { 3 };
+            let others = if on_disk { 3 } else { 2 };
+            let sql = format!("SELECT id FROM counters WHERE n = {changed}");
+            assert_eq!(run(&sql).result.records.len(), 3);
+            let sql = format!("SELECT id FROM counters WHERE n = {others}");
+            assert_eq!(run(&sql).result.records.len(), 197);
+        }
     }
 
     #[test]

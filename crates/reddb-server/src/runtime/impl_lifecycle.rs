@@ -435,7 +435,13 @@ impl RedDBRuntime {
         if defer_scratch {
             scratch_dir = claim_scratch()?;
         }
+        if let Some(bytes) = resource_limits.disk_reserve_bytes {
+            raw_db.store().set_disk_reserve(bytes);
+        }
         let initial_primary = raw_db.replication.take();
+        if let Some(primary) = &initial_primary {
+            primary.tell_the_disk_room(&raw_db.store());
+        }
         let initial_quorum = raw_db.quorum.take();
         let db = Arc::new(raw_db);
         let env_config_overrides = crate::runtime::config_overlay::collect_env_overrides();
@@ -559,6 +565,8 @@ impl RedDBRuntime {
                 options.background_work,
             ))),
             inner: Arc::new(RuntimeInner {
+                #[cfg(test)]
+                short_ways: Default::default(),
                 legacy_uuid_conflicts: Default::default(),
                 functions: parking_lot::RwLock::new(
                     super::function_catalog::FunctionCatalog::load(&db)?,
@@ -579,6 +587,10 @@ impl RedDBRuntime {
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
+                memory_line: Default::default(),
+                memory_count: super::memory_accounting::LastCount::default(),
+                probe_answers: Default::default(),
+                room_on_disk: Default::default(),
                 last_accounting_fingerprint: AtomicU64::new(0),
                 accounting_has_pending_reservations: std::sync::atomic::AtomicBool::new(false),
                 mvcc_maintenance: parking_lot::Mutex::new(Default::default()),
@@ -672,7 +684,8 @@ impl RedDBRuntime {
                 oauth_validator: parking_lot::RwLock::new(None),
                 #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
-                views: parking_lot::RwLock::new(HashMap::new()),
+                views: Default::default(),
+                altered_views: parking_lot::Mutex::new(HashSet::new()),
                 materialized_views: parking_lot::RwLock::new(
                     crate::storage::cache::result::MaterializedViewCache::new(),
                 ),
@@ -721,10 +734,13 @@ impl RedDBRuntime {
                 pending_vault_writes: parking_lot::RwLock::new(HashMap::new()),
                 pending_store_wal_actions: parking_lot::RwLock::new(HashMap::new()),
                 pending_logical_records: parking_lot::Mutex::new(HashMap::new()),
+                pending_changes: parking_lot::Mutex::new(HashMap::new()),
                 pending_commit_policies: parking_lot::Mutex::new(HashMap::new()),
                 logical_publication: parking_lot::ReentrantMutex::new(()),
+                logical_sending: parking_lot::ReentrantMutex::new(()),
                 logical_allocated_lsn: std::sync::atomic::AtomicU64::new(0),
                 pending_outbox_lsns: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+                changes_to_announce: std::sync::atomic::AtomicU64::new(0),
                 pending_outbox_cv: parking_lot::Condvar::new(),
                 outbox_tracker: parking_lot::Mutex::new(
                     transactional_replication::PrimaryOutboxTracker::default(),
@@ -897,6 +913,8 @@ impl RedDBRuntime {
                 ),
                 kv_stats: crate::runtime::KvStatsCounters::default(),
                 metrics_ingest_stats: crate::runtime::MetricsIngestCounters::default(),
+                last_rollups: parking_lot::Mutex::new(None),
+                reconciled_rollups: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 metrics_tenant_activity_stats:
                     crate::runtime::MetricsTenantActivityCounters::default(),
                 claim_telemetry: Arc::new(
@@ -1102,6 +1120,7 @@ impl RedDBRuntime {
         if options.mode.is_persistent() {
             runtime.heal_legacy_uuid_unique()?;
             runtime.move_old_sketches()?;
+            runtime.repair_keyword_indexes();
         }
         if matches!(
             options.replication.role,
@@ -1380,6 +1399,7 @@ impl RedDBRuntime {
         }
         runtime.apply_execution_admission_reserve_config();
         runtime.apply_dashboard_dedupe_config();
+        runtime.use_saved_durability()?;
 
         // VCS ("Git for Data") — create the `red_*` metadata
         // collections on first boot. Idempotent: `get_or_create_collection`
@@ -1585,6 +1605,7 @@ impl RedDBRuntime {
                                 }
                             }
                             allocator_pressure.tick(&rt);
+                            rt.tick_memory_line();
                             rt.find_wanted_value_types(&stopped);
                         }
                     },
@@ -1695,6 +1716,7 @@ impl RedDBRuntime {
             && !runtime.db().options().read_only
         {
             runtime.start_count_projection_worker();
+            runtime.start_old_index_check();
         }
 
         // Issue #583 slice 10 — ContinuousMaterializedView scheduler.
@@ -1831,6 +1853,7 @@ impl RedDBRuntime {
         }
         // At boot only the maximum advances the allocator and retires reserved slots.
         snapshot_manager.observe_committed_xid(high_water_mark);
+        snapshot_manager.opened();
         if base_high_water_mark.is_none() {
             store.remember_startup_xid_high_water_mark(
                 snapshot_manager.peek_next_xid().saturating_sub(1),
@@ -1884,8 +1907,9 @@ impl RedDBRuntime {
     /// the collection was never created (e.g. a `DROP MATERIALIZED
     /// VIEW IF EXISTS v` against an unknown name).
     pub(crate) fn drop_materialized_view_backing(&self, name: &str) -> RedDBResult<()> {
+        let locks = self.locks_to_change(name);
+        let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
-        let _publication = store.vault_publication_lock.lock();
         if store.get_collection(name).is_none() {
             return Ok(());
         }

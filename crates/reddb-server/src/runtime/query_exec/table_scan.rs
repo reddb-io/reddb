@@ -1,6 +1,6 @@
 //! Scalar aggregate pushdown for a complete, clean SQL table image.
 use super::*;
-use crate::runtime::table_projection::{eligible, Column, Manifest};
+use crate::runtime::table_projection::{eligible, may_be_current, Column, Manifest};
 use crate::storage::query::batch::BATCH_SIZE;
 use crate::storage::unified::SegmentManager;
 use reddb_rql::ast::CompareOp;
@@ -208,8 +208,14 @@ fn attempt(
     )?;
     stats.reason = "missing or stale generation";
     let store = db.store();
+    if !may_be_current(&store, &query.table, manager) {
+        return None;
+    }
     let manifest = {
-        let _publication = store.vault_publication_lock.lock();
+        let Some(_publication) = store.lock_for_saved_answer(manager.count()) else {
+            stats.reason = "publication lock is busy";
+            return None;
+        };
         if !store
             .get_collection(&query.table)
             .is_some_and(|m| std::ptr::eq(m.as_ref(), manager))

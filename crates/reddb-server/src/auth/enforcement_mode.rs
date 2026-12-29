@@ -26,6 +26,17 @@ use super::Role;
 /// Config key that selects the enforcement mode.
 pub const ENFORCEMENT_MODE_CONFIG_KEY: &str = "policy.enforcement_mode";
 
+/// Refuse the mode as an ordinary setting. The store of the users holds it, so
+/// a setting with its name would change nothing.
+pub(crate) fn check_setting(key: &str) -> Result<(), String> {
+    if key.eq_ignore_ascii_case(ENFORCEMENT_MODE_CONFIG_KEY) {
+        return Err(format!(
+            "`{ENFORCEMENT_MODE_CONFIG_KEY}` can't be set this way; use MIGRATE POLICY MODE TO 'policy_only'"
+        ));
+    }
+    Ok(())
+}
+
 /// Version at which `policy_only` becomes the only accepted mode and the
 /// `legacy_rbac` fallback is removed. Reported by `SHOW POLICIES` so
 /// operators know how long they have to migrate.

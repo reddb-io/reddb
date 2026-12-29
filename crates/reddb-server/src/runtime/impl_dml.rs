@@ -30,14 +30,16 @@ use reddb_rql::ast::{
     UpdateTarget,
 };
 use reddb_rql::sql_lowering::{
-    effective_delete_filter, effective_insert_rows, effective_update_filter, failed_constant_cast,
-    fold_expr_to_value,
+    constant_value, effective_delete_filter, effective_insert_rows, effective_update_filter,
+    failed_constant_cast, fold_expr_to_value,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::impl_core_outer_scope::{written_table, OuterScope};
+use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::record_search::StoredRows;
+use super::text_comparison::refuse_filled;
 use super::*;
 // Insert-support and value-conversion helpers were extracted to
 // `impl_dml_support` (issue #1632); import them so existing call sites keep
@@ -55,16 +57,12 @@ use super::impl_dml_update_target::*;
 // through `self`, so no glob import is needed here. The SQL TTL free functions
 // are re-exported so both the execution paths below and
 // `impl_dml_support`'s `use super::impl_dml::{...}` keep resolving unchanged.
+use super::identity_columns::{identity_columns, SqlIdentityRange};
 pub(super) use super::impl_dml_ttl::{canonicalize_sql_ttl_metadata, resolve_sql_ttl_metadata_key};
 
 pub(super) const UPDATE_APPLY_CHUNK_SIZE: usize = 2048;
 pub(super) const TREE_CHILD_EDGE_LABEL: &str = "TREE_CHILD";
 pub(super) const TREE_METADATA_PREFIX: &str = "red.tree.";
-
-struct SqlIdentityRange {
-    column: String,
-    first: i64,
-}
 
 #[derive(Clone)]
 pub(super) struct CompiledUpdateAssignment {
@@ -220,7 +218,7 @@ impl RedDBRuntime {
                 if self.snapshot_manager().is_active(conflicting_xid)
                     && !self.own_transaction_xids().contains(&conflicting_xid)
                 {
-                    return Err(RedDBError::Query(format!(
+                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                         "serialization conflict: ON CONFLICT key in '{collection}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves"
                     )));
                 }
@@ -355,11 +353,7 @@ impl RedDBRuntime {
             .collect::<RedDBResult<Vec<_>>>()?;
         let literal_assignments = assignment_exprs
             .iter()
-            .filter_map(|(column, expr)| {
-                fold_expr_to_value(expr.clone())
-                    .ok()
-                    .map(|value| (column.clone(), value))
-            })
+            .filter_map(|(column, expr)| constant_value(expr).map(|value| (column.clone(), value)))
             .collect();
         let update = UpdateQuery {
             table: insert.table.clone(),
@@ -378,6 +372,7 @@ impl RedDBRuntime {
             expires_at_ms: None,
             with_metadata: Vec::new(),
             returning: insert.returning.clone(),
+            keyword_names: Vec::new(),
             claim_limit: None,
             claim_exact: false,
             order_by: Vec::new(),
@@ -491,17 +486,21 @@ impl RedDBRuntime {
         query: &InsertQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         use reddb_rql::sql_lowering::is_insert_current_timestamp;
+        let on_conflict = query.on_conflict.as_ref().map(|clause| &clause.action);
+        let updated = match on_conflict {
+            Some(OnConflictAction::DoUpdate { assignments, .. }) => assignments.as_slice(),
+            _ => &[],
+        };
+        let written = query.columns.iter();
+        let written = written.chain(updated.iter().map(|(column, _)| column));
+        if let Err(error) = self.refuse_generated_columns(&query.table, written) {
+            self.check_insert_column_policy(query)?;
+            return Err(error);
+        }
         let mut from_select;
         let query = if let Some(source) = &query.source {
             self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-            let result = self.execute_query_expr((**source).clone())?.result;
-            let mut names = std::collections::HashSet::new();
-            if result.columns.iter().any(|column| !names.insert(column)) {
-                return Err(RedDBError::Query(
-                    "INSERT SELECT needs distinct output names; assign aliases to repeated names"
-                        .into(),
-                ));
-            }
+            let (width, rows) = self.rows_to_insert(source)?;
             from_select = query.clone();
             if from_select.columns.is_empty() {
                 let contract = self
@@ -519,29 +518,22 @@ impl RedDBRuntime {
                 from_select.columns = table
                     .columns
                     .iter()
-                    .take(result.columns.len())
+                    .filter(|column| {
+                        !super::insert_select::is_set_by_server(&contract, &column.name)
+                    })
+                    .take(width)
                     .map(|column| column.name.clone())
                     .collect();
             }
-            if result.columns.len() != from_select.columns.len() {
+            if width != from_select.columns.len() {
                 return Err(RedDBError::Query(format!(
                     "INSERT column count ({}) does not match SELECT column count ({})",
                     from_select.columns.len(),
-                    result.columns.len()
+                    width
                 )));
             }
             from_select.source = None;
-            from_select.values = result
-                .records
-                .iter()
-                .map(|record| {
-                    result
-                        .columns
-                        .iter()
-                        .map(|column| record.get(column).cloned().unwrap_or(Value::Null))
-                        .collect()
-                })
-                .collect();
+            from_select.values = rows;
             if from_select.values.len() > 1
                 && matches!(
                     from_select
@@ -597,8 +589,10 @@ impl RedDBRuntime {
             return self.execute_insert_batch_transaction(raw_query, query, false);
         }
         let identity = self.allocate_sql_identity_ranges(query)?;
-        self.with_graph_insert_for_dml(query, || {
-            self.execute_insert_inner(raw_query, query, false, &identity)
+        self.insert_after_key_owner(query, || {
+            self.with_graph_insert_for_dml(query, || {
+                self.execute_insert_inner(raw_query, query, false, &identity)
+            })
         })
     }
 
@@ -609,14 +603,8 @@ impl RedDBRuntime {
         let Some(contract) = self.db().collection_contract_arc(&query.table) else {
             return Ok(Vec::new());
         };
-        let Some(table) = &contract.table_def else {
-            return Ok(Vec::new());
-        };
         let mut generated = Vec::new();
-        for column in &table.columns {
-            let Some(generation) = column.metadata.get("identity_generation") else {
-                continue;
-            };
+        for (column, generation) in identity_columns(&contract) {
             if query.columns.contains(&column.name) {
                 if generation == "ALWAYS" && !self.importing_dump(&query.table) {
                     return Err(RedDBError::Query(format!(
@@ -628,68 +616,20 @@ impl RedDBRuntime {
                 generated.push(column);
             }
         }
-        if generated.is_empty() {
-            return Ok(Vec::new());
-        }
         let row_count = if query.value_exprs.is_empty() {
             query.values.len()
         } else {
             query.value_exprs.len()
         };
-        if row_count == 0 {
+        if generated.is_empty() || row_count == 0 {
             return Ok(Vec::new());
         }
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_insert_column_policy(query)?;
-        if UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot allocate a SQL identity inside an active store publication".into(),
-            ));
-        }
-        let row_count = i64::try_from(row_count).map_err(|_| {
-            RedDBError::Query("identity batch exceeds the sequence capacity".into())
-        })?;
-        let store = self.db().store();
-        let _publication = store.vault_publication_lock.lock();
-        let mut ranges = Vec::with_capacity(generated.len());
-        for column in generated {
-            let sequence = column.metadata.get("identity_sequence").ok_or_else(|| {
-                RedDBError::Internal("identity column is missing its sequence metadata".into())
-            })?;
-            let key = format!("sql.identity.{sequence}");
-            let previous = match store.try_get_storage_metadata(&key)? {
-                None => 0,
-                Some(Value::Text(value)) => value
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|&value| value > 0)
-                    .ok_or_else(|| RedDBError::Internal("invalid SQL identity counter".into()))?,
-                _ => return Err(RedDBError::Internal("invalid SQL identity counter".into())),
-            };
-            let maximum = match column.metadata.get("ddl_data_type").map(String::as_str) {
-                Some("SMALLINT" | "INT2") => i64::from(i16::MAX),
-                _ if column.data_type == reddb_types::DataType::BigInt => i64::MAX,
-                _ => i64::from(i32::MAX),
-            };
-            let last = previous
-                .checked_add(row_count)
-                .filter(|&last| last <= maximum)
-                .ok_or_else(|| {
-                    RedDBError::Query(format!(
-                        "identity sequence for '{}' is exhausted",
-                        column.name
-                    ))
-                })?;
-            store.publish_sql_identity_current(&key, last)?;
-            ranges.push(SqlIdentityRange {
-                column: column.name.clone(),
-                first: previous + 1,
-            });
-        }
-        Ok(ranges)
+        self.allocate_identity_ranges(&query.table, &generated, row_count)
     }
 
-    fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
+    pub(super) fn has_multiple_insert_rows(query: &InsertQuery) -> bool {
         // Match effective_insert_rows, including INSERT SELECT after lowering.
         if query.value_exprs.is_empty() {
             query.values.len() > 1
@@ -703,7 +643,7 @@ impl RedDBRuntime {
             && Self::has_multiple_insert_rows(query)
     }
 
-    fn is_document_batch(&self, query: &InsertQuery) -> bool {
+    pub(super) fn is_document_batch(&self, query: &InsertQuery) -> bool {
         // The bare VALUES shorthand is resolved later by infer_unmarked_document_insert.
         Self::has_multiple_insert_rows(query)
             && (matches!(query.entity_type, InsertEntityType::Document)
@@ -738,13 +678,12 @@ impl RedDBRuntime {
         } else {
             self.execute_query_inner(&format!("SAVEPOINT {savepoint}"))?;
         }
-        let mutation = self
-            .allocate_sql_identity_ranges(query)
-            .and_then(|identity| {
-                self.with_graph_insert_for_dml(query, || {
-                    self.execute_insert_inner(raw_query, query, batch_upsert, &identity)
-                })
-            });
+        let mutation = super::row_reservation::undone_on_error(|| {
+            let identity = self.allocate_sql_identity_ranges(query)?;
+            self.with_graph_insert_for_dml(query, || {
+                self.execute_insert_inner(raw_query, query, batch_upsert, &identity)
+            })
+        });
         match mutation {
             Ok(result) => {
                 if autocommit {
@@ -766,6 +705,69 @@ impl RedDBRuntime {
         }
     }
 
+    /// Store one plain row under the lock of its key. A statement with a login
+    /// or a tenant comes this way. The rest of `execute_insert_inner` locks the
+    /// table, and then the row waits for every point `UPDATE` that waits for
+    /// the disk. An outer error says why the statement needs the rest.
+    fn insert_row_with_key_lock(
+        &self,
+        raw_query: &str,
+        query: &InsertQuery,
+    ) -> Result<RedDBResult<RuntimeQueryResult>, TableLockReason> {
+        if self.current_xid().is_some() {
+            return Err(TableLockReason::Transaction);
+        }
+        if super::execution_context::VisitorInsert::active() {
+            return Err(TableLockReason::Other);
+        }
+        let plan = self.bound_row_insert_plan(query)?;
+        // The order of these checks is the order of the errors below.
+        if let Err(error) = crate::runtime::collection_contract::CollectionContractGate::check(
+            self,
+            &query.table,
+            crate::runtime::collection_contract::MutationKind::Insert,
+        )
+        .and_then(|()| self.check_insert_column_policy(query))
+        {
+            return Ok(Err(error));
+        }
+        let mut rows = effective_insert_rows(query).map_err(|_| TableLockReason::Other)?;
+        let row = rows
+            .pop()
+            .filter(|row| {
+                rows.is_empty()
+                    && row.len() == query.columns.len()
+                    // `SECRET()` and `PASSWORD()` are resolved below.
+                    && !row
+                        .iter()
+                        .any(crate::storage::unified::store::secret_guard::has_plaintext_marker)
+            })
+            .ok_or(TableLockReason::Other)?;
+        let _sql_insert = super::execution_context::SqlInsertScope::enter(&query.table);
+        let _table_lock = InsertTableLock::because(plan.table_lock);
+        let returning = query.returning.as_deref();
+        let given = || query.columns.iter().cloned().zip(row.iter().cloned());
+        let given = vec![returning.map_or_else(Vec::new, |_| given().collect())];
+        let stored = self.create_single_row_columnar_fast(&plan, row, returning.is_some());
+        Ok(stored.map(|(inserted, output)| {
+            if inserted > 0 {
+                self.note_table_write(&query.table);
+            }
+            let mut result = RuntimeQueryResult::dml_result(
+                raw_query.to_string(),
+                inserted as u64,
+                "insert",
+                "runtime-dml",
+            );
+            if let (Some(items), Some(output)) = (returning, output) {
+                let outputs = [output];
+                let rows = row_insert_returning_snapshots(&outputs, given);
+                result.result = build_returning_result(items, &rows, Some(&outputs));
+            }
+            result
+        }))
+    }
+
     fn execute_insert_inner(
         &self,
         raw_query: &str,
@@ -775,20 +777,29 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _row_policies = self.prepare_insert_policies(query)?;
+        let table_lock = if identity.is_empty() {
+            match self.insert_row_with_key_lock(raw_query, query) {
+                Ok(result) => return result,
+                Err(reason) => reason,
+            }
+        } else {
+            TableLockReason::Identity
+        };
+        let _table_lock = InsertTableLock::because(table_lock);
         // A plain INSERT adds rows and index entries and removes none, so it
         // leaves no index behind a concurrent reader. An upsert can update.
         let _indexed_mutation = query
             .on_conflict
             .is_some()
             .then(|| self.index_store_ref().begin_indexed_mutation(&query.table));
-        let branch_store = self.db().store();
         let versioned = self.vcs_is_versioned(&query.table)?;
         // A key/value write takes the locks of its keys before these two.
         let keyed = query.entity_type == InsertEntityType::Kv;
-        let _branch_publication = (!keyed
+        let branch_locks = (!keyed
             && (versioned || self.needs_constraint_publication(&query.table)))
-        .then(|| branch_store.vault_publication_lock.lock());
-        let constraint_lock = (!keyed)
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
+        let constraint_lock = (!keyed || query.on_conflict.is_some())
             .then(|| {
                 crate::application::collection_contract_enforcer::row_constraint_lock(
                     self,
@@ -796,7 +807,22 @@ impl RedDBRuntime {
                 )
             })
             .flatten();
-        let mut outer_constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+        // One writer below checks and stores all rows of a plain INSERT. It locks
+        // what it needs, and waits for the disk without a lock where it can. A
+        // statement that reads rows before it writes keeps the table from here on.
+        // `RETURNING` reads only the rows that the statement has stored.
+        let keeps_table = !matches!(query.entity_type, InsertEntityType::Row)
+            || query.on_conflict.is_some()
+            || query.auto_embed.is_some()
+            || _branch_publication.is_some()
+            || crate::runtime::blockchain_kind::try_is_chain_for_db(
+                &self.inner.db.snapshot(),
+                &query.table,
+            )?;
+        let mut outer_constraint_guard = constraint_lock
+            .as_ref()
+            .filter(|_| keeps_table)
+            .map(|lock| lock.lock());
         // CollectionContract gate (#49): single entry point for the
         // operator's collection-level write rules. Today this is a
         // no-op for INSERT (APPEND ONLY permits insert); routing
@@ -1006,6 +1032,21 @@ impl RedDBRuntime {
         // discovery currently scans the collection, so the lock is not the
         // dominant cost; it closes the check-then-insert race for every model
         // until unique indexes become the atomic arbiter themselves.
+        let topology = self
+            .index_store_ref()
+            .collection_topology_lock(&query.table);
+        let lock_topology = || {
+            super::mutation::RowIndexTopologyGuard::for_insert(&topology, || {
+                (query.columns.iter().any(|column| column == "id")
+                    || self.declares_column(&query.table, "id"))
+                    && self.index_store_ref().needs_auto_id_index_for_schema(
+                        &query.table,
+                        &["id".to_string()],
+                        store.config().auto_index_id,
+                    )
+            })
+        };
+        let _conflict_topology = query.on_conflict.is_some().then(lock_topology);
         let conflict_rmw_lock = query.on_conflict.as_ref().map(|_| {
             self.inner
                 .rmw_locks
@@ -1047,7 +1088,7 @@ impl RedDBRuntime {
                 None
             };
         let mut returning_result: Option<UnifiedResult> = None;
-        let mut conflict_returning_records: Vec<UnifiedRecord> = Vec::new();
+        let mut changed_conflicts = ChangedConflicts::default();
         let mut auto_embed_ids = Vec::new();
 
         if matches!(query.entity_type, InsertEntityType::Row)
@@ -1072,6 +1113,7 @@ impl RedDBRuntime {
             )?;
             let signed_mode =
                 crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)?;
+            let _chain_topology = chain_mode.then(lock_topology);
             let _chain_lock_arc: Option<Arc<super::RmwRowLock>> = if chain_mode {
                 Some(self.inner.rmw_locks.lock_for(&query.table, "__chain__"))
             } else {
@@ -1114,7 +1156,10 @@ impl RedDBRuntime {
                 && !chain_mode
                 && !signed_mode
                 && query.on_conflict.is_none()
-                && query.returning.is_none()
+                && (query.returning.is_none()
+                    || contract.as_ref().is_some_and(|contract| {
+                        !super::virtual_columns::contract_has_virtual_generated_columns(contract)
+                    }))
                 && query.auto_embed.is_none()
                 && query.ttl_ms.is_none()
                 && query.expires_at_ms.is_none()
@@ -1138,12 +1183,27 @@ impl RedDBRuntime {
                         )));
                     }
                 }
-                inserted_count += self.create_rows_batch_columnar_count(
+                let given = |row: &Vec<Value>| {
+                    let columns = query.columns.iter().cloned();
+                    columns.zip(row.iter().cloned()).collect::<Vec<_>>()
+                };
+                let given = query
+                    .returning
+                    .as_ref()
+                    .map(|_| effective_rows.iter().map(given).collect::<Vec<_>>());
+                let mut outputs = Vec::new();
+                let ids = self.create_rows_batch_columnar_ids(
                     query.table.clone(),
                     Arc::new(query.columns.clone()),
                     effective_rows,
                     query.suppress_events,
-                )? as u64;
+                    given.is_some().then_some(&mut outputs),
+                )?;
+                inserted_count += ids.len() as u64;
+                if let (Some(items), Some(given)) = (query.returning.as_deref(), given) {
+                    let rows = row_insert_returning_snapshots(&outputs, given);
+                    returning_result = Some(build_returning_result(items, &rows, Some(&outputs)));
+                }
             } else {
                 let mut rows = Vec::with_capacity(effective_rows.len());
                 let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
@@ -1156,8 +1216,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (mut fields, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (mut fields, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     fields.extend(identity.iter().map(|range| {
                         (
                             range.column.clone(),
@@ -1216,7 +1281,7 @@ impl RedDBRuntime {
                                 if self.snapshot_manager().is_active(conflicting_xid)
                                     && !self.own_transaction_xids().contains(&conflicting_xid)
                                 {
-                                    return Err(RedDBError::Query(format!(
+                                    return Err(crate::runtime::insert_wait::key_owned_by(conflicting_xid, format!(
                                     "serialization conflict: ON CONFLICT key in '{}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves",
                                     query.table
                                 )));
@@ -1247,12 +1312,21 @@ impl RedDBRuntime {
                                                 .into(),
                                         ));
                                     }
+                                    let mut proposed = [fields];
+                                    super::virtual_columns::add_virtual_values(
+                                        self,
+                                        &query.table,
+                                        &[ReturningItem::All],
+                                        &mut proposed,
+                                        Err,
+                                    )?;
+                                    let [proposed] = proposed;
                                     let assignment_exprs = assignments
                                         .iter()
                                         .map(|(column, expr)| {
                                             Ok((
                                                 column.clone(),
-                                                resolve_excluded_assignment(expr, &fields)?,
+                                                resolve_excluded_assignment(expr, &proposed)?,
                                             ))
                                         })
                                         .collect::<RedDBResult<Vec<_>>>()?;
@@ -1279,7 +1353,7 @@ impl RedDBRuntime {
                                         Some(predicate) => Filter::And(
                                             Box::new(identity),
                                             Box::new(reddb_rql::sql_lowering::expr_to_filter(
-                                                &resolve_excluded_assignment(predicate, &fields)?,
+                                                &resolve_excluded_assignment(predicate, &proposed)?,
                                             )),
                                         ),
                                         None => identity,
@@ -1297,6 +1371,7 @@ impl RedDBRuntime {
                                         expires_at_ms: None,
                                         with_metadata: Vec::new(),
                                         returning: query.returning.clone(),
+                                        keyword_names: Vec::new(),
                                         claim_limit: None,
                                         claim_exact: false,
                                         order_by: Vec::new(),
@@ -1308,7 +1383,7 @@ impl RedDBRuntime {
                                         updated_conflicts.insert(logical_id);
                                     }
                                     inserted_count += updated.affected_rows;
-                                    conflict_returning_records.extend(updated.result.records);
+                                    changed_conflicts.add(updated.result);
                                     continue;
                                 }
                             }
@@ -1693,22 +1768,15 @@ impl RedDBRuntime {
                     (returning, returning_snapshots.take(), outputs.as_ref())
                 {
                     let mut snaps = row_insert_returning_snapshots(outputs, snaps);
-                    if let Some(contract) = contract.as_ref() {
-                        if super::virtual_columns::contract_has_virtual_generated_columns(contract)
-                        {
-                            for snap in &mut snaps {
-                                let virtuals = reddb_engine::catalog::enforcement::evaluate_virtual_generated_columns(
-                                    contract, snap,
-                                )
-                                .map_err(|err| RedDBError::Query(err.to_string()))?;
-                                snap.extend(virtuals);
-                            }
-                        }
-                    }
+                    super::virtual_columns::add_virtual_values(
+                        self,
+                        &query.table,
+                        items,
+                        &mut snaps,
+                        super::virtual_columns::null_if_failed,
+                    )?;
                     let mut result = build_returning_result(items, &snaps, Some(outputs));
-                    result
-                        .records
-                        .splice(0..0, conflict_returning_records.drain(..));
+                    changed_conflicts.put_before(&mut result);
                     returning_result = Some(result);
                 }
             }
@@ -1757,6 +1825,7 @@ impl RedDBRuntime {
                         InsertEntityType::Node => {
                             let (node_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -1785,8 +1854,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -1853,6 +1921,7 @@ impl RedDBRuntime {
                         InsertEntityType::Edge => {
                             let (edge_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -1881,8 +1950,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -1914,14 +1982,14 @@ impl RedDBRuntime {
                             let label = find_column_value_string(&columns, &values, "label")?;
                             ensure_non_tree_structural_edge_label(&label)?;
                             let from_id = resolve_edge_endpoint_any(
-                                self.inner.db.snapshot().store().as_ref(),
+                                self,
                                 &query.table,
                                 &columns,
                                 &values,
                                 &["from_rid", "from"],
                             )?;
                             let to_id = resolve_edge_endpoint_any(
-                                self.inner.db.snapshot().store().as_ref(),
+                                self,
                                 &query.table,
                                 &columns,
                                 &values,
@@ -1956,6 +2024,12 @@ impl RedDBRuntime {
                 }
 
                 ensure_graph_insert_contract(self, &query.table)?;
+                let growth = prepared.iter().map(|item| {
+                    let (PreparedGraphInsert::Node { fields, .. }
+                    | PreparedGraphInsert::Edge { fields, .. }) = item;
+                    super::memory_admission::estimate_row_growth(fields)
+                });
+                self.check_memory_line(&query.table, growth.sum())?;
                 let mut batch = self.inner.db.snapshot().batch();
                 let mut graph_index_fields: Vec<Vec<(String, Value)>> =
                     Vec::with_capacity(prepared.len());
@@ -1994,16 +2068,22 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                let batch_result = batch
-                    .with_graph_xmin(self.current_xid().or_else(|| self.graph_insert_xid()))
-                    .with_graph_branch(self.vcs_writer_epoch(&query.table)?)
-                    .execute()
-                    .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
-                let (ids, entity_kind) = match query.entity_type {
-                    InsertEntityType::Node => (batch_result.nodes, "graph_node"),
-                    InsertEntityType::Edge => (batch_result.edges, "graph_edge"),
-                    _ => unreachable!("prepared graph insert only handles NODE and EDGE"),
-                };
+                let batch = batch
+                    .with_graph_xmin(
+                        self.write_xid(&query.table)
+                            .or_else(|| self.graph_insert_xid()),
+                    )
+                    .with_graph_branch(self.vcs_writer_epoch(&query.table)?);
+                let nodes = query.entity_type == InsertEntityType::Node;
+                let entity_kind = if nodes { "graph_node" } else { "graph_edge" };
+                let count = graph_index_fields.len();
+                let (ids, records) =
+                    self.add_rows(&query.table, entity_kind, count, true, None, || {
+                        let added = batch
+                            .execute()
+                            .map_err(|err| RedDBError::Internal(format!("{err:?}")))?;
+                        Ok(if nodes { added.nodes } else { added.edges })
+                    })?;
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
                     &query.table,
@@ -2027,7 +2107,7 @@ impl RedDBRuntime {
                         &ids,
                     );
                 }
-                self.cdc_emit_insert_batch_no_cache_invalidate(&query.table, &ids, entity_kind)?;
+                self.announce_new_rows(&query.table, entity_kind, &ids, records)?;
                 let store = self.inner.db.snapshot().store();
                 entity_outputs.extend(ids.iter().map(|id| {
                     crate::application::entity::CreateEntityOutput {
@@ -2046,8 +2126,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (kv_values, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (kv_values, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     merge_with_clauses(
                         &mut metadata,
                         query.ttl_ms,
@@ -2130,8 +2215,13 @@ impl RedDBRuntime {
                             row_values.len()
                         )));
                     }
-                    let (vector_values, mut metadata) =
-                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    let (vector_values, mut metadata) = split_insert_metadata(
+                        self,
+                        &query.table,
+                        &secret_columns,
+                        &query.columns,
+                        row_values,
+                    )?;
                     merge_with_clauses(
                         &mut metadata,
                         query.ttl_ms,
@@ -2180,9 +2270,12 @@ impl RedDBRuntime {
                     entity_outputs.push(output);
                     inserted_count += 1;
                     #[cfg(test)]
-                    tests::after_vector_insert(inserted_count);
+                    tests::after_batch_insert(inserted_count);
                 }
             } else {
+                let mut batch_tags = (matches!(query.entity_type, InsertEntityType::Row)
+                    && effective_rows.len() > 1)
+                    .then(super::impl_timeseries::TimeseriesInsertBatch::default);
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
                         return Err(RedDBError::Query(format!(
@@ -2202,6 +2295,7 @@ impl RedDBRuntime {
                             }
                             let (fields, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2212,7 +2306,14 @@ impl RedDBRuntime {
                                 query.expires_at_ms,
                                 &query.with_metadata,
                             );
-                            self.insert_timeseries_point(&query.table, fields, metadata)?;
+                            self.insert_timeseries_point_in_batch(
+                                &query.table,
+                                fields,
+                                metadata,
+                                batch_tags.as_mut(),
+                            )?;
+                            #[cfg(test)]
+                            tests::after_batch_insert(inserted_count + 1);
                         }
                         InsertEntityType::Node | InsertEntityType::Edge => {
                             unreachable!("NODE and EDGE are handled by the prepared graph path")
@@ -2223,6 +2324,7 @@ impl RedDBRuntime {
                         InsertEntityType::Document => {
                             let (document_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2255,8 +2357,7 @@ impl RedDBRuntime {
                                                     assignments,
                                                 )?;
                                             inserted_count += updated.affected_rows;
-                                            conflict_returning_records
-                                                .extend(updated.result.records);
+                                            changed_conflicts.add(updated.result);
                                             continue;
                                         }
                                     }
@@ -2295,6 +2396,7 @@ impl RedDBRuntime {
                         InsertEntityType::Kv => {
                             let (kv_values, mut metadata) = split_insert_metadata(
                                 self,
+                                &query.table,
                                 &secret_columns,
                                 &query.columns,
                                 row_values,
@@ -2332,9 +2434,7 @@ impl RedDBRuntime {
             if let Some(items) = query.returning.as_ref() {
                 let mut result =
                     build_returning_result(items, &returning_field_snaps, Some(&entity_outputs));
-                result
-                    .records
-                    .splice(0..0, conflict_returning_records.drain(..));
+                changed_conflicts.put_before(&mut result);
                 returning_result = Some(result);
             }
         }
@@ -2697,21 +2797,52 @@ impl RedDBRuntime {
             )));
         }
 
-        let fields = entity_row_fields_snapshot(&entity);
+        let mut rows = [entity_row_fields_snapshot(&entity)];
+        super::virtual_columns::add_virtual_values(self, &query.table, returning, &mut rows, Err)?;
         let outputs = [CreateEntityOutput {
             id: rid,
             entity: Some(entity),
         }];
         let mut result =
             RuntimeQueryResult::dml_result(raw_query.to_string(), 1, "insert", "runtime-dml");
-        result.result = build_returning_result(returning, &[fields], Some(&outputs));
+        result.result = build_returning_result(returning, &rows, Some(&outputs));
         super::masking::mask_records_for_table(&query.table, &mut result.result.records);
         Ok(result)
     }
 
+    /// A generated column takes its value only from its expression (B-1172).
+    /// Dumps and exported files name such columns: their value is ignored.
+    pub(super) fn refuse_generated_columns<'a>(
+        &self,
+        table: &str,
+        mut columns: impl Iterator<Item = &'a String>,
+    ) -> RedDBResult<()> {
+        if self.importing_dump(table) || super::copy_from::storing_a_file() {
+            return Ok(());
+        }
+        let Some(contract) = self.db().collection_contract_arc(table) else {
+            return Ok(());
+        };
+        let generated: Vec<&String> = contract
+            .declared_columns
+            .iter()
+            .filter(|column| column.generated.is_some())
+            .map(|column| &column.name)
+            .collect();
+        if generated.is_empty() {
+            return Ok(());
+        }
+        match columns.find(|column| generated.contains(column)) {
+            Some(column) => Err(RedDBError::Query(format!(
+                "generated column '{column}' cannot be assigned"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn check_insert_column_policy(&self, query: &InsertQuery) -> RedDBResult<()> {
         let Some((username, outcome)) =
-            self.insert_column_outcome(&query.table, || query.columns.clone())
+            self.write_column_outcome("insert", &query.table, || query.columns.clone())
         else {
             return Ok(());
         };
@@ -2732,8 +2863,11 @@ impl RedDBRuntime {
                 denied.resource.kind, denied.resource.name
             )));
         }
-
-        Ok(())
+        let rows = query.values.iter();
+        self.check_fields_inserted(
+            &query.table,
+            rows.flat_map(|row| query.columns.iter().map(String::as_str).zip(row)),
+        )
     }
 
     pub(crate) fn insert_timeseries_point(
@@ -2742,14 +2876,24 @@ impl RedDBRuntime {
         fields: Vec<(String, Value)>,
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<EntityId> {
+        self.insert_timeseries_point_in_batch(collection, fields, metadata, None)
+    }
+
+    fn insert_timeseries_point_in_batch(
+        &self,
+        collection: &str,
+        fields: Vec<(String, Value)>,
+        metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
+    ) -> RedDBResult<EntityId> {
         if self.vcs_is_versioned(collection)? {
             let store = self.db().store();
             let _publication = store.vault_publication_lock.lock();
             self.with_versioned_graph_insert(|| {
-                self.insert_timeseries_point_inner(collection, fields, metadata)
+                self.insert_timeseries_point_inner(collection, fields, metadata, batch)
             })
         } else {
-            self.insert_timeseries_point_inner(collection, fields, metadata)
+            self.insert_timeseries_point_inner(collection, fields, metadata, batch)
         }
     }
 
@@ -2758,6 +2902,7 @@ impl RedDBRuntime {
         collection: &str,
         mut fields: Vec<(String, Value)>,
         mut metadata: Vec<(String, MetadataValue)>,
+        batch: Option<&mut super::impl_timeseries::TimeseriesInsertBatch>,
     ) -> RedDBResult<EntityId> {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         crate::runtime::mutation::enforce_tenant_fields(self, collection, &mut fields)?;
@@ -2806,30 +2951,28 @@ impl RedDBRuntime {
         // `value` is optional for analytics-event rows (which are
         // semantically counts of 1); default to 1.0 when missing so
         // analytics inserts don't have to fabricate a metric value.
-        let value = match find_column_value_opt_string(&columns, &values, "value") {
-            Some(s) => s.parse::<f64>().unwrap_or(1.0),
-            None => columns
-                .iter()
-                .position(|c| c.eq_ignore_ascii_case("value"))
-                .and_then(|i| match &values[i] {
-                    Value::Float(f) => Some(*f),
-                    Value::Integer(n) | Value::BigInt(n) => Some(*n as f64),
-                    Value::UnsignedInteger(n) => Some(*n as f64),
-                    _ => None,
-                })
-                .unwrap_or(1.0),
-        };
+        let value = find_timeseries_value(&columns, &values, &metric)?.unwrap_or(1.0);
         let timestamp_ns =
             find_timeseries_timestamp_ns(&columns, &values)?.unwrap_or_else(current_unix_ns);
-        let mut tags = find_timeseries_tags(&columns, &values)?;
-        if let Some(ref name) = event_name_opt {
-            tags.entry("event_name".to_string())
-                .or_insert_with(|| name.clone());
-        }
-        if let Some(ref payload) = payload_opt {
-            tags.entry("payload".to_string())
-                .or_insert_with(|| payload.clone());
-        }
+        let prepared = match batch {
+            Some(batch) if event_name_opt.is_none() && payload_opt.is_none() => {
+                batch.prepare(fields)?
+            }
+            _ => None,
+        };
+        let mut row_tags;
+        let (tags, key) = if let Some(prepared) = prepared {
+            (&prepared.tags, Some(&mut prepared.key))
+        } else {
+            row_tags = find_timeseries_tags(&columns, &values)?;
+            if let Some(name) = event_name_opt {
+                row_tags.entry("event_name".to_string()).or_insert(name);
+            }
+            if let Some(payload) = payload_opt {
+                row_tags.entry("payload".to_string()).or_insert(payload);
+            }
+            (&row_tags, None)
+        };
         let fields = extract_remaining_properties(
             &columns,
             &values,
@@ -2844,13 +2987,15 @@ impl RedDBRuntime {
                 "payload",
             ],
         );
-        let index_fields = fields.clone();
+        let mut index_fields = fields.clone();
+        let growth = crate::runtime::memory_admission::estimate_timeseries_point_growth(
+            &metric, tags, &fields,
+        );
+        self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
             crate::storage::memory_pools::MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
-            crate::runtime::memory_admission::estimate_timeseries_point_growth(
-                &metric, &tags, &fields,
-            ),
+            growth,
         )?;
         let indexed_columns = self
             .inner
@@ -2859,6 +3004,18 @@ impl RedDBRuntime {
             .into_iter()
             .flat_map(|index| index.columns)
             .collect::<Vec<_>>();
+        // A point keeps these outside its other fields.
+        for column in &indexed_columns {
+            let own = match column.as_str() {
+                "metric" => Value::text(metric.as_str()),
+                "timestamp_ns" | "timestamp" | "time" => Value::UnsignedInteger(timestamp_ns),
+                "value" => Value::Float(value),
+                _ => continue,
+            };
+            if !index_fields.iter().any(|(name, _)| name == column) {
+                index_fields.push((column.clone(), own));
+            }
+        }
         let _index_reservation = if indexed_columns.is_empty() {
             None
         } else {
@@ -2871,11 +3028,12 @@ impl RedDBRuntime {
                 ),
             )?)
         };
-        let series_id = super::impl_timeseries::intern_timeseries_series(
+        let series_id = super::impl_timeseries::intern_timeseries_insert(
             self.inner.db.snapshot().store().as_ref(),
             collection,
             &metric,
-            &tags,
+            tags,
+            key,
         )?;
 
         let mut entity = UnifiedEntity::new(
@@ -2906,7 +3064,10 @@ impl RedDBRuntime {
         // MVCC #30: stamp xmin with the active tx xid (inside a tx)
         // or an autocommit xid (allocated and committed up-front so
         // future snapshots see the row as soon as it lands).
-        let writer_xid = match self.current_xid().or_else(|| self.graph_insert_xid()) {
+        let writer_xid = match self
+            .write_xid(collection)
+            .or_else(|| self.graph_insert_xid())
+        {
             Some(xid) => xid,
             None => {
                 let mgr = self.snapshot_manager();
@@ -2921,21 +3082,17 @@ impl RedDBRuntime {
         let db = self.inner.db.snapshot();
         crate::runtime::chunk_list::list_chunks_of_new_rows(&db, collection, [&entity]);
         let store = db.store();
-        let id = store
-            .insert_auto(collection, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let metadata =
+            (!metadata.is_empty()).then(|| Metadata::with_fields(metadata.into_iter().collect()));
+        let (id, records) = self.add_row(collection, "timeseries", metadata.is_some(), || {
+            store
+                .insert_auto_with_metadata(collection, entity, metadata)
+                .map_err(|err| RedDBError::Internal(err.to_string()))
+        })?;
         self.inner
             .index_store
             .index_entity_insert(collection, id, &index_fields)
             .map_err(RedDBError::Internal)?;
-
-        if !metadata.is_empty() {
-            store.set_metadata(
-                collection,
-                id,
-                Metadata::with_fields(metadata.into_iter().collect()),
-            )?;
-        }
 
         let _ = self
             .inner
@@ -2944,12 +3101,7 @@ impl RedDBRuntime {
             .hypertables()
             .route(collection, timestamp_ns);
 
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            collection,
-            id.raw(),
-            "timeseries",
-        )?;
+        self.announce_new_row(collection, "timeseries", id, records)?;
 
         Ok(id)
     }
@@ -2993,8 +3145,9 @@ impl RedDBRuntime {
         let mut outer = OuterScope::of([&target]);
         outer.names.push("excluded".to_string());
         self.refuse_wrong_subqueries(predicate, &outer.names)?;
-        self.resolve_where_subqueries(predicate.clone(), &outer, &self.ai_scope())
-            .map(Some)
+        let predicate =
+            self.resolve_where_subqueries(predicate.clone(), &outer, &self.ai_scope())?;
+        refuse_filled(&self.db(), &query.table, &predicate).map_or(Ok(Some(predicate)), Err)
     }
 
     /// Run the subqueries of an UPDATE's WHERE once, so that every path that
@@ -3015,6 +3168,9 @@ impl RedDBRuntime {
         let outer = OuterScope::of([&target]);
         self.refuse_wrong_subqueries(&predicate, &outer.names)?;
         let predicate = self.resolve_where_subqueries(predicate, &outer, &self.ai_scope())?;
+        if let Some(refusal) = refuse_filled(&self.db(), &query.table, &predicate) {
+            return Err(refusal);
+        }
         let mut resolved = query.clone();
         resolved.filter = Some(reddb_rql::sql_lowering::expr_to_filter(&predicate));
         resolved.where_expr = Some(predicate);
@@ -3030,6 +3186,14 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &UpdateQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
+        crate::reserved_fields::ensure_not_moderation_mark(
+            query.assignment_exprs.iter().map(|(name, _)| name.as_str()),
+            &query.table,
+        )?;
+        self.refuse_generated_columns(
+            &query.table,
+            query.assignment_exprs.iter().map(|(column, _)| column),
+        )?;
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
@@ -3042,6 +3206,8 @@ impl RedDBRuntime {
             }
             None => query,
         };
+        let expanded = super::virtual_columns::expand_virtual_columns_in_update(self, query)?;
+        let query = expanded.as_ref().unwrap_or(query);
         let _row_policies = self.prepare_row_policies(
             &query.table,
             if query.claim_limit.is_some() {
@@ -3053,10 +3219,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Update]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,
@@ -3246,6 +3412,13 @@ impl RedDBRuntime {
                 );
             }
 
+            super::virtual_columns::add_virtual_values(
+                self,
+                &effective_query.table,
+                &items,
+                &mut snapshots,
+                super::virtual_columns::null_if_failed,
+            )?;
             response.result = build_returning_result(&items, &snapshots, None);
             crate::runtime::masking::mask_records_for_table(
                 &effective_query.table,
@@ -3366,7 +3539,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         let (result, _) = self.execute_update_inner_tracked_locked(
             raw_query,
             query,
@@ -3426,7 +3599,13 @@ impl RedDBRuntime {
         // first-committer-wins conflict detection.
         let autocommit_table_update =
             matches!(query.target, UpdateTarget::Rows) && self.current_xid().is_none();
-        let needs_rmw_lock = autocommit_table_update || update_needs_rmw_lock(query);
+        // A node or an edge without old versions is written over as a whole, with
+        // the fields that this statement does not name (B-1062).
+        let writes_over = matches!(query.target, UpdateTarget::Nodes | UpdateTarget::Edges)
+            && self.current_xid().is_none()
+            && !self.update_keeps_old_version(&query.table)?;
+        let computes = update_needs_rmw_lock(query);
+        let needs_rmw_lock = autocommit_table_update || writes_over || computes;
         let claim_model = update_model_name(update_target_model(query.target));
         if query.claim_limit.is_some() {
             self.inner
@@ -3542,6 +3721,10 @@ impl RedDBRuntime {
                     fast_single_pk_ids = Some(found);
                 }
             }
+        }
+        if writes_over && !computes {
+            // The locks of its nodes are enough. They are taken in one order.
+            _table_rmw_guard = Some(self.inner.rmw_locks.lock_update_table_shared(&query.table));
         }
         if needs_rmw_lock && _table_rmw_guard.is_none() {
             #[cfg(test)]
@@ -3705,7 +3888,7 @@ impl RedDBRuntime {
 
         // Cover the interval from post-image preparation through storage and
         // secondary-index publication. Target selection above remains indexed.
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
+        let _indexed_mutation = self.begin_row_mutation(&query.table);
         if needs_rmw_lock {
             let result = self.execute_update_inner_tracked_locked(
                 raw_query,
@@ -3732,6 +3915,14 @@ impl RedDBRuntime {
         // published until all targets fit; a later denial cannot leave earlier
         // autocommit chunks visible. Prepared payload is bounded by admission.
         let topology_guard = topology_lock.read();
+        // Another client can have locked the rows with `FOR UPDATE`.
+        let _row_reservations = if query.target == UpdateTarget::Rows {
+            let rows = self.logical_ids(&query.table, &ids_to_update)?;
+            Some(self.reserve_table_rows(&query.table, rows, false, false)?)
+        } else {
+            None
+        };
+        let denied = self.denied_in_results(query);
         let mut prepared = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
         for chunk in ids_to_update.chunks(UPDATE_APPLY_CHUNK_SIZE) {
@@ -3747,6 +3938,9 @@ impl RedDBRuntime {
                 };
                 let assignments =
                     self.materialize_update_assignments_for_entity(query, &entity, &compiled_plan)?;
+                if let Some(denied) = &denied {
+                    denied.check_results(&assignments.dynamic_field_assignments)?;
+                }
                 let applied = self.apply_materialized_update_for_entity(
                     query,
                     entity,
@@ -3772,6 +3966,8 @@ impl RedDBRuntime {
         )?;
         let affected = prepared.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &prepared);
+        let mut records = self.statement_records(prepared.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -3806,7 +4002,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -3814,7 +4010,7 @@ impl RedDBRuntime {
         // A later storage/constraint error must still finish index and CDC
         // maintenance for earlier published chunks, as the chunked path did.
         let published_mutations = &prepared[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
@@ -3905,7 +4101,7 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         ids_to_update: &[EntityId],
         effective_filter: Option<&Filter>,
-        topology_guard: parking_lot::RwLockReadGuard<'_, ()>,
+        topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<(RuntimeQueryResult, Vec<EntityId>)> {
         // Existing table/claim locks precede topology; per-row RMW locks
         // below follow it. Keep the same index set through persistence/flush.
@@ -3933,7 +4129,7 @@ impl RedDBRuntime {
             } else {
                 String::new()
             };
-            lock_entries.push((lock_key, logical_id, rmw_lock));
+            lock_entries.push((lock_key, logical_id, rmw_lock, *id));
         }
 
         let _row_reservations = self.reserve_table_rows(
@@ -3948,20 +4144,29 @@ impl RedDBRuntime {
         }
         let _rmw_guards: Vec<_> = lock_entries.iter().map(|entry| entry.2.lock()).collect();
         let pre_images = UpdatePreImages::under_row_locks(self, &query.table)?;
+        let of_transaction = (query.target == UpdateTarget::Rows)
+            .then(|| RowsOfTransaction::of(self, &query.table))
+            .flatten();
 
         let stored = StoredRows::of(&self.db(), &query.table);
+        let denied = self.denied_in_results(query);
         let mut applied_chunk = Vec::new();
         let mut reservations = super::memory_admission::MutationMemoryReservations::new(self);
-        for (_, logical_id, _) in &lock_entries {
+        for (_, logical_id, _, selected) in &lock_entries {
             #[cfg(test)]
             self.index_store_ref().mutation_test_hook(
                 &query.table,
                 super::index_store::MutationTestPhase::DmlPostImageCandidate,
             );
             super::query_budget::charge(1)?;
-            let Some(entity) = pre_images.read(*logical_id)? else {
+            let Some(entity) = pre_images.read(*logical_id, *selected)? else {
                 continue;
             };
+            if let Some(rows) = &of_transaction {
+                if rows.came_later(&entity)? {
+                    continue;
+                }
+            }
             if let Some(filter) = effective_filter {
                 if !crate::runtime::query_exec::evaluate_entity_filter_result_with_db(
                     Some(self.inner.db.snapshot().as_ref()),
@@ -3976,6 +4181,9 @@ impl RedDBRuntime {
 
             let assignments =
                 self.materialize_update_assignments_for_entity(query, &entity, compiled_plan)?;
+            if let Some(denied) = &denied {
+                denied.check_results(&assignments.dynamic_field_assignments)?;
+            }
             let applied = self.apply_materialized_update_for_entity(
                 query,
                 entity,
@@ -4004,6 +4212,8 @@ impl RedDBRuntime {
         )?;
         let affected = applied_chunk.len() as u64;
         let mut published = 0;
+        let _update_publication = self.begin_update_publication(&query.table, &applied_chunk);
+        let mut records = self.statement_records(applied_chunk.len());
         let mut _durable_publication = None;
         let persistence = (|| -> RedDBResult<()> {
             super::query_budget::charge(0)?;
@@ -4052,7 +4262,7 @@ impl RedDBRuntime {
                         )?;
                     }
                 }
-                self.persist_update_chunk(chunk)?;
+                self.persist_update_chunk(chunk, records.as_mut())?;
                 published += chunk.len();
             }
             Ok(())
@@ -4060,7 +4270,7 @@ impl RedDBRuntime {
         // Earlier chunks may have been published when a later constraint
         // check fails. Finish their indexes and events before returning it.
         let published_mutations = &applied_chunk[..published];
-        let lsns = self.flush_update_chunk(published_mutations, topology_guard)?;
+        let lsns = self.flush_update_chunk(published_mutations, records, topology_guard)?;
         if !query.suppress_events {
             self.emit_update_events_for_collection(&query.table, published_mutations, &lsns)?;
         }
@@ -4094,6 +4304,22 @@ impl RedDBRuntime {
         compiled_plan: &CompiledUpdatePlan,
         applied: &[AppliedEntityMutation],
     ) -> RedDBResult<()> {
+        // The rules of `CREATE TABLE`, also over a generated column.
+        if applied.len() > 1
+            && (compiled_plan.row_touches_unique_columns
+                || compiled_plan
+                    .row_contract_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.has_expressions))
+        {
+            let db = self.db();
+            let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, collection);
+            contract.enforce_updated_rows_differ(
+                applied
+                    .iter()
+                    .map(|item| (&item.entity, item.pre_mutation_fields.as_slice())),
+            )?;
+        }
         if !compiled_plan.touches_unique_index {
             return Ok(());
         }
@@ -4124,7 +4350,9 @@ impl RedDBRuntime {
                 )));
             }
             let compound_op = query.compound_assignment_ops.get(idx).copied().flatten();
-            let metadata_key = resolve_sql_ttl_metadata_key(column);
+            // A column that the table declares is a column.
+            let metadata_key = resolve_sql_ttl_metadata_key(column)
+                .filter(|_| !self.declares_column(&query.table, column));
             if compound_op.is_some() && metadata_key.is_some() {
                 return Err(RedDBError::Query(format!(
                     "compound assignment is only supported for row fields: {column}"
@@ -4135,7 +4363,7 @@ impl RedDBRuntime {
                 return Err(RedDBError::Query(format!("SET {column}: {reason}")));
             }
             if compound_op.is_none() {
-                if let Ok(value) = fold_expr_to_value(expr.clone()) {
+                if let Some(value) = constant_value(expr) {
                     // Without a declared type, a text constant may overwrite an
                     // existing Secret. Resolve it per row to preserve encryption.
                     let unknown_text_target = metadata_key.is_none()
@@ -4213,6 +4441,10 @@ impl RedDBRuntime {
             }
         }
 
+        if let Some(denied) = self.denied_in_results(query) {
+            denied.check_results(&static_field_assignments)?;
+        }
+
         let row_modified_columns = dedupe_update_columns(row_modified_columns);
         let row_touches_unique_columns = row_contract_plan.as_ref().is_some_and(|plan| {
             row_modified_columns.iter().any(|column| {
@@ -4222,9 +4454,21 @@ impl RedDBRuntime {
             })
         });
 
+        // A generated column changes with the columns that it is made of.
+        let mut changed_columns = row_modified_columns.clone();
+        if row_contract_plan
+            .as_ref()
+            .is_some_and(|plan| plan.has_expressions)
+        {
+            if let Some(contract) = self.db().collection_contract_arc(&query.table) {
+                let columns = contract.declared_columns.iter();
+                let generated = columns.filter(|column| column.generated.is_some());
+                changed_columns.extend(generated.map(|column| column.name.clone()));
+            }
+        }
         let touches_unique_index = self
             .index_store_ref()
-            .touches_unique_index(&query.table, &row_modified_columns);
+            .touches_unique_index(&query.table, &changed_columns);
 
         if let Some(ttl_ms) = query.ttl_ms {
             static_metadata_assignments
@@ -4509,7 +4753,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DeleteQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
         let _row_policies = self.prepare_row_policies(
             &query.table,
             if query.returning.is_some() {
@@ -4521,10 +4765,10 @@ impl RedDBRuntime {
                 &[reddb_rql::ast::PolicyAction::Delete]
             },
         )?;
-        let branch_store = self.db().store();
-        let _branch_publication = (self.vcs_is_versioned(&query.table)?
+        let branch_locks = (self.vcs_is_versioned(&query.table)?
             || self.needs_constraint_publication(&query.table))
-        .then(|| branch_store.vault_publication_lock.lock());
+        .then(|| self.locks_to_change(&query.table));
+        let _branch_publication = branch_locks.as_ref().map(|locks| locks.lock());
         let constraint_lock = crate::application::collection_contract_enforcer::row_constraint_lock(
             self,
             &query.table,
@@ -4556,14 +4800,10 @@ impl RedDBRuntime {
                 .collection_contract_arc(&query.table)
                 .is_some_and(|contract| {
                     contract.declared_model == crate::catalog::CollectionModel::Vector
-                        || (matches!(
-                            contract.declared_model,
-                            crate::catalog::CollectionModel::Graph(_)
-                        ) && contract.graph_contract.is_none())
                 })
         {
             return Err(RedDBError::InvalidOperation(
-                "DELETE on non-MVCC vector/graph collection is not supported inside an explicit transaction"
+                "DELETE on non-MVCC vector collection is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
@@ -4679,6 +4919,9 @@ impl RedDBRuntime {
             response.result = result;
             return Ok(response);
         }
+        // After the checks above, which count the names of the statement.
+        let expanded = super::virtual_columns::expand_virtual_columns_in_delete(self, query)?;
+        let query = expanded.as_ref().unwrap_or(query);
         // Row-Level Security enforcement (Phase 2.5.2 PG parity).
         //
         // When the table has RLS enabled, gate the DELETE by the
@@ -4800,12 +5043,30 @@ impl RedDBRuntime {
             (ids, batch_size)
         };
 
+        self.check_memory_for_delete(&query.table, ids_to_delete.len())?;
+        if let Some(items) = &query.returning {
+            super::virtual_columns::check_rows_to_return(
+                self,
+                &query.table,
+                items,
+                &ids_to_delete,
+            )?;
+        }
         let needs_delete_events =
             !query.suppress_events && self.collection_has_delete_subscriptions(&query.table);
         // Final cooperative checkpoint before DELETE begins publishing its
         // prepared target set. A later timeout must not strand a partial
         // statement merely to stop sooner.
         let _durable_publication = super::query_budget::begin_durable_publication()?;
+        // The first batch is gone when a later one finds a row that somebody
+        // has locked. Only a transaction has several batches of table rows.
+        let _row_reservations = if ids_to_delete.len() > batch_size && self.current_xid().is_some()
+        {
+            let rows = self.logical_ids(&query.table, &ids_to_delete)?;
+            Some(self.reserve_table_rows(&query.table, rows, false, false)?)
+        } else {
+            None
+        };
         self.delete_cascade_dependents(&query.table, &ids_to_delete, query.suppress_events)?;
         self.validate_entity_changes(&query.table, &[], &ids_to_delete)?;
         let mut returned = Vec::new();
@@ -4831,7 +5092,7 @@ impl RedDBRuntime {
             "runtime-dml",
         );
         if let Some(items) = &query.returning {
-            let snapshots: Vec<_> = returned
+            let mut snapshots: Vec<_> = returned
                 .iter()
                 .map(|row| {
                     row.iter_fields()
@@ -4839,6 +5100,13 @@ impl RedDBRuntime {
                         .collect()
                 })
                 .collect();
+            super::virtual_columns::add_virtual_values(
+                self,
+                &query.table,
+                items,
+                &mut snapshots,
+                super::virtual_columns::null_if_failed,
+            )?;
             response.engine = "runtime-dml-returning";
             response.result = build_returning_result(items, &snapshots, None);
             crate::runtime::masking::mask_records_for_table(
@@ -4861,7 +5129,7 @@ impl RedDBRuntime {
         let topology_lock = self.index_store_ref().collection_topology_lock(table);
         let mut affected = 0;
         for chunk in ids.chunks(batch_size.max(1)) {
-            let deleted = self.delete_entities_batch(
+            let mut deleted = self.delete_entities_batch(
                 table,
                 chunk,
                 topology_lock.read(),
@@ -4873,13 +5141,14 @@ impl RedDBRuntime {
             self.index_store_ref()
                 .mutation_test_hook(table, super::index_store::MutationTestPhase::BeforeEvents);
             affected += deleted.affected;
-            if let Some(rows) = returning.as_deref_mut() {
-                rows.extend(deleted.returned);
+            if deleted.affected > 0 {
+                super::row_reservation::statement_has_changed();
             }
-            if needs_delete_events && !deleted.changes.is_empty() {
-                let ids: Vec<_> = deleted.changes.iter().map(|(id, _)| *id).collect();
-                let lsns: Vec<_> = deleted.changes.iter().map(|(_, lsn)| *lsn).collect();
-                self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)?;
+            if let Some(rows) = returning.as_deref_mut() {
+                rows.append(&mut deleted.returned);
+            }
+            if needs_delete_events {
+                self.emit_delete_events(table, &deleted)?;
             }
         }
 
@@ -4888,6 +5157,36 @@ impl RedDBRuntime {
         }
 
         Ok(affected)
+    }
+
+    /// The identity that all versions of a row share, for each of the versions
+    /// `ids` that is still there.
+    fn logical_ids(&self, table: &str, ids: &[EntityId]) -> RedDBResult<Vec<EntityId>> {
+        let store = self.db().store();
+        let Some(rows) = store.get_collection(table) else {
+            return Ok(Vec::new());
+        };
+        let mut found = Vec::with_capacity(ids.len());
+        for &id in ids {
+            super::query_budget::charge(1)?;
+            found.extend(match rows.get_with(id, |row| row.logical_id()) {
+                None => store
+                    .try_get(table, id, usize::MAX)?
+                    .map(|row| row.logical_id()),
+                row => row,
+            });
+        }
+        Ok(found)
+    }
+
+    /// The events of rows deleted with their old versions kept.
+    pub(crate) fn emit_delete_events(
+        &self,
+        table: &str,
+        deleted: &super::impl_dml_batch::DeleteBatchResult,
+    ) -> RedDBResult<()> {
+        let (ids, lsns): (Vec<_>, Vec<_>) = deleted.changes.iter().copied().unzip();
+        self.emit_delete_events_for_collection(table, &ids, &lsns, &deleted.pre_images)
     }
 }
 
@@ -6494,6 +6793,9 @@ mod tests {
         replica: &RedDBRuntime,
         applied_lsn: &mut u64,
     ) {
+        // The background worker writes this file after the statement has answered.
+        let sent = primary.primary_replication().expect("primary");
+        sent.sync_durable_projections().expect("write the file");
         let plan = primary.primary_replica_file_plan().expect("file plan");
         let wal_path = plan.wal_segment_path(1);
         if !wal_path.exists() {
@@ -6563,6 +6865,29 @@ mod tests {
         }
     }
 
+    /// Runs a statement that changes one row in a transaction, then ends the
+    /// transaction. The replicas may only hear of it from a COMMIT.
+    fn b629_one_row_in_a_transaction(rt: &RedDBRuntime, conn_id: u64, sql: &str, end: &str) {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+
+        let is_primary = rt.primary_replication().is_some();
+        let head = || is_primary.then(|| rt.primary_logical_head_lsn());
+        let before = head();
+        set_current_connection_id(conn_id);
+        rt.execute_query("BEGIN").expect("begin");
+        let changed = rt.execute_query(sql).expect(sql).affected_rows;
+        let during = head();
+        rt.execute_query(end).expect(end);
+        clear_current_connection_id();
+        assert_eq!(changed, 1, "{sql}");
+        assert_eq!(during, before, "{sql}: sent before {end}");
+        assert_eq!(
+            head() != before,
+            is_primary && end == "COMMIT",
+            "{sql}: {end}"
+        );
+    }
+
     #[test]
     fn b92_non_mvcc_mutators_fail_closed_in_explicit_tx_standalone_and_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6609,7 +6934,6 @@ mod tests {
                 "DELETE CONFIG b92_cfg mode",
                 "UPDATE b92_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE b92_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM b92_g WHERE label = 'n2'",
                 "DELETE FROM b92_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6617,6 +6941,8 @@ mod tests {
             {
                 b92_assert_tx_fails_closed_no_head_advance(&rt, 92_100 + idx as u64, sql, false);
             }
+            let delete = "DELETE FROM b92_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&rt, 92_150, delete, "ROLLBACK");
             rt.checkpoint().expect("checkpoint");
         }
 
@@ -6798,7 +7124,6 @@ mod tests {
                 "DELETE CONFIG r_cfg k",
                 "UPDATE r_g NODES SET mark = 9 WHERE label = 'n1'",
                 "UPDATE r_g EDGES SET mark = 9 WHERE label = 'e1'",
-                "DELETE FROM r_g WHERE label = 'n2'",
                 "DELETE FROM r_vec WHERE content = 'alpha'",
             ]
             .into_iter()
@@ -6812,7 +7137,16 @@ mod tests {
                 );
             }
 
+            let delete = "DELETE FROM r_g WHERE label = 'n2'";
+            b629_one_row_in_a_transaction(&primary, 92_250, delete, "ROLLBACK");
             assert_eq!(primary.primary_logical_head_lsn(), head_before);
+
+            primary
+                .execute_query("INSERT INTO r_g NODE (label, mark) VALUES ('n3', 3)")
+                .unwrap();
+            b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
+            let delete = "DELETE FROM r_g WHERE label = 'n3'";
+            b629_one_row_in_a_transaction(&primary, 92_251, delete, "COMMIT");
             b92_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
@@ -6878,6 +7212,14 @@ mod tests {
                     .len(),
                 1,
                 "{label}: graph node n2 must survive aborted DELETE"
+            );
+            assert!(
+                rt.execute_query("SELECT mark FROM r_g WHERE label = 'n3'")
+                    .unwrap()
+                    .result
+                    .records
+                    .is_empty(),
+                "{label}: graph node n3 must stay deleted after COMMIT"
             );
             assert_eq!(
                 rt.execute_query("SELECT content FROM r_vec")
@@ -7321,12 +7663,12 @@ mod tests {
 
     // Thread-local hooks let a test stop the writer between saves without sleeps.
     thread_local! {
-        static VECTOR_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
+        static INSERT_PAUSE: std::cell::RefCell<Option<(u64, Box<dyn FnOnce()>)>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    pub(super) fn after_vector_insert(rows: u64) {
-        VECTOR_PAUSE.with(|slot| {
+    pub(super) fn after_batch_insert(rows: u64) {
+        INSERT_PAUSE.with(|slot| {
             if slot.borrow().as_ref().is_some_and(|(at, _)| *at == rows) {
                 let (_, action) = slot.take().unwrap();
                 action();
@@ -7334,9 +7676,11 @@ mod tests {
         });
     }
 
-    fn pause_vector_batch(at: u64, action: impl FnOnce() + 'static) {
-        VECTOR_PAUSE.with(|slot| *slot.borrow_mut() = Some((at, Box::new(action))));
+    fn pause_insert_batch(at: u64, action: impl FnOnce() + 'static) {
+        INSERT_PAUSE.with(|slot| *slot.borrow_mut() = Some((at, Box::new(action))));
     }
+
+    mod point_batch;
 
     fn vector_batch_sql(bad_last: bool) -> String {
         let rows = (0..16)
@@ -7417,13 +7761,13 @@ mod tests {
         {
             let rt = open();
             rt.execute_query(B143_CREATE).unwrap();
-            pause_vector_batch(1, || panic!("dimension validation must precede every save"));
+            pause_insert_batch(1, || panic!("dimension validation must precede every save"));
             let err = rt.execute_query(&vector_batch_sql(true)).unwrap_err();
             assert!(
                 err.to_string().contains("vector dimension mismatch"),
                 "{err}"
             );
-            VECTOR_PAUSE.with(|slot| assert!(slot.take().is_some()));
+            INSERT_PAUSE.with(|slot| assert!(slot.take().is_some()));
             assert_vector_batch(&rt, 0);
             rt.db()
                 .store()
@@ -7461,7 +7805,7 @@ mod tests {
             let writer = rt.clone();
             let handle = std::thread::spawn(move || {
                 set_current_connection_id(143_001);
-                pause_vector_batch(8, move || {
+                pause_insert_batch(8, move || {
                     paused.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
                 });
@@ -7518,7 +7862,7 @@ mod tests {
             rt.execute_query(B143_CREATE).unwrap();
             rt.checkpoint().unwrap();
             if at != 0 {
-                pause_vector_batch(at, || std::process::exit(73));
+                pause_insert_batch(at, || std::process::exit(73));
             }
             rt.execute_query(&vector_batch_sql(false)).unwrap();
             // Skip destructors and any final checkpoint even on the ACK path.
@@ -7581,7 +7925,7 @@ mod tests {
         assert_turbo_count(&rt, 0);
         assert_vector_batch(&rt, 0);
         let observer = primary.clone();
-        pause_vector_batch(8, move || assert_eq!(observer.current_logical_lsn(), start));
+        pause_insert_batch(8, move || assert_eq!(observer.current_logical_lsn(), start));
         let result = rt.execute_query(&vector_batch_sql(false)).unwrap();
         assert_eq!(result.affected_rows, 16);
         assert_eq!(result.result.records.len(), 16);

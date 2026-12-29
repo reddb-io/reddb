@@ -7,6 +7,7 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -353,6 +354,16 @@ std::unique_ptr<IoStream> dial_tls(const std::string& host, uint16_t port,
         throw RedDBError(ErrorCode::Tls, "SSL_new failed");
     }
     SSL_set_tlsext_host_name(ssl, host.c_str());
+    // The certificate must belong to this address or host name.
+    if (!dangerous_accept_invalid_certs
+        && X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), host.c_str()) != 1
+        && SSL_set1_host(ssl, host.c_str()) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        ::close(fd);
+        throw RedDBError(ErrorCode::Tls, "invalid TLS host name");
+    }
+    ERR_clear_error();
     SSL_set_fd(ssl, fd);
     if (SSL_connect(ssl) != 1) {
         unsigned long e = ERR_peek_last_error();

@@ -30,9 +30,9 @@ doesn't use a key from there.
 **Did you save a key with `SET CONFIG` before?** `SHOW CONFIG` shows it, so create a new key
 at your provider and delete the old one there.
 
-`ASK` and `AUTO EMBED` can also use a key from the
+`ASK` and `AUTO EMBED` can use a key from the
 [vault](ask-your-database.md#option-b-store-in-the-reddb-vault-persisted). `EMBED()` in
-the example below only uses the environment variable (measured in v1.62.23).
+the example below can use one too.
 
 For Ollama running locally, you don't need a key. Pull the embedding model
 `nomic-embed-text` first. In the example below, write `VECTOR(768)` instead of
@@ -156,11 +156,9 @@ model lasts until the next restart.
   ingest will hit your provider 10M times. Use it when loading (batched
   in the SELECT above) or inside materialised views refreshed on a
   schedule — not on the hot path of analytical queries.
-- **Check that the embeddings are there.** If the key is missing or the request
-  to the provider fails, `EMBED` returns `NULL` and there is no error. After the
-  ingest, `SELECT id FROM kb WHERE embedding IS NULL` must return no rows.
-  Otherwise, correct the cause and run
-  `UPDATE kb SET embedding = EMBED(body) WHERE embedding IS NULL`.
+- **A failed `EMBED` stops the statement.** If the key is missing or the request
+  to the provider fails, you get an error and nothing is stored. Correct the cause and
+  run the statement again.
 - **Model registry is in-memory today.** Versions you `register_version`
   via the Rust API survive the process but not yet a restart; durable
   model persistence is a follow-up.

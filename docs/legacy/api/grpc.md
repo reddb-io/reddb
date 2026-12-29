@@ -24,8 +24,8 @@ grpcurl -plaintext 127.0.0.1:55055 reddb.v1.RedDb/Collections
 
 | RPC | Request | Description |
 |:----|:--------|:------------|
-| `Health` | `Empty` | Health check with state |
-| `Ready` | `Empty` | Readiness probe |
+| `Health` | `Empty` | Returns `healthy`, `degraded` or `unhealthy`. The CLI sends `x-reddb-health-probe: live` to request a quick `alive` response without diagnostics. |
+| `Ready` | `Empty` | Returns the ordinary database health report even with the liveness header. Use [HTTP readiness](../reference/health.md#during-recovery) to decide when to send traffic. |
 | `Stats` | `Empty` | Runtime statistics (collections, entities, memory, connections) |
 | `CatalogReadiness` | `Empty` | Query/write/repair readiness |
 | `DeploymentProfiles` | `DeploymentProfileRequest` | Get deployment profile details |

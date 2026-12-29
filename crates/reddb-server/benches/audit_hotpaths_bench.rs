@@ -1044,15 +1044,14 @@ fn bench_disk_space_10k_rows(metrics: &mut BenchMetrics) {
     let run_profile = |paged: bool| -> (u64, f64, usize, usize) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("orders.rdb");
-        let opts = {
-            let base = RedDBOptions::persistent(&path).with_auto_checkpoint(0);
-            if paged {
-                base.with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("paged profile")
-            } else {
-                base
-            }
+        let opts = if paged {
+            RedDBOptions::persistent(&path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+                .expect("paged profile")
+        } else {
+            RedDBOptions::embedded_single_file(&path).expect("one-file profile")
         };
+        let opts = opts.with_auto_checkpoint(0);
         {
             let rt = RedDBRuntime::with_options(opts).expect("open");
             rt.execute_query(

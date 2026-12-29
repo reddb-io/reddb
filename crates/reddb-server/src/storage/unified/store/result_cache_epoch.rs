@@ -429,10 +429,8 @@ impl UnifiedStore {
         };
         let entity = Self::result_cache_epoch_entity(id, 1);
         self.publish_rows(super::row_publication::RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts: vec![(CACHE_COLLECTION.to_string(), entity, None)],
-            deletes: Vec::new(),
+            ..Default::default()
         })?;
         self.sync_control_metadata()?;
         self.result_cache_epoch.id.store(id.raw(), Ordering::SeqCst);

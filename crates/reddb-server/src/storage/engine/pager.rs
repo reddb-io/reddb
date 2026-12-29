@@ -79,37 +79,55 @@ fn take_pager_write_prefix(
     Some(before.saturating_add(prefix).min(len - 1))
 }
 
+/// Faults of one open data file. Tests of other databases run beside it in the
+/// same process, and their writes must not meet them.
 #[cfg(test)]
-fn pager_write_fault() -> &'static Mutex<Option<PagerWriteFault>> {
-    static FAULT: std::sync::OnceLock<Mutex<Option<PagerWriteFault>>> = std::sync::OnceLock::new();
-    FAULT.get_or_init(|| Mutex::new(None))
+#[derive(Clone, Default)]
+pub(crate) struct PagerFaults(Arc<Mutex<ArmedFaults>>);
+
+#[cfg(test)]
+#[derive(Default)]
+struct ArmedFaults {
+    write: Option<PagerWriteFault>,
+    /// How many syncs still work before one fails.
+    sync: Option<usize>,
 }
 
 #[cfg(test)]
-pub(crate) fn test_fail_next_pager_write(offset: Option<u64>, prefix_bytes: usize) {
-    let mut fault = pager_write_fault()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(fault.is_none(), "pager write fault is already armed");
-    *fault = Some(PagerWriteFault {
-        offset,
-        prefix_bytes,
-    });
+thread_local! {
+    static FAULTS_OF_NEXT_OPEN: std::cell::RefCell<Option<PagerFaults>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn pager_sync_fault() -> &'static Mutex<Option<usize>> {
-    static FAULT: std::sync::OnceLock<Mutex<Option<usize>>> = std::sync::OnceLock::new();
-    FAULT.get_or_init(|| Mutex::new(None))
-}
+impl PagerFaults {
+    /// The faults of the next data file that this thread opens.
+    pub(crate) fn of_next_open() -> Self {
+        let faults = Self::default();
+        FAULTS_OF_NEXT_OPEN.set(Some(faults.clone()));
+        faults
+    }
 
-#[cfg(test)]
-pub(crate) fn test_fail_pager_sync_after(successful_syncs: usize) {
-    let mut fault = pager_sync_fault()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(fault.is_none(), "pager sync fault is already armed");
-    *fault = Some(successful_syncs);
+    fn armed(&self) -> std::sync::MutexGuard<'_, ArmedFaults> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn fail_next_write(&self, offset: Option<u64>, prefix_bytes: usize) {
+        let fault = &mut self.armed().write;
+        assert!(fault.is_none(), "pager write fault is already armed");
+        *fault = Some(PagerWriteFault {
+            offset,
+            prefix_bytes,
+        });
+    }
+
+    pub(crate) fn fail_sync_after(&self, successful_syncs: usize) {
+        let fault = &mut self.armed().sync;
+        assert!(fault.is_none(), "pager sync fault is already armed");
+        *fault = Some(successful_syncs);
+    }
 }
 
 /// Pager configuration
@@ -157,6 +175,8 @@ pub struct Pager {
         crate::storage::encryption::PageEncryptor,
         crate::storage::encryption::EncryptionHeader,
     )>,
+    #[cfg(test)]
+    pub(crate) faults: PagerFaults,
     read_stream: parking_lot::Mutex<reddb_file::read_stream::ReadStreamPlanner>,
     /// Mirror of `read_stream.current_distance()` so hot OLTP cache hits pay
     /// only a single read-only `Acquire` load when `distance == 1` (zero lock,
@@ -173,6 +193,7 @@ pub struct NativePagerFile(
     pub(super) File,
     std::sync::atomic::AtomicU64,
     std::sync::atomic::AtomicU64,
+    #[cfg(test)] PagerFaults,
 );
 
 impl NativePagerFile {
@@ -181,6 +202,8 @@ impl NativePagerFile {
             file,
             std::sync::atomic::AtomicU64::new(0),
             std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            FAULTS_OF_NEXT_OPEN.take().unwrap_or_default(),
         )
     }
 }
@@ -190,6 +213,39 @@ thread_local! {
     static PAGER_READ_BYTES: std::cell::Cell<Option<u64>> = const {
         std::cell::Cell::new(None)
     };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next reads that work, and how many fail after them.
+    static PAGER_READS_FAIL: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Runs `operation`, in which `times` reads of this thread get no answer from
+/// the disk, after `before` reads that do. Also returns whether one failed.
+#[cfg(test)]
+pub(crate) fn with_failed_pager_reads<T>(
+    before: usize,
+    times: usize,
+    operation: impl FnOnce() -> T,
+) -> (T, bool) {
+    PAGER_READS_FAIL.set((before, times));
+    let result = operation();
+    (result, PAGER_READS_FAIL.take().1 < times)
+}
+
+#[cfg(test)]
+fn take_pager_read_fault() -> std::io::Result<()> {
+    match PAGER_READS_FAIL.get() {
+        (_, 0) => {}
+        (0, times) => {
+            PAGER_READS_FAIL.set((0, times - 1));
+            return Err(std::io::Error::other("injected failed read"));
+        }
+        (before, times) => PAGER_READS_FAIL.set((before - 1, times)),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -233,12 +289,7 @@ impl reddb_file::VfsFile for NativePagerFile {
         #[cfg(test)]
         {
             let offset = std::io::Seek::stream_position(&mut self.0)?;
-            let prefix = {
-                let mut fault = pager_write_fault()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                take_pager_write_prefix(&mut fault, offset, bytes.len())
-            };
+            let prefix = take_pager_write_prefix(&mut self.3.armed().write, offset, bytes.len());
             if let Some(prefix_bytes) = prefix {
                 std::io::Write::write_all(&mut self.0, &bytes[..prefix_bytes])?;
                 return Err(std::io::Error::new(
@@ -261,6 +312,8 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(())
     }
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        take_pager_read_fault()?;
         let count = std::io::Read::read(&mut self.0, bytes)?;
         self.1
             .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
@@ -278,6 +331,10 @@ impl reddb_file::VfsFile for NativePagerFile {
         Ok(count)
     }
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<std::io::Result<()>> {
+        #[cfg(test)]
+        if let Err(error) = take_pager_read_fault() {
+            return Some(Err(error));
+        }
         let result = reddb_file::vfs::file_read_exact_at(&self.0, offset, buf)?;
         #[cfg(test)]
         if result.is_ok() {
@@ -302,9 +359,7 @@ impl reddb_file::VfsFile for NativePagerFile {
     fn sync_all(&self) -> std::io::Result<()> {
         #[cfg(test)]
         {
-            let mut fault = pager_sync_fault()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fault = &mut self.3.armed().sync;
             if let Some(remaining) = fault.as_mut() {
                 if *remaining == 0 {
                     *fault = None;
@@ -1370,6 +1425,80 @@ mod tests {
         );
 
         cleanup(&path);
+    }
+
+    fn leaf(id: u32, version: u64) -> Page {
+        let mut page = Page::new(PageType::BTreeLeaf, id);
+        page.content_mut()[..8].copy_from_slice(&version.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn a_failed_final_sync_stops_later_writes() {
+        let _override = cow_atomic_write_override(true);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pager = Pager::open(
+            directory.path().join("data.rdb"),
+            PagerConfig {
+                double_write: false,
+                ..Default::default()
+            },
+        )
+        .expect("pager");
+        let id = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(id, leaf(id, 1)).expect("write");
+        pager.sync().expect("publish");
+
+        // There is no double write here, which has a sync of its own.
+        // Only the page is dirty now, so the sync at the end is the only one.
+        pager.write_page(id, leaf(id, 2)).expect("write");
+        pager.faults.fail_sync_after(0);
+        let error = pager.sync().expect_err("the injected failure is reported");
+        assert!(error.to_string().contains("injected pager"), "{error}");
+
+        // The system may have dropped the page: a sync that succeeds now would
+        // confirm a page that is not on disk.
+        assert!(pager.check_writeback_available().is_err());
+        assert!(pager.write_page(id, leaf(id, 3)).is_err());
+        assert!(pager.sync().is_err());
+    }
+
+    #[test]
+    fn a_failed_header_sync_stops_later_writes() {
+        let _override = cow_atomic_write_override(true);
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let pager = Pager::open(
+            directory.path().join("data.rdb"),
+            PagerConfig {
+                double_write: false,
+                ..Default::default()
+            },
+        )
+        .expect("pager");
+        let first = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(first, leaf(first, 1)).expect("write");
+        pager.sync().expect("publish");
+
+        // A new page changes the header too. Its sync comes after the page and
+        // is the only one, so it stands for both.
+        let second = pager
+            .allocate_page(PageType::BTreeLeaf)
+            .expect("allocate")
+            .page_id();
+        pager.write_page(second, leaf(second, 2)).expect("write");
+        pager.faults.fail_sync_after(0);
+        let error = pager.sync().expect_err("the injected failure is reported");
+        assert!(error.to_string().contains("injected pager"), "{error}");
+
+        assert!(pager.check_writeback_available().is_err());
+        assert!(pager.write_page(second, leaf(second, 3)).is_err());
+        assert!(pager.sync().is_err());
     }
 
     #[test]

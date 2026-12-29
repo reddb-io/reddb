@@ -327,23 +327,30 @@ impl RedDBRuntime {
             return Ok(crate::replication::AwaitOutcome::NotRequired);
         }
         if matches!(policy, crate::replication::CommitPolicy::Quorum) {
-            return match self
-                .inner
-                .db
-                .snapshot()
-                .wait_for_replication_quorum(post_lsn)
-            {
+            let waited = match self.quorum_coordinator() {
+                Some(quorum) => quorum
+                    .wait_for_quorum(post_lsn)
+                    .map_err(|err| err.to_string()),
+                // Range writes wait for their own replicas.
+                #[cfg(not(target_family = "wasm"))]
+                None if self.cluster_coordinator().is_some() => {
+                    return Ok(crate::replication::AwaitOutcome::NotRequired)
+                }
+                // The node was demoted after the policy was validated.
+                None => Err("this node is no longer a replication primary".to_string()),
+            };
+            return match waited {
                 Ok(()) => Ok(crate::replication::AwaitOutcome::Reached(0)),
-                Err(err) => {
+                Err(detail) => {
                     tracing::warn!(
                         target: "reddb::commit",
                         post_lsn,
-                        error = %err,
-                        "quorum: timed out waiting for commit watermark"
+                        error = %detail,
+                        "quorum: commit watermark not reached"
                     );
                     Err(RedDBError::CommitUncertain {
                         lsn: post_lsn,
-                        detail: err.to_string(),
+                        detail,
                     })
                 }
             };

@@ -120,6 +120,60 @@ fn b321_dump_and_restore_keep_the_current_rows_of_every_exported_model() {
     }
 }
 
+/// An owner that got lost here would lock the tenant out of its own tables.
+/// `red restore` makes `by_row` and `by_key` with their first row, after it has
+/// read who made them.
+#[test]
+fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
+    use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
+    use reddb::{RedDBOptions, RedDBRuntime};
+    let fixture = Fixture::new();
+    let (source, restored) = (fixture.path("source.rdb"), fixture.path("restored.rdb"));
+    let open = |path: &Path| {
+        RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open the database")
+    };
+    let names = ["notes", "logs", "settings", "by_row", "by_key"];
+    {
+        let runtime = open(&source);
+        for sql in [
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
+            "INSERT INTO notes (id, body) VALUES (1, 'one')",
+            "CREATE DOCUMENT logs",
+            r#"INSERT INTO logs DOCUMENT VALUES ({"n":1})"#,
+            "CREATE KV settings",
+            "KV PUT settings.color = 'red'",
+            "INSERT INTO by_row (id) VALUES (1)",
+            "KV PUT by_key.a = 1",
+        ] {
+            set_current_tenant("acme".into());
+            let made = runtime.execute_query(sql);
+            clear_current_tenant();
+            made.expect(sql);
+        }
+        runtime.checkpoint().expect("checkpoint");
+    }
+    let file = fixture.path("dump.jsonl");
+    let output = dump(&source, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
+
+    let runtime = open(&restored);
+    let db = runtime.db();
+    for name in names {
+        let stored = |key: String| {
+            let value = db.store().get_config(&key);
+            value.and_then(|value| value.as_text().map(str::to_string))
+        };
+        let contract = db.collection_contract(name).expect(name);
+        // It counts only with the time of the restored collection.
+        let record = format!("{} acme", contract.created_at_unix_ms);
+        let created = format!("collection_tenants.red.created.{name}");
+        assert_eq!(stored(created), Some(record), "{name}");
+        let owner = stored(format!("collection_tenants.{name}"));
+        assert_eq!(owner.as_deref(), Some("acme"), "{name}");
+    }
+}
+
 #[test]
 fn b321_dump_and_restore_keep_the_type_of_every_column() {
     let fixture = Fixture::new();
@@ -933,4 +987,50 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     assert!(restore(&third, &again, &[]).status.success());
     let changed = stored(&third, "third.jsonl");
     assert_eq!(changed[1], (2, "changed".to_string(), vectors[1].clone()));
+}
+
+/// Such a number is the object `{"$decimal": "..."}` in an answer. In a dump
+/// that object would take its place (B-1199).
+#[test]
+fn b1199_numbers_with_many_digits_stay_numbers() {
+    let fixture = Fixture::new();
+    let source = fixture.path("source.rdb");
+    run(
+        &source,
+        &[
+            "CREATE DOCUMENT docs",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"note":"a","n":18446744073709551615,"long":3.14159265358979323846,"own":{"$decimal":"18446744073709551615"}})"#,
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, note TEXT, n DECIMAL)",
+            "INSERT INTO t (id, note, n) VALUES (1, 'a', '123456789012345.6789')",
+        ],
+    );
+    let file = fixture.path("dump.jsonl");
+    let output = dump(&source, &file, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let restored = fixture.path("restored.rdb");
+    red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
+
+    for update in [false, true] {
+        for table in ["docs", "t"] {
+            let (columns, n) = if table == "docs" {
+                ("n, long, own", "18446744073709551615")
+            } else {
+                ("n", "123456789012345.6789")
+            };
+            let sql = format!("SELECT {columns} FROM {table} WHERE n = '{n}'");
+            for database in [&source, &restored] {
+                if update {
+                    let change = format!("UPDATE {table} SET note = 'b' WHERE id = 1");
+                    run(database, &[change.as_str()]);
+                }
+                let found = rows(database, &sql);
+                assert_eq!(found.len(), 1, "{sql}, after an UPDATE: {update}");
+                assert_eq!(
+                    found,
+                    rows(&source, &sql),
+                    "{sql}, after an UPDATE: {update}"
+                );
+            }
+        }
+    }
 }

@@ -523,7 +523,10 @@ pub(super) fn hypertable_chunks_snapshot(
 
     let mut rows: Vec<UnifiedRecord> = Vec::new();
     for name in hypertables {
-        if !collection_is_visible(&name, visible_collections) {
+        // A block exists because of its rows.
+        if !collection_is_visible(&name, visible_collections)
+            || crate::runtime::rls_injection::caller_reads_a_part(runtime, &name)
+        {
             continue;
         }
         let owner_tenant = collection_tenant(store.as_ref(), &name);
@@ -634,7 +637,9 @@ pub(super) fn timeseries_writes_snapshot(
                 continue;
             }
         }
-        if !collection_is_visible(&name, visible_collections) {
+        if !collection_is_visible(&name, visible_collections)
+            || crate::runtime::rls_injection::caller_reads_a_part(runtime, &name)
+        {
             continue;
         }
         let owner_tenant = collection_tenant(store.as_ref(), &name);

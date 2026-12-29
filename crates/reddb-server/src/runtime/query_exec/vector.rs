@@ -13,7 +13,7 @@ use crate::storage::engine::distance::DistanceMetric;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
-use reddb_types::vector_metadata::MetadataValueRef;
+use reddb_types::vector_metadata::{all_true, any_true, MetadataValueRef};
 
 pub(crate) fn execute_runtime_vector_query(
     runtime: &RedDBRuntime,
@@ -28,6 +28,20 @@ pub(crate) fn execute_runtime_vector_query(
         execute_runtime_canonical_vector_node(runtime, &plan.root, query, &mut vector_stats)?;
 
     vector_stats.rows_returned = records.len() as u64;
+    if crate::runtime::rls_injection::caller_reads_a_part(runtime, &query.collection) {
+        // These numbers also count the vectors that the policy refused.
+        vector_stats = VectorQueryStats {
+            operators: Vec::new(),
+            approximate_distance_evaluations: 0,
+            peak_topk_entries: 0,
+            candidates_examined: vector_stats.rows_returned,
+            metadata_rejected: 0,
+            rls_rejected: 0,
+            visibility_rejected: 0,
+            exact_distance_evaluations: 0,
+            ..vector_stats
+        };
+    }
     Ok(UnifiedResult {
         columns: collect_visible_columns(&records),
         records,
@@ -230,115 +244,131 @@ pub(crate) fn runtime_vector_matches(
         } else {
             k.saturating_mul(RERANK_OVERFETCH)
         };
-        let raw = {
+        // Deleted and replaced vectors stay in the index. They must not take the
+        // places of vectors that can be found.
+        let indexed = state.index.read().len();
+        let mut search_k = candidates_left.saturating_add(indexed.saturating_sub(collection_count));
+        let nearest = |count: usize| -> RedDBResult<Vec<_>> {
             let index = state.index.read();
-            // Deleted and replaced vectors stay in the index. They must not
-            // take the places of vectors that can be found.
-            let removed = index.len().saturating_sub(collection_count);
-            let search_k = candidates_left.saturating_add(removed);
-            stats.approximate_distance_evaluations = index.len() as u64;
             if crate::runtime::function_budget::active() {
                 index.search_checked(
                     vector,
-                    search_k,
+                    count,
                     metric,
                     crate::runtime::function_budget::charge,
-                )?
+                )
             } else {
-                index.search(vector, search_k, metric)
+                Ok(index.search(vector, count, metric))
             }
         };
+        stats.approximate_distance_evaluations = indexed as u64;
+        let mut raw = nearest(search_k)?;
+        let mut visited = std::collections::HashSet::new();
         let mut top = VectorTopK::new(k);
         let filter = effective_vector_filter(query);
         let prepared_query =
             crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
         let needs_metadata = rls_enabled || filter.is_some();
-        for hit in raw {
-            if candidates_left == 0 {
+        loop {
+            for hit in &raw {
+                if candidates_left == 0 {
+                    break;
+                }
+                if visited.contains(&hit.entity_id) {
+                    continue;
+                }
+                crate::runtime::function_budget::charge(1)?;
+                stats.candidates_examined += 1;
+                let (entity, metadata) = if needs_metadata {
+                    let Some((entity, metadata)) = db.store().try_get_with_metadata(
+                        &query.collection,
+                        hit.entity_id,
+                        usize::MAX,
+                    )?
+                    else {
+                        stats.visibility_rejected += 1;
+                        continue;
+                    };
+                    (entity, metadata)
+                } else {
+                    let Some(entity) =
+                        db.store()
+                            .try_get(&query.collection, hit.entity_id, usize::MAX)?
+                    else {
+                        stats.visibility_rejected += 1;
+                        continue;
+                    };
+                    (entity, None)
+                };
+                // The TurboQuant index is append-only and never prunes
+                // deleted/superseded vectors (#673/#688 own removal). Post-
+                // filter every candidate through the current-snapshot
+                // visibility gate — which hides any tombstoned/superseded
+                // physical version (`xmax != 0`) even in autocommit (where
+                // there is no captured snapshot context) — so a deleted or
+                // version-superseded vector never reaches the results.
+                if !crate::runtime::impl_core::entity_visible_under_current_snapshot(&entity) {
+                    stats.visibility_rejected += 1;
+                    continue;
+                }
+                candidates_left -= 1;
+                if rls_enabled
+                    && !runtime.search_entity_rls_allowed_with_metadata(
+                        &query.collection,
+                        &entity,
+                        Some(metadata.as_ref()),
+                        &mut rls_cache,
+                    )
+                {
+                    stats.rls_rejected += 1;
+                    continue;
+                }
+                if let Some(filter) = filter.as_ref() {
+                    if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
+                        stats.metadata_rejected += 1;
+                        continue;
+                    }
+                }
+                // Exact re-rank against the stored full-precision vector using
+                // PreparedQuery SIMD (AVX/FMA or NEON, reusing query norm).
+                let (score, distance) = match &entity.data {
+                    EntityData::Vector(data) => {
+                        stats.exact_distance_evaluations += 1;
+                        let raw_distance = prepared_query.distance(&data.dense);
+                        let score = match metric {
+                            DistanceMetric::Cosine => 1.0 - raw_distance,
+                            DistanceMetric::InnerProduct | DistanceMetric::L2 => -raw_distance,
+                        };
+                        (score, raw_distance)
+                    }
+                    _ => {
+                        let distance = match metric {
+                            DistanceMetric::Cosine => 1.0 - hit.score,
+                            DistanceMetric::InnerProduct | DistanceMetric::L2 => -hit.score,
+                        };
+                        (hit.score, distance)
+                    }
+                };
+                if let Some(threshold) = query.threshold {
+                    let pass = match metric {
+                        DistanceMetric::L2 => distance <= threshold,
+                        DistanceMetric::Cosine | DistanceMetric::InnerProduct => score >= threshold,
+                    };
+                    if !pass {
+                        continue;
+                    }
+                }
+                top.consider(&entity, score, distance);
+            }
+            if candidates_left == 0 || raw.len() < search_k {
                 break;
             }
-            crate::runtime::function_budget::charge(1)?;
-            stats.candidates_examined += 1;
-            let (entity, metadata) = if needs_metadata {
-                let Some((entity, metadata)) = db.store().try_get_with_metadata(
-                    &query.collection,
-                    hit.entity_id,
-                    usize::MAX,
-                )?
-                else {
-                    stats.visibility_rejected += 1;
-                    continue;
-                };
-                (entity, metadata)
-            } else {
-                let Some(entity) =
-                    db.store()
-                        .try_get(&query.collection, hit.entity_id, usize::MAX)?
-                else {
-                    stats.visibility_rejected += 1;
-                    continue;
-                };
-                (entity, None)
-            };
-            // The TurboQuant index is append-only and never prunes
-            // deleted/superseded vectors (#673/#688 own removal). Post-
-            // filter every candidate through the current-snapshot
-            // visibility gate — which hides any tombstoned/superseded
-            // physical version (`xmax != 0`) even in autocommit (where
-            // there is no captured snapshot context) — so a deleted or
-            // version-superseded vector never reaches the results.
-            if !crate::runtime::impl_core::entity_visible_under_current_snapshot(&entity) {
-                stats.visibility_rejected += 1;
-                continue;
-            }
-            candidates_left -= 1;
-            if rls_enabled
-                && !runtime.search_entity_rls_allowed_with_metadata(
-                    &query.collection,
-                    &entity,
-                    Some(metadata.as_ref()),
-                    &mut rls_cache,
-                )
-            {
-                stats.rls_rejected += 1;
-                continue;
-            }
-            if let Some(filter) = filter.as_ref() {
-                if !runtime_vector_metadata_matches_filter(metadata.as_ref(), filter) {
-                    stats.metadata_rejected += 1;
-                    continue;
-                }
-            }
-            // Exact re-rank against the stored full-precision vector using
-            // PreparedQuery SIMD (AVX/FMA or NEON, reusing query norm).
-            let (score, distance) = match &entity.data {
-                EntityData::Vector(data) => {
-                    stats.exact_distance_evaluations += 1;
-                    let raw_distance = prepared_query.distance(&data.dense);
-                    let score = match metric {
-                        DistanceMetric::Cosine => 1.0 - raw_distance,
-                        DistanceMetric::InnerProduct | DistanceMetric::L2 => -raw_distance,
-                    };
-                    (score, raw_distance)
-                }
-                _ => {
-                    let distance = match metric {
-                        DistanceMetric::Cosine => 1.0 - hit.score,
-                        DistanceMetric::InnerProduct | DistanceMetric::L2 => -hit.score,
-                    };
-                    (hit.score, distance)
-                }
-            };
-            if let Some(threshold) = query.threshold {
-                let pass = match metric {
-                    DistanceMetric::L2 => distance <= threshold,
-                    DistanceMetric::Cosine | DistanceMetric::InnerProduct => score >= threshold,
-                };
-                if !pass {
-                    continue;
-                }
-            }
-            top.consider(&entity, score, distance);
+            // Vectors of open and undone transactions took these places. Look
+            // further away for the ones that this statement can see.
+            visited.extend(raw.iter().map(|hit| hit.entity_id));
+            search_k = search_k.saturating_mul(4);
+            stats.approximate_distance_evaluations += state.index.read().len() as u64;
+            raw = nearest(search_k)?;
         }
         stats.peak_topk_entries = top.len() as u64;
         return Ok(top.finish());
@@ -881,24 +911,39 @@ fn runtime_metadata_matches_vector_filter<'m>(
     field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
     filter: &VectorMetadataFilter,
 ) -> bool {
+    evaluate_vector_metadata_filter(field, filter) == Some(true)
+}
+
+/// `None` is unknown, because the entry has no value to compare.
+fn evaluate_vector_metadata_filter<'m>(
+    field: &impl Fn(&str) -> Option<&'m UnifiedMetadataValue>,
+    filter: &VectorMetadataFilter,
+) -> Option<bool> {
     match filter {
         VectorMetadataFilter::GeoRadius {
             key,
             center_lat,
             center_lon,
             radius_km,
-        } => field(key)
-            .and_then(runtime_metadata_geo_point)
-            .is_some_and(|(lat, lon)| {
+        } => match field(key) {
+            None | Some(UnifiedMetadataValue::Null) => None,
+            Some(value) => Some(runtime_metadata_geo_point(value).is_some_and(|(lat, lon)| {
                 crate::geo::haversine_km(*center_lat, *center_lon, lat, lon) <= *radius_km
-            }),
-        VectorMetadataFilter::And(filters) => filters
-            .iter()
-            .all(|filter| runtime_metadata_matches_vector_filter(field, filter)),
-        VectorMetadataFilter::Or(filters) => filters
-            .iter()
-            .any(|filter| runtime_metadata_matches_vector_filter(field, filter)),
-        VectorMetadataFilter::Not(inner) => !runtime_metadata_matches_vector_filter(field, inner),
+            })),
+        },
+        VectorMetadataFilter::And(filters) => all_true(
+            filters
+                .iter()
+                .map(|filter| evaluate_vector_metadata_filter(field, filter)),
+        ),
+        VectorMetadataFilter::Or(filters) => any_true(
+            filters
+                .iter()
+                .map(|filter| evaluate_vector_metadata_filter(field, filter)),
+        ),
+        VectorMetadataFilter::Not(inner) => {
+            evaluate_vector_metadata_filter(field, inner).map(|matched| !matched)
+        }
         VectorMetadataFilter::Eq(key, _)
         | VectorMetadataFilter::Ne(key, _)
         | VectorMetadataFilter::Gt(key, _)
@@ -926,7 +971,7 @@ fn runtime_metadata_matches_vector_filter<'m>(
                     converted.as_ref().and_then(VectorMetadataValue::borrowed)
                 }
             };
-            filter.matches_with(&|_| value)
+            filter.evaluate_with(&|_| value)
         }
     }
 }
@@ -1492,6 +1537,62 @@ mod b144_vector_topk_tests {
         }
     }
 
+    /// B-945: vectors that nobody committed took the places of the ones that a
+    /// search can return.
+    #[test]
+    fn b945_a_search_finds_all_it_can_behind_uncommitted_vectors() {
+        use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+        let rt = runtime("cosine");
+        let query: Vec<f32> = values(42);
+        let nearest = |mode: &str| {
+            let sql = format!(
+                "VECTOR SEARCH v SIMILAR TO {} MODE {mode} LIMIT 10",
+                vector(42)
+            );
+            search(&rt, &sql).0
+        };
+        let direct = || {
+            rt.search_similar("v", &query, 10, -1.0)
+                .expect("similar vectors")
+                .into_iter()
+                .map(|found| found.entity_id.raw())
+                .collect::<Vec<_>>()
+        };
+        let lists = || {
+            rt.search_ivf("v", &query, 10, 1, Some(1))
+                .expect("vector lists")
+                .matches
+                .len()
+        };
+        let before = (nearest("EXACT"), nearest("APPROXIMATE"), direct(), lists());
+        assert_eq!(
+            (before.0.len(), before.1.len(), before.2.len(), before.3),
+            (10, 10, 10, 10)
+        );
+        // At first as many as the search wants, then more than it looks at in one go.
+        for (connection, copies, end) in [
+            (7, 10, Some("ROLLBACK")),
+            (8, 10, None),
+            (9, 400, Some("ROLLBACK")),
+        ] {
+            set_current_connection_id(connection);
+            rt.execute_query("BEGIN").expect("begin");
+            for copy in 0..copies {
+                rt.execute_query(&format!(
+                    "INSERT INTO v VECTOR (dense, content) VALUES ({}, 'hidden{copy}')",
+                    vector(42)
+                ))
+                .expect("insert");
+            }
+            if let Some(end) = end {
+                rt.execute_query(end).expect(end);
+            }
+            clear_current_connection_id();
+            let after = (nearest("EXACT"), nearest("APPROXIMATE"), direct(), lists());
+            assert_eq!(after, before, "{copies} vectors, {end:?}");
+        }
+    }
+
     /// Deleted vectors stay in the index of `CREATE VECTOR`.
     #[test]
     fn approximate_search_finds_the_rest_after_deletes() {
@@ -1682,9 +1783,11 @@ mod b144_vector_topk_tests {
             let entry = runtime_metadata_entry(&metadata);
             for filter in &filters {
                 let expected = filter.matches(&entry);
+                let negated = F::Not(Box::new(filter.clone()));
+                let other = negated.matches(&entry);
                 for (filter, expected) in [
                     (filter.clone(), expected),
-                    (F::Not(Box::new(filter.clone())), !expected),
+                    (negated, other),
                     (
                         F::And(vec![filter.clone(), F::Exists("other".into())]),
                         expected,

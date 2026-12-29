@@ -352,6 +352,17 @@ curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \
 Array positional paths such as `/body/tags/0` are not supported; replace the array or the full
 document body instead.
 
+To change whole fields, send them directly, or inside `body`. The other fields stay:
+
+```bash
+curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \
+  -H 'content-type: application/json' \
+  -d '{"body": {"status": "done"}, "ttl": "30m"}'
+```
+
+`ttl`, `ttl_ms` and `expires_at` beside `body` set how long the document lives. See
+[TTL over HTTP](../api/http.md#ttl-over-http) for a document that has fields with these names.
+
 Add `"dry_run": true` to the body to validate operations without mutating; the
 response is `{ok:true, dry_run:true, operations:N}`. Validation failures
 return a structured envelope with `code`, `op_index`, and a JSON Pointer
@@ -381,12 +392,18 @@ LIMIT 100
 RETURNING rid
 ```
 
+`SET note = 'b'` and `SET body.note = 'b'` change the same field. If a document has a field
+`body` of its own, `body.body.note` is a field in it. `SET _ttl = 60` sets how long the
+document lives. `SET body._ttl` is refused, and so are `body._ttl_ms` and
+`body._expires_at`.
+
 `WHERE` and `SET` see top-level body fields plus the public envelope. In `WHERE`, write
 the [full name](#fields-inside-an-object) of a field inside an object. Compound assignment
 requires an existing, non-null numeric field; missing, null, non-numeric, or
 arithmetic errors abort the whole statement.
 
-Full document body replacement remains available through `body` without `operations`:
+`body` without `operations` merges fields into the document. Fields that you leave out
+stay, and `null` removes a field:
 
 ```bash
 curl -X PATCH http://127.0.0.1:5000/collections/events/entities/102 \

@@ -6,10 +6,11 @@
 //! ```text
 //! [magic    4 bytes = b"RDBW"]
 //! [version  1 byte  = current format version]
-//! [reserved 3 bytes = zero]
+//! [marked   1 byte  = 1 if every write to the log begins with a mark]
+//! [reserved 2 bytes = zero]
 //! ```
 
-use std::io;
+use std::io::{self, Read};
 
 pub const WAL_FILE_MAGIC: &[u8; 4] = b"RDBW";
 pub const WAL_FILE_VERSION: u8 = 3;
@@ -20,6 +21,7 @@ pub const WAL_FILE_VERSION_V2: u8 = 2;
 /// `FILE_FLAG_WRITE_THROUGH` / `O_DSYNC` without extending EOF/VDL.
 pub const WAL_FILE_VERSION_V4: u8 = 4;
 pub const WAL_FILE_HEADER_BYTES: usize = 8;
+const MARKED_BYTE: usize = 5;
 /// Initial zero-filled size of a V4 preallocated main-engine WAL file.
 /// Small enough to keep empty/small databases compact (~256 KiB, < 0.2 ms init)
 /// while absorbing ~800+ OLTP commits before the first growth step.
@@ -35,6 +37,9 @@ pub const MAIN_WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalFileHeader {
     pub version: u8,
+    /// The first write to the empty log begins with a mark, see `wal_waves`.
+    /// Versions without marks keep this byte and ignore it.
+    pub marked: bool,
 }
 
 pub fn encode_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
@@ -48,6 +53,13 @@ pub fn encode_wal_file_header_v4() -> [u8; WAL_FILE_HEADER_BYTES] {
     let mut header = [0u8; WAL_FILE_HEADER_BYTES];
     header[0..4].copy_from_slice(WAL_FILE_MAGIC);
     header[4] = WAL_FILE_VERSION_V4;
+    header
+}
+
+/// The header of a V4 log whose writer marks the beginning of every write.
+pub fn encode_marked_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
+    let mut header = encode_wal_file_header_v4();
+    header[MARKED_BYTE] = 1;
     header
 }
 
@@ -70,7 +82,29 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
         ));
     }
 
-    Ok(WalFileHeader { version })
+    Ok(WalFileHeader {
+        version,
+        marked: version == WAL_FILE_VERSION_V4 && header[MARKED_BYTE] == 1,
+    })
+}
+
+/// Read the header at the beginning of a log. `None` means that the log is
+/// empty: the file ends before its first record could begin, and has no header
+/// or only the zeros a power cut can leave in its place.
+pub fn read_wal_file_header<R: Read>(reader: &mut R) -> io::Result<Option<WalFileHeader>> {
+    let mut start = Vec::with_capacity(WAL_FILE_HEADER_BYTES + 1);
+    reader
+        .by_ref()
+        .take(WAL_FILE_HEADER_BYTES as u64)
+        .read_to_end(&mut start)?;
+    let Ok(header) = <[u8; WAL_FILE_HEADER_BYTES]>::try_from(start.as_slice()) else {
+        return Ok(None);
+    };
+    if header == [0; WAL_FILE_HEADER_BYTES] && reader.by_ref().take(1).read_to_end(&mut start)? == 0
+    {
+        return Ok(None);
+    }
+    decode_wal_file_header(&header).map(Some)
 }
 
 /// Compute the next preallocated V4 WAL file size strictly `>= needed` using
@@ -122,6 +156,21 @@ pub fn next_main_wal_segment_boundary(pos: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_without_room_for_a_record_is_empty() {
+        let header = encode_marked_wal_file_header();
+        for empty in [&[][..], &header[..5], &[0; WAL_FILE_HEADER_BYTES]] {
+            assert_eq!(read_wal_file_header(&mut &*empty).expect("empty"), None);
+        }
+        let read = read_wal_file_header(&mut &header[..]).expect("header");
+        assert!(read.is_some_and(|header| header.marked));
+        // Zeros in front of something else are damage.
+        for behind in [0, 1] {
+            let damaged = [0, 0, 0, 0, 0, 0, 0, 0, behind];
+            assert!(read_wal_file_header(&mut &damaged[..]).is_err());
+        }
+    }
 
     #[test]
     fn wal_file_header_encodes_current_version() {

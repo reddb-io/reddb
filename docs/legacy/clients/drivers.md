@@ -46,8 +46,8 @@ have limits today:
 | Call | RedWire | HTTP | gRPC |
 |---|---|---|---|
 | `query` | ✅ | ✅ | ✅ |
-| `insert` | ✅ | only in some drivers | refused |
-| bulk insert | ✅ | refused | refused |
+| `insert` | ✅ | ✅ | ✅ |
+| bulk insert | ✅ | ✅ | ✅ |
 | `get` by ID | tells only whether the item exists | refused | refused |
 | `delete` by ID | ✅ | refused | only in some drivers |
 | `transaction` (JavaScript) | ✅ | refused | refused |

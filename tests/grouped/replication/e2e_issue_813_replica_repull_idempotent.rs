@@ -129,6 +129,12 @@ fn drive_primary(
 
     let primary_live = live_rows(&primary_rt.db().store(), collection);
 
+    // A worker writes the spool a moment after each statement has answered.
+    primary_rt
+        .primary_replication()
+        .expect("primary")
+        .sync_durable_projections()
+        .expect("the records reach the file");
     let spool = LogicalWalSpool::open(primary_path).expect("open spool");
     let raw = spool.read_since(0, usize::MAX).expect("read spool");
     drop(primary_rt);

@@ -377,15 +377,11 @@ Separate boot/topology config from runtime config:
 - Runtime config is stored in `red.config` after boot.
 
 Set the durability with `REDDB_DURABILITY`, for example `REDDB_DURABILITY=sync`.
-`REDDB_DURABILITY_MODE` and `durability.mode` in the config file have no effect; see
-[Known Issues](../reference/limitations.md#known-issues).
+`REDDB_DURABILITY_MODE` and `durability.mode` in the config file have no effect. How
+`SET CONFIG` changes it later: [Durability of the server](../getting-started/configuration.md#durability-of-the-server).
 
 For runtime config, env overrides for matrix keys such as
 `REDDB_ASK_TIMEOUT_MS` win for the current boot and are not persisted.
-
-**Up to v1.62.26, the file doesn't set most settings.** Don't use it for backups
-or the log there:
-[see what to use instead](../reference/limitations.md#known-issues).
 
 You can still pass flags via the Docker `command` for ad hoc overrides:
 
@@ -404,16 +400,20 @@ docker run -d \
 
 ```bash
 # Does the process answer? Use this to decide about a restart
-curl -f http://localhost:5000/health/live
+curl -f --max-time 3 http://localhost:5000/health/live
 
 # Can it take requests? Use this to decide about traffic
-curl -f http://localhost:5000/health/ready
+curl -f --max-time 3 http://localhost:5000/health/ready
 ```
 
 `/health` gives more details. It answers `503` when the server is degraded, but such a
 server can still answer queries, so don't restart it because of that.
 
-To check whether the gRPC port accepts connections, use `red health`:
+The image checks liveness on the HTTP port. This can pass during recovery. To check
+readiness from inside the container, run `red health ready --http --bind 127.0.0.1:5000`.
+
+The gRPC check asks for liveness only. During recovery it can also accept
+the temporary reply on the dedicated plain gRPC port.
 
 ```bash
 red health --grpc --bind localhost:55055

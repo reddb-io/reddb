@@ -19,7 +19,7 @@ pub struct InspectNativeArtifactInput {
     pub artifact_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeReadiness {
     pub query: bool,
     pub query_serverless: bool,

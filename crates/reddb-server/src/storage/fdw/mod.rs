@@ -100,6 +100,17 @@ impl std::fmt::Display for FdwError {
 
 impl std::error::Error for FdwError {}
 
+impl From<FdwError> for crate::api::RedDBError {
+    fn from(error: FdwError) -> Self {
+        let text = error.to_string();
+        match error {
+            FdwError::NotFound(_) => Self::NotFound(text),
+            FdwError::MissingOption(_) | FdwError::UnknownWrapper(_) => Self::Query(text),
+            FdwError::Io(_) | FdwError::Custom(_) => Self::Internal(text),
+        }
+    }
+}
+
 /// Immutable per-instance state a wrapper produces once when the server
 /// is created. Stored on `ForeignServer::wrapper_state` so concurrent
 /// scans don't re-initialise (e.g. re-open file handles, re-parse certs).

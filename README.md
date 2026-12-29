@@ -1,639 +1,333 @@
-<div align="center">
+<img src="./docs/readme/hero.svg" width="100%" alt="RedDB, a multi-model database written in Rust. Run it embedded, in the browser or on a server.">
 
-<img src="docs/legacy/hero.svg" alt="RedDB — the AI-first multi-model database. Tables, documents, graphs, vectors, KV, time-series and queues in one engine. Ask it anything." width="100%" />
-
-<p>
-  <a href="https://github.com/reddb-io/reddb/releases"><img src="https://img.shields.io/github/v/release/reddb-io/reddb?style=for-the-badge&color=ff2056&labelColor=0b0b0d" alt="Release"></a>
-  <a href="https://github.com/reddb-io/reddb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/reddb-io/reddb/ci.yml?branch=main&style=for-the-badge&label=CI&labelColor=0b0b0d" alt="CI"></a>
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-BSL%201.1-blue?style=for-the-badge&labelColor=0b0b0d" alt="License"></a>
-  <img src="https://img.shields.io/badge/rust%20·%20sql%20·%20typescript-555?style=for-the-badge&labelColor=0b0b0d&label=built%20with" alt="Built with">
+<p align="center">
+  <strong>One file. One engine. One query language.</strong><br>
+  <a href="https://docs.reddb.io/lab/"><strong>Try SQL</strong></a> &nbsp;·&nbsp;
+  <a href="https://docs.reddb.io/">Docs</a> &nbsp;·&nbsp;
+  <a href="https://docs.reddb.io/guide/drivers/">Drivers</a> &nbsp;·&nbsp;
+  <a href="https://github.com/reddb-io/reddb/releases">Releases</a>
 </p>
 
-</div>
+## Quick start
 
----
+RedDB can join a **table** with a **JSON document** in one SQL query. Try it on the airport directory
+to find the meeting points for arriving passengers in Lisbon and Madrid.
 
-## 🎯 Why RedDB?
-
-Stop running Postgres + Neo4j + Pinecone + Redis + Mongo + InfluxDB + RabbitMQ. One file. One engine. One query language. Use eight collection models in one database.
-
-> [!IMPORTANT]
-> **Collections:** Each collection has one core model. Choose a table, document, key-value, graph, vector, time series, queue or stream. Inspect `model`, `profile` and `traits` in `red.collections`. Standalone probabilistic structures appear in `red.sketches`.
-
----
-
-## ✨ The Killer Feature: `ASK`
+Open the [airport examples](https://docs.reddb.io/guide/collection-models/airports/#airport-tables),
+run the first example and download the sample when prompted. Choose **Edit SQL**, paste the query and select **Run query**.
 
 ```sql
-ASK 'who owns passport AB1234567 and what services do they use?'
+SELECT code, city,
+  g.guide.arrival.meeting_point
+    AS desk
+FROM flight_airports a
+JOIN airport_guides g
+  ON g.airport_code = a.code
+WHERE a.code IN ('LIS', 'MAD')
+ORDER BY a.code
 ```
 
-One command. RedDB searches across tables, graphs, vectors, documents, and key-value stores — builds context — calls an LLM — returns a natural-language answer. No pipelines. No glue code. No other database does this.
+<img src="./docs/readme/join.svg" width="100%" alt="Joining flight_airports.code to airport_guides.airport_code returns LIS, Lisbon, Blue desk and MAD, Madrid, Orange desk.">
 
----
+You should see **Blue desk** for Lisbon and **Orange desk** for Madrid. Try replacing `MAD` with `FCO` to look up Rome.
 
-## 📊 8 Data Models, 1 Engine
+Run the join locally with either client. Both examples create a fresh in-memory database with
+two airports. In the join, `$1` takes `LIS` and `$2` takes `MAD`. Leave the placeholders unquoted.
 
-The mental model: your **model** is how you query (table, graph, vector, etc.), your **collection** is where the data lives. Mix and match freely.
+<details>
+<summary><strong>TypeScript · @reddb-io/sdk</strong></summary>
 
-```sql
--- 📋 Relational rows
-INSERT INTO users (name, email) VALUES ('Alice', 'alice@co.com')
-
--- 📄 JSON documents — inline JSON syntax
-INSERT INTO logs DOCUMENT VALUES ({"level": "info", "msg": "login"})
-
--- 🔗 Graph edges  
-INSERT INTO network EDGE (label, from_rid, to_rid) VALUES ('CONNECTS', 102, 103)
-
--- 🎯 Vector similarity search
-SEARCH SIMILAR TEXT 'anomaly detected' COLLECTION events
-
--- 🔑 Key-value
-KV PUT config.theme = 'dark'
-
--- ⏱️  Time-series (retention & downsampling)
-CREATE TIMESERIES cpu_metrics RETENTION 90 d
-INSERT INTO cpu_metrics (metric, value, tags) VALUES ('cpu.idle', 95.2, {"host": "srv1"})
-
--- 📦 Hypertables (logs, events, telemetry)
-CREATE HYPERTABLE access_log TIME_COLUMN ts CHUNK_INTERVAL '1d'
-
--- 📑 Append-only (audit, ledger, immutable)
-CREATE TABLE audit_log (id BIGINT, action TEXT) APPEND ONLY
-
--- 📨 Message queues (FIFO, priority, consumer groups)
-CREATE QUEUE tasks MAX_SIZE 10000
-QUEUE PUSH tasks {"job": "process", "id": 123}
-QUEUE POP tasks
-
--- Append-only event stream
-CREATE COLLECTION flight_events KIND stream
-```
-
-Same file. Same engine. Same query language — everything lives in one `.rdb` file.
-
-Want to use RedDB as your log store? Start with the
-[Logs Quickstart](./docs/legacy/guides/logs-quickstart.md) or the full
-[Using RedDB for Logs](./docs/legacy/guides/using-reddb-for-logs.md) guide.
-
----
-
-## 🧠 AI-Native From Day One
-
-```sql
--- Semantic search without managing vectors yourself
-SEARCH SIMILAR TEXT 'suspicious login' COLLECTION logs USING openai
-
--- Auto-embed on insert — vectors are created automatically
-INSERT INTO articles (title, body) VALUES ('AI Safety', 'Alignment research...')
-  WITH AUTO EMBED (body) USING openai
-
--- Context search across all data models
-SEARCH CONTEXT '192.168.1.1' FIELD ip DEPTH 2
-
--- Ask questions in plain English, get grounded answers
-ASK 'what vulnerabilities affect host 10.0.0.1?' USING anthropic
-```
-
-RAG built into the database layer. RedDB retrieves context from every data model and feeds it to the LLM.
-
----
-
-## 🤖 11 AI Providers
-
-Swap providers with a keyword. No code changes. Full parity across ASK, embeddings, and model selection.
-
-| Provider | Keyword | API Key | ASK / Prompt | Embeddings |
-|:---------|:--------|:-------:|:------------:|:----------:|
-| **OpenAI** | `openai` | ✅ | ✅ | ✅ |
-| **Anthropic** | `anthropic` | ✅ | ✅ | —* |
-| **Groq** | `groq` | ✅ | ✅ | ✅ |
-| **OpenRouter** | `openrouter` | ✅ | ✅ | ✅ |
-| **Together** | `together` | ✅ | ✅ | ✅ |
-| **Venice** | `venice` | ✅ | ✅ | ✅ |
-| **DeepSeek** | `deepseek` | ✅ | ✅ | ✅ |
-| **HuggingFace** | `huggingface` | ✅ | ✅ | ✅ |
-| **Ollama** | `ollama` | — | ✅ | ✅ |
-| **Local** | `local` | — | feature-gated | feature-gated |
-| **Custom URL** | `https://...` | varies | ✅ | ✅ |
-
-*Anthropic does not offer embeddings; RedDB rejects embedding calls explicitly rather than re-routing to another provider.
-
-Most providers speak the OpenAI-compatible `POST /embeddings` shape;
-HuggingFace has its own (`POST /pipeline/feature-extraction/{model}`)
-and RedDB ships a dedicated client for it. Anthropic does not have an
-embeddings API — RedDB rejects embedding calls against it explicitly
-rather than silently re-routing to a different provider. `local`
-requires the `local-models` feature flag at engine build time.
-
-See [`docs/legacy/guides/ai-providers.md`](./docs/legacy/guides/ai-providers.md)
-for the routing matrix, the wire shape per provider, and the
-Anthropic-embeddings policy in detail.
-
-```sql
-ASK 'summarize alerts' USING groq MODEL 'llama-3.3-70b-versatile'
-ASK 'summarize alerts' USING ollama MODEL 'llama3'
-ASK 'summarize alerts' USING anthropic
-```
-
-Set a default provider so you can drop `USING` from every query:
-
-```bash
-# Set default provider -- no more USING on every query. Needs a vault: red server --vault
-curl -X POST http://127.0.0.1:5000/ai/credentials \
-  -d '{"provider":"groq","api_key":"gsk_xxx","default":true}'
-```
-
-```sql
--- Now ASK uses groq by default
-ASK 'what happened?'
-```
-
-```bash
-# Export/import all config as JSON
-curl http://127.0.0.1:5000/config
-```
-
----
-
-## 🎲 Probabilistic Data Structures
-
-Built-in approximate data structures for real-time analytics at scale. Cardinality estimation, frequency analysis, and set membership all in one engine.
-
-```sql
--- HyperLogLog: unique visitor count (~0.8% error, 16KB memory)
-CREATE HLL visitors
-HLL ADD visitors 'user1' 'user2' 'user3'
-HLL COUNT visitors
-
--- Count-Min Sketch: frequency estimation
-CREATE SKETCH click_counter WIDTH 2000 DEPTH 7
-SKETCH ADD click_counter 'button_a' 5
-SKETCH COUNT click_counter 'button_a'
-
--- Cuckoo Filter: membership + deletion (unlike Bloom)
-CREATE FILTER active_sessions CAPACITY 500000
-FILTER ADD active_sessions 'session_abc'
-FILTER CHECK active_sessions 'session_abc'
-FILTER DELETE active_sessions 'session_abc'
-```
-
----
-
-## 🗂️ Advanced Indexes
-
-Pick the right index for your access pattern. See [Make Queries Fast](docs/legacy/query/make-queries-fast.md).
-
-```sql
--- Hash: O(1) exact-match lookups
-CREATE INDEX idx_email ON users (email) USING HASH
-
--- B-tree, the default: ranges
-CREATE INDEX idx_created ON orders (created_at)
-
--- H3: spatial & geographic queries
-CREATE INDEX idx_loc ON sites (location) USING H3
-SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT 50
-SEARCH SPATIAL NEAREST 48.8566 2.3522 K 5 COLLECTION sites COLUMN location
-```
-
----
-
-## 🔧 SQL Extensions
-
-RedDB extends SQL with `WITH` clauses for operational semantics:
-
-```sql
--- TTL: auto-expire records
-INSERT INTO sessions (token) VALUES ('abc') WITH TTL 1 h
-
--- Context indexes for cross-model search
-CREATE TABLE customers (passport TEXT) WITH CONTEXT INDEX ON (passport)
-
--- Graph expansion inline with SELECT
-SELECT * FROM users WITH EXPAND GRAPH DEPTH 2
-
--- Metadata on write
-INSERT INTO logs (msg) VALUES ('deploy') WITH METADATA (source = 'ci')
-
--- Absolute expiration
-INSERT INTO events (name) VALUES ('launch') WITH EXPIRES AT 1735689600000
-```
-
----
-
-## 🔤 6 Query Languages
-
-Write in whatever you think in. The engine auto-detects the language.
-
-| Language | Example |
-|:---------|:--------|
-| **SQL** | `SELECT * FROM hosts WHERE os = 'linux'` |
-| **Cypher** | `MATCH (a:User)-[:FOLLOWS]->(b) RETURN b.name` |
-| **Gremlin** | `g.V().hasLabel('person').out('FOLLOWS').values('name')` |
-| **SPARQL** | `SELECT ?name WHERE { ?p :name ?name }` |
-| **Natural Language** | `show me all critical hosts` |
-| **ASK (RAG)** | `ASK 'what changed in the last 24 hours?'` |
-
-All six hit the same engine, same data, same indexes.
-
----
-
-## 🔄 Native Migrations — No External Tools
-
-Stop reaching for Flyway, Liquibase, Drizzle Migrate, or Sequelize. RedDB handles schema and data migrations as first-class SQL commands — all in one transaction log.
-
-```sql
--- Register a migration
-CREATE MIGRATION add_users_table AS
-  CREATE TABLE users (id BIGINT, email TEXT, created_at TIMESTAMP);
-
--- Register a dependent migration (RedDB also auto-infers deps from SQL body)
-CREATE MIGRATION add_users_index DEPENDS ON add_users_table AS
-  CREATE INDEX idx_email ON users (email);
-
--- Apply everything in dependency order
-APPLY MIGRATION *
-
--- Large data backfill in safe 5,000-row batches — resumes on crash
-CREATE MIGRATION backfill_display_names BATCH 5000 ROWS AS
-  UPDATE users SET display_name = email WHERE display_name IS NULL;
-
--- Inspect what a migration will do
-EXPLAIN MIGRATION backfill_display_names
-```
-
-Every applied migration creates a **VCS commit** (RedDB's "Git for Data"). To undo a migration, write a new one that reverses the change. Dependency ordering is a DAG; RedDB detects cycles at `CREATE` time and auto-infers edges from your SQL body so you rarely need explicit `DEPENDS ON`.
-
-→ [Native Migrations docs](./docs/legacy/migrations/overview.md)
-
----
-
-## 📦 48 Built-in Types
-
-Not just `TEXT` and `INTEGER`. RedDB understands your domain — validation on write, no parsing in your app.
-
-| Category | Types |
-|:---------|:------|
-| **Network** | `IpAddr`, `Ipv4`, `Ipv6`, `MacAddr`, `Cidr`, `Subnet`, `Port` |
-| **Geographic** | `Latitude`, `Longitude`, `GeoPoint` |
-| **Locale** | `Country2`, `Country3`, `Lang2`, `Lang5`, `Currency` |
-| **Identity** | `Uuid`, `Email`, `Url`, `Phone`, `Semver` |
-| **Visual** | `Color`, `ColorAlpha` |
-| **Cross-model Refs** | `NodeRef`, `EdgeRef`, `VectorRef`, `RowRef`, `KeyRef`, `DocRef`, `TableRef`, `PageRef` |
-| **Primitives** | `Integer`, `UnsignedInteger`, `Float`, `Decimal`, `BigInt`, `Text`, `Blob`, `Boolean`, `Json`, `Array`, `Enum` |
-| **Temporal** | `Timestamp`, `TimestampMs`, `Date`, `Time`, `Duration` |
-
----
-
-## 💾 Backup & Recovery
-
-**Stop the server and copy its whole data folder.** This works for every kind of
-database. Never copy only the `.rdb` file, because the newest rows can be in the
-files next to it.
-
-```bash
-sudo systemctl stop reddb
-sudo cp -a /var/lib/reddb /backups/reddb-2026-12-22
-sudo systemctl start reddb
-```
-
-A database in a single file without a vault can also be backed up while the
-server runs, to a folder or an HTTP store. S3 needs your own build with
-`backend-s3`. You can go back to the moment of a backup, but not yet to any
-moment in between. See [Back up and restore](./docs/legacy/operations/backup.md).
-
-Your application can also follow every change:
-
-```bash
-curl 'localhost:5000/changes?since_lsn=0'
-```
-
----
-
-## 🔌 KV REST API
-
-Every collection doubles as a key-value store with dedicated REST endpoints:
-
-```bash
-# Write a key
-curl -X PUT http://127.0.0.1:5000/collections/settings/kvs/theme \
-  -H 'content-type: application/json' -d '{"value": "dark"}'
-
-# Read a key
-curl http://127.0.0.1:5000/collections/settings/kvs/theme
-
-# Delete a key
-curl -X DELETE http://127.0.0.1:5000/collections/settings/kvs/theme
-```
-
-Config keys work the same way -- read, write, or delete any setting in the
-`red.config` collection at runtime. The content key itself stays bare:
-
-```bash
-# Set a config key
-curl -X PUT http://127.0.0.1:5000/config/ai.default.provider \
-  -d '{"value": "groq"}'
-
-# Read a config key
-curl http://127.0.0.1:5000/config/ai.default.provider
-
-# Or manage config from SQL
-SET CONFIG ai.default.provider = 'groq'
-SHOW CONFIG ai
-```
-
----
-
-## 🌍 3 Deployment Modes
-
-| Mode | Like | Access | Use Case |
-|:-----|:-----|:-------|:---------|
-| **Embedded** | SQLite | Rust API (`RedDB::open("data.rdb")`) | In-process, single machine |
-| **Server** | Postgres | RedWire + gRPC + HTTP | Multi-client, networked |
-| **Agent** | MCP Server | `red mcp` | Claude Code / AI agents |
-| **Agent session** | ACP v1 + v2 draft over stdio | `red acp` | ACP hosts launch RedDB ASK as a local agent (not an interactive CLI) |
-
-Same storage format. Start embedded, scale to server, expose to agents — zero migration.
-
----
-
-## ⚡ Performance
-
-> **Performance evidence:** the April/May 2026 results in
-> [`docs/legacy/perf/wins.md`](docs/legacy/perf/wins.md) are historical and have not been
-> revalidated against the current SDK paths. In particular, the old
-> `typed_insert` label does not establish sequential single-row latency.
-> [Issue #2270](https://github.com/reddb-io/reddb/issues/2270) and the
-> [September competitive audit](.red/researches/2026-09-07-reddb-surrealdb-competitive-audit.md)
-> document current diagnostic evidence and the remaining gaps.
-> [ADR 0076](.red/adr/0076-competitive-leadership-evidence-gate.md) requires
-> equivalent guarantees and a demonstrated 20% margin before claiming a lead.
-
-RedDB uses multiple optimization techniques for fast queries at scale:
-
-- **Result Cache** -- identical SELECT queries return in <1ms; auto-invalidated on INSERT/UPDATE/DELETE (30s TTL, max 1000 entries)
-- **Hot Item Cache** -- `get_any(rid)` lookups served from an LRU cache (10K entries), O(1) instead of scanning all collections
-- **Binary Bulk Insert** -- gRPC `BulkInsertBinary` with zero JSON overhead, protobuf native types -- 241K ops/sec
-- **Concurrent HTTP** -- thread-per-connection model; each request handled in its own OS thread
-- **Parallel Segment Scanning** -- sealed segments scanned in parallel via `std::thread::scope`; auto-detects single-core and skips parallelism
-- **Hash Join** -- O(n+m) joins instead of O(n*m), auto-selected for large datasets
-- **Lazy Graph Materialization** -- only loads reachable nodes instead of full graph
-- **Pre-filtered Vector Search** -- metadata filters applied before HNSW indexing
-- **Index-Assisted Scans** -- bloom filter + hash index hints for WHERE clauses
-- **Column Projection Pushdown** -- only materializes SELECT columns
-- **Query Plan Caching** -- LRU cache with 1h TTL for repeated queries
-- **Batch Entity Lookup** -- multi-entity fetches resolved in a single pass
-- **Background Maintenance Thread** -- backup scheduling, retention, and checkpoint run off the hot path
-
----
-
-## 🛡️ Durability & Corruption Defense
-
-Seven layers of protection — tested and proven against power loss, torn writes, and crashes:
-
-| Layer | Defense |
-|:------|:---------|
-| **File Lock** | Exclusive `flock` — prevents concurrent writes to `.rdb` |
-| **Double-Write Buffer** | Pages in `.rdb-dwb` first — survives power loss |
-| **Header Shadow** | Backup page 0 in `.rdb-hdr` — auto-recovers corruption |
-| **Metadata Shadow** | Backup page 1 in `.rdb-meta` — recovers collection registry |
-| **fsync Discipline** | `sync_all()` after every critical write — no flush-only shortcuts |
-| **Two-Phase Checkpoint** | WAL→DB with `checkpoint_in_progress` flag — crash-safe |
-| **CRC32 Checksum** | Every page, every WAL record, full-file footer — detects bitrot |
-
----
-
-## 🔀 Eventual Consistency
-
-RedDB has counters that collect amounts in a log and add them to a field later. **They are not ready for data on a server yet:** they can't change rows created with SQL or over HTTP, documents or keys, and answer such a request with an error. To count something, use `UPDATE`. It is atomic, so increments from several clients at the same time all count:
-
-```bash
-curl -X POST localhost:5000/query -H 'Content-Type: application/json' \
-  -d '{"query": "UPDATE urls SET clicks = clicks + 1 WHERE slug = '"'"'home'"'"'"}'
-```
-
-The [Eventual Consistency Guide](./docs/legacy/guides/eventual-consistency.md) explains what the counters can do today in the embedded Rust API.
-
----
-
-## 🗺️ Geographic Operations
-
-Built-in geo functions with no external dependencies. Supports both spherical (Haversine) and ellipsoidal (Vincenty/WGS-84) models.
-
-```sql
--- Distance from each store to a point (in km)
-SELECT name, GEO_DISTANCE(location, -23.55, -46.63) AS dist
-FROM stores ORDER BY dist
-
--- Vincenty for sub-millimeter accuracy
-SELECT name, GEO_DISTANCE_VINCENTY(location, 40.71, -74.00) AS dist
-FROM airports
-```
-
-```bash
-# HTTP API
-curl -X POST localhost:5000/geo/distance -d '{
-  "from": {"lat": -23.55, "lon": -46.63},
-  "to": {"lat": -22.91, "lon": -43.17}
-}'
-```
-
-| Function | What it computes |
-|:---------|:-----------------|
-| `GEO_DISTANCE` | Haversine distance (km) |
-| `GEO_DISTANCE_VINCENTY` | WGS-84 geodesic distance (km) |
-| `GEO_BEARING` | Compass direction (degrees) |
-| `GEO_MIDPOINT` | Great-circle midpoint |
-
-Also available: destination point, bounding box, polygon area, spatial search (RADIUS, BBOX, NEAREST). See the [Geo Operations Guide](./docs/legacy/guides/geo-operations.md).
-
----
-
-## 📈 Vector Clustering
-
-Standalone K-Means and DBSCAN clustering on vector collections, with SIMD-accelerated distance computation and automatic parallelization.
-
-```bash
-# K-Means: group products into 5 clusters
-curl -X POST localhost:5000/vectors/cluster -d '{
-  "collection": "products", "algorithm": "kmeans", "k": 5
-}'
-
-# DBSCAN: discover clusters automatically (no K needed)
-curl -X POST localhost:5000/vectors/cluster -d '{
-  "collection": "products", "algorithm": "dbscan", "eps": 0.5, "min_points": 3
-}'
-```
-
-K-Means uses parallel assignment (multi-threaded for datasets > 1K vectors). DBSCAN labels unreachable points as noise (-1), useful for outlier detection. See the [Vector Clustering Guide](./docs/legacy/guides/vector-clustering.md).
-
----
-
-## 🚀 Native Drivers
-
-One connection-string API, multiple languages. Same `connect(uri)` everywhere — code ports across runtimes with zero ceremony.
-
-| Language          | Package          | Install                        | Backends                            |
-|-------------------|------------------|--------------------------------|-------------------------------------|
-| Rust              | `reddb-io-client` | `cargo add reddb-io-client`   | embedded ✅ · gRPC ✅ · HTTP ✅      |
-| Node / Bun / Deno | `@reddb-io/sdk` (npm) | `pnpm add @reddb-io/sdk`  | stdio subprocess ✅                 |
-| Python            | `reddb`          | not published yet, [install from source](docs/legacy/clients/drivers/python.md#install) | embedded ✅ · gRPC ✅ · wire ✅      |
-
-All drivers accept the same URIs:
-
-```
-memory://                   ephemeral in-memory
-file:///absolute/path       embedded engine on disk
-grpc://host:port            remote server
-```
-
-Example — the same app in three languages:
-
-```rust
-// Rust
-let db = reddb_client::Reddb::connect("memory://").await?;
-db.insert("users", &JsonValue::object([("name", JsonValue::string("Alice"))])).await?;
-let rows = db.query("SELECT * FROM users").await?;
-```
-
-```js
-// Node, Bun, Deno
-import { connect } from '@reddb-io/sdk'
-const db = await connect('memory://')
-await db.insert('users', { name: 'Alice' })
-const rows = await db.query('SELECT * FROM users')
-```
-
-```python
-# Python
-import reddb
-with reddb.connect("memory://") as db:
-    db.insert("users", {"name": "Alice"})
-    print(db.query("SELECT * FROM users"))
-```
-
-Driver docs live in `crates/reddb-client/README.md`, `drivers/js/README.md`, and
-`drivers/python/README.md`. See also [which calls work in which driver](./docs/legacy/clients/drivers.md).
-
-For JavaScript and TypeScript, RedDB ships three packages under the
-`@reddb-io/` scope. Pick the one that matches your scenario — see the
-[JavaScript / TypeScript driver guide](./docs/legacy/guides/javascript-typescript-driver.md#package-matrix)
-for the full matrix and [ADR 0007](./.red/adr/0007-npm-package-matrix.md)
-for the rationale.
-
-```bash
-# App code in Node, Bun, or Deno — full SDK with embedded, gRPC, and HTTP transports
-pnpm add @reddb-io/sdk
-
-# Thin remote-only client for serverless, edge, CI, or sidecar runtimes (~5 MB)
-pnpm add @reddb-io/client
-
-# CLI launcher — installs the `red` binary on PATH
-pnpm add -g @reddb-io/cli
-```
-
-Application code with the SDK:
+Save this as `airports.mts`. [Node.js 22.18 or later](https://nodejs.org/api/typescript.html) can run it directly.
 
 ```ts
 import { connect } from '@reddb-io/sdk'
 
 const db = await connect('memory://')
-const result = await db.query('SELECT * FROM users')
-await db.close()
+try {
+  await db.query('CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT)')
+  await db.query(`INSERT INTO flight_airports (code, city)
+    VALUES ($1, $2), ($3, $4)`, ['LIS', 'Lisbon', 'MAD', 'Madrid'])
+
+  await db.query('CREATE DOCUMENT airport_guides')
+  await db.query(`INSERT INTO airport_guides DOCUMENT VALUES
+    ({"airport_code":"LIS","guide":{"arrival":{"meeting_point":"Blue desk"}}}),
+    ({"airport_code":"MAD","guide":{"arrival":{"meeting_point":"Orange desk"}}})`)
+
+  const codes: [string, string] = ['LIS', 'MAD']
+  const { rows } = await db.query(`
+    SELECT code, city,
+      g.guide.arrival.meeting_point
+        AS desk
+    FROM flight_airports a
+    JOIN airport_guides g
+      ON g.airport_code = a.code
+    WHERE a.code IN ($1, $2)
+    ORDER BY a.code
+  `, codes)
+  console.table(rows)
+} finally {
+  await db.close()
+}
 ```
 
-Launch the server from npm without a separate install step:
-
-```bash
-npx @reddb-io/cli@latest version
-npx @reddb-io/cli@latest server --wire-bind 127.0.0.1:5050 --http-bind 127.0.0.1:5000 --path ./data.rdb
+```sh
+npm install @reddb-io/sdk
+node airports.mts
 ```
 
----
+</details>
 
-## 🚀 Quick Start
+<details>
+<summary><strong>Rust · reddb-io-client</strong></summary>
 
-**Install the `red` binary:**
+Create a project with the embedded client.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/reddb-io/reddb/main/install.sh | bash
-# Verifies SHA256 before install • auto-detects your OS + arch
+```sh
+cargo new airports
+cd airports
+cargo add reddb-io-client
 ```
 
-**Start the server:**
+Replace `src/main.rs` with the following code and run `cargo run`. On Windows with MSVC, set
+`$env:LINK = "$env:LINK /STACK:8388608"` in PowerShell before the first build to give the debug
+executable an 8 MiB stack.
 
-```bash
-red server --wire-bind 127.0.0.1:5050 --http-bind 127.0.0.1:5000 --path ./data.rdb
-# RedWire: 5050 · gRPC: 55055 · HTTP: 5000
+```rust
+use reddb_client::{RowFormat, embedded::EmbeddedClient, format_query_result};
+
+fn main() -> reddb_client::Result<()> {
+    let db = EmbeddedClient::in_memory()?;
+    db.query("CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT)")?;
+    db.query_with(
+        "INSERT INTO flight_airports (code, city) VALUES ($1, $2), ($3, $4)",
+        ["LIS", "Lisbon", "MAD", "Madrid"],
+    )?;
+
+    db.query("CREATE DOCUMENT airport_guides")?;
+    db.query(
+        r#"INSERT INTO airport_guides DOCUMENT VALUES
+        ({"airport_code":"LIS","guide":{"arrival":{"meeting_point":"Blue desk"}}}),
+        ({"airport_code":"MAD","guide":{"arrival":{"meeting_point":"Orange desk"}}})"#,
+    )?;
+
+    let codes = ["LIS", "MAD"];
+    let result = db.query_with(
+        "SELECT code, city, g.guide.arrival.meeting_point AS desk
+         FROM flight_airports a
+         JOIN airport_guides g ON g.airport_code = a.code
+         WHERE a.code IN ($1, $2)
+         ORDER BY a.code",
+        codes,
+    )?;
+    let table = format_query_result(&result, RowFormat::Table);
+    print!("{}", String::from_utf8_lossy(&table));
+    db.close()
+}
 ```
 
-**Insert and query via HTTP:**
+</details>
 
-```bash
-curl -X POST http://127.0.0.1:5000/query \
-  -H 'content-type: application/json' \
-  -d '{"query":"INSERT INTO hosts (ip, os) VALUES ('"'"'10.0.0.1'"'"', '"'"'linux'"'"')"}'
+## Eight collection models
 
-curl -X POST http://127.0.0.1:5000/query \
-  -H 'content-type: application/json' \
-  -d '{"query":"SELECT * FROM hosts"}'
+Choose a [model](https://docs.reddb.io/guide/collection-models/) for each collection. A flight planner can use all eight in the same database.
+
+| Model | Flight planner example |
+| --- | --- |
+| [Table](https://docs.reddb.io/guide/collection-models/tables/) | Join airport codes to cities and countries. |
+| [Document](https://docs.reddb.io/guide/collection-models/documents/) | Keep each airport’s arrival guide in its original JSON shape. |
+| [Graph](https://docs.reddb.io/guide/collection-models/graphs/) | Find the cheapest route, even if it takes an extra flight. |
+| [Vector](https://docs.reddb.io/guide/collection-models/vectors/) | Rank destinations by similarity to a trip description. |
+| [Key–value](https://docs.reddb.io/guide/collection-models/key-value/) | Look up a country name by its two-letter code. |
+| [Time series](https://docs.reddb.io/guide/collection-models/time-series/) | [Track fares from Rio to London](https://docs.reddb.io/types/flight-fares/) over time. |
+| [Stream](https://docs.reddb.io/guide/collection-models/streams/) | Replay the gate changes for a flight. |
+| [Queue](https://docs.reddb.io/guide/queues/) | Distribute passenger notifications among workers. |
+
+[<img src="./docs/readme/routes.svg" width="100%" alt="Compare Lisbon to Rome flights in the route planner. LIS to FCO costs €160. LIS to MAD to CIA costs €40 plus €55.">](https://docs.reddb.io/lab/route-selection/)
+
+In the [route planner](https://docs.reddb.io/lab/route-selection/), **BFS** picks the direct flight.
+**Dijkstra** finds a cheaper route through Madrid for €95. Change the direct fare to see when the two algorithms agree.
+
+## Get a cited answer with `ASK`
+
+<img src="./docs/readme/ask.svg" width="100%" alt="ASK uses the Lisbon arrival guide to answer a question about the meeting point. The citation links the Blue desk answer to its source.">
+
+Ask a question about your records in plain language. For a factual lookup, the model proposes
+a read-only query. RedDB runs it with your permissions and sends the results to the model for
+a cited answer. The provider can receive your question, schema details and selected data.
+
+With Ollama running locally, set `REDDB_AI_MODEL` to the name of an installed chat model before
+starting RedDB. On a database with the airport guides, try this statement.
+
+```sql
+ASK 'Where do we meet at LIS?'
+USING ollama
 ```
 
-**Or via npm (no separate install):**
+Look for **Blue desk** in the `answer` field. A citation such as `[^1]` points to the first
+entry in `sources_flat`, where you can check the record behind the answer.
 
-```bash
-npx @reddb-io/cli@latest server --http-bind 127.0.0.1:5000
+<details>
+<summary><strong>TypeScript · ASK with @reddb-io/sdk</strong></summary>
+
+Add this after `console.table(rows)` in the [TypeScript example](#quick-start) and run it again.
+
+```ts
+const question = 'Where do we meet at LIS?'
+const result = await db.query('ASK $1 USING ollama', [question])
+if ('answer' in result && 'sources_flat' in result) {
+  console.log(result.answer)
+  console.log(result.sources_flat)
+}
 ```
 
-**Or Docker:**
+</details>
 
-```bash
-docker run --rm -p 5050:5050 -p 55055:55055 -p 5000:5000 \
-  ghcr.io/reddb-io/reddb:latest
+<details>
+<summary><strong>Rust · ASK with reddb-io-client</strong></summary>
+
+Add this before `db.close()` in the [Rust example](#quick-start) and run it again.
+The Rust client returns the answer and the JSON source list as fields in the first row.
+
+```rust
+use reddb_client::ValueOut;
+
+let question = "Where do we meet at LIS?";
+let result = db.query_with("ASK $1 USING ollama", [question])?;
+for (name, value) in result.rows.iter().flatten() {
+    if let ("answer" | "sources_flat", ValueOut::String(text)) = (name.as_str(), value) {
+        println!("{name}: {text}");
+    }
+}
 ```
 
-→ See [`docs/legacy/deployment/docker.md`](./docs/legacy/deployment/docker.md) and [`docs/legacy/security/vault.md`](./docs/legacy/security/vault.md) for production setups.
+</details>
 
----
+To preview the first proposed action, use `ASK $1 USING ollama PLAN`. RedDB still calls the model,
+then stops before executing the action or generating an answer.
+See the [ASK reference](./docs/legacy/query/search-commands.md#ask) and [provider setup](./docs/legacy/guides/ai-providers.md).
 
-## 📂 Architecture
+## Choose a deployment
 
-RedDB ships as a Cargo workspace:
+Start with who needs to share the data and where it should live between runs.
 
-| Crate | Role |
-|:------|:-----|
-| `reddb` | Binary umbrella; houses the `red` CLI |
-| `reddb-io-engine` | Storage engine, indexes, query execution |
-| `reddb-io-client` | Rust driver with embedded, gRPC, HTTP transports |
-| `reddb-io-wire` | RedWire protocol vocabulary & framing |
-| `reddb-io-rql` | RQL parser and semantic analyzer |
-| `reddb-io-types` | Type system, value codec, cross-model refs |
+| Deployment | When to use it |
+| --- | --- |
+| [Embedded](https://docs.reddb.io/guide/embedded/) | One app owns the database. Use `memory://` for a test or `file:///` with an absolute path to keep data on disk. |
+| [Browser](https://docs.reddb.io/guide/embedded/#browser) | Run RedDB in a WebAssembly worker. Saved files stay local to the site and browser profile. |
+| [Server](https://docs.reddb.io/guide/server/) | Several clients share one database over the network. The server owns the files. |
+| [Primary and replicas](https://docs.reddb.io/guide/server/#primary) | Spread reads across replicas. Use the primary for writes and for reads that must see the latest write. |
+| [Cluster](https://docs.reddb.io/guide/cluster/) | Split a collection into ranges with different writers. Keep multi-writer clusters on a private network because they lack login support. |
+| [Serverless](https://docs.reddb.io/guide/serverless/) | Stop compute between runs. A new writer restores data from remote storage using the same database key. |
 
----
+For managed hosting, create a database on [RedDB Cloud](https://reddb.io/).
+Check [driver support](https://docs.reddb.io/guide/drivers/#coverage) for your deployment.
 
-## 📚 Resources
+### Start a local server
 
-| Resource | Purpose |
-|:---------|:---------|
-| 📖 [Documentation](https://docs.reddb.io) | Full guides, API reference, tutorials |
-| 🐙 [GitHub](https://github.com/reddb-io/reddb) | Source code, issues, discussions |
-| 📦 [npm CLI](https://www.npmjs.com/package/@reddb-io/cli) | Install & run via `npx` |
-| 📤 [npm Drivers](https://www.npmjs.com/package/@reddb-io/sdk) | Node/Bun/Deno SDK |
-| 📋 [Release Notes](./docs/legacy/release-policy.md) | Version history & changelog |
-| 🛡️ [Security Policy](./SECURITY.md) | Reporting vulnerabilities |
-| ✅ [Contract Matrix](./docs/legacy/reference/contract-matrix.md) | Every promise → test or plan |
+<img src="./docs/readme/server.svg" width="100%" alt="The red connect client talks to red server on 127.0.0.1 port 5050. The server stores data in flights.rdb.">
 
----
+[Install the CLI](https://docs.reddb.io/guide/getting-started/#install) and run this in an empty directory.
+Leave the server running.
 
-<div align="center">
+```sh
+red server --path ./flights.rdb --bind 127.0.0.1:5050
+```
 
-**Business Source License 1.1** — source-available; free for self-hosted & internal use. Managed services require a commercial license. Converts to AGPL-3.0 on June 22, 2030. See [LICENSE](./LICENSE).
+In a second terminal, check the connection. You should get one record with `code` set to `LIS`.
 
-Built by [RedDB.io](https://github.com/reddb-io)
+```sh
+red connect --query "SELECT 'LIS' AS code" 127.0.0.1:5050
+```
 
-</div>
+Press **Ctrl+C** in the first terminal to stop the server.
+
+To reuse a **prepared statement**, restart the server with `--pg-bind 127.0.0.1:5432` added to
+the command above. Each example uses the [PostgreSQL listener](https://docs.reddb.io/guide/postgresql/)
+to insert two routes into `demo_routes` on one connection.
+
+<details>
+<summary><strong>TypeScript · Named queries with pg</strong></summary>
+
+Run `npm install pg`, save this as `routes.mts` and run `node routes.mts`.
+For type checking, also run `npm install -D @types/pg`.
+The [pg driver](https://node-postgres.com/features/queries#prepared-statements) prepares
+the statement on the first call and reuses its name on the second.
+
+```ts
+import { Client } from 'pg'
+
+const client = new Client({
+  connectionString: 'postgres://reddb@127.0.0.1:5432/reddb'
+})
+await client.connect()
+try {
+  await client.query(
+    'CREATE TABLE IF NOT EXISTS demo_routes (origin TEXT, destination TEXT)'
+  )
+  const addRoute = (from: string, to: string) => client.query({
+    name: 'add-route',
+    text: 'INSERT INTO demo_routes (origin, destination) VALUES ($1, $2)',
+    values: [from, to]
+  })
+  await addRoute('LIS', 'MAD')
+  await addRoute('MAD', 'FCO')
+} finally {
+  await client.end()
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Rust · prepare() with postgres</strong></summary>
+
+In a new Cargo project, run `cargo add postgres`, replace `src/main.rs` with this code and run
+`cargo run`. The [postgres client](https://docs.rs/postgres/latest/postgres/struct.Client.html#method.prepare)
+returns a statement you can pass to `execute` with different values.
+
+```rust
+use postgres::{Client, NoTls};
+
+fn main() -> Result<(), postgres::Error> {
+    let url = "postgres://reddb@127.0.0.1:5432/reddb";
+    let mut client = Client::connect(url, NoTls)?;
+    let schema = "CREATE TABLE IF NOT EXISTS demo_routes (origin TEXT, destination TEXT)";
+    client.batch_execute(schema)?;
+
+    let sql = "INSERT INTO demo_routes (origin, destination) VALUES ($1, $2)";
+    let add_route = client.prepare(sql)?;
+    client.execute(&add_route, &[&"LIS", &"MAD"])?;
+    client.execute(&add_route, &[&"MAD", &"FCO"])?;
+    Ok(())
+}
+```
+
+</details>
+
+After running either example, check the two new rows.
+
+```sh
+red connect --query "SELECT origin, destination FROM demo_routes" 127.0.0.1:5050
+```
+
+Running [RedDB in Docker](https://docs.reddb.io/guide/server/#container)? Mount a persistent volume at `/data`.
+
+For a [cold backup](./docs/legacy/operations/backup.md), **stop the server and copy the entire data directory**.
+The files beside the `.rdb` file can contain the newest writes.
+
+## Build with RedDB
+
+- **Embedded** · [TypeScript SDK](./drivers/js/) · [Rust client](./crates/reddb-client/) · [WebAssembly](./packages/browser/)
+- **Server** · [RedWire, HTTP and gRPC](https://docs.reddb.io/guide/drivers/) · [PostgreSQL clients](https://docs.reddb.io/guide/postgresql/)
+- **Agents** · [MCP tools](./packages/mcp/) · [ACP sessions with ASK](./docs/legacy/api/acp.md)
+
+### Reference
+
+- [SQL and functions](https://docs.reddb.io/reference/) · [Column types](https://docs.reddb.io/types/) · [Migrations](./docs/legacy/migrations/overview.md) · [Indexes](./docs/legacy/query/make-queries-fast.md)
+- [Engine internals](https://docs.reddb.io/engine/) · [Historical benchmarks](./docs/legacy/perf/wins.md) · [Known issues](./docs/legacy/reference/limitations.md#known-issues)
+
+<details>
+<summary><strong>Feature support by protocol and driver</strong></summary>
 
 <!-- contract-matrix:begin -->
 ## Public-surface support
@@ -661,3 +355,18 @@ Built by [RedDB.io](https://github.com/reddb-io)
 
 _Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported._
 <!-- contract-matrix:end -->
+
+</details>
+
+## Contributing
+
+See the [development checks](./.github/workflows/README.md) and [Rust style guide](./STYLE.md).
+[Report a bug](https://github.com/reddb-io/reddb/issues/new) or follow the [security policy](./SECURITY.md)
+to report a vulnerability privately.
+
+## License
+
+RedDB is source-available under the [Business Source License 1.1](./LICENSE).
+The grant permits internal use and self-hosting for your organization’s own data.
+Offering a Database Service as defined in the license requires a commercial license.
+Each version converts to AGPLv3 on June 22, 2030 or the fourth anniversary of its first public release, whichever comes first.

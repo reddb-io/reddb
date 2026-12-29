@@ -168,11 +168,21 @@ function readGrpcMessage(body) {
   return body.subarray(5, 5 + len)
 }
 
+function parseQueryJson(text) {
+  if (!/\d{16}/.test(text)) return JSON.parse(text)
+  return JSON.parse(text, (_, value, context) => {
+    if (typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d{16,20}$/.test(context?.source)) {
+      return BigInt(context.source)
+    }
+    return value
+  })
+}
+
 function normalizeQueryReply(reply) {
   let parsed = {}
   if (reply.result_json) {
     try {
-      parsed = JSON.parse(reply.result_json)
+      parsed = parseQueryJson(reply.result_json)
     } catch (err) {
       throw new RedDBError('QUERY_ERROR', `bad gRPC query JSON: ${err.message}`)
     }
@@ -280,7 +290,15 @@ function encodeQueryValue(value) {
     if (typeof value.$float === 'string') return doubleField(4, Number(value.$float))
     if (value.$ts != null) return int64Field(9, BigInt(value.$ts))
     if (typeof value.$uuid === 'string') return bytesField(10, uuidBytes(value.$uuid))
-    return stringField(8, JSON.stringify(value))
+    const json = JSON.stringify(value, (_, item) => {
+      if (typeof item !== 'bigint') return item
+      const exact = serializeJsonValue(item)
+      if (typeof JSON.rawJSON !== 'function') {
+        throw new RedDBError('UNSUPPORTED_PARAM', 'nested bigint parameters require JSON.rawJSON')
+      }
+      return JSON.rawJSON(exact.$int ?? exact.$uint)
+    })
+    return stringField(8, json)
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode gRPC query parameter of type ${typeof value}`)
 }

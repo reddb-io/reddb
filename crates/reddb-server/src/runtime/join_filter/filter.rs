@@ -70,6 +70,18 @@ pub(in crate::runtime) fn may_have_undeclared_field(
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
+    }
+
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.resolve(
             field,
@@ -176,6 +188,10 @@ pub(in crate::runtime) fn evaluate_runtime_filter_with_exists(
     table_alias: Option<&str>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> crate::RedDBResult<bool> {
+    let record = with_absent_fields(db, record, table_name, table_alias, |visit| {
+        visit_filter_fields(filter, visit)
+    });
+    let record = record.as_ref();
     let host = RuntimeFilterHost {
         db,
         record,
@@ -202,9 +218,16 @@ pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
     regex_cache: &RegexCache,
 ) -> crate::RedDBResult<bool> {
     use reddb_engine::query::runtime::filter::FilterHost;
+    let record = with_absent_fields(
+        Some(db),
+        record,
+        Some(table_name),
+        Some(table_alias),
+        |visit| visit_expr_fields(predicate, visit),
+    );
     let host = RuntimeFilterHost {
         db: Some(db),
-        record,
+        record: record.as_ref(),
         table_name: Some(table_name),
         table_alias: Some(table_alias),
         regex_cache: Some(regex_cache),
@@ -253,6 +276,9 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
         &self,
         expr: &reddb_rql::ast::Expr,
     ) -> crate::RedDBResult<Option<Value>> {
+        if let Some((part, only_boolean)) = crate::runtime::rule_columns::guarded_part(expr) {
+            return self.evaluate_guarded(part, only_boolean);
+        }
         let policy =
             crate::runtime::rule_columns::evaluate(expr, self.record, |policy, record| {
                 evaluate_runtime_filter_with_exists(
@@ -313,6 +339,55 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
         Err(crate::RedDBError::Query(
             "WHERE requires a boolean expression".into(),
         ))
+    }
+}
+
+impl RuntimeFilterHost<'_> {
+    /// A part of a row policy. Without a value the condition is unknown, and
+    /// the row stays hidden. Limits of the statement and a subquery that fails
+    /// are no property of the row, so these stop the statement.
+    fn evaluate_guarded(
+        &self,
+        part: &reddb_rql::ast::Expr,
+        only_boolean: bool,
+    ) -> crate::RedDBResult<Option<Value>> {
+        use crate::storage::query::evaluator::EvalError;
+        let tables = [(self.table_name, self.table_alias)];
+        let row = RecordRow {
+            db: self.db,
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+            regex_cache: self.regex_cache,
+            exists: self.exists,
+        };
+        let value =
+            match crate::runtime::expr_eval::evaluate_typed_expr_with_secret_literals(part, &row) {
+                Ok(value) => Some(value),
+                Err(EvalError::UnknownFunction { .. })
+                    if !crate::runtime::where_subquery::contains_subquery(part) =>
+                {
+                    match super::expr_eval::try_evaluate_condition_expr_with_db(
+                        self.db,
+                        part,
+                        self.record,
+                        &tables,
+                    ) {
+                        Err(crate::RedDBError::Query(_)) => None,
+                        value => value?,
+                    }
+                }
+                Err(error @ EvalError::ReadLimitExceeded { .. }) => {
+                    return Err(crate::RedDBError::Query(error.to_string()))
+                }
+                Err(EvalError::ExistsFailed(_)) => {
+                    return Err(crate::RedDBError::Query(
+                        "a subquery of a row policy failed".into(),
+                    ))
+                }
+                Err(_) => None,
+            };
+        Ok(value.filter(|value| !only_boolean || matches!(value, Value::Boolean(_))))
     }
 }
 

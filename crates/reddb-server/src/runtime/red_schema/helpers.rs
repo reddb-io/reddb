@@ -200,6 +200,15 @@ pub(crate) fn set_collection_tenant(
     Ok(())
 }
 
+/// The tenant that a collection created now belongs to. None owns what the
+/// server keeps for itself while it works for a tenant, or the KV collection
+/// that every key without a collection goes to.
+pub(crate) fn tenant_of_new_collection(collection: &str) -> Option<String> {
+    let shared = crate::runtime::impl_ddl::is_system_schema_name(collection)
+        || collection == crate::runtime::impl_kv::KV_DEFAULT_COLLECTION;
+    crate::runtime::execution_context::current_tenant().filter(|_| !shared)
+}
+
 pub(super) fn row_text(
     row: &crate::storage::unified::entity::RowData,
     field: &str,

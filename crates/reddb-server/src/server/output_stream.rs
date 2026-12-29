@@ -759,55 +759,60 @@ impl Drop for StreamCapacityGuard {
 
 // ──────── Issue #766 / S7 — resume coordinator ────────
 
-/// Resumability assessment of a query plan. The shim slice runs a
-/// textual classifier over the SQL string: a query is resumable iff
-/// it has a stable total order over a unique key. By default we
-/// promise RID ASC; an explicit `ORDER BY rid` (or `ORDER BY rid ASC`)
-/// is also resumable. Anything that aggregates / groups / windows or
-/// orders on a non-unique column is not.
+/// Whether the rows of a statement can be sent again from the middle: a plain
+/// read of one table, in the order of `rid`. That is the order of a read
+/// without `ORDER BY`, and of `ORDER BY rid`. The rows of such a read are
+/// sorted by `rid` before they are sent, so every other order must say no.
 pub fn assess_resumability(query: &str) -> bool {
-    let upper = query.to_uppercase();
-    let trimmed = upper.trim_start();
-    if !trimmed.starts_with("SELECT ") && !trimmed.starts_with("SELECT\n") {
+    use reddb_engine::query::runtime::aggregation::{
+        has_aggregate_projections, is_aggregate_function,
+    };
+    use reddb_rql::ast::{visit_expr, Expr, FieldRef, Projection, QueryExpr, SelectItem};
+    use reddb_rql::sql_lowering::effective_table_projections;
+
+    let Ok(QueryExpr::Table(read)) = reddb_rql::modes::parse_multi(query) else {
         return false;
-    }
-    const FORBIDDEN: &[&str] = &[
-        " GROUP BY ",
-        " HAVING ",
-        " DISTINCT ",
-        "DISTINCT ",
-        "COUNT(",
-        "SUM(",
-        "AVG(",
-        "MIN(",
-        "MAX(",
-        "ARRAY_AGG(",
-        "JSON_AGG(",
-        "OVER(",
-        " OVER (",
-        " JOIN ",
-    ];
-    for kw in FORBIDDEN {
-        if upper.contains(kw) {
-            return false;
-        }
-    }
-    if let Some(idx) = upper.find("ORDER BY") {
-        let tail = &upper[idx + "ORDER BY".len()..];
-        // Strip trailing LIMIT and statement terminator.
-        let mut clause = tail.to_string();
-        if let Some(lim) = clause.find(" LIMIT ") {
-            clause.truncate(lim);
-        }
-        if let Some(semi) = clause.find(';') {
-            clause.truncate(semi);
-        }
-        let clause = clause.trim();
-        if !matches!(clause, "RID" | "RID ASC") {
-            return false;
-        }
-    }
-    true
+    };
+    let by_rid = read.order_by.iter().all(|key| {
+        key.ascending
+            && key.expr.is_none()
+            && matches!(&key.field, FieldRef::TableColumn { column, .. }
+                if column.eq_ignore_ascii_case("rid"))
+    });
+    let combines_rows = |expr: &Expr| {
+        let mut found = false;
+        visit_expr(expr, &mut |part| {
+            found |= match part {
+                Expr::WindowFunctionCall { .. } => true,
+                Expr::FunctionCall { name, .. } => {
+                    is_aggregate_function(&name.to_ascii_uppercase())
+                }
+                _ => false,
+            };
+        });
+        found
+    };
+    let projections = effective_table_projections(&read);
+    by_rid
+        && matches!(
+            read.source,
+            None | Some(reddb_rql::ast::TableSource::Name(_))
+        )
+        && !read.distinct
+        && read.distinct_on.is_empty()
+        && read.group_by.is_empty()
+        && read.group_by_exprs.is_empty()
+        && read.grouping_sets.is_empty()
+        && read.having.is_none()
+        && read.having_expr.is_none()
+        && !has_aggregate_projections(&projections)
+        && !projections
+            .iter()
+            .any(|item| matches!(item, Projection::Window { .. }))
+        && !read
+            .select_items
+            .iter()
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if combines_rows(expr)))
 }
 
 /// Resume-eligibility ledger. Holds `(snapshot_lsn → opened_at_ms,
@@ -1632,6 +1637,37 @@ mod tests {
         assert!(!assess_resumability(
             "SELECT a FROM t JOIN u ON t.id = u.id"
         ));
+    }
+
+    /// Two spaces, a line break or a comment between two words change nothing,
+    /// and a word inside a text is no clause.
+    #[test]
+    fn assess_resumability_reads_the_statement_not_its_spaces() {
+        for query in [
+            "SELECT a FROM t ORDER  BY name",
+            "SELECT a FROM t ORDER\nBY name",
+            "SELECT a FROM t ORDER /* by */ BY name",
+            "SELECT a FROM t ORDER BY rid\tDESC",
+            "SELECT a, COUNT (b) FROM t GROUP  BY a",
+            "SELECT COUNT (*) FROM t",
+            "SELECT 1 + COUNT(*) FROM t",
+            "SELECT DISTINCT\na FROM t",
+            "SELECT a FROM t\nJOIN u ON t.id = u.id",
+            "SELECT row_number() OVER\n(ORDER BY a) FROM t",
+            "SELECT a FROM t UNION ALL SELECT a FROM u",
+            "SELECT a FROM (SELECT a FROM t ORDER  BY name) s",
+        ] {
+            assert!(!assess_resumability(query), "{query:?}");
+        }
+        for query in [
+            "SELECT\ta FROM t",
+            "SELECT a FROM t ORDER  BY  rid  ASC  LIMIT 10",
+            "SELECT a FROM t WHERE a = 'x ORDER BY name'",
+            "SELECT a FROM t WHERE a = 'COUNT(1) GROUP BY b'",
+            "SELECT a FROM t -- not ORDER BY name",
+        ] {
+            assert!(assess_resumability(query), "{query:?}");
+        }
     }
 
     #[test]

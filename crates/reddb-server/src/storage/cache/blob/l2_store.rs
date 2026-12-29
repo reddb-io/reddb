@@ -147,8 +147,6 @@ impl StoreBlobCacheL2 {
         deletes.extend(previous.map(|id| (COLLECTION.to_string(), id)));
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts: vec![
                 (
                     COLLECTION.to_string(),
@@ -162,6 +160,7 @@ impl StoreBlobCacheL2 {
                 ),
             ],
             deletes,
+            ..Default::default()
         })
         .map_err(store_error)
     }
@@ -178,14 +177,13 @@ impl StoreBlobCacheL2 {
             .vault_publication_lock
             .is_owned_by_current_thread());
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
                 cache_row(&storage_key(key), Value::Blob(encoded)),
                 expiry_metadata(expires_at_unix_ms),
             )],
             deletes: vec![(COLLECTION.to_string(), previous)],
+            ..Default::default()
         })
         .map_err(store_error)
     }
@@ -202,14 +200,13 @@ impl StoreBlobCacheL2 {
             .collect();
         deletes.extend(control.map(|id| (COLLECTION.to_string(), id)));
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
                 cache_row(CONTROL_KEY, Value::UnsignedInteger(bytes_in_use)),
                 None,
             )],
             deletes,
+            ..Default::default()
         })
         .map_err(store_error)
     }
@@ -372,14 +369,13 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         let key = generation_key(namespace);
         let previous = find_value(&self.store, &key).map(|(id, _)| (COLLECTION.to_string(), id));
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts: vec![(
                 COLLECTION.to_string(),
                 cache_row(&key, Value::UnsignedInteger(generation)),
                 None,
             )],
             deletes: previous.into_iter().collect(),
+            ..Default::default()
         })
         .map_err(store_error)
     }
@@ -424,10 +420,9 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
             ));
         }
         self.publish_rows(RowPublication {
-            versioned_update: None,
-            replacements: Vec::new(),
             inserts,
             deletes,
+            ..Default::default()
         })
         .map_err(store_error)?;
         if reclaimed > 0 {

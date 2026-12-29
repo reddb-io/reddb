@@ -1,5 +1,485 @@
 # Changelog
 
+## 1.63.0
+
+### Minor Changes
+
+- [#4404](https://github.com/reddb-io/reddb/pull/4404) [`cc946a4`](https://github.com/reddb-io/reddb/commit/cc946a42bfe044886b20620b300772e51a0dbcdb) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read fields inside document arrays with paths like `items[0].sku`. Filter documents before building result rows for supported aliases, JSON projections and exact `= ANY(tags)` matches. Inspect the work in `EXPLAIN ANALYZE`.
+
+### Patch Changes
+
+- [#4403](https://github.com/reddb-io/reddb/pull/4403) [`1979f38`](https://github.com/reddb-io/reddb/commit/1979f38b469c0c85f5a2e3c6a8f831c918052dc3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - After a failed `MERGE`, `UPDATE FROM` or `DELETE USING`, the transaction returns to the caller's savepoint or outer transaction. Repeated failures no longer leave internal savepoints open.
+
+- [#4405](https://github.com/reddb-io/reddb/pull/4405) [`c4d306d`](https://github.com/reddb-io/reddb/commit/c4d306d9b69a34c2bcc92da589e99a6bb3c2316d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce the cost of reading document fields and filtering arrays after a checkpoint. Reuse decompression buffers across entries on the same page, move sorted results without copying each row and decode stored vector components in batches.
+
+- [#4406](https://github.com/reddb-io/reddb/pull/4406) [`f9f3647`](https://github.com/reddb-io/reddb/commit/f9f3647896fd178b70b6900a1c891e9d3a9635ee) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce copying for graph pattern matches, hybrid search results and filtered SQL queries with aliases. Reuse time series tags while the series catalog stays unchanged.
+
+## 1.62.37
+
+### Patch Changes
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`2de88b5`](https://github.com/reddb-io/reddb/commit/2de88b53c9a102c5d0736e9dd92fa92fd25f3a5b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Statements in a transaction cost less CPU time, above all `BEGIN`, `COMMIT` and `ROLLBACK` (B-1037). Log lines of a statement no longer have the field `query_len`; `conn_id` and `tenant` stay.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`4109642`](https://github.com/reddb-io/reddb/commit/410964221a7dcd0d51fcde0d9fd36146dcc2a81d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A call that stores a list of items stores all of them or none. When one item was refused, the call answered with an error, but the items before it stayed, so sending the list again stored them twice. This is fixed for `POST /collections/{name}/bulk/nodes`, `bulk/edges`, `bulk/vectors` and `bulk/documents`, the same calls over gRPC, and `bulk_insert` of the client libraries. A server with replicas refuses such a list as a whole if it has more than 65,536 items or needs more than 4 MiB in the replication log. In a cluster, the items before the refused one still stay. (B-1074)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`5d5c461`](https://github.com/reddb-io/reddb/commit/5d5c4614a62f4e1c4051873d4be81988186bce7f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The RedWire calls `BulkInsertPrevalidated` and `BulkStreamStart` to `BulkStreamCommit` keep the rules of the table, as every other insert does. For a table without a primary key or a unique column they stored rows that `NOT NULL`, `CHECK` or the type of a column refuses, and they did not fill in a `DEFAULT`. (B-1075)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`bf759fe`](https://github.com/reddb-io/reddb/commit/bf759feff02d7515266d49dc3f26b4f6b782c10f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A new row, node, edge or vector with a name that the server doesn't know is refused over HTTP, gRPC and RedWire, and the message names all of them. Until now the answer was OK and the value was lost. Write the values of a row into `fields`, those of a node or edge into `properties`, and those of a vector into `metadata`. A row or node that a client library sends without these objects still works. (B-1076)
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`3546bf8`](https://github.com/reddb-io/reddb/commit/3546bf8cc69bb9b4ddf10d4836b533c8a6584988) Thanks [@filipeforattini](https://github.com/filipeforattini)! - One `UPDATE` can no longer give several rows the same value in a unique column. This also holds for several columns together and for generated columns (B-1125).
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`1d02ba2`](https://github.com/reddb-io/reddb/commit/1d02ba2f69c3117b93c2dd0cd34a16e0053cd52a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Rust client and `red_client` return whole numbers beyond 9,007,199,254,740,991 as numbers over HTTP, RedWire and gRPC. Until now a program got the text `{"$int":"9007199254740993"}`. Decimals come as their digits. From an embedded database, the client returned a `DECIMAL` without its decimal point: 123.4567 came as 1234567. Very large floating-point numbers over gRPC stay floating-point numbers (B-1168).
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`81be719`](https://github.com/reddb-io/reddb/commit/81be7191e0464318e0ffb9ff5e917d5403f2da55) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT` and `UPDATE` refuse a value for a generated column. It was accepted and ignored, and the column kept the value of its expression.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`cf79997`](https://github.com/reddb-io/reddb/commit/cf7999764effeed1a29765b47ffc2cd918e33a89) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster, `INSERT ... ON CONFLICT (column) DO UPDATE` is refused if the conflict columns don't include the one that places the rows, usually `id` (B-1202). The server of the new row ran it before, but the row to update could belong to another server: its copies then had different values, or both rows were stored. `ON CONFLICT (id) DO UPDATE`, `DO NOTHING` and a single server work as before.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`7e2fa23`](https://github.com/reddb-io/reddb/commit/7e2fa23a67d84df7306fb9fe53d803862c4364c9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `WHERE x NOT BETWEEN a AND b` works. Before, it was a syntax error, and only `NOT (x BETWEEN a AND b)` was accepted. Both choose the same rows.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`1ea72b8`](https://github.com/reddb-io/reddb/commit/1ea72b81316b5ab713c9997584ac36adf9bdab4a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `CREATE TABLE`, `ALTER` and `DROP` no longer decode and encode the definitions of all tables several times (B-1096). With 1,000 tables, one more takes about 75 ms instead of 470. The format of the file is the same.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`3f31152`](https://github.com/reddb-io/reddb/commit/3f31152fe39773885a5254b39dc1b259d7f02fe8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two `ENUM` columns with different lists of values no longer match by their place in the list. Such a statement is now an error.
+
+- [#4381](https://github.com/reddb-io/reddb/pull/4381) [`8016333`](https://github.com/reddb-io/reddb/commit/8016333d4e70f0513d6495fcdb1dcf22a5849b15) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The health check no longer answers 503 when a table is created or dropped at the same moment.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`5940899`](https://github.com/reddb-io/reddb/commit/5940899e11b4bce089ff5cfe845bf0a93cf54a5d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `KV PUT` stays fast after a checkpoint. It looked for older entries of the key among all entries changed since the last checkpoint, so each one took longer than the one before. Reads of one configuration key had the same cost.
+
+- [#4366](https://github.com/reddb-io/reddb/pull/4366) [`41a971f`](https://github.com/reddb-io/reddb/commit/41a971f5334556bf8087758fc20d2e35a14a3f08) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SERIAL` and identity columns go on with the right number on a server that was a replica, and after a restore to a point in time. Before, they started again at a number that was already in use: an `INSERT` was refused as a duplicate, or without a primary key the same number was stored twice. The first `INSERT` into such a table compares the counter with the stored rows once. That also repairs databases that already have the fault.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`99733e6`](https://github.com/reddb-io/reddb/commit/99733e69b98c6f3ea2dc294e7d904df51c528b0e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two overlapping pushes with the same `DEDUP` key no longer store two messages when one of them is in a transaction. The `COMMIT` that comes second is now refused with a serialization conflict, also when a checkpoint ran in between.
+
+- [#4359](https://github.com/reddb-io/reddb/pull/4359) [`b55913d`](https://github.com/reddb-io/reddb/commit/b55913d8442aeb12e9300e3f6b79cb172e845621) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The replication log of a primary gets shorter again while its replicas follow.
+
+  - **The log `data.rdb.logical.wal` no longer grows without end** when every replica has the newest changes. Before, the cleanup never started for a connected replica, and only a restart of the primary made the file small. Now it is made smaller each time when at least 64 MB can go.
+  - **A replica that is behind keeps its place.** The primary keeps every change that a replica still needs, also when it was away for a long time. The log then stays large until that replica has caught up.
+  - **After an upgrade, a large log shrinks by itself** once all replicas have caught up and new changes arrive. You don't need to do anything.
+  - **Writes go on while a large log is made smaller.** Before, a replica that came back after a long time could stop all writes of the primary for as long as the rest of the log was copied.
+
+- [#4394](https://github.com/reddb-io/reddb/pull/4394) [`1bbdb1a`](https://github.com/reddb-io/reddb/commit/1bbdb1a67d9e9bdbdc8c46d30383911f30a77287) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An autocommit `INSERT` into an unversioned time series now makes all its points visible together. Previously, if the server shut down during the statement, the primary could save the first points while the replicas received none.
+
+## 1.62.36
+
+### Patch Changes
+
+- 7531c32: A `JOIN` and a nested `SELECT` read a `VIRTUAL` generated column as they read a `STORED` one. They read `NULL` instead: a `JOIN` showed an empty column and found no rows by it, and `DELETE … WHERE NOT EXISTS (… = t.virtual_column)` deleted every row (B-1171).
+- 8bd2cff: A table that was dropped, emptied or made again while another client had changed it in an open transaction no longer gets the rows of that transaction back after a restart, or on a replica.
+- 0fab9ea: `SEARCH SPATIAL`, and `RETURNING *` of a write to existing rows, answer like a `SELECT` of the same collection.
+- 0fab9ea: `VIRTUAL` generated columns behave like stored columns in more places. An error in the expression of a column names the column and what failed.
+
+## 1.62.35
+
+### Patch Changes
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`f67359c`](https://github.com/reddb-io/reddb/commit/f67359cd3fda5a6d490fef0dd8fd097269156030) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A server that was killed while it saved column blocks lost the pages of these blocks: the file kept them for good and grew with every such kill, and the commands that recover a damaged file (`red salvage-paged-indexes`, `red salvage-paged-collections`, and `red recover-paged-wal` with vectors) refused it. The next start now finds these pages and uses them again. `red salvage-paged-indexes` and `red recover-paged-wal` also accept files with pages that older versions lost, leave them out and say how many there were; `red salvage-paged-collections` does so for column blocks (B-1000, B-1021).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`204e284`](https://github.com/reddb-io/reddb/commit/204e28440588639b778e784147781aee7d37566d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reads by primary key or by an index no longer wait while a checkpoint writes the catalog, and one waiting read no longer stops the other connections.
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`36297bd`](https://github.com/reddb-io/reddb/commit/36297bd398342019e897123be03cf42822bb636b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `QUEUE PUSH`, `QUEUE MOVE` and `COPY` beside `DROP` and `TRUNCATE`: a message for a queue that is dropped at that moment is refused with "queue not found". Before, the queue came back without its definition. `COPY` stops with an error when its table is dropped or truncated between two of its batches. Before, it created the table again without its columns, or reported rows as stored that were gone.
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`9f8cb2d`](https://github.com/reddb-io/reddb/commit/9f8cb2d08b3cae814eeba41f16ccbf4cbb0c410b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT INTO ... SELECT *` stores each value in the right column. Two cases are repaired. With `SELECT *` from another `SELECT` or a `WITH` query, values could end up in the wrong column without an error. `INSERT INTO b SELECT * FROM a` was refused, or stored system fields of the rows if the number of columns happened to be the same; it now copies the declared columns of `a` in their order. The statement is refused and asks for the names of the columns when their order isn't known, as with documents, a `JOIN` or a `UNION`, and when a row has a value in a field that its table doesn't declare. A source without rows inserts nothing.
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`1f7de00`](https://github.com/reddb-io/reddb/commit/1f7de00d733278ab975a708e781842566ce39443) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `UPDATE` and `DELETE` read a `VIRTUAL` generated column as `SELECT` does. They read `NULL` instead: `WHERE` could change or delete rows that the same `SELECT` does not find, or find none, and `SET n = virtual_column` stored `NULL` (B-1169). `RETURNING` shows these columns now, also for `DELETE` and `ON CONFLICT` (B-1165).
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`afadab6`](https://github.com/reddb-io/reddb/commit/afadab60e961b21f35ef3c31317b60da12117771) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Bun client returns large whole numbers as `bigint` and a `DECIMAL` as its digits from `queryParsed`. Before, they came as `{"$int":"9007199254740993"}` and `{"$decimal":"123.4567"}` (B-1178).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`3efff82`](https://github.com/reddb-io/reddb/commit/3efff82f218bbe78e4d09e09aa0c131d9f1ca61d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The metrics address (`RED_METRICS_BIND`) serves only `/metrics`, `/health/*` and `/ready/*`. It also served `/api/v1/query`, `/api/v1/query_range` and `/api/v1/write`, so on a server without a required login anyone who reached it could store samples. These routes stay on the main address.
+
+  With `RED_ADMIN_TOKEN` set and policies in use, `/metrics`, `/admin/status` and `/admin/audit` accept that token again. Before, they answered `401` to everybody.
+
+- [#4355](https://github.com/reddb-io/reddb/pull/4355) [`58c151e`](https://github.com/reddb-io/reddb/commit/58c151e67044dc1f3369dd4ef63fa9be7e438f4c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The first save after a large load waits for the disk far less often. It flushed the disk eight times for every column block it wrote into a free page (B-982).
+
+- [#4338](https://github.com/reddb-io/reddb/pull/4338) [`910e103`](https://github.com/reddb-io/reddb/commit/910e103c6be3130deeb42c4ede7bfb969e7a183b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - After a range of a cluster got a new owner, a copy could keep rows that only the former owner had sent, and confirm rows of the new owner without storing them. Such a copy now confirms nothing until it has received a full copy (B-1115).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`4686959`](https://github.com/reddb-io/reddb/commit/4686959830a29eb3739b7b08a98e870068472b93) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `/health`, `/ready` and `/metrics` no longer wait for a large statement or a checkpoint (B-1133). They waited until the store was free, up to 30 seconds, and then answered `503`, so a container platform could restart a healthy server in the middle of its work. Now they give the last finished report if a new one isn't ready at once; `reddb_metrics_age_seconds` says how old the metrics are. If no report can be made for five minutes, `/health` answers `503`, because then the server hangs.
+
+  After a write to the disk has failed, the server refuses all writes until it is started again, and now these pages say so: `/health` answers `503`. On a full disk, where a restart doesn't help, `/health` stays at `200` with the state `degraded`, and `/ready` and `/ready/write` answer `503`.
+
+- [#4338](https://github.com/reddb-io/reddb/pull/4338) [`912f263`](https://github.com/reddb-io/reddb/commit/912f26344795a61e18c56bfbbda991e304abc934) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster of five or more servers without `REDDB_CLUSTER_VOTERS`, a leader that lost the majority no longer lets the servers it still reaches write (B-1105).
+
+- [#4339](https://github.com/reddb-io/reddb/pull/4339) [`cf0dcea`](https://github.com/reddb-io/reddb/commit/cf0dcea2d1d7f2889f330820181f8dbd109a6080) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Joins, vector searches and `EXPLAIN` no longer slow down with the number of rows in other tables. To plan such a statement, the server walked all rows in memory, of every table, up to three times, and read the stored description of the whole database. Now it reads the row counters and keeps the list of indexes until it changes. `CONFIG` commands, `DROP` and `TRUNCATE` did the same to learn the kind of one collection (B-1094).
+
+- [#4238](https://github.com/reddb-io/reddb/pull/4238) [`737d55d`](https://github.com/reddb-io/reddb/commit/737d55dcad3500bfb47a73f0fccc3763b09c1b8f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Starts and checkpoints that compare a whole table with its saved rows need less CPU. The checksum of a saved page was calculated again for every row on it; now it is calculated once for the page.
+
+- [#4339](https://github.com/reddb-io/reddb/pull/4339) [`e43190a`](https://github.com/reddb-io/reddb/commit/e43190a9f64115fb5dbc11a98dc3cb8834c5d0f8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A save, and a definition such as `CREATE TABLE`, no longer walks all rows in memory twice while writers wait. It did so to count the links between entities and to find out what each collection holds. The tables now know that by themselves (B-1095).
+
+- [#4350](https://github.com/reddb-io/reddb/pull/4350) [`c60dd1c`](https://github.com/reddb-io/reddb/commit/c60dd1c646bb371eb1cbe1a9dd1fcbc25eb76afd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Two transactions that change the same row can no longer both be confirmed. When a checkpoint ran between them, the second `COMMIT` could answer OK, and a confirmed `DELETE` then had no effect. The second one is now refused with a serialization conflict in every case, as without a checkpoint. A server that keeps all rows in memory was not affected.
+
+## 1.62.34
+
+### Patch Changes
+
+- b5e475d: In a cluster, an `INSERT` of several rows and statements with `WITHIN TENANT` run on all servers that hold the data. An `INSERT` into a table must name the column that places its rows, unless the session already gives its value.
+- b5e475d: `red connect` and a replica take `host:port`, `grpc://` and `http://` as the address of a server over gRPC. `red connect` refuses another scheme with a message.
+- b5e475d: The system views, and statements that waited for a changed definition, use the current definitions.
+
+## 1.62.33
+
+### Patch Changes
+
+- [#4312](https://github.com/reddb-io/reddb/pull/4312) [`119c3cb`](https://github.com/reddb-io/reddb/commit/119c3cb6ed86f3323931130fd4298dde56a6aa2c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A vector collection no longer makes the database file larger with every start. Until now each `INSERT` also wrote the search code of the vector to pages of its own that nothing ever read, and the first `INSERT` after a start reserved at least 1 MB of new ones for each collection.
+
+- [#4332](https://github.com/reddb-io/reddb/pull/4332) [`ef49e4f`](https://github.com/reddb-io/reddb/commit/ef49e4f4e5164bf4e8421dd51ec7f9eb4b4937b7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A commit with more than 16,384 rows no longer makes the next checkpoint copy every other changed table. Only the table of that commit is copied. The others are saved row by row, as after small commits.
+
+- [#4288](https://github.com/reddb-io/reddb/pull/4288) [`308fcaf`](https://github.com/reddb-io/reddb/commit/308fcaffe670fc210fd3be9c07ce40211df8bc4a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Loads no longer get slower as the table grows. The index of a primary key was stored in the order of a hash, so a load wrote nearly every page of it at each checkpoint. Indexes of new tables, and new indexes, now have the order of their keys: numbers, texts and UUIDs, also two columns together. Indexes that exist keep their order (B-992).
+
+- [#4320](https://github.com/reddb-io/reddb/pull/4320) [`5eb7a35`](https://github.com/reddb-io/reddb/commit/5eb7a35850ad31fcc2453dfb0481e61a836803f0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`, `DISTINCT` and window functions now work directly on the `red.*` lists, for example `SELECT COUNT(*) FROM red.collections`. Until now they returned one row per entry, with `null` instead of the number.
+
+- [#4284](https://github.com/reddb-io/reddb/pull/4284) [`1c1ba48`](https://github.com/reddb-io/reddb/commit/1c1ba48a631b8260e5166114c1846676e712e5fa) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A durability that you set with `SET CONFIG durability.mode` also counts after a restart. Before, a server with `REDDB_DURABILITY=async_window(1000)` went back to that mode, and a crash could lose confirmed rows. If you start the server with another `REDDB_DURABILITY`, that one counts. `PUT /config/durability.mode` now changes the mode too, and `SHOW CONFIG` shows the mode in use. After such a server is switched to `sync`, a write no longer takes a full second. If you set a mode with an earlier version, set it once again.
+
+- [#4334](https://github.com/reddb-io/reddb/pull/4334) [`23c88c4`](https://github.com/reddb-io/reddb/commit/23c88c40951e3280b47229a44bdf384a74af75d4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A cluster without `REDDB_CLUSTER_VOTERS` could give the data of a healthy member to another one because one heartbeat answer came late, and writes that were already confirmed could then be missing. The default time for this was shorter than the pause between two heartbeats. It now follows the lease, as with `REDDB_CLUSTER_VOTERS`, and a lower `REDDB_CLUSTER_FAILOVER_MS` is raised with a line in the server log. The lease now starts at the last answer that the leader got from the member, so a heartbeat that arrives late no longer extends it.
+
+  After a member dies, its part of the data therefore takes no writes for about 20 seconds with the default profile (14 to 22 measured) and 13 seconds with the aggressive one, instead of 1 to 2. The lease in such a cluster is shorter than before to keep this time low: 10 seconds instead of 30 with the default profile (B-1105).
+
+- [#4237](https://github.com/reddb-io/reddb/pull/4237) [`c6c5ace`](https://github.com/reddb-io/reddb/commit/c6c5aceada32e7a671698f218cc77ca9345fbb64) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A primary starts faster. It read its replication log twice, field by field, and kept every record in memory; now it reads it once, through a buffer, and keeps none.
+
+## 1.62.32
+
+### Patch Changes
+
+- [#4329](https://github.com/reddb-io/reddb/pull/4329) [`c7e58fc`](https://github.com/reddb-io/reddb/commit/c7e58fc46d41b9c36848a28150ab86185ed2551d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A `PATCH` of a document no longer deletes the document because it has a field called `ttl`, `ttl_ms`, `expires_at`, `_ttl`, `_ttl_ms` or `_expires_at`. Such a name is a field when the document has it and the `PATCH` changes other fields too. `{"ttl": "30m"}` alone still sets the lifetime. (B-1051)
+
+  A `PATCH` of a row, node, edge, vector or key with a name that the server doesn't know is refused, and the message names all of them. Until now the answer was OK and the value was lost. Values to change belong into `fields`. (B-1057)
+
+  `ttl`, `ttl_ms` and `expires_at` beside `body` in a new or replaced document, and beside `value` in a key, now set the lifetime. Until now they were ignored. Any other name there is refused. (B-1058)
+
+- [#4329](https://github.com/reddb-io/reddb/pull/4329) [`7d5169f`](https://github.com/reddb-io/reddb/commit/7d5169fec3fd7da7d8ce090076548a53ae90bf5b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT` and `UPDATE` store the value of a declared column called `_ttl`, `_ttl_ms` or `_expires_at`. Until now the value set the lifetime of the row, and the column stayed empty. A table without such a column works as before. (B-1059)
+
+- [#4313](https://github.com/reddb-io/reddb/pull/4313) [`a921d51`](https://github.com/reddb-io/reddb/commit/a921d519abac4ea56779866eff0d4d7e6c0704b4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Writes to other tables no longer wait for the disk together with the queue commands `PUSH`, `READ`, `ACK`, `NACK` and `POP` on a server without replicas (B-855).
+
+- [#4331](https://github.com/reddb-io/reddb/pull/4331) [`a04c49f`](https://github.com/reddb-io/reddb/commit/a04c49f6742a944996c05bd49f352654c6814aff) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `COMMIT` no longer gets slower with the number of tables. Each one copied the definition of every table to see whether a graph has rules; now that answer is kept until a definition changes (B-1111).
+
+- [#4331](https://github.com/reddb-io/reddb/pull/4331) [`1cc7eb4`](https://github.com/reddb-io/reddb/commit/1cc7eb4bdef919a564d73c2c94581b636d5f58b0) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Servers with many tables and little free memory write faster: the memory of all tables is counted again only when a statement might not fit, no longer for every statement and every `COMMIT`.
+
+- [#4330](https://github.com/reddb-io/reddb/pull/4330) [`c566963`](https://github.com/reddb-io/reddb/commit/c5669636845f5aa427926e02b26d850a4c1800c5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `CREATE VIEW`, `DROP VIEW` and other definitions no longer wait for seconds, or give up after 5 s, beside reads of the same table or view that overlap: new reads let a waiting definition go first for at most 0.1 s in each second, so one long read does not stop the others (B-1093).
+
+- [#4295](https://github.com/reddb-io/reddb/pull/4295) [`3c9ca67`](https://github.com/reddb-io/reddb/commit/3c9ca672a063296f23bfc1337bb0e4b82fdd7f78) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `SELECT *` lists every column that some row of the answer has. Before, a column that only a few rows have could be missing in the whole answer, without an error: with documents that have different fields, and with tables after `ADD COLUMN`. The same is true for the rows of the other servers of a cluster. `SELECT *` is also faster and needs less memory: rows with the same columns share the names. A `UNION` of two `SELECT *` still needs the same number of columns on both sides, as in PostgreSQL: if one side has a column more that was left out before, the statement is refused now. (B-475)
+
+## 1.62.31
+
+### Patch Changes
+
+- [#4316](https://github.com/reddb-io/reddb/pull/4316) [`f1fa176`](https://github.com/reddb-io/reddb/commit/f1fa176846a1e55436ffbb5f926ec1206107987d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A server that writes a lot no longer becomes slow for minutes. Once a table had about 100,000 row versions without a checkpoint, its statements spent most of the processor time counting changed rows for a checkpoint that could not use the count. In the worst case 35,000 statements a second fell to a few hundred.
+
+- [#4317](https://github.com/reddb-io/reddb/pull/4317) [`5a0f7ec`](https://github.com/reddb-io/reddb/commit/5a0f7ec920dc661dbbb0ca5af133e541d99034c1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `PATCH /collections/{name}/kvs/{key}` changes the value of the key and nothing else. The key keeps its tags and still ends when it was to end; before, both were gone after the first `PATCH`. Several `PATCH`es of one key at the same moment are all kept, and none of them can answer that a key doesn't exist while it does (B-1061).
+
+- [#4321](https://github.com/reddb-io/reddb/pull/4321) [`0297a14`](https://github.com/reddb-io/reddb/commit/0297a14bb6c5a995ae54f8434c413d5f0930077e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - On a primary, `CREATE TABLE` with a `PRIMARY KEY` and an `INSERT` beside it no longer answer `commit_uncertain` with "replicated collection creation conflicts with …". Two copies of the same definition could look different.
+
+- [#4323](https://github.com/reddb-io/reddb/pull/4323) [`aafc127`](https://github.com/reddb-io/reddb/commit/aafc127a303a5b28e6ead838e02264186416b554) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A search by an index that starts at the same moment as a save no longer reads the index while the save changes it. In rare cases the search could miss a row, or the index answered with errors until the next restart.
+
+- [#4315](https://github.com/reddb-io/reddb/pull/4315) [`a5c9d97`](https://github.com/reddb-io/reddb/commit/a5c9d97c96b466963c6617942402b68170938683) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A client that asks a primary for its new records gets the right position with them (B-1124). Since 1.62.29 the answer could hold a record after the position it named, because the log file is written a moment later than the records in memory. Replicas were not affected.
+
+## 1.62.30
+
+### Patch Changes
+
+- 7322bd1: This patch updates access rules, accounts and writes to the fields of a document.
+- 97db3dc: Make `SELECT COUNT(*), SUM(column)` answer while a large `UPDATE` or a checkpoint runs, instead of waiting for its end.
+
+  No statement waits for that end any more because it reads a setting first.
+
+- 5b3bd85: `AS OF` in a subquery, a `WITH` query or a view is an error now (B-478). Before, it was ignored there without an error, so `DELETE FROM users WHERE id IN (SELECT id FROM users AS OF TAG 'v1')` also deleted rows that were added after `v1`.
+
+  `SELECT * FROM users AS  OF TAG 'v1'` returns the rows of `v1`, also with more than one space, a line break or a comment between `AS` and `OF` (B-1047). Before, such a statement returned the current rows without an error.
+
+- bd0bcfb: A replica, and a primary set to read-only, refuse `CREATE` and `DROP VIEW`, `REFRESH MATERIALIZED VIEW`, `CREATE` and `DROP SCHEMA`, `CREATE` and `DROP SEQUENCE`, and `CREATE MIGRATION`. They accepted these statements before, and a replica then differed from its primary.
+- ea7ff18: Statements of a client with a login cost less: the check of the rights no longer copies the list of policies and writes no names into new strings (B-1020).
+- 5c1e2ba: A `SELECT` by a unique key no longer waits for other clients that change rows of the same table. It could wait up to 150 ms and then read the whole table. This met every client with a login and every prepared statement. A prepared `SELECT ... WHERE key = $1` also takes the same short way now as one that is sent whole (B-1020).
+- 3857495: A client that has locked a row with `SELECT … FOR UPDATE` no longer stands still for up to five seconds while others wait for that row. The others held the locks of the table, or all execution slots of the server, that the client needed to go on, and most of them then got the error `could not obtain row lock`. An `UPDATE` with constant values in a transaction now waits for a locked row too, instead of failing at its `COMMIT`. An `UPDATE` or `DELETE` of many rows gets its turn beside many clients that each lock one of them for a moment. (B-1022)
+- ef663ec: A server that starts while its disk is busy no longer treats a fast disk as a slow one until its next start. It now takes the fastest of up to eight small writes, not the middle one of three. A virtual disk that calls itself a spinning disk also counts as fast if its writes are.
+- 8eb8802: An `UPDATE` in a transaction that computes its values (`SET n = n + 1`) no longer changes rows that somebody else has inserted after the transaction began. A `SELECT` of the same transaction does not see them either. (B-1043)
+- 153b197: After a failed write to the log, for example on a full disk, a checkpoint that was waiting at that moment could start a new log, and a client could be told that its lost row was saved. The checkpoint now ends with the error, the log takes no more writes until the next start, and every client that waits for the lost row gets the error (B-1046).
+- 7d557e2: An open transaction no longer makes a checkpoint copy a whole table. This happened when the transaction had replaced or deleted a row written since the last checkpoint, and writers waited for the copy.
+- 77de136: Three places looked at the text of a statement instead of its meaning, so a second space, a line break or a comment between two words changed what they did. In a cluster, equal reads at the same moment share one answer: a read with a function that makes a new value, such as `UUIDV7()` or `gen_random_uuid ()`, now runs for each caller, so two callers no longer get the same id (B-1054). An answer as NDJSON keeps the order of the statement also with `ORDER  BY` (B-1052). In a cluster, `DROP  INDEX` no longer makes the servers forget the table for one that joins later, and `DROP` with a line break before `TABLE` does (B-1053).
+- fa02289: After a kill in the last step of a save, `/health` no longer answers 503 until the next save (B-1056). No rows were lost, but a load balancer took the server for a broken one. The start now finishes the interrupted step and writes a line into the log.
+- b471012: Two `UPDATE`s that change different fields of the same node or edge at the same moment both keep their change. One of them could be lost although both were answered with OK. (B-1062)
+- 35906d4: Fix the `quorum` commit policy on a replication primary reporting success without waiting for replicas. A write now waits for the configured quorum. If the quorum is not reached, the client gets the same `commit_uncertain` error as with `ack_n`, and the write stays committed on the primary (B-208).
+- 45ca5cd: Fix `REVOKE` removing more than it names. `REVOKE INSERT` after `GRANT SELECT, INSERT` now leaves `SELECT`, and after `GRANT ALL` it leaves the other rights on the table. `REVOKE ALL` also removes single rights (B-290).
+- 45ca5cd: Fix `WITH` queries being refused for users who have rights on single tables. A `WITH` query now needs the rights to the tables that it reads, like the same query with a subquery in `FROM` (B-435).
+- ed2c239: `ORDER BY deep.n` sorts by the field `n` in the object `deep`, also under an output name and with `LIMIT` (B-525). It used to sort by nothing or by another field `n`, so an `UPDATE` or a `DELETE` with such a subquery and a `LIMIT` could change the wrong rows.
+- 3b4739e: In a `JOIN`, `o.email` no longer shows the `email` of another table if the row of `o` has none (B-531). This also held for `WHERE`, so an `UPDATE`, a `DELETE` or an `ON CONFLICT DO UPDATE` with such a join in a subquery could change the wrong rows.
+- 6c1788e: `ABS(a.n)` and `a.n + 1` read the field `n` of the table or alias `a`, also in documents that have a field `a` of their own (B-533). They used to read inside that field, in the select list and in `ORDER BY`.
+- 343187a: A `COMMIT` no longer reads all rows in memory to look for conflicts when an old version of a changed row has already gone to the disk. With many clients, each `COMMIT` did that, one after the other.
+- b0231c2: Use indexes inside of a transaction. Between `BEGIN` and `COMMIT`, every `SELECT`, `UPDATE` and `DELETE` with an indexed condition read the whole table. Now they use the index, also for rows that the transaction itself changed, and also while others change the same table. Serializable transactions still read the table.
+- 181f9a2: An `INSERT` that leaves out a column, names the columns in another order or has `RETURNING` locks only its key and no longer the whole table. Many clients that insert into one table wait less for each other. The new counter `reddb_insert_table_locks_total` in `/metrics` says why an `INSERT` still locked its table.
+- f73b3e4: An `INSERT` that the server could not write to its log no longer leaves rows behind: rows of a table `WITH EVENTS`, rows with `WITH EXPIRES AT`, and several points of a time series in one statement stayed visible until the next start, although the statement had returned an error. (B-933)
+- f73b3e4: A time series refuses a `value` that is no number, also `NULL`. It stored 1 for it before, also for a `DECIMAL`, which is now stored as its number. A point that leaves `value` out still counts as 1. (B-983)
+- 732899e: An `UPDATE` of one row that could not be written to the disk no longer keeps queries from the indexes of its table until the next restart, and old row versions are removed again.
+- 078a28e: A change or a removal of a row by its id (`PATCH` and `DELETE` over HTTP, gRPC and MCP) does what `UPDATE` and `DELETE` do. Before, a removal after an `UPDATE` of the same row said that the row was deleted, and the row stayed. A change beside an open transaction was confirmed and then lost with its `COMMIT`. In a transaction, a `ROLLBACK` did not take these calls back. A call that meets an open transaction on its row gets a conflict error now, and can be sent again. After an `UPDATE`, the row is also found without a read of the whole table.
+- 673d2d7: `UPDATE docs SET body.note = 'b'` changes the field `note` of a document and keeps the rest (B-1028). Before, the new value was stored in a second object, and `body` in every later answer showed only that object. The same is true for `ON CONFLICT DO UPDATE SET body.note = …`, for `UPDATE … FROM`, and for a `PATCH` by row ID with `{"fields": {"body": {…}}}`. If a document has a field `body` of its own, write `body.body.note` for a field in it. `SET body._ttl`, `body._ttl_ms` and `body._expires_at` are refused: write `SET _ttl = …` to set how long a document lives.
+- d71dfb0: The commit of a transaction no longer looks through all rows in memory of the tables it wrote when nobody else changed the same rows.
+- 9e91a46: An `UPDATE` that computes a value from itself (`SET n = n + 1`) works more than once on a node or an edge of a graph that keeps old versions. Before, every such `UPDATE` after the first change of the node was refused with "serialization conflict".
+- 0413b58: Small transactions no longer count all rows that were changed since the last checkpoint every few milliseconds.
+- 7322bd1: The clients refuse a connection they can't encrypt when encryption is asked for.
+- b575ed9: One read that the disk does not answer now fails only its statement. Before, every later read of that table or index failed until a restart. A checkpoint asks the disk again, for up to 0.4 seconds. Before, the server saved nothing more until a restart.
+- cf99e44: Reads and writes no longer wait for one another to count the memory in use, so more connections make better use of more processor cores.
+- d39d29d: `UPDATE`, `DELETE` and `INSERT` accept a table whose name ends in `red`, for example `UPDATE shared SET n = shared.n + 1`. Before, the answer was "system schema is read-only".
+- a8d5efc: A server killed during a checkpoint starts again when the checkpoint had taken pages at the end of the file and given them back.
+- b156403: `PATCH /collections/{name}/entities/{rid}` with `{"fields": {...}}` on a document changes these fields and no longer also stores a field named `fields`. To remove such a field from a document, send `{"fields": null}`.
+- 64ae0fe: Views are still there after a restart. Until now the server forgot every view that is not a materialized one, and it had to be created again. Replicas get them too. A replica and a read-only server refuse `CREATE VIEW` and `DROP VIEW`.
+- c1c3263: The first save after a large load is faster. A save that copies a whole table wrote its index entries in hundreds of small steps, each with its own waits for the disk.
+
+## 1.62.29
+
+### Patch Changes
+
+- c829df2: A repeated `SELECT` and a definition change at the same moment, such as `CREATE TABLE`, `ALTER TABLE` or `DROP TABLE`, could wait for each other for good. The server then answered nothing until a restart, on a replica also `/health`. This happened easily: an application that repeats its reads while a migration runs is enough, also if the migration changes other tables. The read now asks for the definitions without holding the stored answers.
+- f3a75e9: In a database that is a single file without pages, a transaction no longer takes back definitions of other sessions. If the program was killed soon after the `COMMIT` of a transaction that had written the first row of a new collection, a table or a column that another session had made in the meantime could be missing after the next start. (B-1015)
+- 21233fb: The server says so in its log when the file of the write-ahead log ends before its last write does, for example after a copy that stopped early. The warning has the number of missing bytes and says that this write can have been confirmed. The server still starts, without the rest of the write. (B-1017)
+- 25ed6eb: An `UPDATE` of one row by its key now looks for a newer change before it writes, also when the row was on disk and not yet in memory. Before, it could overwrite a change by row id, such as `PATCH`, that was made at the same moment. (B-1019)
+- 6763570: Queries with an index on a time series find every point again. On a server that keeps all rows in memory, as a primary and its replicas do, an index on the metric, the time or the value had no entries for points stored before `CREATE INDEX`. After a restart, an index on any column of a time series lacked the older points, and on a replica it lacked new ones. A query such as `WHERE metric = 'cpu'` left these points out. The points themselves were never lost, and the indexes are complete after the next start. (B-1032)
+- 60d835c: `CREATE TREE` works in a new database file that a client library makes. Until now it failed with "invalid physical metadata JSON". (B-1033)
+- d48e593: A database that is a single file without pages no longer loses a definition when its log is full. A new table, a new column or a dropped table that arrived at that moment was missing in the file, and if the program was killed before the next change of a definition, it was gone after the next start. (B-1038)
+- bab20c3: `ALTER TABLE … ADD COLUMN … NOT NULL` without a `DEFAULT` is now an error when the table has rows, because they have no value for the new column. The error names the number of these rows. Before, the statement was accepted. Over the PostgreSQL protocol this error and the one of `SET NOT NULL` have the code `23502`. (B-1040)
+- de02de1: `ORDER BY column LIMIT n` now reads only the first or last part of a `BTREE` index on that column, instead of the whole table. This also works with `OFFSET` and with conditions on other columns. In a table with 100,000 rows, the ten newest rows take 0.08 ms instead of 122 ms. If a row without a value comes before all others, as with `DESC`, or if hardly any row meets the conditions, the server reads the table as before. (B-691)
+- d87d220: `DROP`, `TRUNCATE` and `ALTER TABLE` beside writes to the same collection could stop the whole server for good. Then no write to any collection got an answer any more, and only a restart helped. It happened with SQL alone (`DROP KV` beside `KV PUT` and `DELETE`), and with writes over HTTP and gRPC to a document or a table. All of them now take their locks in one order. (B-868)
+- ebbdcab: On a primary, new rows of an `INSERT`, points, nodes, edges, vectors, documents and removed rows now reach the disk together with their records for the replicas, in one write. A crash keeps both or neither, and the statement waits for the disk once instead of twice. (B-886)
+- da01df4: A `BTREE` index now has an entry for every row, also for rows without a value in the indexed column. Until now such rows were left out. A query could then miss them, for example with `WHERE n IS NULL`, `ORDER BY n`, or with an index on several columns of which one has no value. An `UPDATE` or `DELETE` with such a condition missed them too.
+
+  Queries for rows without a value now use the index, which makes them much faster in large tables. A checkpoint takes a little longer if many rows have no value in the column.
+
+  Existing indexes are not rebuilt. The server uses them where they are complete and reads the table where they are not. To get the full speed for an old index with missing rows, drop it and create it again. (B-913)
+
+- 4354f24: A killed primary that was writing to a `SKETCH`, an `HLL` or a `FILTER` starts again, and their changes count once. A `FILTER` that refuses an element because it is full keeps all the others. (B-974, B-975, B-981)
+- cfb1945: A server that stops during `TREE INSERT`, `TREE MOVE`, `TREE DELETE`, `TREE REBALANCE`, `CREATE TREE` or `DROP TREE` no longer leaves a part of the command, on replicas too. Clients that change the same tree at the same time wait for each other. Two clients that create the same tree at the same time no longer both get it. In a tree that a crash has broken before, `TREE MOVE` puts a node without a parent back, `TREE DELETE` removes it, and the other commands work again. (B-996)
+- adb3a50: `ALTER TABLE … ALTER COLUMN … SET NOT NULL` is now an error when rows have no value in the column. The error names the number of these rows. Before, the statement was accepted and the rows stayed without a value. A column that already is `NOT NULL` stays as it is. (B-999)
+- 3dc95eb: An `UPDATE`, `INSERT` or `SELECT` of one row by its key is now as fast with parameters (`$1`) or as a prepared statement as over RedWire with parameters. This covers HTTP, PostgreSQL drivers, and prepared statements over gRPC, RedWire and stdio. An `UPDATE` with its values in the text, such as `SET n = 5 WHERE id = 7`, is as fast. (B-977)
+- c679efe: On a primary, an `UPDATE` of one row by its primary key now takes the same short way as on a single server. It no longer goes through the full planner. The row and the record for the replicas still reach the disk in one write. (B-942)
+
+## 1.62.28
+
+### Patch Changes
+
+- e285484: This patch updates access rules, queries, searches and remote storage.
+- 2d53358: A tree that is made between `BEGIN` and `COMMIT` no longer disappears when the server is killed. Until now another transaction that was open at the same time could write older definitions with its `COMMIT`, if it had changed or made a tree, or written the first row of a new collection. If the server was then killed before its next checkpoint, the tree was missing after the start, although its `COMMIT` had been confirmed. (B-1006)
+- 1bef32e: An open transaction no longer slows down the queries of other connections. Until now a single `BEGIN` without a `COMMIT`, even one that only read, made nearly every other query wait up to 150 ms and then read the whole table, because it could have changed any table. Now it counts only for the tables it has changed, and nobody waits for a transaction that has already been open for longer than that.
+- 8a31c8d: An `INSERT` of several rows by a user who is logged in no longer locks the table while it waits for the disk. Such statements now share their disk writes when they run at the same time.
+- 8a31c8d: An `INSERT` by a user who is logged in locks only its own primary keys, also with several rows. It no longer waits until running `UPDATE`s of other rows are on disk.
+- 8a31c8d: After the first save of a table, an `INSERT` of one row with a new primary key no longer waits until running `UPDATE`s of other rows are on disk.
+- 8a31c8d: After the first save of a table, reading a row by its key no longer reads the whole table while an `UPDATE` of this row waits for the disk.
+- 15bb897: `TRUNCATE`, `DROP` of a table, any other collection, a branch or a tag, and `ALTER TABLE … DROP COLUMN` are now errors between `BEGIN` and `COMMIT`. Before, they removed the data at once, and a `ROLLBACK` didn't bring it back. Run them outside the transaction, or use `DELETE FROM`. `TRUNCATE QUEUE` still works in a transaction, and a `ROLLBACK` undoes it.
+- 904a4cd: A server with replicas refuses new rows, updates and indexes at 85% of its memory limit, instead of being ended by the system without a message. Reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` still work; a `DELETE` of so many rows that it doesn't fit into the rest is refused with the number that fits, and new rows are accepted again when there is memory. The log also warns when the next start may need more memory than the limit allows. `VACUUM` on such a server needs much less memory of its own and is faster (B-880).
+- 28f07b8: `CREATE INDEX` is refused when the table already has an index with that name. Before, the new index replaced the old one without an error: a `UNIQUE` index could disappear, and the table took duplicates from then on. To change an index, drop it first. `IF NOT EXISTS` still keeps the old index (B-883).
+- bc0b59f: A one-row `UPDATE` by key and a one-row `INSERT`, sent with parameters, take the short way through the server also with a login and while another connection has a transaction open. Before, each of these sent every such write through the full executor. On a primary, an `UPDATE` still goes through the full executor. The rights of the caller are checked on every execution (B-888).
+
+  The change event of such an `UPDATE` now names the same row number as every other `UPDATE` (B-888).
+
+- 441ef47: A server with a memory limit (cgroup v2) no longer counts file pages that the kernel can give back as its own memory. Before, reading data larger than the limit looked like memory pressure, and the server made its own caches smaller although it had free memory (B-893).
+- e7479f3: The server writes its messages to stderr while it opens the database. They were lost before, for example a warning about the file system (B-896).
+- 5e288cf: `QUEUE POP` takes about the same time with many waiting messages as with few. It listed every waiting message for each command, and the next `QUEUE PUSH` had to find the ends of the queue again. `QUEUE POP … COUNT n` is now one write instead of `n`, and a `QUEUE PUSH` into a queue with `MAX_SIZE` counts the messages only near the limit (B-900).
+
+  A `QUEUE READ` at the same moment can no longer get the message that a `QUEUE POP` takes (B-900).
+
+  In a queue with more waiting messages than the server keeps in memory (262,144 by default), new messages no longer come before older ones (B-900).
+
+- bef6ac0: A server starts again after a very large commit. A transaction with more than 1,000,000 statements that write, or one `INSERT` with more than 256 MB of rows, was confirmed and stored in the write-ahead log. After a crash the server then refused to start, with `implausible main WAL action count` or `implausible main WAL payload length`, because it accepted less when reading the log than when writing it. It now reads everything it has written, and a folder that could not be opened for this reason opens again with all its rows. If the log really is damaged, the error now names the position in the log. (B-904)
+- 885db83: A checkpoint that copies a whole table no longer keeps a second copy of all its changed rows in memory. A fast load could end the server on a machine with little memory.
+- 5e288cf: `QUEUE READ` finds a message that is due behind delayed ones. It looked only at the first messages of the queue: with `COUNT 1`, two delayed messages at the front made it answer "empty" until they were due (B-907).
+- bef6ac0: The server starts again after a power cut in the middle of a write. A disk can store the parts of a write in any order, so a power cut can leave a gap in the last write to the write-ahead log. Nobody was told that this write is stored, but the server took the gap for damage and refused to start, for example with `WAL record checksum mismatch`. It now drops this one write and starts with everything it has confirmed. (B-909)
+
+  A power cut while a checkpoint empties the log could stop the next start too, with `non-zero bytes found past preallocated WAL zero tail`: the disk can get the emptied first block before the new length of the file. The log is now cut to nothing and gets a new header, and a log file without a header is an empty log.
+
+  The other way round, some damage was taken for the end of the log: with a damaged length in a record, the server started without the confirmed writes behind it. It now refuses to start, leaves the log as it is, and names the position in the log. (B-910)
+
+  To tell these cases apart, each write to the log begins with a mark of 33 bytes. Going back to an older version works: it reads the marks and skips them.
+
+- 0cf1346: Indexes and unique keys stay right when transactions that change the same rows are rolled back. Until now, a row could be missing from an index after a `ROLLBACK` until the next restart, and a unique key could be stored twice: during the `ROLLBACK`, or while the transaction that had deleted or changed the key was still open. Another connection that wants the key of an open transaction now gets a serialization conflict (`40001`) and can try again.
+- a0b9b54: The server starts again when a killed process is followed by a power cut. If a process was killed between the write of a large `INSERT` and its flush, the next start read those rows but did not flush them. A power cut after the next confirmed rows could then leave a gap in the log, and the server refused to start. The server now flushes the log once when it opens it. After a failed flush of the data file it also accepts no more writes until it is started again.
+- b3acd78: The PostgreSQL port answers a broken rule with the code of PostgreSQL: `23505` also for a unique index, `23502` for a missing value and `23514` for a `CHECK`. Until now these came back as `XX000`, an internal error.
+- ceabcc8: A range read through an index no longer slows down with every deleted row after a restart (B-931). The restart gives stored versions of deleted rows an index entry again, and the read went through the whole table once for each of them. It now does so at most once for all of them, or a few times under a `LIMIT`.
+- 548d4cc: A node that is created together with edges to other nodes (`links.nodes` over HTTP, gRPC and in the bulk call) now sends these edges to the replicas. Before, a connected replica got only the node, and graph queries on it missed the edges. The node and its edges are also stored together now: all of them or none. A replica that already misses edges gets them only with a new copy of the primary: stop it, delete its data folder and start it again (B-932).
+- 65b870a: `GROUP BY` uses the column again when an aggregate in the `SELECT` list has the same name. `SELECT MIN(id) AS id FROM t GROUP BY id HAVING COUNT(*) > 0` put all rows into one group, because `id` was taken for the aggregate. The same query without `HAVING` was right. (B-939)
+- dde3076: The searches over HTTP, gRPC and MCP no longer return rows of transactions that are still open or were rolled back (B-945). They now see the same rows as a search in SQL. A search also looks further when some of the best rows are of a transaction that is still open, so it returns as many rows as it was asked for.
+- 251d6d3: `DELETE` and `UPDATE` refuse a computed value next to text that its type cannot hold, such as `COALESCE(n, 0) <> 'abc'` or `ABS(n) NOT IN ('abc')` (B-958). Before, such a condition was true for every row. With a second table, as in `DELETE ... USING`, `UPDATE ... FROM` and `MERGE`, `NOT IN` with such text is refused too, also next to a plain column.
+- 8f52c83: When many clients load large `INSERT`s at once, the changed rows between two checkpoints no longer pass what a checkpoint can write as changes. Then it copied the whole table, with every writer waiting. An `INSERT` without room now also waits for the rows that other running `INSERT`s have announced.
+- 6cf35ba: A materialized view can be refreshed after an `ALTER TABLE` on it, such as `ENABLE ROW LEVEL SECURITY` or `ADD COLUMN`. Before, every later `REFRESH`, also a scheduled one, was refused with "has the name of a collection that existed first", so the view kept its old rows. A view that is already in this state is refreshed again after the update, unless somebody wrote rows into it. That one needs `DROP MATERIALIZED VIEW`, `DROP TABLE` and `CREATE MATERIALIZED VIEW` (B-972).
+
+  The same happened from the second `REFRESH` after a `DROP TABLE` on a materialized view.
+
+- 5d139a1: `INSERT INTO <graph> EDGE` finds nodes by their label again after the restart of a primary. It was refused with "no graph node with label" for every node written before the restart.
+- 44631d6: A `FANOUT` queue no longer keeps records of single confirmations that a consumer group doesn't need any more. Some of them stayed in the store after a restart, a `NACK`, a `POP` or a transaction with a push, until their message was removed (B-986).
+- 8f12892: `JOIN (SELECT ...) AS name` works, with every kind of join. Before, it was a syntax error. A SELECT that reads the other side of the join still takes `LATERAL`.
+- 6a52a7d: A mistake in a statement about a view, schema, sequence, policy, foreign server, foreign table or savepoint now tells the reason to every client, for example "view v already exists". Before, RedWire and PostgreSQL clients only read "internal error; see the server log", and HTTP answered 500. HTTP now answers 400 or 404, and the PostgreSQL port gives the same codes as PostgreSQL, such as 42P06 for a schema that already exists.
+- 8952a19: The start of a primary needs less memory: the rows of the log take no more room than in the server that was stopped, and the memory for the scan of a table is no longer reserved twice.
+- c628031: In a cluster, a prepared read by key over the PostgreSQL port finds rows that only other servers have. It used to answer with no row.
+- 23d6a7a: Writes no longer wait an extra quarter of a second when a statement has to start a checkpoint because memory is short. Writes of tables with a foreign key or with versions, and key/value writes inside a transaction, no longer wait up to five seconds beside a checkpoint.
+- ea10e31: An `UPDATE` by key stays fast after more than two million rows of a table were updated. Before, the server could read the whole table for each row it changed.
+- 2f66ad5: `VACUUM` could stop the server while the background cleanup read the same table. A vector search or a graph query at the same time could miss rows or read some twice. When a running query keeps `VACUUM` from giving memory back, its answer now says so.
+- e285484: In `VECTOR SEARCH … WHERE`, `<>` and `NOT IN` no longer match entries without the key.
+- 8f12892: A window function in the select list of a `JOIN` is an error now. Before, it was `NULL` in every row. Write the `JOIN` in `FROM (SELECT ... JOIN ...) AS q` and the window function in the `SELECT` around it.
+
+## 1.62.27
+
+### Patch Changes
+
+- 9f23ef8: Add an opt-in factual ASK review that can cite additional read-only queries and trace each added source to the original question.
+
+  Use `ASK '...' EFFORT LOW` through `EFFORT XXHIGH` to choose a plan budget under the server's step limit. Factual answers report the effective budget and steps used.
+
+  Add an optional `BUDGET` in USD for estimated per-turn model spending, independent of `EFFORT` or `STEPS`. Budgeted answers report the limit and cumulative estimate.
+
+- 3d5b419: Fix `SEARCH CONTEXT` leaving out connected graph nodes when nodes or edges were stored on disk. Graph expansion now finds the same nodes on disk as in memory (B-182).
+- 6efe57e: With automatic memory tuning, increasing the memory budget past 4 or 16 GiB preserves the space available for new rows. Query buffers and the page cache grow more gradually near those thresholds. The total memory budget and the serverless defaults stay the same.
+- fa299d6: A graph insert in an open or rolled-back transaction no longer makes every checkpoint copy all tables. Until now, writers of every table waited for these copies, after a `ROLLBACK` even until the next restart. Only the tables that refer to the open graph record are copied (B-199).
+- cc84e1b: `INSERT INTO <graph> EDGE` finds a node by its label again after a checkpoint and after a restart. Before, it was refused with "no graph node with label", and only the number of the node (`rid`) worked. After a restart, the first edge that uses a label reads the nodes of the graph once (B-206).
+
+  An edge no longer accepts the label of a node that was rolled back or that another transaction has not committed yet. Before, inserting such a node again made its label "ambiguous" (B-732).
+
+- 9f8998f: `INSERT`, `UPDATE`, `DELETE` and every other write to a view are refused with a clear error (B-266). An `INSERT` used to answer that the row was stored, in a hidden collection that no `SELECT` shows, and a write to a materialized view was lost at its next refresh.
+- 88d7e61: Several document `INSERT`s with the same unique key at the same time no longer fail with `serialization conflict`. A later one waits for the commit of the first and then follows `ON CONFLICT`, or reports the duplicate key. A key that an open `BEGIN` holds is still refused at once.
+- 9f8998f: An advisory lock (`PG_ADVISORY_LOCK`, `PG_TRY_ADVISORY_LOCK`) ends when its RedWire, PostgreSQL or embedded connection closes (B-305). It used to stay until the server stopped, or passed to the next connection with the same number. A statement that waits for a lock now stops when it is cancelled, when its client leaves or when its time limit is reached.
+- f508432: Fix SELECT over a view. RedDB ran the view and ignored most of the outer statement without an error: `SELECT COUNT(*) FROM v`, `GROUP BY`, `ORDER BY`, `DISTINCT` and a shorter column list returned the rows of the view instead, and `INSERT ... SELECT` stored them. Most joins with a view gave wrong rows, and a `DELETE` with such a join could remove every row. A view now works like a table with the same rows, also when it groups, joins or reads another view. A `WHERE` on a column that the view renames or computes uses that column. `UPDATE` and `ON CONFLICT` accept a view in a subquery again.
+
+  In `FROM (SELECT ...)`, `ORDER BY` can now use a name from the outer select list, window functions see all rows before `LIMIT`, and the nested `SELECT` can use `EXISTS`.
+
+  Fix `WHERE rid = n` on a subquery or a `WITH`: `SELECT ... FROM (SELECT ...) AS t WHERE rid = n` gave no row.
+
+- 7bb5efe: A primary can be restored to a time between two backups (B-370). It stores its log next to the backups now (B-812). Before, the log went to a `wal` folder where the server was started, or to the top of the bucket, where two databases could overwrite each other's log.
+- 0e5cd48: A statement that is refused for missing rights now has the gRPC status `PERMISSION_DENIED`. Before, it was `INTERNAL` (B-395).
+- 0e5cd48: With `--auth` alone, the first start now creates the administrator from `REDDB_USERNAME` and `REDDB_PASSWORD`. Before, the server ignored both without a message. A database that was first started with `--auth` can later be started with `--require-auth` (B-415).
+- a745ae2: An `UPDATE` or `DELETE` that a primary was running when it crashed could stay on the primary and never reach its replicas. For tables with event subscriptions, and for documents, it could be the other way round: the replicas had a change that the primary had lost. A primary now saves a change and what it sends to its replicas in one step. The same holds for queues: `PUSH`, `POP`, `READ`, `ACK`, `NACK`, `MOVE` and changes of queue settings and groups. A crash during `QUEUE MOVE` no longer leaves a message in both queues.
+- 2fe0545: An index on a column or document field whose name is a SQL keyword, such as `level`, `key`, `path` or `data`, works without quotes: `CREATE UNIQUE INDEX i ON logs (level)`. Before, `UNIQUE` stored duplicates without an error, and no query used the index (B-500). If a table doesn't declare the column, `CREATE INDEX` now asks for the name in double quotes.
+
+  Such an index of an older version is built again when the database starts for the first time. If the table or collection has duplicates by now, the index stays as it was, `red.indices` shows it with `requires_rebuild`, and the log names two of the rows. Delete one of them and start the server again.
+
+  An old index on a name inside an object, such as `meta.level`, gave right answers, but queries did not use it. Create it again to make them faster.
+
+- f072a29: Fix new replicas that could not start when the primary had more than a few megabytes of rows. The replica now fetches the first copy in pieces and checks it, and the primary needs much less memory while it sends it. Upgrade the primary and the replica, then `REDDB_GRPC_MAX_MESSAGE_BYTES` is no longer needed for a new replica. With an older version on one side, the first copy still has to fit in one message.
+- 55d4e51: Fix documents that were saved with `storage.binary_document_body = false`: their fields can be used by name again. Before, `SELECT` returned NULL for them, and an `UPDATE` or `DELETE` with a condition such as `org NOT IN (...)` or `org IS NULL` changed every document. An event subscription with a condition on such a field missed them too. The setting is on by default, so only databases where it was turned off were affected. The documents don't have to be saved again.
+- 0e5cd48: Fix `MIN` and `MAX` over a `JOIN` being refused in some forms of the query: with an expression as argument, with `HAVING` or `FILTER`, and for users with limited rights when a table has a masked column (B-549).
+- 50bb533: `/health` and `/ready` no longer answer 503 after `POST /export`. Before, they did until the next checkpoint, although reads and writes worked. (B-556)
+- f072a29: Fix a replica with single-file storage (`embedded`) that never switched to its new copy and kept showing old rows (B-566). If a new copy can't be opened, a replica now goes back to its previous database, writes the reason to the log and fetches another copy. With `REDDB_WAL_LANES` above 1, all logs of the old database leave with it.
+- b0fce9c: `SUM` over whole numbers of a hypertable stays a whole number after a checkpoint. Since v1.62.20 it became a `FLOAT` once the rows were in a sealed column block, so a calculation with it could give another result, for example `67.5` instead of `67`. Databases of older versions open as before, and older versions can open the files of this one. For a hypertable that an older version has packed, `SUM` keeps the old type at first. The first one makes the server read the rows once in the background, about four seconds for one million rows, and then the type is right. (B-588)
+- 78ae29b: With `RED_LEASE_REQUIRED=true` and `RED_SERVERLESS_WAL_ARCHIVE=true`, a server that crashed starts again with all confirmed rows of its own disk. Before, every restart loaded the remote copy into a temporary folder and ignored the data folder, so the rows of the last seconds were missing. After a second crash, the newest rows were only in a folder `reddb-ephemeral-…` in the temporary folder of the system. Now the server uses its local files, unless another server has claimed the store since. In that case it moves them to a folder next to the data and loads the remote copy into the data folder. A line on standard error says which of the two was used and how old the remote copy is, and names the folders of earlier starts that can still hold newer rows. (B-604)
+- 2fefea7: `ROLLBACK` now undoes tree commands. Before, `TREE INSERT`, `TREE DELETE`, `TREE MOVE` or `TREE REBALANCE` followed by a `ROLLBACK` removed the links between existing nodes, `TREE DELETE` also lost the node, and a tree stayed gone after `DROP TREE`. Other connections see the changes of a transaction only after its `COMMIT`, and a crash before the `COMMIT` leaves the tree as it was.
+
+  `DELETE` of nodes and edges works in a transaction too. It was refused before.
+
+- b0643ff: `INSERT INTO … KV` keeps one value for each key when several connections write the same new key at the same moment. Before, the key could be stored twice, and an older value could come back after `KV DELETE`. An `INSERT` of one pair now replaces the value of a key that exists, as `KV PUT` and an `INSERT` of several pairs do. `KV PUT`, `INSERT` and `KV DELETE` also remove the extra values of keys that were stored twice before the update. `COMMIT` now reports a serialization conflict when another connection wrote the same new key since `BEGIN`; before, both values were stored.
+- 689014f: A primary no longer searches its stored settings for the timeline number at every commit (B-696). The search went through one entry per table and policy and held up the other writers. The number can't change while a primary runs, so it is now read once at the start.
+- 3470c89: Insert batches need less CPU: the server searched the whole text of every statement about a dozen times for single words, byte by byte (B-697). The searches now jump from one possible first letter to the next, and those that can't find anything in a write are gone. What the slow log hides doesn't change.
+- 6178f0b: Documents: a condition with two limits on a number (`score >= 300 AND score < 310`) is faster without an index when the numbers are larger than 255. The server read most documents completely to return a few. The answers are the same.
+- 5eb09f6: Rows of a `SELECT` that names its columns are built faster: all rows of an answer share one list of names (B-725).
+- fbd8687: A calculation whose result is too large or too small for its type is an error now ("numeric overflow"), as in PostgreSQL (B-744). `UPDATE t SET a = a + 1` stored the largest number, 9223372036854775807, instead. The same is true for `-`, `*`, a minus sign in front, `CAST` from `FLOAT`, and `ORDER BY a + 1`. **Such statements fail now and change nothing. Values that were stored before stay as they are.**
+
+  Two results of `CAST` changed, so that every place gives the same one:
+
+  - `WHERE CAST(2.9 AS INTEGER) = 2` was an error. It is true now, as in `SELECT`.
+  - `SELECT CAST(2.9 AS BIGINT)` gave `NULL`. It gives 2 now, like `CAST(2.9 AS INTEGER)`.
+
+  `SUM(a) OVER (…)` above the largest whole number is a decimal number now, like `SUM(a)`. Before, it stopped at the largest number.
+
+- 867fd5d: A restore stops with an error if the newest backup or the end of the replication log is missing (B-802). Before, it restored older data and reported success. `red pitr-restore --allow-incomplete`, `"allow_incomplete": true` in `POST /admin/restore` and `RED_RESTORE_INCOMPLETE=true` at the start of a server restore what is left, with a warning. Backups without a description of the newest one can still be restored, also with a warning.
+- 021ea25: An `INSERT` of one row no longer stores a second row with the same primary key when an `UPDATE` replaces the existing row at the same moment. It now waits for that `UPDATE` and is refused with the duplicate key error.
+- d52a15b: `SELECT CURRENT_USER`, `SESSION_USER`, `CURRENT_ROLE`, `CURRENT_TENANT` and `USER` return one value also without parentheses. Before, they returned one row for each stored record that the user can read.
+- 7385ff0: A planned stop no longer copies a whole table because a statement still reads it (B-810). Such a stop could take minutes. Now it waits a few seconds for the reader, then leaves the table's last changes in the log. The next start applies them. A server that sends its data file to a remote backend still copies the table, because that file must be complete. Once the final save has begun, the server also refuses new writes instead of accepting them until it exits.
+- b6e1968: A `SELECT` of rows near a point or in an area, on a column with an H3 index, loads only the rows that the index finds. Before, it read the whole table.
+- f508432: A `SELECT` with a window function returns its rows again when `WHERE`, `PARTITION BY` or the window's `ORDER BY` uses a column that the statement does not select. It returned no rows or wrong numbers.
+- f508432: `LIMIT` and `OFFSET` now come after a window function. `ROW_NUMBER()`, `RANK()` and the others see every row that `WHERE` keeps, not only the rows that are returned.
+- ff80a15: A server that starts with an empty data folder takes the newest state from its remote store (B-816). Before, it took the newest online backup, even if the file from the last checkpoint or stop had newer rows. Those rows were missing without an error. If the two come from different databases, the server now stops with an error.
+- cad6478: Look up the index for an equality condition once per statement instead of up to three times.
+- 722204f: A `DELETE` or another statement with `$secret` in its condition could block for good when another client wrote to the same table at that moment, and every later statement on that table waited too. A statement now looks its secrets up once, before it reads a row, and writes one entry to the audit log. If the lookup fails, the statement fails and changes nothing.
+
+  `EMBED()` with a constant text asks the AI provider once for each statement and no longer keeps rows locked while it waits.
+
+  On large tables, and for clients that use RedWire, a condition with `$secret` no longer misses rows.
+
+- cb8e551: A replica no longer copies the whole database from its primary again and again when it cannot use the copy. If the copy needs a newer version of RedDB, the replica now stops after the first piece, keeps answering with the rows that it has, and reports `update_required` in `/replication/status` and once in its log. After other failures it waits longer each time, up to one hour, and deletes the unusable copy. (B-845)
+- 766c8e0: A `QUEUE PUSH` could stop the whole server when other clients read from the same queue at that moment. The same fault could give two messages the same place in the queue, so that their order was wrong and a group of a `FANOUT` queue could miss one of them. Each place is now given out once.
+- 6c5d470: A consumer group of a `FANOUT` queue no longer misses new messages:
+
+  - after `QUEUE POP` or the `TTL` had removed the messages that the group had finished, also after a restart. This works for existing databases too;
+  - when a transaction, or an event of a table, pushed a message and the group acknowledged later messages before the `COMMIT`;
+  - when a transaction took a message with `QUEUE POP` and ended with `ROLLBACK`;
+  - after `QUEUE LPUSH`. If a group has already finished a message, the new message goes behind the others instead of in front of them.
+
+  A read at the moment of a `COMMIT` can no longer hide the committed messages from later reads, in every kind of queue.
+
+- 79fb0dd: After a rolled back `INSERT`, a range on a `BTREE` index could read the whole table until the next checkpoint: the cleanup removed the row and left its index entry (B-850). The entry now goes with the row, and the range keeps using the index.
+- 4f2b835: A `DELETE` between `BEGIN` and `COMMIT` now sends its events to the queue of a table `WITH EVENTS`. It sent none before. As for `INSERT` and `UPDATE`, they arrive with the `COMMIT`, and a `ROLLBACK` sends nothing.
+- 0c03937: `EXISTS` and single-value subqueries now work over views and document collections, and for each document of a collection. They were refused before with "requires a declared inner table", "unknown column" or "not found". A name that both the document and the outer row can have is still refused: write its table first.
+- 63397c7: Stopping a cluster node inside a running process now also ends the replication batches that wait for another batch or for a snapshot. They could keep its database file open for up to five more seconds, so opening the file again failed with "Database is locked".
+- 2fba3a5: A server with a writer lease keeps accepting writes when a request to the remote store fails (B-865). It tries again until its lease ends. Before, one failed request made it read-only until a restart. It still stops at once when another server has the lease.
+- ffbca05: The change log (`/changes`, and what embeds and moderates new rows) gets the `INSERT`s and `UPDATE`s of a transaction with its `COMMIT`. They were in it at once, and stayed after a `ROLLBACK`.
+- e71930a: `DELETE FROM docs d USING orders o WHERE id = o.id` deleted every document of `docs` if the collection had an `ALTER TABLE` before. A name without its table is now refused as ambiguous when it can be a field of the documents. With the name of the table, as in `d.id = o.id`, the statement now works, and so do `UPDATE … FROM` and documents as the source of a `MERGE`.
+- a4b1710: Changing or deleting one row by its ID, over HTTP, gRPC or a client, now sends its event to the queue of a table `WITH EVENTS`. Only the SQL statements did.
+- 9fb70bc: When several clients load many rows at once, a checkpoint copies a whole table less often. A large `INSERT` now makes sure that its rows have room beside those of the other clients, and waits for the running checkpoint if they have none (B-969).
+- 5f3de91: Fixed a deadlock that could stop writes when a background checkpoint was preparing changes while another checkpoint published them.
+- 9cf88d0: Fixed updates of a large table with several indexes: a checkpoint could copy the whole table and hold its writers for as long as that took.
+- e32a3ce: Fixed a server that stopped answering when a table was created or dropped while a checkpoint was preparing large rows.
+- 9fb70bc: A user of a tenant drops, empties or alters only collections that are recorded for that tenant, and `HYPERTABLE_SWEEP_ALL_EXPIRED` sweeps only those. For any other collection, an administrator without a tenant can allow it with an access policy that names the collection.
+- ff0d534: Commands no longer report success when they did nothing. `red insert`, `red get` and `red delete` need `--path` or `--bind` (B-642). `red status` asks the server that `--bind` names (B-643). `red auth` creates and lists users and logs in on a running server, and an unknown subcommand of `red auth` or `red admin` fails (B-278). `red admin cache` accepts the options of `sweep` and `compare-and-set` (B-677).
+- e32a3ce: Fixed `POST /checkpoint` failing with "invalid page ownership epoch" while another checkpoint was preparing large rows.
+- 8857344: `GROUP BY` on one column with integer conditions in `WHERE`, such as `amount >= 100`, now reads only the columns it needs. A repeated query uses the same column cache as the query without `WHERE`. When several connections ask at once, only one of them builds that cache, and it reads only the columns that the cache keeps.
+- b3d7204: Fix full reads that missed a row while another session changed it, or returned rows twice while the collection closed a memory segment. A long full read no longer holds up other writers of the collection when a segment is closed.
+- b6e1968: `COUNT(*)` and other aggregates of the rows near a point or in an area are faster. They read only the point of each row, and find rows of one page with one search. With an H3 index, this now also holds for tables and not only for documents.
+- b6e1968: `SEARCH SPATIAL NEAREST` on a column with an H3 index reads each row once, and only from the cells that can hold one of the nearest rows. Before, it read all rows of a wider ring twice.
+- b6e1968: Statements for rows near a point or in a box, on a column with an H3 index, read only the cells that touch the circle or box. For 5 km at resolution 7 that is about 25 cells instead of 91.
+- 9fb70bc: A `GRANT` on a table also counts for `/collections/<name>/rows`, `/bulk/rows` and the other HTTP requests that read or change its data.
+- d3c0390: Updating and deleting rows saves faster: the changed entries of an index page are written together, and rows next to each other are removed together.
+- d3c0390: Saving changed index entries reads fewer pages. A new entry no longer reads the neighbouring index page, and a removed entry no longer reads its own page three times.
+- 233f420: A `SELECT` that finds its rows through a `BTREE` index reads each of them once. For `>= AND <`, `=` and `LIKE 'x%'` it read them twice.
+- d3c0390: A page of a table or an index reuses the room of removed and replaced entries before it splits, so files grow less when rows change. Saving a changed row that became longer writes its page once instead of twice.
+- 037bf49: A view that is a `JOIN`, joined again inside a subquery, gives its rows (B-906). Before, `IN (SELECT ... JOIN view ...)` found nothing when the view wrote its columns without `AS`.
+- 8d10a7c: A JSON parameter `2.0` stays a float. `SELECT n / $1` with `n = 5` and `2.0` returned 2 instead of 2.5 over HTTP, MCP, JSON-RPC and prepared gRPC statements. Whole-number columns, `LIMIT` and `OFFSET` still accept `2.0`.
+- b467e6c: Looking up a key of a key/value collection on disk no longer copies whole 16 KB pages of the key index. In our measurements `KV GET` takes about 25% less time, and `INSERT INTO ... KV` with new keys about 10% less.
+- a7e739b: Inserts and key lookups now keep using the primary key index when a load exceeds one million rows, including after crash recovery. This also applies to `UNIQUE` indexes created with `USING HASH`. An insert can still wait for a checkpoint. With three million rows and a 512 MiB memory budget, we measured waits of up to 25 seconds.
+- 8d10a7c: `LIKE` now reads a backslash as `ILIKE` and PostgreSQL do: it takes the next character as it is. `note LIKE '50\%'` finds `50%`. Before, it found `50\` followed by any text. To search for a backslash, write `\\\\` in SQL text, or `\\` in a parameter.
+- 9fb70bc: The limit per caller (`RED_MAX_QPS_PER_CALLER`) counts requests over HTTP, gRPC, PostgreSQL and RedWire. Health probes, traffic between servers, and `COMMIT` or `ROLLBACK` never wait for it.
+- 893e9ee: `red server` with port 0 names the port that each listener got, in the log and in the list of listeners (B-844).
+- 9fb70bc: On a server with users where the login is optional, `/tick`, `/serverless/reclaim`, `/serverless/warmup` and the lists of users, tenants and access policies need a login.
+- 8d10a7c: A migration runs its statements as they were written. A `;` inside a text, as in `VALUES (1, 'a;b')`, no longer splits the statement, `'it''s'` no longer breaks it, and `2.0` no longer becomes `2`, which could store a wrong quotient. Create a migration again if it still waits and contains such a value.
+- 7a41af6: Update `h2`, `tokio`, `prost`, `http-body-util` and `aes-gcm`, and `grpc` and `compress` in the Go driver. The new `h2` counts refused HTTP/2 streams and limits reset streams more strictly.
+- 3aaeac7: A database with an `HLL`, `SKETCH` or `FILTER` from v1.61 or older starts again. The first writable start moves each one to `red.sketches` with its value and removes its old collection. A read-only server or a replica reads them where they are.
+
+  A start that is refused because of an unknown collection model no longer writes to the files, so the version that wrote them can still open them.
+
+- f45b013: A sort key that the server can't compute is now an error instead of being ignored: a window function or `EXISTS` in `ORDER BY`, and a name from the select list inside an expression, such as `ORDER BY ABS(diff)`. Before, the rows kept their stored order, so a `LIMIT` returned the wrong rows and a `DELETE` with such a subquery removed them.
+- fe1bec4: Keep the rows without a match in a `LEFT`, `RIGHT` or `FULL` join when the other table has a row policy. A row that the policy hides now gives the same answer as a row that does not exist.
+- 6226ebf: Reading and saving large tables needs less CPU: a page of 16 KB is no longer copied each time the server passes it on, and its fingerprint is calculated once per change instead of twice.
+- 9fb70bc: A row policy `TO PUBLIC` counts for everyone, with and without a login.
+- a656a4e: `QUEUE EXTEND` on a queue with durable leases no longer drops the leases of every `LEASE_DURABILITY VOLATILE` queue on the server. Before, their consumers could no longer acknowledge the messages they were working on, and other consumers got the same messages again.
+- a656a4e: A server that stops while it stores a failed queue delivery no longer changes how often the message is delivered. The end of the delivery and its attempt count are now written together, so `MAX_ATTEMPTS` holds after a crash too.
+- d2228fc: `SELECT … FROM QUEUE`, `QUEUE LEN` and `QUEUE MOVE` could wait forever for a write at the same moment, for example a `QUEUE PUSH` on a primary or a change from the primary on a replica. The write waited for the reader too, so the server accepted no other write until its restart. Such a reader no longer keeps the messages locked while it reads their attempts.
+- 40ad970: `COUNT` and `SUM` over a range written as `x >= a AND x < b` now read only the saved columns they need, as they already did for `BETWEEN`.
+- 625a7b3: `UPDATE`s run faster and stop for a shorter time. Before each save, the server removes the old versions of the changed rows that no open read can still see, so it no longer writes them to disk. The data file grows less.
+- 39b0d95: A replica no longer stops following its primary when a queue message is consumed at the moment it is added. A replica that has stopped for this reason goes on when its primary is updated.
+- 9fb70bc: A migration runs with the rights of the user who stored it, and `author` names that user. `APPLY MIGRATION *` leaves out a migration that names no such user, which is every one from v1.62.26 or older: read it with `EXPLAIN MIGRATION`, then apply it by its name.
+- 9fb70bc: `CREATE INDEX` needs the right to read the column, and `CREATE UNIQUE INDEX` is refused on a column that is masked for the user. Only `CREATE SCHEMA` and `DROP SCHEMA` change the names of schemas; `SET CONFIG schema.<name>` is refused.
+- 9fb70bc: Exports, snapshots, retention, maintenance and repairs need the same right over HTTP and gRPC. Without `RED_ADMIN_TOKEN`, checking the chain of a ledger needs the right to read it, and clearing its integrity flag needs an administrator without a tenant.
+- d4132dc: On a new server, a user with the role `read` or `write` can read the columns of a table before the first `GRANT` or access policy. Before, `SELECT amount FROM sales` was refused, although the role allows it (B-869).
+- 9fb70bc: Without access policies, a user with the role `read` may look into a queue (`QUEUE PEEK`, `QUEUE LEN`, `QUEUE PENDING`, `SELECT … FROM QUEUE`) and nothing else. Commands that add, take, acknowledge, move or remove messages need the role `write`.
+- 9fb70bc: Users with the role `read` may use `POST /query`, `/query/explain`, `/query/stream` and the search requests over HTTP. Every user, also one of a tenant, may change their own password.
+- 94d9832: `ROUND(value, places)` now rounds to the given number of decimal places. The second argument was ignored before, so `ROUND(2.345, 2)` returned 2 instead of 2.35. Negative places round whole numbers, for example `ROUND(1234, -2)`. `ROUND`, `FLOOR` and `CEIL` now also round `DECIMAL` values, which came back unchanged.
+- 8d10a7c: `SELECT note AS x FROM t WHERE _entity_id = 7` returns the column `x`. Before, the select list was ignored and every column came back under its own name.
+- 01471ee: `SEARCH TEXT` and hybrid search look inside documents and JSON columns, at any depth (B-344). The filters of `POST /hybrid/search` work for tables and documents, with every operator, and `FROM ANY LIMIT $1` accepts parameters (B-626).
+- 9fb70bc: This patch updates queries, access rules, and request handling across protocols.
+- 6cf2460: Settings that had no effect now count. `REDDB_HTTP_HANDLER_TIMEOUT_MS` and `REDDB_HTTP_RETRY_AFTER_SECS` are read (B-507). The stored `logging.level`, `logging.format` and `logging.keep_days` count from the next start (B-660). The configuration file sets the values of a new database, and the log names the settings of the file that don't count (B-578). The server warns about variables that earlier documentation named and nothing reads, such as `RED_REPLICATION_MODE` (B-661). Log entries return objects and lists as they were sent (B-641).
+- b7e848e: The options of the text search work. `fields` of `POST /text/search` limits the search to these fields, and a name that no searched row has is an error (B-834). `SEARCH TEXT … FUZZY` and `"fuzzy": true` find words with a few wrong letters, after the exact ones (B-833).
+- 6a71704: **A query for a time range now finds every row of a hypertable or a time series.** Before, a `SELECT` with a condition on the time column could leave rows out, while `COUNT(*)` with the same condition counted them. No row was lost. It happened to:
+
+  - rows that were stored after the last checkpoint before a crash, when they began a new chunk
+  - rows that came over the HTTP row endpoints instead of `INSERT`, when they began a new chunk
+  - rows whose time an `UPDATE` moved to a chunk that didn't exist yet
+  - rows with a time before 1970 or a time with a fraction
+
+  After the upgrade, the server reads each existing hypertable and time series once in the background and repairs its list of chunks. You don't have to do anything. Until that is done, a query for a time range without rows can take longer than usual.
+
+  A chunk that was removed with `HYPERTABLE_DROP_CHUNKS_BEFORE` or by a `TTL` appears in the list again if its rows are still stored. A `TTL` removes it again within seconds; run `HYPERTABLE_DROP_CHUNKS_BEFORE` again if you used it.
+
+- 8d10a7c: A `TIME` column no longer accepts text that is no time in a condition. `DELETE … WHERE opens <> 'soon'` could remove every row. It is an error now, as it already is for dates and numbers. `'24:00:00'` and milliseconds such as `'10:00:00.5'` still work.
+- c2660da: A call of a function that does not exist, or with a wrong number of arguments, is now an error in every statement and in every place an expression can stand, before a row changes. Until now only the `SELECT` list was checked, and elsewhere the call had no value: `DELETE FROM t WHERE NOT (no_such_function(n) = 1)` deleted every row, and an `UPDATE` with such a condition changed every row.
+
+  A condition that can't be evaluated is also an error, in `SELECT`, `UPDATE`, `DELETE` and `JOIN`: a function gets an argument of a type that it doesn't take, or a `CAST` or a calculation inside its arguments fails. Before, this counted as "not true", and `NOT (…)` around it took every row. `NULL` in a condition now only comes from a `NULL` value, or from a function that answers `NULL` when it finds nothing, such as `JSON_EXTRACT`. Such a comparison is unknown, also inside `NOT (…)`, and matches no row.
+
+  A document field has no declared type. When one document holds another type there, such as `name = 5` for `SUBSTR(name, 1)`, the condition is unknown for that document only: it matches neither the condition nor its opposite. This also holds for `CAST` and calculations, which stopped the whole statement before.
+
+  A row policy with such a call, stored by an earlier version, still lets the database open. It admits no row until you replace it, and the server log names it.
+
+- aa9c769: `VECTOR SEARCH` takes parameters: `VECTOR SEARCH docs SIMILAR TO $1 WHERE lang = $2 LIMIT $3`. A program can now send the vector as numbers instead of writing it into the statement, which the server also reads faster. `THRESHOLD`, `IN (...)` and `CONTAINS` take parameters too. Before, only `SEARCH SIMILAR $1 COLLECTION docs` did. A number in the `WHERE` can also have a sign now (`WHERE a = -4`).
+- 8e697b3: Keep outstanding deliveries valid when a volatile FANOUT acknowledgment fails to write. Previously, the failure could cancel active deliveries in other groups on the same queue.
+- 15d7a00: When another writer commits while a document `UPDATE` waits for its lock, an expression such as `SET n = n + 1` can now use the index to find matching documents. This avoids scanning the collection for each waiting update.
+- 51db527: The column list after a `WITH` name now names the columns: `WITH q (x) AS (SELECT id FROM a) SELECT x FROM q` returned `NULL` in every row, and an `INSERT` stored those `NULL`s. A list with more names than the `SELECT` has columns is an error, and so is a list for `SELECT *`.
+
 ## 1.62.26
 
 ### Patch Changes

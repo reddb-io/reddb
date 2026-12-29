@@ -167,7 +167,8 @@ directly with `SELECT`.
 | `status` | TEXT | `pending`, `applied`, or `failed` |
 | `kind` | TEXT | `schema` or `data` |
 | `body` | TEXT | Original SQL body |
-| `author` | TEXT | Session principal at CREATE time |
+| `author` | TEXT | User who created it, or the configured `vcs.author.name` without a login |
+| `created_by` | JSON | User, tenant and role whose rights the migration has |
 | `created_at` | TIMESTAMP | When the migration was registered |
 | `applied_at` | TIMESTAMP | When it was last applied (null if pending) |
 | `rows_total` | BIGINT | Estimated total rows (data migrations) |

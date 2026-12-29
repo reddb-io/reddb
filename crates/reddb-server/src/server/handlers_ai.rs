@@ -348,6 +348,22 @@ impl RedDBServer {
             );
         }
 
+        // An exported configuration can hold the mode of the policies. It has no
+        // effect here, and the other settings must still arrive.
+        let mut left_out = None;
+        let mut index = 0;
+        while index < pairs.len() {
+            let Err(reason) = crate::auth::enforcement_mode::check_setting(&pairs[index].0) else {
+                index += 1;
+                continue;
+            };
+            if let Err(err) = self.runtime.authorize_red_config_write(&pairs[index].0) {
+                return config_write_error(err);
+            }
+            pairs.remove(index);
+            left_out = Some(format!("not imported: {reason}"));
+        }
+
         let writes: Vec<(String, Option<Value>)> = pairs
             .iter()
             .map(|(key, json)| (key.clone(), Some(config_json_to_value(json))))
@@ -368,9 +384,13 @@ impl RedDBServer {
         }
 
         let warning = self.runtime.finish_red_config_writes(&writes);
+        let warnings: Vec<String> = left_out.into_iter().chain(warning).collect();
         let mut object = Map::new();
         object.insert("ok".to_string(), JsonValue::Bool(true));
-        insert_warning(&mut object, warning);
+        insert_warning(
+            &mut object,
+            (!warnings.is_empty()).then(|| warnings.join("; ")),
+        );
         object.insert("imported".to_string(), JsonValue::Number(saved as f64));
         object.insert(
             "keys".to_string(),

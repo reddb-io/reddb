@@ -2,11 +2,6 @@
 
 RedDB includes a first-class graph engine for nodes, edges, traversals, pathfinding, and analytics. The graph model is fully integrated with the query engine and shares the same storage layer as tables and vectors.
 
-> [!WARNING]
-> Don't create hundreds of graphs. With about 300 graphs that have edges, a server started with
-> `--role primary` can stop saving, and **after the next stop it doesn't start again**. See the
-> [known issue](../reference/limitations.md#known-issues).
-
 ## SQL First
 
 Graph usage in RedDB is not an afterthought. The query engine has graph-native commands, so the shortest explanation is with query examples:
@@ -314,6 +309,41 @@ SQL form:
 GRAPH PROPERTIES
 ```
 
+## Trees
+
+A tree is a part of a graph in which each node has one parent. Its nodes and edges are ordinary
+nodes and edges of the graph. The label of the edges is `TREE_CHILD`.
+
+```sql
+CREATE GRAPH org;
+CREATE TREE staff IN org ROOT LABEL 'Ann' MAX_CHILDREN 3;
+
+-- The answer to CREATE TREE has the id of the root, for example 1030
+TREE INSERT INTO org.staff PARENT 1030 LABEL 'Bob' PROPERTIES {role: 'sales'};
+TREE INSERT INTO org.staff PARENT 1030 LABEL 'Cid' POSITION FIRST;
+
+TREE MOVE org.staff NODE 1038 TO PARENT 1034;
+TREE DELETE org.staff NODE 1034;
+```
+
+| Command | What it does |
+|:--|:--|
+| `CREATE TREE [IF NOT EXISTS] t IN g ROOT LABEL l MAX_CHILDREN n` | Makes the tree and its root, and answers with `root_id` |
+| `TREE INSERT INTO g.t PARENT id LABEL l` | Adds a node, and answers with its `node_id`. Optional: `TYPE`, `PROPERTIES {…}`, `METADATA {…}`, `MAX_CHILDREN n` for this node, and `POSITION FIRST` or `LAST` |
+| `TREE MOVE g.t NODE id TO PARENT id` | Moves a node with everything below it. `POSITION` works here too |
+| `TREE DELETE g.t NODE id` | Removes a node and everything below it. With the root, the tree is gone |
+| `TREE VALIDATE g.t` | Checks the tree and lists what is wrong with it |
+| `TREE REBALANCE g.t [DRY RUN]` | Places the nodes again, so that the tree is as flat as `MAX_CHILDREN` allows. `DRY RUN` only shows the new places |
+| `DROP TREE [IF EXISTS] t IN g` | Removes the tree with all its nodes |
+
+A node that already has `MAX_CHILDREN` children takes no more: `TREE INSERT` is then an error.
+
+**Each command is one write.** If the server stops in the middle of a command, the whole change is
+there after the start, or nothing of it, on replicas too. Commands on the same tree wait for each
+other.
+
+[Keep a large tree in a graph of its own](../reference/limitations.md#known-issues).
+
 ## Graph Projections
 
 Create named projections that filter nodes and edges for analytics:
@@ -367,13 +397,6 @@ Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in
 
 - **`standard`** (`CREATE GRAPH <name>`): general property graph with nodes, directed weighted edges, traversals, pathfinding, and graph analytics.
 - **`tree`** (`CREATE TREE <name> IN <graph> ROOT LABEL <label> MAX_CHILDREN <n>`): hierarchical tree profile over the same graph storage core.
-
-> [!WARNING]
-> **Tree commands stop working after a restart** with the default or the `embedded` storage
-> preset. No data is lost. After each start, run two `UPDATE` statements before you use a
-> tree. See the [known issue](../reference/limitations.md#known-issues).
->
-> **`ROLLBACK` does not undo tree commands.** Run them outside a transaction.
 
 Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
 

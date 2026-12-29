@@ -26,7 +26,7 @@ impl super::RedDBRuntime {
 
 impl From<SavepointError> for crate::api::RedDBError {
     fn from(error: SavepointError) -> Self {
-        Self::Internal(error.to_string())
+        Self::Query(error.to_string())
     }
 }
 
@@ -46,7 +46,7 @@ mod tests {
         ] {
             let native: RedDBError = error.expect("missing savepoint fails").into();
             assert!(
-                matches!(native, RedDBError::Internal(message) if message == "savepoint missing does not exist")
+                matches!(native, RedDBError::Query(message) if message == "savepoint missing does not exist")
             );
         }
     }

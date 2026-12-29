@@ -3,13 +3,12 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::execution_context::capture_current_snapshot;
+use super::execution_context::{caller_account, capture_current_snapshot};
 use super::impl_core::{
     collections_referenced, current_auth_identity, current_connection_id, current_tenant,
     has_with_prefix, intent_lock_modes_for, peek_top_level_as_of_with_table,
-    query_has_volatile_builtin, query_is_ask_statement, query_reads_changing_state,
-    ConfigSnapshotGuard, CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext,
-    TxLocalTenantGuard,
+    query_has_volatile_builtin, query_is_ask_statement, refuse_nested_as_of, ConfigSnapshotGuard,
+    CurrentSnapshotGuard, KvStoreGuard, SecretStoreGuard, SnapshotContext, TxLocalTenantGuard,
 };
 use super::impl_core_result_cache_scopes::ANY_COLLECTION;
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
@@ -17,6 +16,7 @@ use crate::api::{RedDBError, RedDBResult};
 use crate::auth::Role;
 use crate::storage::transaction::snapshot::{Snapshot, SnapshotRetentionGuard, Xid};
 use reddb_rql::ast::QueryExpr;
+use reddb_rql::known_functions::may_answer_anew;
 use reddb_rql::modes::detect::split_command_word;
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 
@@ -350,6 +350,8 @@ pub(super) struct StatementExecutionFrame {
     /// Collection-level lock intent the statement implies. The
     /// lock-acquisition path short-circuits when this is `None`.
     lock_intent: LockIntent,
+    /// The definitions that the checks before the lock count for.
+    definitions: u64,
     /// Set of collection ids the active `(tenant, role)` scope is
     /// allowed to observe, resolved lazily on first access so hot OLTP
     /// statements never pay catalog listing + HashSet cloning when no AI
@@ -365,6 +367,14 @@ pub(super) struct StatementExecutionFrame {
 
 thread_local! {
     static SQL_TIME_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in the next statement of this thread, after its checks and
+    /// before it takes its lock.
+    pub(super) static BEFORE_THE_LOCK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(crate) fn sql_transaction_timestamp_ms() -> i64 {
@@ -392,16 +402,54 @@ pub(super) struct StatementFrameGuards {
     _snapshot_guard: CurrentSnapshotGuard,
 }
 
+/// What one read sees. Every read outside of SQL starts with
+/// [`RedDBRuntime::read_view`], and keeps the view until its last row.
+pub(super) struct ReadView {
+    pub(super) snapshot: SnapshotContext,
+    _frame: Option<StatementFrameGuards>,
+}
+
+impl RedDBRuntime {
+    /// The view of the running statement. A call over HTTP or gRPC has none and
+    /// gets a new one, in the transaction and tenant of its connection. Without a
+    /// view, a read returns rows that nobody has committed.
+    pub(super) fn read_view(&self) -> RedDBResult<ReadView> {
+        if let Some(snapshot) = capture_current_snapshot() {
+            return Ok(ReadView {
+                snapshot,
+                _frame: None,
+            });
+        }
+        // The text only classifies the statement: a read that is never cached.
+        let frame = StatementExecutionFrame::build(
+            self,
+            StatementIdentity::UncachedText("SEARCH CONTEXT"),
+        )?
+        .install(self);
+        let snapshot = capture_current_snapshot().expect("the frame installs its snapshot");
+        Ok(ReadView {
+            snapshot,
+            _frame: Some(frame),
+        })
+    }
+}
+
 pub(super) struct PreparedStatement {
     pub(super) expr: QueryExpr,
     pub(super) mode: QueryMode,
+}
+
+/// What a statement holds while it runs. The masks go before the lock.
+pub(super) struct DispatchGuards {
+    _masking: Option<super::masking::ActiveMaskingGuard>,
+    _lock: Option<crate::runtime::locking::LockerGuard>,
 }
 
 // Every statement returns one by value and matches on it at once, so the size
 // costs nothing. Boxing the result would add an allocation to each short circuit.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum DispatchPreparation {
-    Proceed(Option<crate::runtime::locking::LockerGuard>),
+    Proceed(DispatchGuards),
     ShortCircuit(super::RuntimeQueryResult),
 }
 
@@ -477,7 +525,11 @@ fn cold_cache_count(runtime: &RedDBRuntime, sql: &str) -> bool {
         && table.order_by.is_empty()
         && current_tenant().is_none()
         && !runtime.is_rls_enabled(&table.table)
-        && store.try_resident_row_count(&table.table, None).is_some()
+        // Activating the cache needs the publication lock. While another
+        // statement holds it, the count answers without the cache.
+        && store.vault_publication_lock.try_lock().is_none_or(|_publication| {
+            store.try_resident_row_count(&table.table, None).is_some()
+        })
 }
 
 impl StatementExecutionFrame {
@@ -486,17 +538,24 @@ impl StatementExecutionFrame {
         identity_source: StatementIdentity<'_>,
     ) -> RedDBResult<Self> {
         let query = identity_source.text();
-        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query) if statement_uses_result_cache(query) && !cold_cache_count(runtime, query));
+        let conn_id = current_connection_id();
+        // A transaction neither reads nor keeps answers: see `result_cache_safe`.
+        let uses_result_cache = matches!(identity_source, StatementIdentity::Text(query)
+            if !runtime.inner.transaction_state.in_transaction(conn_id)
+                && statement_uses_result_cache(query)
+                && !cold_cache_count(runtime, query));
         let (cache_data_epoch, cache_revision) = match identity_source {
             StatementIdentity::Text(_) if uses_result_cache => runtime.result_cache_snapshot(),
             StatementIdentity::Text(_)
             | StatementIdentity::UncachedText(_)
             | StatementIdentity::Expr(_) => (None, 0),
         };
-        if let StatementIdentity::Expr(expr) = identity_source {
-            reject_unresolvable_as_of(expr)?;
+        match identity_source {
+            StatementIdentity::Expr(expr) => reject_unresolvable_as_of(expr)?,
+            StatementIdentity::Text(_) | StatementIdentity::UncachedText(_) => {
+                refuse_nested_as_of(query)?
+            }
         }
-        let conn_id = current_connection_id();
         let tx_local_tenant = runtime.inner.transaction_state.local_tenant(conn_id);
         let tx_context = runtime.inner.transaction_state.context(conn_id);
         let mut own_xids = own_transaction_xids(tx_context.as_ref());
@@ -560,7 +619,7 @@ impl StatementExecutionFrame {
                     let peer = super::execution_context::current_peer_ip();
                     key.push_str(&format!("\u{001e}{peer:?}"));
                 }
-                (key, has_volatile_plan || query_reads_changing_state(query))
+                (key, has_volatile_plan || may_answer_anew(query))
             }
             // No text means no stable key, so the frame opts out of the
             // result cache on both sides: an empty key is never read from
@@ -572,7 +631,8 @@ impl StatementExecutionFrame {
         };
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
-        let cache_safe = !super::execution_context::UncachedResults::active()
+        let cache_safe = uses_result_cache
+            && !super::execution_context::UncachedResults::active()
             && !caller_policies_depend_on_time(runtime)
             && !runtime.has_masked_tables()
             && !runtime.has_subquery_policies()
@@ -627,6 +687,7 @@ impl StatementExecutionFrame {
             hidden_writers_only,
             required_privilege,
             lock_intent,
+            definitions: runtime.ddl_epoch(),
             auth_store,
             db_snapshot,
             visible_collections: std::cell::OnceCell::new(),
@@ -975,15 +1036,35 @@ impl StatementExecutionFrame {
         raw_query: &str,
         expr: &QueryExpr,
     ) -> RedDBResult<DispatchPreparation> {
-        runtime.validate_model_operations_before_auth(expr)?;
-        self.check_query_privilege(runtime, expr)?;
+        self.check_rights(runtime, expr)?;
         self.release_snapshot_for_maintenance(expr);
         if let Some(result) = self.try_short_circuit_if_not_exists(runtime, raw_query, expr)? {
             return Ok(DispatchPreparation::ShortCircuit(result));
         }
-        Ok(DispatchPreparation::Proceed(
-            self.acquire_intent_locks(runtime, expr)?,
-        ))
+        #[cfg(test)]
+        if let Some(meanwhile) = BEFORE_THE_LOCK.take() {
+            meanwhile();
+        }
+        let lock = self.acquire_intent_locks(runtime, expr)?;
+        // The statement may have waited for one that set a mask or row
+        // policies. Behind the lock they no longer change. What was refused or
+        // hidden before it stays so.
+        let masking = if runtime.ddl_epoch() == self.definitions {
+            None
+        } else {
+            let masking = super::masking::ActiveMaskingGuard::enter_again(runtime);
+            self.check_rights(runtime, expr)?;
+            Some(masking)
+        };
+        Ok(DispatchPreparation::Proceed(DispatchGuards {
+            _masking: masking,
+            _lock: lock,
+        }))
+    }
+
+    fn check_rights(&self, runtime: &RedDBRuntime, expr: &QueryExpr) -> RedDBResult<()> {
+        runtime.validate_model_operations_before_auth(expr)?;
+        self.check_query_privilege(runtime, expr)
     }
 
     fn try_short_circuit_if_not_exists(
@@ -1049,12 +1130,6 @@ impl StatementExecutionFrame {
         runtime: &RedDBRuntime,
         expr: &QueryExpr,
     ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
-        use crate::runtime::lock_manager::LockMode;
-        use crate::runtime::locking::{LockerGuard, Resource};
-
-        if !runtime.config_bool("concurrency.locking.enabled", true) {
-            return Ok(None);
-        }
         // Frame-level short-circuit: if the statement carries no lock
         // intent (transaction control, SET, SHOW), skip the lock
         // manager entirely instead of letting `intent_lock_modes_for`
@@ -1062,54 +1137,67 @@ impl StatementExecutionFrame {
         if matches!(<Self as ReadFrame>::lock_intent(self), LockIntent::None) {
             return Ok(None);
         }
-        let Some((global_mode, coll_mode)) = intent_lock_modes_for(expr) else {
-            return Ok(None);
-        };
-        let needs_catalog_exclusive = coll_mode == LockMode::Exclusive
-            || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently);
-        if !needs_catalog_exclusive
-            && matches!(
-                global_mode,
-                LockMode::IntentShared | LockMode::IntentExclusive
-            )
-            && matches!(
-                coll_mode,
-                LockMode::IntentShared | LockMode::IntentExclusive
-            )
-        {
-            if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2)
-            {
-                return Ok(Some(guard));
-            }
-        }
-        // A failed acquire (timeout, deadlock) used to be discarded and the
-        // statement ran unlocked (#2376). Fail it instead; the client retries.
-        let acquire = |guard: &mut LockerGuard, resource: Resource, mode: LockMode| {
-            guard.acquire(resource.clone(), mode).map_err(|err| {
-                RedDBError::Query(format!(
-                    "could not acquire {mode:?} lock on {resource:?}: {err}; retry the statement"
-                ))
-            })
-        };
-        let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
-        // DDL can be waiting for a write that waits for these rows, so this
-        // transaction must be able to finish first.
-        if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {
-            guard.pass_queue();
-        }
-        acquire(&mut guard, Resource::Global, global_mode)?;
-        // DDL takes X on its own collection, but every DDL also rewrites
-        // shared catalog state the collection lock does not cover: the
-        // system collections, the physical metadata and a full-store
-        // `persist()`. Serialise all DDL on the catalog (#2376).
-        if needs_catalog_exclusive {
-            acquire(&mut guard, Resource::Catalog, LockMode::Exclusive)?;
-        }
-        for collection in collections_referenced(expr) {
-            acquire(&mut guard, Resource::Collection(collection), coll_mode)?;
-        }
-        Ok(Some(guard))
+        lock_statement(runtime, expr)
     }
+}
+
+/// The locks of the statement `expr`.
+pub(super) fn lock_statement(
+    runtime: &RedDBRuntime,
+    expr: &QueryExpr,
+) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
+    use crate::runtime::lock_manager::LockMode;
+    use crate::runtime::locking::{LockerGuard, Resource};
+
+    if !runtime.config_bool("concurrency.locking.enabled", true) {
+        return Ok(None);
+    }
+    let Some((global_mode, coll_mode)) = intent_lock_modes_for(expr) else {
+        return Ok(None);
+    };
+    let needs_catalog_exclusive = coll_mode == LockMode::Exclusive
+        || matches!(expr, QueryExpr::CreateIndex(q) if q.concurrently);
+    if !needs_catalog_exclusive
+        && matches!(
+            global_mode,
+            LockMode::IntentShared | LockMode::IntentExclusive
+        )
+        && matches!(
+            coll_mode,
+            LockMode::IntentShared | LockMode::IntentExclusive
+        )
+    {
+        if let Some(guard) = LockerGuard::try_fast_intent(runtime.inner.lock_manager.clone(), 2) {
+            return Ok(Some(guard));
+        }
+    }
+    // A failed acquire (timeout, deadlock) used to be discarded and the
+    // statement ran unlocked (#2376). Fail it instead; the client retries.
+    let acquire = |guard: &mut LockerGuard, resource: Resource, mode: LockMode| {
+        guard.acquire(resource.clone(), mode).map_err(|err| {
+            RedDBError::Query(format!(
+                "could not acquire {mode:?} lock on {resource:?}: {err}; retry the statement"
+            ))
+        })
+    };
+    let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+    // DDL can be waiting for a write that waits for these rows, so this
+    // transaction must be able to finish first.
+    if coll_mode == LockMode::IntentExclusive && runtime.transaction_has_reserved_rows() {
+        guard.pass_queue();
+    }
+    acquire(&mut guard, Resource::Global, global_mode)?;
+    // DDL takes X on its own collection, but every DDL also rewrites
+    // shared catalog state the collection lock does not cover: the
+    // system collections, the physical metadata and a full-store
+    // `persist()`. Serialise all DDL on the catalog (#2376).
+    if needs_catalog_exclusive {
+        acquire(&mut guard, Resource::Catalog, LockMode::Exclusive)?;
+    }
+    for collection in collections_referenced(expr) {
+        acquire(&mut guard, Resource::Collection(collection), coll_mode)?;
+    }
+    Ok(Some(guard))
 }
 
 impl ReadFrame for StatementExecutionFrame {
@@ -1164,12 +1252,11 @@ impl ReadFrame for StatementExecutionFrame {
         self.visible_collections
             .get_or_init(
                 || match (self.auth_store.as_ref(), self.identity.as_ref()) {
-                    (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                    (Some(store), Some((user, role))) => Some(scope_visible_collections(
                         &self.db_snapshot,
                         store,
-                        self.effective_scope.as_deref(),
                         *role,
-                        principal,
+                        &(self.auth_principal.clone()).unwrap_or_else(|| caller_account(user)),
                     )),
                     _ => None,
                 },
@@ -1294,12 +1381,11 @@ impl RedDBRuntime {
             |context| context.snapshot.clone(),
         );
         let visible_collections = match (self.inner.auth_store.read().clone(), identity.as_ref()) {
-            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+            (Some(store), Some((user, role))) => Some(scope_visible_collections(
                 &self.inner.db.snapshot(),
                 &store,
-                tenant.as_deref(),
                 *role,
-                principal,
+                &caller_account(user),
             )),
             _ => None,
         };
@@ -1497,9 +1583,8 @@ fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
     };
     // The principal the privilege check evaluates.
     current_auth_identity().is_some_and(|(user, _)| {
-        let principal = crate::auth::UserId::from_parts(current_tenant().as_deref(), &user);
         store
-            .effective_policies(&principal)
+            .effective_policies(&caller_account(&user))
             .iter()
             .any(|policy| policy.depends_on_time())
     })
@@ -3104,12 +3189,8 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let blocker_rt = rt.clone();
         let blocker = std::thread::spawn(move || {
-            let store = blocker_rt.db().store();
-            let _publication = store.vault_publication_lock.lock();
-            let topology = blocker_rt
-                .index_store_ref()
-                .collection_topology_lock("busy_pub");
-            let _topology_guard = topology.write();
+            let locks = blocker_rt.locks_to_change("busy_pub");
+            let _locks = locks.lock();
             ready_tx.send(()).expect("signal ready");
             let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });
@@ -3171,12 +3252,16 @@ mod tests {
 fn scope_visible_collections(
     db: &crate::storage::RedDB,
     store: &crate::auth::store::AuthStore,
-    tenant: Option<&str>,
     role: crate::auth::Role,
-    principal: &str,
+    account: &crate::auth::UserId,
 ) -> std::collections::HashSet<String> {
     let collections = db.store().list_collections();
-    let mut visible = store.visible_collections_for_scope(tenant, role, principal, &collections);
+    let mut visible = store.visible_collections_for_scope(
+        account.tenant.as_deref(),
+        role,
+        &account.username,
+        &collections,
+    );
     if !role.can_admin() || !super::authz::privilege::caller_is_platform_admin() {
         visible.retain(|name| !super::impl_ddl::is_system_schema_name(name));
     }
@@ -3197,6 +3282,17 @@ fn scope_visible_collections(
     if let Some(runtime) = db.runtime.get().and_then(super::WeakRuntime::upgrade) {
         for name in runtime.masked_views(None) {
             visible.remove(&name);
+        }
+        // Finding them asks for the rights on every collection.
+        if visible
+            .iter()
+            .any(|name| super::impl_ddl::is_system_schema_name(name))
+        {
+            let closed = runtime.closed_stored_lists();
+            visible.retain(|name| {
+                let name = reddb_engine::storage::system_collection_names::canonical_or_self(name);
+                !closed.iter().any(|list| list.eq_ignore_ascii_case(name))
+            });
         }
     }
     visible

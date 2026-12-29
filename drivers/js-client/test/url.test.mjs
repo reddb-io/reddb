@@ -100,3 +100,53 @@ test('red+ws:// and red+wss:// remain supported aliases', () => {
   assert.equal(wss.port, 443)
   assert.equal(wss.tls, true)
 })
+
+test('tls=true and tls=1 choose the TLS transport for every scheme', () => {
+  for (const [scheme, kind] of [['red', 'reds'], ['grpc', 'grpcs'], ['http', 'https'], ['ws', 'redwss']]) {
+    for (const value of ['true', '1', 'TRUE']) {
+      const p = parseUri(`${scheme}://db.example:7000?tls=${value}`)
+      assert.equal(p.kind, kind)
+      assert.equal(p.port, 7000)
+    }
+    assert.notEqual(parseUri(`${scheme}://db.example:7000?tls=false`).kind, kind)
+  }
+  assert.equal(parseUri('reds://db.example?tls=false').kind, 'reds')
+  assert.equal(parseUri('red://db.example:5443?proto=redwires').kind, 'reds')
+  assert.equal(parseUri('http://db.example?tls=true').port, parseUri('https://db.example').port)
+})
+
+test('sslmode chooses the TLS transport, except disable', () => {
+  for (const mode of ['require', 'verify-ca', 'verify-full', 'Verify-Full']) {
+    assert.equal(parseUri(`red://db.example?sslmode=${mode}`).kind, 'reds')
+    assert.equal(parseUri(`http://db.example?sslmode=${mode}`).kind, 'https')
+  }
+  assert.equal(parseUri('red://db.example?sslmode=disable').kind, 'red')
+  assert.equal(parseUri('reds://db.example?sslmode=disable').kind, 'reds')
+  assert.throws(() => parseUri('red://db.example?sslmode=verify_full'), { code: 'INVALID_URI' })
+})
+
+test('an unknown proto is an error for every scheme, and a TLS proto means TLS', () => {
+  for (const scheme of ['red', 'reds', 'grpc', 'http', 'ws']) {
+    assert.throws(() => parseUri(`${scheme}://db.example?proto=redss`), { code: 'UNSUPPORTED_PROTO' })
+  }
+  assert.equal(parseUri('http://db.example?proto=https').kind, 'https')
+  assert.equal(parseUri('reds://db.example?proto=red').kind, 'reds')
+})
+
+test('ca, cert and key need TLS', () => {
+  for (const name of ['ca', 'cert', 'key']) {
+    for (const [scheme, kind] of [['red', 'reds'], ['grpc', 'grpcs'], ['http', 'https'], ['ws', 'redwss']]) {
+      const uri = `${scheme}://db.example?${name}=/x.pem`
+      assert.throws(() => parseUri(uri), { code: 'INVALID_URI' })
+      assert.equal(parseUri(`${uri}&tls=true`).kind, kind)
+      assert.equal(parseUri(uri, true).kind, kind)
+    }
+    assert.equal(parseUri(`reds://db.example?${name}=/x.pem`).kind, 'reds')
+  }
+})
+
+test('an unknown tls value is an error', () => {
+  for (const value of ['yes', 'ture', '', 'require']) {
+    assert.throws(() => parseUri(`red://db.example:5050?tls=${value}`), { code: 'INVALID_URI' })
+  }
+})
