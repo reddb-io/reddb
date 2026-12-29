@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-labelledby="title desc">
+  <title id="title">Lisbon to Rome — fewest flights or lowest fare?</title>
+  <desc id="desc">A direct flight from Lisbon to Fiumicino costs €160. Flying via Madrid to Ciampino costs €40 plus €55, or €95.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#10151e"/>
+      <stop offset="1" stop-color="#070a10"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff2056" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#b3c4db" stroke-opacity=".08"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="260" rx="20"/></clipPath>
+    <linearGradient id="rule">
+      <stop stop-color="#ff2056"/><stop offset="1" stop-color="#ff2056" stop-opacity="0"/>
+    </linearGradient>
+    <g id="stop">
+      <circle r="20" fill="#ff2056" opacity=".16"/>
+      <circle r="10" fill="#14121c" stroke="#ff5078" stroke-width="4"/>
+      <circle r="4" fill="#ffe3ea"/>
+    </g>
+    <path id="plane" d="M23 0Q21 -4 13 -4H5L-8 -19H-14L-7 -4H-15L-21 -10H-25L-22 0 -25 10H-21L-15 4H-7L-14 19H-8L5 4H13Q21 4 23 0Z"/>
+  </defs>
+  <g clip-path="url(#frame)" fill="#f0f6fc" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+    <rect width="1200" height="260" fill="url(#bg)"/>
+    <ellipse cx="85" cy="0" rx="465" ry="234" fill="url(#glow)"/>
+    <rect width="1200" height="260" fill="url(#grid)"/>
+    <text x="62" y="62" font-size="22" fill="#ff537b" letter-spacing="3">GRAPH ALGORITHMS</text>
+    <text x="60" y="130" font-size="54" font-weight="bold" letter-spacing="-2">Lisbon → Rome</text>
+    <rect x="63" y="155" width="190" height="4" fill="url(#rule)"/>
+    <text x="62" y="204" font-size="23" fill="#d3deeb">€160 direct <tspan fill="#77869b">·</tspan> €95 via Madrid</text>
+    <ellipse cx="940" cy="220" rx="336" ry="170" fill="url(#glow)" opacity=".5"/>
+    <g fill="none" stroke="#70829e" stroke-opacity=".2" stroke-width="1.5">
+      <circle cx="824" cy="177" r="102"/><circle cx="824" cy="177" r="164"/>
+      <path d="M824 0V260M506 177H1190M576 0 1007 260M1055 0 680 260" stroke-dasharray="4 8"/>
+    </g>
+    <path d="M567 122Q780 19 1076 69" fill="none" stroke="#90a4be" stroke-dasharray="7 8" stroke-width="3"/>
+    <path d="M567 122Q691 185 824 177Q962 174 1076 174" fill="none" stroke="#ff406c" stroke-width="4"/>
+    <path d="M1061 60 1075 69 1059 75" fill="#9aaec9"/>
+    <path d="M1058 166 1074 174 1058 182M805 169 821 177 805 185" fill="#ff6086"/>
+    <use xlink:href="#plane" transform="translate(705 166) rotate(9) scale(.82)" fill="#ffe3eb"/>
+    <use xlink:href="#stop" x="567" y="122"/><use xlink:href="#stop" x="824" y="177"/><use xlink:href="#stop" x="1084" y="174"/>
+    <circle cx="1084" cy="70" r="9" stroke="#a5b7cd" stroke-width="4" fill="#141a23"/>
+    <g font-size="25" font-weight="bold">
+      <text x="541" y="91">LIS</text><text x="802" y="226">MAD</text>
+      <text x="1111" y="79">FCO</text><text x="1111" y="183">CIA</text>
+    </g>
+    <g font-size="23" text-anchor="middle" font-weight="bold">
+      <text x="836" y="91" fill="#b1c1d7">€160</text>
+      <text x="687" y="134" fill="#ff7a99">€40</text><text x="956" y="151" fill="#ff7a99">€55</text>
+    </g>
+    <path d="M0 258H1200" stroke="#ff2056" stroke-width="4"/>
+  </g>
+</svg>

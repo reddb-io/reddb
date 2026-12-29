@@ -1,5 +1,9 @@
 import { RedDBError } from './protocol.js'
 
+const MAX_LSN = (1n << 64n) - 1n
+const WATCH_NUMERIC_FIELDS = ['lsn', 'committed_at', 'dropped_event_count']
+const WATCH_FIELDS = ['key', 'op', 'before', 'after', ...WATCH_NUMERIC_FIELDS]
+
 export class KvClient {
   constructor(client, collection = 'kv_default') {
     this.client = client
@@ -87,30 +91,132 @@ export class KvClient {
     return result.affected ?? result.affected_rows ?? result.rows?.[0]?.invalidated ?? 0
   }
 
-  async *watch(key, options = {}) {
-    if (!this.client.baseUrl) {
-      throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
+  watch(key, options = {}) {
+    const controller = new AbortController()
+    const page = this.#watchPage(key, options, controller.signal)
+    return {
+      [Symbol.asyncIterator]() { return this },
+      next: value => page.next(value),
+      return(value) {
+        controller.abort()
+        return page.return(value)
+      },
+      throw(error) {
+        controller.abort()
+        return page.throw(error)
+      },
     }
+  }
+
+  async *#watchPage(key, options, cancel) {
+    const closed = this.client.kvWatchSignal
+    closed?.throwIfAborted()
+    const controller = new AbortController()
+    let resolveAbort
+    const aborted = new Promise(resolve => { resolveAbort = resolve })
+    const onAbort = event => {
+      controller.abort(event.target.reason)
+      resolveAbort()
+    }
+    closed?.addEventListener('abort', onAbort, { once: true })
+    cancel.addEventListener('abort', onAbort, { once: true })
+    let page
+    try {
+      page = await Promise.race([this.#readWatchPage(key, options, controller.signal), aborted])
+    } catch (error) {
+      if (!controller.signal.aborted) throw error
+    } finally {
+      closed?.removeEventListener('abort', onAbort)
+      cancel.removeEventListener('abort', onAbort)
+    }
+    if (cancel.aborted) return
+    closed?.throwIfAborted()
+    const { text, nextLsn, onCursor } = page
+    const blocks = text.split('\n\n')
+    for (const [index, block] of blocks.entries()) {
+      const lines = block.split('\n').filter(line => line && !line.startsWith(':'))
+      if (!lines.length) continue
+      const data = lines.filter(line => line.startsWith('data:'))
+      if (!data.length) throw new RedDBError('INVALID_RESPONSE', 'kv.watch event is missing data')
+      const event = JSON.parse(data.map(line => line.slice(5)).join('\n'))
+      if (index === blocks.length - 1) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch event ended before its blank line')
+      }
+      if (!isWatchEvent(event, nextLsn != null)) {
+        throw new RedDBError('INVALID_RESPONSE', 'kv.watch expected a KV change event')
+      }
+      yield event
+      if (cancel.aborted) return
+      closed?.throwIfAborted()
+    }
+    if (nextLsn != null) await onCursor(nextLsn)
+  }
+
+  async #readWatchPage(key, options, signal) {
     const collection = options.collection ?? this.collection
     const params = new URLSearchParams()
-    if (options.sinceLsn != null) params.set('since_lsn', String(options.sinceLsn))
+    const { sinceLsn, onCursor } = options
+    if (sinceLsn != null) {
+      if (typeof sinceLsn === 'bigint'
+        ? sinceLsn < 0n || sinceLsn > MAX_LSN
+        : !Number.isSafeInteger(sinceLsn) || sinceLsn < 0) {
+        throw new RedDBError('INVALID_ARGUMENT', 'kv.watch sinceLsn must be a non-negative safe integer or u64 bigint')
+      }
+      params.set('since_lsn', String(sinceLsn))
+    }
     if (options.limit != null) params.set('limit', String(options.limit))
     const suffix = params.toString() ? `?${params}` : ''
-    const url = `${this.client.baseUrl}/collections/${encodeURIComponent(collection)}/kv/${encodeURIComponent(String(key))}/watch${suffix}`
-    const response = await fetch(url, this.client.attachAuth({ method: 'GET' }))
-    if (!response.ok) {
-      throw new RedDBError('HTTP_ERROR', `kv.watch failed with HTTP ${response.status}`)
+    const path = `/collections/${encodeURIComponent(collection)}/kv/${encodeURIComponent(String(key))}/watch${suffix}`
+    const read = async client => {
+      if (!client.baseUrl || !client.attachAuth) {
+        throw new RedDBError('UNSUPPORTED_TRANSPORT', 'kv.watch requires the HTTP transport')
+      }
+      const init = client.attachAuth({ method: 'GET', redirect: 'error', cache: 'no-store', signal })
+      const response = await fetch(client.baseUrl + path, init)
+      signal.throwIfAborted()
+      if (response.status !== 200) {
+        await response.body?.cancel().catch(() => {})
+        const code = response.status === 401 && this.client.kvWatchPage ? 'HTTP_401' : 'HTTP_ERROR'
+        throw new RedDBError(code, `kv.watch failed with HTTP ${response.status}`)
+      }
+      return response
     }
-    const text = await response.text()
-    for (const block of text.split('\n\n')) {
-      const line = block.split('\n').find((entry) => entry.startsWith('data: '))
-      if (line) yield JSON.parse(line.slice(6))
+    const response = this.client.kvWatchPage
+      ? await this.client.kvWatchPage(read, signal)
+      : await read(this.client)
+    signal.throwIfAborted()
+    const cursor = onCursor ? response.headers.get('X-RedDB-Next-LSN') : null
+    let nextLsn
+    if (cursor != null) {
+      nextLsn = /^\d{1,20}$/.test(cursor) ? BigInt(cursor) : null
+      if (nextLsn == null || nextLsn > MAX_LSN || (sinceLsn != null && nextLsn < sinceLsn)) {
+        await response.body?.cancel().catch(() => {})
+        throw new RedDBError('INVALID_RESPONSE', nextLsn == null
+          ? 'kv.watch expected a decimal cursor'
+          : 'kv.watch cursor is out of range or moved backwards')
+      }
     }
+    const text = (await response.text()).replace(/\r\n?/g, '\n')
+    return { text, nextLsn, onCursor }
   }
 
   watchPrefix(prefix, options = {}) {
     return this.watch(`${prefix}.*`, options)
   }
+}
+
+function isWatchEvent(event, checkpoint) {
+  if (!event || typeof event !== 'object' || Array.isArray(event)) return false
+  if (checkpoint && !WATCH_FIELDS.every(name => Object.hasOwn(event, name))) return false
+  if ('key' in event || 'op' in event) {
+    if (typeof event.key !== 'string' || !['insert', 'update', 'delete'].includes(event.op)) return false
+  }
+  for (const name of WATCH_NUMERIC_FIELDS) {
+    if (!(name in event)) continue
+    const value = event[name]
+    if (!Number.isInteger(value) || value < 0 || value > Number(MAX_LSN)) return false
+  }
+  return 'lsn' in event || 'before' in event || 'after' in event
 }
 
 function kvPath(collection, key) {
