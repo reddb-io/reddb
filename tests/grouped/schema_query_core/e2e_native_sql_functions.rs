@@ -1234,6 +1234,40 @@ fn native_json_projection_keeps_array_like_document_strings_as_text() {
 }
 
 #[test]
+fn document_assignments_keep_json_strings_distinct_from_sql_text_columns() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"items":"[1]"})"#,
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"items":[1]})"#,
+    );
+    let update = "UPDATE docs SET first_item = JSON_EXTRACT_PATH_TEXT(body.items, '0')";
+    assert_eq!(exec(&rt, update).affected_rows, 2);
+    for (id, expected) in [(1, Value::Null), (2, Value::text("1"))] {
+        let sql = format!("SELECT body.first_item AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), expected, "{sql}");
+    }
+
+    exec(
+        &rt,
+        "CREATE TABLE plain (id INTEGER, body JSON, n TEXT, label TEXT)",
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO plain (id, body, n, label) VALUES (1, JSON_PARSE('{"n":"[1]"}'), '[1]', 'old')"#,
+    );
+    exec(&rt, "UPDATE plain SET label = JSONB_TYPEOF(plain.n)");
+    assert_eq!(
+        scalar(&rt, "SELECT label AS value FROM plain"),
+        Value::text("array")
+    );
+}
+
+#[test]
 fn native_json_typeof_distinguishes_missing_fields_from_explicit_null() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT docs");

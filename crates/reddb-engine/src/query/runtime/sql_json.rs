@@ -34,10 +34,17 @@ fn body_path<'a>(
         || runtime_table_context_matches(table, context.table_name, context.table_alias)
         || (context.table_name.is_none()
             && context.table_alias.is_none()
+            && table != "body"
             && source.contains_column(column))
     {
         if column == "body" {
             return Some("");
+        }
+        if source.has_expanded_document()
+            && !table.is_empty()
+            && runtime_table_context_matches(table, context.table_name, context.table_alias)
+        {
+            return Some(column.strip_prefix("body.").unwrap_or(column));
         }
         if source.contains_column(column) {
             return None;
