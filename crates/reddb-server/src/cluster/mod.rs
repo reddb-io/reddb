@@ -26,8 +26,10 @@ pub mod partitioning;
 pub mod placement;
 pub mod placement_advisor;
 pub mod placement_policy;
+pub mod range_causal_wait;
 pub mod range_trace;
 pub mod routing;
+pub mod scatter_partial;
 pub mod slot;
 #[cfg(not(target_family = "wasm"))]
 pub mod stateless_router;
