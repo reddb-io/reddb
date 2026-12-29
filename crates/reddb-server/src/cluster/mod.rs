@@ -1,4 +1,4 @@
-//! Shared cluster identity and membership model.
+﻿//! Shared cluster identity and membership model.
 
 pub mod archive_recovery;
 pub mod bootstrap_authority;
@@ -19,7 +19,10 @@ pub mod ownership;
 pub mod ownership_force;
 pub mod ownership_lease;
 pub mod ownership_transition;
+pub mod partitioning;
 pub mod placement;
+pub mod placement_policy;
+pub mod range_trace;
 pub mod routing;
 pub mod slot;
 #[cfg(not(target_family = "wasm"))]
