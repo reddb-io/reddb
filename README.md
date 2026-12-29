@@ -31,14 +31,15 @@ ORDER BY a.code
 
 You should see **Blue desk** for Lisbon and **Orange desk** for Madrid. Try replacing `MAD` with `FCO` to look up Rome.
 
+Run the join locally with either client. Both examples create a fresh in-memory database with
+two airports. In the join, `$1` takes `LIS` and `$2` takes `MAD`. Leave the placeholders unquoted.
+
 <details>
-<summary><strong>Run the same query locally with Node.js</strong></summary>
+<summary><strong>TypeScript · @reddb-io/sdk</strong></summary>
 
-With Node.js 22 or later, save this as `airports.mjs`. The SDK opens a fresh in-memory database on each run.
-The SDK binds values on each `db.query(sql, values)` call. The first value goes to `$1`, the second
-to `$2`, and so on. Keep the placeholders unquoted and pass the values separately.
+Save this as `airports.mts`. [Node.js 22.18 or later](https://nodejs.org/api/typescript.html) can run it directly.
 
-```js
+```ts
 import { connect } from '@reddb-io/sdk'
 
 const db = await connect('memory://')
@@ -52,6 +53,7 @@ try {
     ({"airport_code":"LIS","guide":{"arrival":{"meeting_point":"Blue desk"}}}),
     ({"airport_code":"MAD","guide":{"arrival":{"meeting_point":"Orange desk"}}})`)
 
+  const codes: [string, string] = ['LIS', 'MAD']
   const { rows } = await db.query(`
     SELECT code, city,
       g.guide.arrival.meeting_point
@@ -61,7 +63,7 @@ try {
       ON g.airport_code = a.code
     WHERE a.code IN ($1, $2)
     ORDER BY a.code
-  `, ['LIS', 'MAD'])
+  `, codes)
   console.table(rows)
 } finally {
   await db.close()
@@ -70,7 +72,57 @@ try {
 
 ```sh
 npm install @reddb-io/sdk
-node airports.mjs
+node airports.mts
+```
+
+</details>
+
+<details>
+<summary><strong>Rust · reddb-io-client</strong></summary>
+
+Create a project with the embedded client.
+
+```sh
+cargo new airports
+cd airports
+cargo add reddb-io-client
+```
+
+Replace `src/main.rs` with the following code and run `cargo run`. On Windows with MSVC, set
+`$env:LINK = "$env:LINK /STACK:8388608"` in PowerShell before the first build to give the debug
+executable an 8 MiB stack.
+
+```rust
+use reddb_client::{RowFormat, embedded::EmbeddedClient, format_query_result};
+
+fn main() -> reddb_client::Result<()> {
+    let db = EmbeddedClient::in_memory()?;
+    db.query("CREATE TABLE flight_airports (code TEXT PRIMARY KEY, city TEXT)")?;
+    db.query_with(
+        "INSERT INTO flight_airports (code, city) VALUES ($1, $2), ($3, $4)",
+        ["LIS", "Lisbon", "MAD", "Madrid"],
+    )?;
+
+    db.query("CREATE DOCUMENT airport_guides")?;
+    db.query(
+        r#"INSERT INTO airport_guides DOCUMENT VALUES
+        ({"airport_code":"LIS","guide":{"arrival":{"meeting_point":"Blue desk"}}}),
+        ({"airport_code":"MAD","guide":{"arrival":{"meeting_point":"Orange desk"}}})"#,
+    )?;
+
+    let codes = ["LIS", "MAD"];
+    let result = db.query_with(
+        "SELECT code, city, g.guide.arrival.meeting_point AS desk
+         FROM flight_airports a
+         JOIN airport_guides g ON g.airport_code = a.code
+         WHERE a.code IN ($1, $2)
+         ORDER BY a.code",
+        codes,
+    )?;
+    let table = format_query_result(&result, RowFormat::Table);
+    print!("{}", String::from_utf8_lossy(&table));
+    db.close()
+}
 ```
 
 </details>
@@ -111,22 +163,44 @@ ASK 'Where do we meet at LIS?'
 USING ollama
 ```
 
-To ask the same question in the [Node.js example](#quick-start), add these lines after
-`console.table(rows)` in `airports.mjs` and run it again.
+Look for **Blue desk** in the `answer` field. A citation such as `[^1]` points to the first
+entry in `sources_flat`, where you can check the record behind the answer.
 
-```js
-const question =
-  'Where do we meet at LIS?'
-const result = await db.query(
-  'ASK $1 USING ollama',
-  [question]
-)
-console.log(result.answer)
-console.log(result.sources_flat)
+<details>
+<summary><strong>TypeScript · ASK with @reddb-io/sdk</strong></summary>
+
+Add this after `console.table(rows)` in the [TypeScript example](#quick-start) and run it again.
+
+```ts
+const question = 'Where do we meet at LIS?'
+const result = await db.query('ASK $1 USING ollama', [question])
+if ('answer' in result && 'sources_flat' in result) {
+  console.log(result.answer)
+  console.log(result.sources_flat)
+}
 ```
 
-Look for **Blue desk** in the answer. A citation such as `[^1]` points to `result.sources_flat[0]`,
-where you can check the record behind the answer.
+</details>
+
+<details>
+<summary><strong>Rust · ASK with reddb-io-client</strong></summary>
+
+Add this before `db.close()` in the [Rust example](#quick-start) and run it again.
+The Rust client returns the answer and the JSON source list as fields in the first row.
+
+```rust
+use reddb_client::ValueOut;
+
+let question = "Where do we meet at LIS?";
+let result = db.query_with("ASK $1 USING ollama", [question])?;
+for (name, value) in result.rows.iter().flatten() {
+    if let ("answer" | "sources_flat", ValueOut::String(text)) = (name.as_str(), value) {
+        println!("{name}: {text}");
+    }
+}
+```
+
+</details>
 
 To preview the first proposed action, use `ASK $1 USING ollama PLAN`. RedDB still calls the model,
 then stops before executing the action or generating an answer.
@@ -167,10 +241,74 @@ red connect --query "SELECT 'LIS' AS code" 127.0.0.1:5050
 
 Press **Ctrl+C** in the first terminal to stop the server.
 
-**Prepared statements.** Add `--pg-bind 127.0.0.1:5432` to the server command to enable the
-[PostgreSQL listener](https://docs.reddb.io/guide/postgresql/#pgx). With Go’s `pgx` driver, call
-`conn.Prepare(ctx, name, sql)` once on a connection, then reuse that name with
-`conn.Query(ctx, name, value1, value2)` to bind new values to `$1` and `$2`.
+To reuse a **prepared statement**, restart the server with `--pg-bind 127.0.0.1:5432` added to
+the command above. Each example uses the [PostgreSQL listener](https://docs.reddb.io/guide/postgresql/)
+to insert two routes into `demo_routes` on one connection.
+
+<details>
+<summary><strong>TypeScript · Named queries with pg</strong></summary>
+
+Run `npm install pg`, save this as `routes.mts` and run `node routes.mts`.
+For type checking, also run `npm install -D @types/pg`.
+The [pg driver](https://node-postgres.com/features/queries#prepared-statements) prepares
+the statement on the first call and reuses its name on the second.
+
+```ts
+import { Client } from 'pg'
+
+const client = new Client({
+  connectionString: 'postgres://reddb@127.0.0.1:5432/reddb'
+})
+await client.connect()
+try {
+  await client.query(
+    'CREATE TABLE IF NOT EXISTS demo_routes (origin TEXT, destination TEXT)'
+  )
+  const addRoute = (from: string, to: string) => client.query({
+    name: 'add-route',
+    text: 'INSERT INTO demo_routes (origin, destination) VALUES ($1, $2)',
+    values: [from, to]
+  })
+  await addRoute('LIS', 'MAD')
+  await addRoute('MAD', 'FCO')
+} finally {
+  await client.end()
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Rust · prepare() with postgres</strong></summary>
+
+In a new Cargo project, run `cargo add postgres`, replace `src/main.rs` with this code and run
+`cargo run`. The [postgres client](https://docs.rs/postgres/latest/postgres/struct.Client.html#method.prepare)
+returns a statement you can pass to `execute` with different values.
+
+```rust
+use postgres::{Client, NoTls};
+
+fn main() -> Result<(), postgres::Error> {
+    let url = "postgres://reddb@127.0.0.1:5432/reddb";
+    let mut client = Client::connect(url, NoTls)?;
+    let schema = "CREATE TABLE IF NOT EXISTS demo_routes (origin TEXT, destination TEXT)";
+    client.batch_execute(schema)?;
+
+    let sql = "INSERT INTO demo_routes (origin, destination) VALUES ($1, $2)";
+    let add_route = client.prepare(sql)?;
+    client.execute(&add_route, &[&"LIS", &"MAD"])?;
+    client.execute(&add_route, &[&"MAD", &"FCO"])?;
+    Ok(())
+}
+```
+
+</details>
+
+After running either example, check the two new rows.
+
+```sh
+red connect --query "SELECT origin, destination FROM demo_routes" 127.0.0.1:5050
+```
 
 Running [RedDB in Docker](https://docs.reddb.io/guide/server/#container)? Mount a persistent volume at `/data`.
 
@@ -179,7 +317,7 @@ The files beside the `.rdb` file can contain the newest writes.
 
 ## Build with RedDB
 
-- **Embedded** · [Rust client](./crates/reddb-client/) · [JavaScript SDK](./drivers/js/) · [WebAssembly](./packages/browser/)
+- **Embedded** · [TypeScript SDK](./drivers/js/) · [Rust client](./crates/reddb-client/) · [WebAssembly](./packages/browser/)
 - **Server** · [RedWire, HTTP and gRPC](https://docs.reddb.io/guide/drivers/) · [PostgreSQL clients](https://docs.reddb.io/guide/postgresql/)
 - **Agents** · [MCP tools](./packages/mcp/) · [ACP sessions with ASK](./docs/legacy/api/acp.md)
 
