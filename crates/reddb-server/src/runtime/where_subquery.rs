@@ -785,7 +785,7 @@ fn may_give(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
         })
 }
 
-fn output_columns(query: &QueryExpr) -> &[SelectItem] {
+pub(super) fn output_columns(query: &QueryExpr) -> &[SelectItem] {
     match query {
         QueryExpr::Table(table) => &table.select_items,
         QueryExpr::Join(join) => &join.return_items,

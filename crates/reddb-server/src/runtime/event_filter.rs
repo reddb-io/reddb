@@ -4,6 +4,7 @@
 //! A condition that can't be tested lets no row pass: the server log and
 //! `red.subscriptions` say why.
 
+use super::authz::policy_columns::collect_filter_columns;
 use super::dml_target_scan::DmlTargetScan;
 use super::where_subquery::{any_expr, any_part};
 use super::{RedDB, RedDBRuntime};
@@ -11,7 +12,7 @@ use crate::catalog::{SubscriptionDescriptor, SubscriptionOperation};
 use crate::storage::UnifiedEntity;
 use crate::{RedDBError, RedDBResult};
 use reddb_rql::ast::{Expr, Filter};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 /// Prepare a condition for the rows of `collection`.
@@ -81,6 +82,28 @@ impl RedDBRuntime {
             }
         }
         broken
+    }
+
+    /// The queue that gets the events of `table` whose condition names `column`.
+    /// Without the column, `NOT (old = 1)` would let every row pass.
+    pub(super) fn events_that_name(&self, table: &str, column: &str) -> Option<String> {
+        let contract = self.db().collection_contract_arc(table)?;
+        let names_it = |text: &str| {
+            // One that can't be read lets no row pass.
+            let Ok(filter) = reddb_rql::parser::parse_event_filter(text) else {
+                return false;
+            };
+            let mut read = BTreeSet::new();
+            collect_filter_columns(&filter, table, None, &mut read);
+            read.iter().any(|name| {
+                let first = name.split('.').next().unwrap_or(name);
+                name.eq_ignore_ascii_case(column) || first.eq_ignore_ascii_case(column)
+            })
+        };
+        let mut active = contract.subscriptions.iter().filter(|s| s.enabled);
+        active
+            .find(|s| s.where_filter.as_deref().is_some_and(names_it))
+            .map(|s| s.target_queue.clone())
     }
 
     /// The subscriptions that want events for `operation` on `collection`.

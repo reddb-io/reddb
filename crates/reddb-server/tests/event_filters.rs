@@ -156,6 +156,46 @@ fn a_filter_that_cannot_be_tested_is_refused() {
         .is_empty());
 }
 
+/// Without the column, the condition would let every row pass.
+#[test]
+fn a_column_in_the_condition_is_not_dropped() {
+    let directory = tempfile::tempdir().expect("directory");
+    let open = || {
+        let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
+        RedDBRuntime::with_options(options).expect("runtime")
+    };
+    const DROP: &str = "ALTER TABLE t DROP COLUMN old";
+    let refused = |db: &RedDBRuntime, when: &str| {
+        let error = db.execute_query(DROP).expect_err(when).to_string();
+        let text = "column 'old' of 't' is used by the condition of the events to 'q'";
+        assert!(error.contains(text), "{when}: {error}");
+        run(db, "UPDATE t SET note = 'b' WHERE no = 1");
+        assert!(events(db, "q").is_empty(), "{when}");
+    };
+    let db = open();
+    run(
+        &db,
+        "CREATE TABLE t (no INT, old INT, more INT, note TEXT) WITH EVENTS TO q WHERE NOT (old = 1) AND note <> 'old'",
+    );
+    refused(&db, "without a row");
+    run(
+        &db,
+        "INSERT INTO t (no, old, more, note) VALUES (1, 1, 1, 'a')",
+    );
+    refused(&db, "with a row");
+    drop(db);
+    let db = open();
+    refused(&db, "after a restart");
+    // Nobody names this one.
+    run(&db, "ALTER TABLE t DROP COLUMN more");
+    run(&db, "ALTER TABLE t DISABLE EVENTS");
+    run(&db, DROP);
+    // Those about the table itself.
+    events(&db, "q");
+    run(&db, "UPDATE t SET note = 'c' WHERE no = 1");
+    assert!(events(&db, "q").is_empty());
+}
+
 #[test]
 fn an_inserted_document_sends_an_event() {
     // `WHERE` reads a body stored as text by its path only.

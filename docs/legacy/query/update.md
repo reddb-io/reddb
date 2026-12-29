@@ -108,6 +108,28 @@ RETURNING rid, from_rid, to_rid, weight
 > [!WARNING]
 > Without a `WHERE` clause, all items in the selected target are updated.
 
+### Column names in writes
+
+Use the spelling from `DESCRIBE` and the same table name or alias as in `FROM`.
+In a `STRICT` table, `UPDATE` and `DELETE` reject unknown columns even when the
+table is empty. In other tables, a field can be present on only some rows.
+
+For example, on a non-strict table with rows, you can add a field and fill it
+in the same statement.
+
+```sql
+UPDATE orders SET flag = 1 WHERE flag IS NULL;
+```
+
+If you type `flga IS NULL` instead and no column or row has a field called
+`flga`, the statement fails with `unknown column` before changing any rows.
+A condition such as `flga = 5` can still succeed with zero changes. See
+[Known Issues](../reference/limitations.md#known-issues) for conditions that
+call functions with side effects.
+
+If a column was dropped or renamed while the write waited for another
+transaction, check the current names before submitting the write again.
+
 ### Updating nullable values
 
 Use an ordinary assignment to keep a missing value unknown.

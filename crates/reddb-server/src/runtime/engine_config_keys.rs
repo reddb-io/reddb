@@ -24,6 +24,7 @@ const STATE_PREFIXES: &[&str] = &[
     "tenant_tables",
     "collection_tenants",
     "durability.collection",
+    "dropped_columns",
     "partition",
     "ranking.sketch",
     // First boot: whether it ran, for whom, and which settings are managed.
@@ -335,6 +336,7 @@ mod tests {
             "tenant_tables.t.column",
             "collection_tenants.t",
             "durability.collection.t",
+            "dropped_columns.t",
             "partition.t.children.c",
             "ranking.sketch.t.score",
             "ranking.entries_json",

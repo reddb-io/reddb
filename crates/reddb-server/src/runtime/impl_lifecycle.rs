@@ -760,6 +760,7 @@ impl RedDBRuntime {
                 pending_queue_wakes: parking_lot::RwLock::new(HashMap::new()),
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
+                lost_names: Default::default(),
                 write_gate,
                 commit_settings: crate::replication::commit_policy::CommitSettings::from_env(),
                 lifecycle: crate::runtime::lifecycle::Lifecycle::new(),
@@ -1920,6 +1921,7 @@ impl RedDBRuntime {
                 .remove_collection_contract(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
+        self.note_lost_table(name);
         self.invalidate_result_cache();
         self.inner
             .db

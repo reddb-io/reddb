@@ -4628,7 +4628,7 @@ impl RedDBRuntime {
             });
 
         // Verify WHERE is strictly `<pk_col> = $p` (or `$p = <pk_col>`).
-        let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
+        let matches_table = |q: &str| q.is_empty() || q == uq.table;
         let pk_param_idx: usize = match uq.where_expr.as_ref()? {
             Expr::BinaryOp {
                 op: reddb_rql::ast::BinOp::Eq,

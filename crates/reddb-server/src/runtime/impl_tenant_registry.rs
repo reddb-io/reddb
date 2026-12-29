@@ -11,6 +11,7 @@ use super::*;
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
+        super::drop_column::forget_dropped_columns(&store, table)?;
         if self.tenant_column(table).is_some() {
             store.try_set_config_tree(
                 &format!("tenant_tables.{table}.column"),

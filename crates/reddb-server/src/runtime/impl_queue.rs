@@ -1502,6 +1502,7 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let deleted_meta_ids = remove_queue_metadata(store.as_ref(), &query.name);
         self.queue_hot_index().invalidate_queue(&query.name);
+        self.note_lost_table(&query.name);
         self.invalidate_result_cache();
         self.inner
             .db

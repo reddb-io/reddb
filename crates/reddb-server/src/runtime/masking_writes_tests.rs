@@ -609,7 +609,10 @@ fn only_unmask_lifts_a_mask() {
             WRITER,
             "ALTER TABLE people ALTER COLUMN email DROP MASKED",
         );
-        ok(&runtime, ADMIN, "ALTER TABLE people DROP COLUMN email");
+        let drop_email = "ALTER TABLE people DROP COLUMN email";
+        refused(&runtime, ADMIN, drop_email, "view 'people_view'");
+        ok(&runtime, ADMIN, "DROP VIEW people_view");
+        ok(&runtime, ADMIN, drop_email);
         ok(
             &runtime,
             ADMIN,

@@ -55,6 +55,12 @@ impl UnifiedStore {
         self.resident.observe_cluster_entity_seq(seq_next)
     }
 
+    /// Whether the ids of this store carry the mark of a server, so that rows of
+    /// other servers have ids above and below its own.
+    pub(crate) fn has_ids_of_a_cluster(&self) -> bool {
+        self.resident.cluster_entity_id_prefix() != 0
+    }
+
     /// Assign a 16-bit node prefix (`1..=65535`) so concurrent cluster writers
     /// allocate globally collision-free `EntityId`s.
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {

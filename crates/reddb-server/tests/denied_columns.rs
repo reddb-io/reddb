@@ -998,8 +998,12 @@ fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
         .join(" ")
 }
 
-/// `ALTER TABLE` leaves the old values in the rows, so the type of a column
+/// Rows can hold values from before an `ALTER TABLE`, so the type of a column
 /// that came later does not tell what they hold.
+///
+/// Up to v1.62.28, `DROP COLUMN contact` left the values in the rows. Renaming
+/// the column and dropping the new name gives the same rows and the same
+/// definition, because no row has a value under the new name.
 #[test]
 fn a_dropped_object_stays_refused_under_a_new_type() {
     let dir = tempfile::tempdir().expect("folder");
@@ -1023,7 +1027,10 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
         setup.push(format!(
             "INSERT INTO {table} (n, other, contact) VALUES (1, 5, {holds})"
         ));
-        setup.push(format!("ALTER TABLE {table} DROP COLUMN contact"));
+        setup.push(format!(
+            "ALTER TABLE {table} RENAME COLUMN contact TO earlier"
+        ));
+        setup.push(format!("ALTER TABLE {table} DROP COLUMN earlier"));
         if !change.is_empty() {
             setup.push(format!("ALTER TABLE {table} {change}"));
         }

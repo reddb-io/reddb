@@ -77,10 +77,19 @@ struct Attempt {
     /// Whether an error takes back what it changes now.
     undone: usize,
     wanted: Option<WantedRows>,
+    /// The number of the definitions before the first run. Between two runs the
+    /// statement has no lock, so a table can change there too.
+    definitions: u64,
 }
 
 thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
+}
+
+/// The number of the definitions when the running statement began, if it can
+/// start again.
+pub(super) fn definitions_at_start() -> Option<u64> {
+    ATTEMPT.with_borrow(|attempt| attempt.as_ref().map(|attempt| attempt.definitions))
 }
 
 /// The running statement has changed something that stays after an error.
@@ -378,8 +387,12 @@ impl RedDBRuntime {
         let mut left = EMPTY_HANDED;
         let mut wanted = Vec::new();
         let mut held: Option<StatementRows<'_>> = None;
+        let definitions = self.ddl_epoch();
         loop {
-            ATTEMPT.set(Some(Attempt::default()));
+            ATTEMPT.set(Some(Attempt {
+                definitions,
+                ..Attempt::default()
+            }));
             let running = Running;
             let result = run();
             let more = ATTEMPT.take().and_then(|attempt| attempt.wanted);

@@ -26,6 +26,7 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::runtime::lock_manager::{FastIntentGuard, LockManager, LockMode, LockResult, TxnId};
 
@@ -40,6 +41,10 @@ pub enum Resource {
     /// between `Global` and `Collection`, which serialises DDL (#2376).
     Catalog,
     Collection(String),
+    /// Held shared while a `DROP COLUMN` removes values, a batch at a time.
+    /// Every other statement then takes its locks one by one. Without it each
+    /// batch would wait for all statements that run on the server.
+    DroppedValues,
 }
 
 impl Resource {
@@ -54,6 +59,7 @@ impl Resource {
                 out.extend_from_slice(name.as_bytes());
                 out
             }
+            Resource::DroppedValues => b"D/".to_vec(),
         }
     }
 }
@@ -173,6 +179,17 @@ impl LockerGuard {
     /// `IncompatibleEscalation` so bugs in the dispatch layer don't
     /// silently downgrade.
     pub fn acquire(&mut self, resource: Resource, mode: LockMode) -> Result<(), AcquireError> {
+        let timeout = self.manager.config().default_timeout;
+        self.acquire_within(resource, mode, timeout)
+    }
+
+    /// `acquire` that gives up after `timeout`.
+    pub(crate) fn acquire_within(
+        &mut self,
+        resource: Resource,
+        mode: LockMode,
+        timeout: Duration,
+    ) -> Result<(), AcquireError> {
         // If we already hold this resource, only allow legal upgrades.
         if let Some(existing) = self.held.iter().find(|h| h.resource == resource) {
             let already = existing.mode;
@@ -190,9 +207,11 @@ impl LockerGuard {
 
         let key = resource.key();
         let result = if self.passes_queue {
-            self.manager.acquire_passing_queue(self.txn_id, &key, mode)
+            self.manager
+                .acquire_passing_queue(self.txn_id, &key, mode, timeout)
         } else {
-            self.manager.acquire(self.txn_id, &key, mode)
+            self.manager
+                .acquire_with_timeout(self.txn_id, &key, mode, timeout)
         };
         match result {
             LockResult::Granted | LockResult::Upgraded | LockResult::Waiting => {
