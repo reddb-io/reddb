@@ -1212,6 +1212,12 @@ impl RedDBRuntime {
         // One collection at a time: a graph or time-series row does not name
         // its collection, and row policies depend on it.
         for collection in collection_scope.unwrap_or_else(|| store.list_collections()) {
+            // Hoist collection-level privilege, column-policy, and RLS flags
+            // out of the per-row loop so fallback scans do not repeat them for
+            // every row in the collection.
+            if !self.search_collection_visible(&collection) {
+                continue;
+            }
             let mut builder = TextSearchBuilder::new(query.as_str()).in_collection(&collection);
             for field in fields.iter().flatten() {
                 builder = builder.in_field(field);
@@ -1222,11 +1228,17 @@ impl RedDBRuntime {
             if let Some(limit) = limit {
                 builder = builder.limit(limit);
             }
-            let mut columns = None;
-            if !unknown_fields.is_empty() && self.search_collection_visible(&collection) {
-                columns = store
-                    .get_collection(&collection)
-                    .and_then(|manager| manager.column_schema());
+            let denied = self.denied_columns(&collection);
+            let rls_enabled = self.is_rls_enabled(&collection);
+            let need_schema = !unknown_fields.is_empty() || denied.is_some();
+            let columns = need_schema
+                .then(|| {
+                    store
+                        .get_collection(&collection)
+                        .and_then(|manager| manager.column_schema())
+                })
+                .flatten();
+            if !unknown_fields.is_empty() {
                 if let Some(contract) = self.inner.db.snapshot().collection_contract(&collection) {
                     unknown_fields.retain(|field| {
                         let mut declared = contract.declared_columns.iter();
@@ -1238,12 +1250,20 @@ impl RedDBRuntime {
             let stored = super::StoredRows::of(&self.inner.db.snapshot(), &collection);
             let found = builder
                 .execute_filtered(&store, Some(&view.snapshot), &stored, |entity| {
-                    if !self.search_entity_allowed(
-                        &collection,
+                    if !crate::runtime::impl_core::entity_visible_with_context(
+                        Some(&view.snapshot),
                         entity,
-                        &view.snapshot,
-                        &mut rls_cache,
                     ) {
+                        return false;
+                    }
+                    if let Some(ref denied) = denied {
+                        if denied.check_entity(entity, columns).is_err() {
+                            return false;
+                        }
+                    }
+                    if rls_enabled
+                        && !self.search_entity_rls_allowed(&collection, entity, &mut rls_cache)
+                    {
                         return false;
                     }
                     saw_a_row = true;
