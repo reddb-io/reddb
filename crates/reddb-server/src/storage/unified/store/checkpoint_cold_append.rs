@@ -1539,14 +1539,14 @@ impl UnifiedStore {
                                 if current.pending_vault.contains(id) {
                                     return false;
                                 }
-                                if !classified_row(entity)
-                                    && !(can_append_point(
+                                let supported = classified_row(entity)
+                                    || (can_append_point(
                                         entity,
                                         base_max_id,
                                         &current.excluded_xids,
                                     ) && removed.is_empty()
-                                        && deferred.is_empty())
-                                {
+                                        && deferred.is_empty());
+                                if !supported {
                                     return false;
                                 }
                                 if current.excluded_xids.contains(&entity.xmin) {
