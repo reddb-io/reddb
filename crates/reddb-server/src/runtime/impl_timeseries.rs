@@ -2391,8 +2391,13 @@ fn verified_projection(
     let mut points = Vec::with_capacity(manager.count());
     let mut bounds =
         image.map(|_| hypertable_block_cache::HypertableFenceLearner::new(&spec.time_column));
+    let mut visited = 0u64;
     manager
         .try_for_each_entity(usize::MAX, |entity| {
+            visited += 1;
+            if visited > proof.rows {
+                return false;
+            }
             let EntityData::Row(row) = &entity.data else {
                 return false;
             };
@@ -2404,8 +2409,7 @@ fn verified_projection(
             let Some(ts) = field_as_u64(time) else {
                 return false;
             };
-            if points.len() as u64 >= proof.rows
-                || !matches!(entity.kind, EntityKind::TableRow { .. })
+            if !matches!(entity.kind, EntityKind::TableRow { .. })
                 || entity.branch_version().is_some()
                 || !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity)
                 || matches!(row.get_field("body"), Some(Value::Json(_)))
@@ -2427,7 +2431,7 @@ fn verified_projection(
         })
         .ok()?;
     reddb_engine::storage::scan_metrics::record_projection_rows(points.len() as u64);
-    if points.is_empty() || points.len() as u64 != proof.rows {
+    if visited != proof.rows || points.is_empty() || points.len() as u64 != proof.rows {
         return None;
     }
     proof.value_types = Some(sum.types());
@@ -4758,6 +4762,84 @@ mod hydration_tests {
     }
 
     #[test]
+    fn revalidation_rejects_a_backing_with_an_unreported_tail() {
+        use crate::storage::unified::SegmentManager;
+        use hypertable_block_cache::{get_or_build_fence_for_topk, lookup_cached_fence};
+        use reddb_engine::storage::scan_metrics::capture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = RedDBOptions::persistent(dir.path().join("short.rdb"));
+        opts.bounded_disk_residency = true;
+        let name = "short_history";
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            rt.execute_query("CREATE HYPERTABLE short_history TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+                .unwrap();
+            rt.execute_query(&format!(
+                "INSERT INTO short_history (ts, value, payload) VALUES (1,1,''),(2,2,''),(3,3,''),(4,4,''),(10000000005,42,'{}')",
+                overflow_payload()
+            ))
+            .unwrap();
+            rt.checkpoint().unwrap();
+            assert_eq!(rt.columnar_chunk_count(name), 1);
+        }
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        let db = rt.db();
+        let registry = db.hypertables();
+        let spec = registry.get(name).unwrap();
+        let chunks = registry.show_chunks(name);
+        let contract = db.collection_contract_arc(name).unwrap();
+        let manager = db.store().get_collection(name).unwrap();
+        let short = Arc::new(SegmentManager::new(name));
+        let expected = manager
+            .try_with_pinned_backing(|view| {
+                assert_eq!(view.total_entities(), 5);
+                short.install_backing(
+                    Arc::clone(view.source()),
+                    view.root_page(),
+                    view.format_version(),
+                    view.read_bytes_max(),
+                    4,
+                );
+                let mut cursor = view.source().cursor()?;
+                let mut values = Vec::new();
+                while let Some(record) = cursor.next_record(usize::MAX)? {
+                    let entity = view.decode_base_record(&record, usize::MAX)?;
+                    let EntityData::Row(row) = &entity.data else {
+                        panic!()
+                    };
+                    if field_as_u64(row.get_field("ts").unwrap()) == Some(10_000_000_005) {
+                        values.push(row.get_field("value").unwrap().clone());
+                    }
+                }
+                Ok(values)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(expected, [Value::Integer(42)]);
+        let (projection, scan) =
+            capture(|| verified_projection(&rt, registry, &spec, &chunks, &short, &contract));
+        assert_eq!(scan.projection_rows_checked, 4);
+        short
+            .try_with_pinned_backing(|view| {
+                assert!(lookup_cached_fence(name, "ts", view).is_none());
+                assert!(get_or_build_fence_for_topk(name, "ts", view, || false)?.is_none());
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert!(projection.is_none());
+        let result = rt
+            .execute_query(
+                "SELECT value FROM short_history WHERE ts = 10000000005 ORDER BY ts DESC LIMIT 10",
+            )
+            .unwrap()
+            .result;
+        assert_eq!(result.records.len(), expected.len());
+        assert_eq!(result.records[0].get("value"), expected.first());
+    }
+
+    #[test]
     fn rechecking_a_seal_also_learns_the_physical_time_blocks() {
         use hypertable_block_cache::lookup_cached_fence;
         use reddb_engine::storage::scan_metrics::capture;
@@ -4792,6 +4874,16 @@ mod hydration_tests {
         assert_eq!((fence.blocks[0].min_ts, fence.blocks[0].max_ts), (1, 7));
     }
 
+    fn overflow_payload() -> String {
+        let mut seed = 42_u64;
+        (0..32768)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                char::from(b'A' + (seed >> 59) as u8)
+            })
+            .collect()
+    }
+
     #[test]
     fn cold_topk_matches_a_full_decode_and_never_caches_a_cancelled_scan() {
         use hypertable_block_cache::{
@@ -4800,17 +4892,11 @@ mod hydration_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = RedDBOptions::persistent(dir.path().join("exact.rdb"));
         opts.bounded_disk_residency = true;
-        let rt = RedDBRuntime::with_options(opts).unwrap();
+        let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
         rt.execute_query("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'")
             .unwrap();
         let base = 1_799_944_463_820_000_000i64;
-        let mut seed = 42_u64;
-        let overflow: String = (0..32768)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                char::from(b'A' + (seed >> 59) as u8)
-            })
-            .collect();
+        let overflow = overflow_payload();
         for start in (0..1025).step_by(205) {
             let rows = (start..start + 205)
                 .map(|i| {
@@ -4826,6 +4912,8 @@ mod hydration_tests {
             .unwrap();
         }
         rt.checkpoint().unwrap();
+        drop(rt);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
         let manager = rt.db().store().get_collection("exact_ns").unwrap();
         manager
             .try_with_pinned_backing(|view| {
