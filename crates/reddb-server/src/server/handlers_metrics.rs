@@ -4,7 +4,9 @@ use crate::runtime::batch_insert::{
     insert_receipt_by_digest, lookup_receipt_by_digest, unix_time_ms, BatchTransaction,
     RECEIPT_COLLECTION,
 };
-use crate::storage::timeseries::retention::DownsamplePolicy;
+use crate::runtime::metrics_sums::{
+    collection as metrics_rollup_collection, policies as metrics_rollup_policies,
+};
 use prost::Message;
 use reddb_types::encoding::hex;
 use std::collections::{HashMap, HashSet};
@@ -749,6 +751,11 @@ impl RedDBServer {
         let policy = self.runtime.validated_request_commit_policy(None)?;
         let collection = resolve_metrics_collection(&self.runtime, query)?;
         self.authorize_metrics_write_collection(caller.as_ref(), &scope, &collection)?;
+        let store = self.runtime.db().store();
+        let lock = store
+            .get_collection(&collection)
+            .ok_or_else(|| RedDBError::NotFound(collection.clone()))?
+            .row_constraint_lock();
         let contract = self
             .runtime
             .db()
@@ -782,16 +789,34 @@ impl RedDBServer {
         let decoded = decompress_remote_write(&body)?;
         self.runtime
             .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        let store = self.runtime.db().store();
+        let held = lock.lock();
+        if !self
+            .runtime
+            .db()
+            .store()
+            .get_collection(&collection)
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&lock, &current.row_constraint_lock()))
+        {
+            return Err(RedDBError::NotFound(collection));
+        }
         let publication = self
             .runtime
             .primary_replication()
             .is_some()
             .then(|| store.vault_publication_lock.lock());
         let replication_lsn = self.runtime.next_logical_transaction_lsn()?;
-        let receipt_key = replication_lsn.map(|_| {
-            prometheus_receipt_key(&collection, contract.created_at_unix_ms, &scope, &decoded)
-        });
+        let receipt_key = if replication_lsn.is_some() {
+            let generation = crate::runtime::metrics_sums::generation(&store, &collection)?;
+            Some(prometheus_receipt_key(
+                &collection,
+                contract.created_at_unix_ms,
+                generation,
+                &scope,
+                &decoded,
+            ))
+        } else {
+            None
+        };
         if let Some(key) = &receipt_key {
             if let Some(receipt) = lookup_receipt_by_digest(&self.runtime, key, unix_time_ms())? {
                 let bookmark = std::str::from_utf8(&receipt.body)
@@ -806,8 +831,17 @@ impl RedDBServer {
                     });
                 }
                 self.runtime.recover_transactional_replication()?;
-                materialize_metrics_rollups(&self.runtime, &collection, &contract)?;
+                if !contract.metrics_rollup_policies.is_empty() {
+                    let request = PromWriteRequest::decode(decoded.as_slice())
+                        .map_err(|err| RedDBError::Query(err.to_string()))?;
+                    let batch = decode_metric_batch(&self.runtime, &collection, &scope, request)?;
+                    let tiers = self
+                        .runtime
+                        .changed_metrics(&contract, &batch.entities, true)?;
+                    self.runtime.refresh_metrics(&collection, tiers, 0)?;
+                }
                 drop(publication);
+                drop(held);
                 self.runtime.enforce_commit_policy_for_policy(lsn, policy)?;
                 return Ok(());
             }
@@ -818,6 +852,9 @@ impl RedDBServer {
             .decode_remote_write(&collection, &scope, &decoded)?;
         let mut commit_lsn = 0;
         if !batch.entities.is_empty() {
+            let tiers = self
+                .runtime
+                .changed_metrics(&contract, &batch.entities, false)?;
             if let (Some(lsn), Some(key)) = (replication_lsn, receipt_key) {
                 let expires_at_ms =
                     contract
@@ -840,7 +877,7 @@ impl RedDBServer {
                 let transaction = BatchTransaction::begin(&self.runtime)?;
                 self.runtime.with_deferred_store_wal_if_transaction(|| {
                     self.runtime
-                        .insert_metrics_samples(&collection, batch.entities)?;
+                        .insert_prepared_metrics_samples(&collection, batch.entities)?;
                     let receipt = crate::replication::CausalBookmark::new(
                         self.runtime.current_replication_term(),
                         lsn,
@@ -876,12 +913,13 @@ impl RedDBServer {
                 commit_lsn = lsn;
             } else {
                 self.runtime
-                    .insert_metrics_samples(&collection, batch.entities)?;
+                    .insert_prepared_metrics_samples(&collection, batch.entities)?;
             }
-            materialize_metrics_rollups(&self.runtime, &collection, &contract)?;
+            self.runtime.refresh_metrics(&collection, tiers, 0)?;
         }
         batch.stats.record(&self.runtime);
         drop(publication);
+        drop(held);
         self.runtime
             .enforce_commit_policy_for_policy(commit_lsn, policy)?;
         Ok(())
@@ -971,7 +1009,7 @@ impl RedDBServer {
                     max_exclusive_ns: None,
                 }]
             } else {
-                metrics_range_sources(store.as_ref(), &contract, range)
+                metrics_range_sources(store.as_ref(), &contract, range)?
             };
             for source in sources {
                 for_each_visible_metrics_point(
@@ -1292,10 +1330,15 @@ impl RedDBServer {
 fn prometheus_receipt_key(
     collection: &str,
     collection_created_at_ms: u128,
+    generation: u64,
     scope: &MetricsRequestScope,
     payload: &[u8],
 ) -> String {
     let mut material = b"prometheus_remote_write".to_vec();
+    if generation != 0 {
+        material = b"prometheus_remote_write_generation_v1".to_vec();
+        material.extend_from_slice(&generation.to_be_bytes());
+    }
     material.extend_from_slice(&collection_created_at_ms.to_be_bytes());
     for part in [collection, scope.tenant.as_str(), scope.namespace.as_str()] {
         material.extend_from_slice(&(part.len() as u64).to_be_bytes());
@@ -2889,6 +2932,12 @@ impl RedDBRuntime {
         collection: &str,
         write: reddb_grpc_proto::supervisor::ClusterMetricsWrite,
     ) -> RedDBResult<Vec<EntityId>> {
+        let lock = self
+            .db()
+            .store()
+            .get_collection(collection)
+            .ok_or_else(|| RedDBError::NotFound(collection.to_owned()))?
+            .row_constraint_lock();
         let contract = self
             .db()
             .collection_contract(collection)
@@ -2908,15 +2957,36 @@ impl RedDBRuntime {
         let ids = if batch.entities.is_empty() {
             Vec::new()
         } else {
-            let ids = self.insert_metrics_samples(collection, batch.entities)?;
-            materialize_metrics_rollups(self, collection, &contract)?;
+            let _held = lock.lock();
+            if !self
+                .db()
+                .store()
+                .get_collection(collection)
+                .is_some_and(|current| {
+                    std::sync::Arc::ptr_eq(&lock, &current.row_constraint_lock())
+                })
+            {
+                return Err(RedDBError::NotFound(collection.to_owned()));
+            }
+            let (ids, tiers) = self.insert_metrics_samples(&contract, batch.entities)?;
+            self.refresh_metrics(collection, tiers, 0)?;
             ids
         };
         batch.stats.record(self);
         Ok(ids)
     }
 
-    pub(crate) fn insert_metrics_samples(
+    fn insert_metrics_samples(
+        &self,
+        contract: &crate::physical::CollectionContract,
+        entities: Vec<UnifiedEntity>,
+    ) -> RedDBResult<(Vec<EntityId>, Vec<crate::runtime::metrics_sums::Rollups>)> {
+        let tiers = self.changed_metrics(contract, &entities, false)?;
+        let ids = self.insert_prepared_metrics_samples(&contract.name, entities)?;
+        Ok((ids, tiers))
+    }
+
+    fn insert_prepared_metrics_samples(
         &self,
         collection: &str,
         mut entities: Vec<UnifiedEntity>,
@@ -3006,150 +3076,6 @@ fn existing_metrics_series_keys(
 }
 
 #[derive(Debug, Clone)]
-struct MetricsRollupPolicy {
-    target: String,
-    aggregation: String,
-    bucket_ns: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RollupKey {
-    metric: String,
-    bucket_ns: u64,
-    tags: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
-struct RollupAccumulator {
-    count: u64,
-    sum: f64,
-    min: f64,
-    max: f64,
-}
-
-impl RollupAccumulator {
-    fn new(value: f64) -> Self {
-        Self {
-            count: 1,
-            sum: value,
-            min: value,
-            max: value,
-        }
-    }
-
-    fn push(&mut self, value: f64) {
-        self.count = self.count.saturating_add(1);
-        self.sum += value;
-        self.min = self.min.min(value);
-        self.max = self.max.max(value);
-    }
-
-    fn value(&self, aggregation: &str) -> f64 {
-        match aggregation {
-            "sum" => self.sum,
-            "min" => self.min,
-            "max" => self.max,
-            "count" => self.count as f64,
-            _ => self.sum / self.count.max(1) as f64,
-        }
-    }
-}
-
-fn materialize_metrics_rollups(
-    runtime: &RedDBRuntime,
-    raw_collection: &str,
-    contract: &crate::physical::CollectionContract,
-) -> RedDBResult<()> {
-    // Shared rollups cannot represent independent branch snapshots. Versioned
-    // reads use retained raw samples, including after a merge or hard reset.
-    if runtime.vcs_is_versioned(raw_collection)? {
-        return Ok(());
-    }
-    let policies = metrics_rollup_policies(contract);
-    if policies.is_empty() {
-        return Ok(());
-    }
-
-    let store = runtime.db().store();
-    let Some(raw_manager) = store.get_collection(raw_collection) else {
-        return Ok(());
-    };
-    let raw_points =
-        raw_manager.query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
-
-    for policy in policies {
-        let rollup_collection = metrics_rollup_collection(raw_collection, &policy.target);
-        if store.get_collection(&rollup_collection).is_none() {
-            crate::runtime::ddl::polymorphic_resolver::create_if_missing(
-                &runtime.db(),
-                &rollup_collection,
-                crate::catalog::CollectionModel::TIME_SERIES,
-            )?;
-        }
-        if let Some(manager) = store.get_collection(&rollup_collection) {
-            for entity in manager.query_all(|_| true) {
-                store
-                    .delete(&rollup_collection, entity.id)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            }
-        }
-
-        let mut buckets = BTreeMap::<RollupKey, RollupAccumulator>::new();
-        for entity in &raw_points {
-            let EntityData::TimeSeries(point) = &entity.data else {
-                continue;
-            };
-            if !point.value.is_finite() {
-                continue;
-            }
-            let bucket_ns = (point.timestamp_ns / policy.bucket_ns) * policy.bucket_ns;
-            let mut tags = point
-                .tags
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect::<Vec<_>>();
-            tags.sort();
-            let key = RollupKey {
-                metric: point.metric.clone(),
-                bucket_ns,
-                tags,
-            };
-            buckets
-                .entry(key)
-                .and_modify(|acc| acc.push(point.value))
-                .or_insert_with(|| RollupAccumulator::new(point.value));
-        }
-
-        let mut entities = Vec::new();
-        for (key, accumulator) in buckets {
-            let tags = key.tags.into_iter().collect::<HashMap<_, _>>();
-            entities.push(UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
-                    series: rollup_collection.clone(),
-                    metric: key.metric.clone(),
-                })),
-                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
-                    metric: key.metric,
-                    series_id: None,
-                    timestamp_ns: key.bucket_ns,
-                    value: accumulator.value(&policy.aggregation),
-                    tags,
-                    fields: HashMap::new(),
-                })),
-            ));
-        }
-        if !entities.is_empty() {
-            store
-                .bulk_insert(&rollup_collection, entities)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        }
-    }
-
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
 struct MetricsRangeSource {
     collection: String,
     min_inclusive_ns: Option<u64>,
@@ -3167,33 +3093,33 @@ fn metrics_range_sources(
     store: &crate::storage::unified::UnifiedStore,
     contract: &crate::physical::CollectionContract,
     range: PromQueryRange,
-) -> Vec<MetricsRangeSource> {
-    let Some(policy) = metrics_rollup_policies(contract)
+) -> RedDBResult<Vec<MetricsRangeSource>> {
+    let Some(policy) = metrics_rollup_policies(&contract.metrics_rollup_policies)?
         .into_iter()
         .filter(|policy| policy.bucket_ns <= range.step_ns)
         .max_by_key(|policy| policy.bucket_ns)
     else {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: contract.name.clone(),
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     };
-    let rollup_collection = metrics_rollup_collection(&contract.name, &policy.target);
+    let rollup_collection = metrics_rollup_collection(store, &contract.name, &policy.target)?;
     if store.get_collection(&rollup_collection).is_none() {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: contract.name.clone(),
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     }
 
     let Some(raw_retention_ms) = contract.metrics_raw_retention_ms else {
-        return vec![MetricsRangeSource {
+        return Ok(vec![MetricsRangeSource {
             collection: rollup_collection,
             min_inclusive_ns: None,
             max_exclusive_ns: None,
-        }];
+        }]);
     };
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3201,7 +3127,7 @@ fn metrics_range_sources(
         .as_nanos()
         .min(u128::from(u64::MAX)) as u64;
     let cutoff_ns = now_ns.saturating_sub(raw_retention_ms.saturating_mul(1_000_000));
-    vec![
+    Ok(vec![
         MetricsRangeSource {
             collection: rollup_collection,
             min_inclusive_ns: None,
@@ -3212,47 +3138,7 @@ fn metrics_range_sources(
             min_inclusive_ns: Some(cutoff_ns),
             max_exclusive_ns: None,
         },
-    ]
-}
-
-fn metrics_rollup_policies(
-    contract: &crate::physical::CollectionContract,
-) -> Vec<MetricsRollupPolicy> {
-    contract
-        .metrics_rollup_policies
-        .iter()
-        .filter_map(|spec| {
-            let parsed = DownsamplePolicy::parse(spec)?;
-            if parsed.source != "raw"
-                || !is_supported_metrics_rollup_aggregation(&parsed.aggregation)
-            {
-                return None;
-            }
-            Some(MetricsRollupPolicy {
-                target: parsed.target,
-                aggregation: parsed.aggregation,
-                bucket_ns: parsed.bucket_ns,
-            })
-        })
-        .collect()
-}
-
-fn is_supported_metrics_rollup_aggregation(aggregation: &str) -> bool {
-    matches!(aggregation, "avg" | "sum" | "min" | "max" | "count")
-}
-
-fn metrics_rollup_collection(raw_collection: &str, target: &str) -> String {
-    let sanitized = target
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    format!("red_metrics_rollup_{raw_collection}_{sanitized}")
+    ])
 }
 
 fn metrics_series_key(metric: &str, tags: &HashMap<String, String>) -> String {
@@ -4301,3 +4187,6 @@ mod tenant_scope_tests {
         assert!(cross_b_body.contains("\"202\"") && !cross_b_body.contains("\"101\""));
     }
 }
+
+#[cfg(test)]
+mod rollup_tests;

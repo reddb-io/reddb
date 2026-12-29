@@ -1,13 +1,271 @@
 //! PostgreSQL JSON operators, separate from the native JSON path helpers.
 
-use super::json_functions::value_to_json;
+use super::json_functions::{value_as_json, value_to_json};
 use crate::json::Value as Json;
+use reddb_rql::ast::{Expr, FieldRef};
 use reddb_rql::limits::JSON_LITERAL_MAX_DEPTH;
 use reddb_types::{value_compare::partial_compare_values, Value};
 
+pub(in crate::query) fn takes_document_input(name: &str) -> bool {
+    matches!(
+        name,
+        "JSON_EXTRACT_PATH_TEXT"
+            | "JSONB_EXTRACT_PATH_TEXT"
+            | "JSON_BUILD_ARRAY"
+            | "JSON_BUILD_OBJECT"
+            | "JSON_TYPEOF"
+            | "JSONB_TYPEOF"
+    )
+}
+
+fn body_path<'a>(
+    context: super::field_resolution::DocumentSource<'_>,
+    field: &'a reddb_rql::ast::FieldRef,
+) -> Option<&'a str> {
+    use super::field_resolution::runtime_table_context_matches;
+    let reddb_rql::ast::FieldRef::TableColumn { table, column } = field else {
+        return None;
+    };
+    let source = context.record;
+    if !table.is_empty() && source.contains_column(&format!("{table}.{column}")) {
+        return None;
+    }
+    if table.is_empty()
+        || runtime_table_context_matches(table, context.table_name, context.table_alias)
+        || (context.table_name.is_none()
+            && context.table_alias.is_none()
+            && source.contains_column(column))
+    {
+        if column == "body" {
+            return Some("");
+        }
+        if source.contains_column(column) {
+            return None;
+        }
+        return column.strip_prefix("body.");
+    }
+    (table == "body").then_some(column.as_str())
+}
+
+pub(super) fn normalized_document_field(expr: &Expr) -> Option<(&Expr, &str)> {
+    let Expr::FunctionCall { name, args, span } = expr else {
+        return None;
+    };
+    if name != reddb_rql::ast::DOCUMENT_FIELD_EXPR || !span.is_synthetic() {
+        return None;
+    }
+    let [arg @ Expr::Column {
+        field: FieldRef::TableColumn { column, .. },
+        ..
+    }] = args.as_slice()
+    else {
+        return None;
+    };
+    Some((arg, column))
+}
+
+fn selected_input<'a, E>(
+    context: super::field_resolution::DocumentSource<'_>,
+    expr: &'a Expr,
+    depth: u32,
+    evaluate: &impl Fn(&Expr, u32) -> Result<Value, E>,
+) -> Result<(Value, Option<&'a str>), E> {
+    if depth > JSON_LITERAL_MAX_DEPTH {
+        return Ok((evaluate(expr, depth)?, None));
+    }
+    match expr {
+        Expr::Column { field, .. } => Ok((evaluate(expr, depth)?, body_path(context, field))),
+        Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
+            for arg in args {
+                let selected = selected_input(context, arg, depth + 1, evaluate)?;
+                if !selected.0.is_null() {
+                    return Ok(selected);
+                }
+            }
+            Ok((Value::Null, None))
+        }
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            for (condition, result) in branches {
+                if matches!(evaluate(condition, depth + 1)?, Value::Boolean(true)) {
+                    return selected_input(context, result, depth + 1, evaluate);
+                }
+            }
+            match else_ {
+                Some(result) => selected_input(context, result, depth + 1, evaluate),
+                None => Ok((Value::Null, None)),
+            }
+        }
+        _ => Ok((
+            evaluate(expr, depth)?,
+            normalized_document_field(expr).map(|(_, path)| path),
+        )),
+    }
+}
+
+pub(in crate::query) struct FunctionInputs {
+    pub values: Vec<Value>,
+    pub document_type: Option<Value>,
+}
+
+pub(in crate::query) fn function_inputs<E>(
+    name: &str,
+    args: &[Expr],
+    source: Option<super::field_resolution::DocumentSource<'_>>,
+    depth: u32,
+    evaluate: impl Fn(&Expr, u32) -> Result<Value, E>,
+) -> Result<FunctionInputs, E> {
+    let mut values = Vec::with_capacity(args.len());
+    let mut document_type = None;
+    let inspect = matches!(name, "JSON_TYPEOF" | "JSONB_TYPEOF") && args.len() == 1;
+    let extract =
+        matches!(name, "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT") && args.len() >= 2;
+    let mut remaining = args.iter();
+    if let Some(context) = source.filter(|ctx| {
+        (inspect || extract) && matches!(ctx.record.get("body"), Some(Value::Json(_)))
+    }) {
+        if let Some(arg) = remaining.next() {
+            let (mut value, path) = selected_input(context, arg, depth, &evaluate)?;
+            if let Some(path) = path {
+                if inspect {
+                    document_type = document_scalar_type(context, path, &value);
+                } else if !matches!(value, Value::Json(_) | Value::Array(_) | Value::Null)
+                    && !path.is_empty()
+                {
+                    value = Value::Null;
+                }
+            } else if inspect
+                && value.is_null()
+                && (matches!(arg, Expr::Case { .. })
+                    || matches!(arg, Expr::FunctionCall {name,..} if name.eq_ignore_ascii_case("COALESCE")))
+            {
+                document_type = Some(Value::Null);
+            }
+            values.push(value);
+        }
+    }
+    for arg in remaining {
+        values.push(evaluate(arg, depth)?);
+    }
+    Ok(FunctionInputs {
+        values,
+        document_type,
+    })
+}
+
+fn document_scalar_type(
+    context: super::field_resolution::DocumentSource<'_>,
+    path: &str,
+    value: &Value,
+) -> Option<Value> {
+    use super::field_resolution::{
+        parse_runtime_document_path, resolve_runtime_document_path_from_value,
+    };
+    let body = context.record.get("body")?;
+    if path.is_empty() {
+        return None;
+    }
+    let kind = match value {
+        Value::Boolean(_) => "boolean",
+        Value::Integer(_)
+        | Value::BigInt(_)
+        | Value::UnsignedInteger(_)
+        | Value::Float(_)
+        | Value::Decimal(_)
+        | Value::DecimalText(_) => "number",
+        Value::Text(_) => "string",
+        Value::Null => {
+            let path = parse_runtime_document_path(path);
+            if !matches!(
+                resolve_runtime_document_path_from_value(body, &path),
+                Some(Value::Null)
+            ) {
+                return Some(Value::Null);
+            }
+            "null"
+        }
+        _ => return None,
+    };
+    Some(Value::text(kind))
+}
+
+pub(in crate::query) fn document_input(
+    context: super::field_resolution::DocumentSource<'_>,
+    field: &reddb_rql::ast::FieldRef,
+    mut value: Value,
+) -> Value {
+    let source = context.record;
+    let numbers = source.document_numbers();
+    if numbers.is_empty() {
+        return value;
+    }
+    let Some(key) = body_path(context, field) else {
+        return value;
+    };
+    if key.is_empty() && source.get("body") != Some(&value) {
+        return value;
+    }
+    let Value::Json(bytes) = &mut value else {
+        return value;
+    };
+    if !key.is_empty() {
+        if key.contains(['.', '[']) {
+            return value;
+        }
+        let number = numbers.iter().find(|(name, _)| name == key).or_else(|| {
+            if !numbers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(key))
+            {
+                return None;
+            }
+            let Json::Object(fields) = value_to_json(source.get("body")?)? else {
+                return None;
+            };
+            if fields.contains_key(key) {
+                return None;
+            }
+            let actual = fields.keys().find(|name| name.eq_ignore_ascii_case(key))?;
+            numbers.iter().find(|(name, _)| name == actual)
+        });
+        if let Some((_, number)) = number {
+            if bytes.as_slice() == number.to_json().to_string_compact().as_bytes() {
+                *bytes = number.to_stored_json().to_string_compact().into_bytes();
+            }
+        }
+        return value;
+    }
+    let Ok(Json::Object(mut fields)) = crate::json::from_slice(bytes) else {
+        return value;
+    };
+    for (key, number) in numbers {
+        if let Some(field) = fields.get_mut(key.as_str()) {
+            if *field == number.to_json() {
+                *field = number.to_stored_json();
+            }
+        }
+    }
+    if let Ok(stored) = crate::json::to_vec(&Json::Object(fields)) {
+        *bytes = stored;
+    }
+    value
+}
+
 pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
+    if matches!(name, "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT") {
+        return build_json(name == "JSON_BUILD_OBJECT", args);
+    }
     if let ("__SQL_JSON_ARRAY_TEXT_VALUES", [input]) = (name, args) {
         return json_array_text_values(input);
+    }
+    if matches!(name, "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT")
+        && args
+            .iter()
+            .skip(1)
+            .any(|v| !v.is_null() && v.as_text().is_none())
+    {
+        return None;
     }
     if args.iter().any(Value::is_null) {
         return Some(Value::Null);
@@ -29,6 +287,21 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
             let json = value_to_json(input)?;
             Some(json_text_at_path(&json, path))
         }
+        ("JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT", [input, path @ ..])
+            if !path.is_empty() =>
+        {
+            if let Value::Array(values) = input {
+                let index = path[0].as_text()?.parse::<i64>().ok();
+                let item = index
+                    .and_then(|n| json_index(values.len(), n))
+                    .and_then(|i| values.get(i));
+                return Some(
+                    item.map_or(Value::Null, |v| json_text_at_path(&element(v), &path[1..])),
+                );
+            }
+            Some(json_text_at_path(&value_to_json(input)?, path))
+        }
+        ("JSON_TYPEOF" | "JSONB_TYPEOF", [input]) => json_typeof(input),
         ("__SQL_JSONB_TEXT", [input]) => Some(Value::text(render_jsonb(&value_to_json(input)?))),
         ("JSONB_SET", [input, Value::Array(path), replacement, options @ ..]) => {
             let create = match options {
@@ -51,6 +324,62 @@ pub(in crate::query) fn evaluate(name: &str, args: &[Value]) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+pub(super) fn json_typeof(input: &Value) -> Option<Value> {
+    if matches!(input, Value::Array(_)) {
+        return Some(Value::text("array"));
+    }
+    Some(Value::text(match value_to_json(input)? {
+        Json::Null => "null",
+        Json::Bool(_) => "boolean",
+        Json::Integer(_) | Json::Number(_) | Json::Decimal(_) => "number",
+        Json::String(_) => "string",
+        Json::Array(_) => "array",
+        Json::Object(_) => "object",
+    }))
+}
+
+fn element(value: &Value) -> Json {
+    match value {
+        Value::Integer(n) | Value::BigInt(n) => Json::Integer(*n),
+        Value::UnsignedInteger(n) => Json::Decimal(n.to_string()),
+        Value::Decimal(_) | Value::DecimalText(_) => Json::Decimal(value.display_string()),
+        Value::Array(values) => Json::Array(values.iter().map(element).collect()),
+        Value::Float(n) if !n.is_finite() => Json::String(n.to_string()),
+        other => value_as_json(other),
+    }
+}
+
+fn build_json(object: bool, args: &[Value]) -> Option<Value> {
+    let mut out = String::new();
+    if object {
+        if !args.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut fields = crate::json::Map::new();
+        for pair in args.chunks_exact(2) {
+            if matches!(pair[0], Value::Null | Value::Json(_) | Value::Array(_)) {
+                return None;
+            }
+            let key = match &pair[0] {
+                Value::Text(key) => key.to_string(),
+                other => other.display_string(),
+            };
+            fields.insert(key, element(&pair[1]));
+        }
+        Json::Object(fields).write_compact_to(&mut out).ok()?;
+    } else {
+        out.push('[');
+        for (i, value) in args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            element(value).write_compact_to(&mut out).ok()?;
+        }
+        out.push(']');
+    }
+    Some(Value::Json(out.into_bytes()))
 }
 
 fn sql_contains(container: &Value, contents: &Value) -> Option<Value> {

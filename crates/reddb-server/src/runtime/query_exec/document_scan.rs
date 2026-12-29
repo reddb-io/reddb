@@ -1588,10 +1588,9 @@ fn materialize_borrowed_document_record(
     if let Some(cols) = projected_roots {
         resolve_field_offsets_last_wins(doc.body, None, cols, &mut offsets)?;
     }
+    let mut numbers = Vec::new();
     let body = if projected_roots.is_none() || body_slots.iter().any(|&i| offsets[i].is_none()) {
-        document_body_codec::decode_container_to_json(doc.body)
-            .and_then(|json| reddb_types::json::to_vec(&json).ok())
-            .map(Value::Json)
+        reddb_engine::query::records::query_document_body(doc.body, &mut numbers)
     } else {
         None
     };
@@ -1599,7 +1598,11 @@ fn materialize_borrowed_document_record(
         counts.fully_decoded.fetch_add(1, AtomicOrdering::Relaxed);
     }
     if projected_roots.is_none() || body.is_some() {
-        return whole_document_record(doc, table_name, body);
+        let mut row = whole_document_record(doc, table_name, body)?;
+        if let Some(record) = &mut row {
+            record.set_document_numbers(numbers);
+        }
+        return Ok(row);
     }
     if let Some(projection) = projection {
         if let Some(row) = projection.read(doc.body, &offsets)? {
