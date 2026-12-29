@@ -131,6 +131,7 @@ pub(super) fn try_evaluate_projection_function(
     name: &str,
     arguments: &[reddb_rql::ast::Projection],
     source: &UnifiedRecord,
+    tables: TableNames<'_>,
 ) -> crate::RedDBResult<Option<Value>> {
     if is_embed(name) {
         return super::join_filter::try_evaluate_embed(arguments, source);
@@ -150,7 +151,7 @@ pub(super) fn try_evaluate_projection_function(
                 "CRON" | "CRON_NEXT" | "CRON_OVERLAPS"
             )
         {
-            return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
+            return try_evaluate_runtime_expr_with_db(db, &expression, source, tables.0, tables.1);
         }
         refuse_numeric_overflow(db, &expression, source)?;
     }

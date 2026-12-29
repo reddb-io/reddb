@@ -76,7 +76,6 @@ impl UnifiedResult {
 struct RecordExtras {
     fields: HashMap<Arc<str>, Value>,
     document_numbers: Box<[(String, Value)]>,
-    expanded_document: bool,
 }
 
 /// A single result record containing mixed data.
@@ -317,18 +316,6 @@ impl UnifiedRecord {
     #[inline]
     pub fn overflow(&self) -> Option<&HashMap<Arc<str>, Value>> {
         self.overflow.as_ref().map(|extra| &extra.fields)
-    }
-
-    pub(in crate::query) fn mark_expanded_document(&mut self) {
-        self.overflow
-            .get_or_insert_with(Default::default)
-            .expanded_document = true;
-    }
-
-    pub(in crate::query) fn has_expanded_document(&self) -> bool {
-        self.overflow
-            .as_ref()
-            .is_some_and(|extra| extra.expanded_document)
     }
 
     pub fn set_document_numbers(&mut self, numbers: Vec<(String, Value)>) {

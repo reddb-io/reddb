@@ -34,17 +34,10 @@ fn body_path<'a>(
         || runtime_table_context_matches(table, context.table_name, context.table_alias)
         || (context.table_name.is_none()
             && context.table_alias.is_none()
-            && table != "body"
             && source.contains_column(column))
     {
         if column == "body" {
             return Some("");
-        }
-        if source.has_expanded_document()
-            && !table.is_empty()
-            && runtime_table_context_matches(table, context.table_name, context.table_alias)
-        {
-            return Some(column.strip_prefix("body.").unwrap_or(column));
         }
         if source.contains_column(column) {
             return None;
@@ -54,19 +47,37 @@ fn body_path<'a>(
     (table == "body").then_some(column.as_str())
 }
 
+pub(super) fn normalized_document_field(expr: &Expr) -> Option<(&Expr, &str)> {
+    let Expr::FunctionCall { name, args, span } = expr else {
+        return None;
+    };
+    if name != reddb_rql::ast::DOCUMENT_FIELD_EXPR || !span.is_synthetic() {
+        return None;
+    }
+    let [arg @ Expr::Column {
+        field: FieldRef::TableColumn { column, .. },
+        ..
+    }] = args.as_slice()
+    else {
+        return None;
+    };
+    Some((arg, column))
+}
+
 fn selected_input<'a, E>(
+    context: super::field_resolution::DocumentSource<'_>,
     expr: &'a Expr,
     depth: u32,
     evaluate: &impl Fn(&Expr, u32) -> Result<Value, E>,
-) -> Result<(Value, Option<&'a FieldRef>), E> {
+) -> Result<(Value, Option<&'a str>), E> {
     if depth > JSON_LITERAL_MAX_DEPTH {
         return Ok((evaluate(expr, depth)?, None));
     }
     match expr {
-        Expr::Column { field, .. } => Ok((evaluate(expr, depth)?, Some(field))),
+        Expr::Column { field, .. } => Ok((evaluate(expr, depth)?, body_path(context, field))),
         Expr::FunctionCall { name, args, .. } if name.eq_ignore_ascii_case("COALESCE") => {
             for arg in args {
-                let selected = selected_input(arg, depth + 1, evaluate)?;
+                let selected = selected_input(context, arg, depth + 1, evaluate)?;
                 if !selected.0.is_null() {
                     return Ok(selected);
                 }
@@ -78,15 +89,18 @@ fn selected_input<'a, E>(
         } => {
             for (condition, result) in branches {
                 if matches!(evaluate(condition, depth + 1)?, Value::Boolean(true)) {
-                    return selected_input(result, depth + 1, evaluate);
+                    return selected_input(context, result, depth + 1, evaluate);
                 }
             }
             match else_ {
-                Some(result) => selected_input(result, depth + 1, evaluate),
+                Some(result) => selected_input(context, result, depth + 1, evaluate),
                 None => Ok((Value::Null, None)),
             }
         }
-        _ => Ok((evaluate(expr, depth)?, None)),
+        _ => Ok((
+            evaluate(expr, depth)?,
+            normalized_document_field(expr).map(|(_, path)| path),
+        )),
     }
 }
 
@@ -112,12 +126,12 @@ pub(in crate::query) fn function_inputs<E>(
         (inspect || extract) && matches!(ctx.record.get("body"), Some(Value::Json(_)))
     }) {
         if let Some(arg) = remaining.next() {
-            let (mut value, field) = selected_input(arg, depth, &evaluate)?;
-            if let Some(field) = field {
+            let (mut value, path) = selected_input(context, arg, depth, &evaluate)?;
+            if let Some(path) = path {
                 if inspect {
-                    document_type = document_scalar_type(context, field, &value);
+                    document_type = document_scalar_type(context, path, &value);
                 } else if !matches!(value, Value::Json(_) | Value::Array(_) | Value::Null)
-                    && body_path(context, field).is_some_and(|p| !p.is_empty())
+                    && !path.is_empty()
                 {
                     value = Value::Null;
                 }
@@ -142,13 +156,12 @@ pub(in crate::query) fn function_inputs<E>(
 
 fn document_scalar_type(
     context: super::field_resolution::DocumentSource<'_>,
-    field: &FieldRef,
+    path: &str,
     value: &Value,
 ) -> Option<Value> {
     use super::field_resolution::{
         parse_runtime_document_path, resolve_runtime_document_path_from_value,
     };
-    let path = body_path(context, field)?;
     let body = context.record.get("body")?;
     if path.is_empty() {
         return None;

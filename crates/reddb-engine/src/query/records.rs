@@ -1023,10 +1023,7 @@ pub fn runtime_any_record_from_entity_ref(entity: &UnifiedEntity) -> Option<Unif
             record.set(&format!("c{index}"), value.clone());
         }
     }
-    if let Some(body) = document_row_body_bytes(row) {
-        fill_document_body_fields(&mut record, None, Some(&body));
-        record.mark_expanded_document();
-    }
+    fill_document_body_fields(&mut record, None, document_row_body_bytes(row).as_deref());
     set_public_row_envelope(&mut record, entity, row);
     Some(record)
 }

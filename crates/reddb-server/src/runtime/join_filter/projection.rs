@@ -126,7 +126,13 @@ impl reddb_engine::query::runtime::projection::ProjectionHost for RuntimeProject
         arguments: &[Projection],
         source: &UnifiedRecord,
     ) -> crate::RedDBResult<Option<Value>> {
-        super::super::expr_eval::try_evaluate_projection_function(self.db, name, arguments, source)
+        super::super::expr_eval::try_evaluate_projection_function(
+            self.db,
+            name,
+            arguments,
+            source,
+            (self.table_name, self.table_alias),
+        )
     }
     fn evaluate_literal(&self, column: &str, _source: &UnifiedRecord) -> Option<Value> {
         reddb_engine::query::runtime::projection_value::decode_projection_literal(column)
