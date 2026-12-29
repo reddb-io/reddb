@@ -34,10 +34,11 @@ ORDER BY sensor, minute;</code></pre>
 
 <h2 id="asof">Find the price in effect at each trade</h2>
 <p>Use the same metric name for an instrument in the trade and quote collections. An <code>ASOF LEFT JOIN</code> keeps every trade and finds the most recent quote at or before its timestamp.</p>
-<pre><code class="language-sql">SELECT t.value AS trade, q.value AS quote
-FROM ticks t ASOF LEFT JOIN quotes q
-ON t.timestamp &gt;= q.timestamp AND t.metric = q.metric
-ORDER BY t.timestamp;</code></pre>
+<pre><code class="language-sql">SELECT ticks.value AS trade, quotes.value AS quote
+FROM ticks ASOF LEFT JOIN quotes
+ON ticks.timestamp &gt;= quotes.timestamp
+AND ticks.metric = quotes.metric
+ORDER BY ticks.timestamp;</code></pre>
 <p>When quotes have equal timestamps, the highest row ID wins. To omit trades without a match, use <code>ASOF JOIN</code>. Use qualified columns and at most one equality key. Each left row performs a lookup on the right.</p>
 
 <h2 id="late-samples">Refresh recent buckets after a late arrival</h2>
