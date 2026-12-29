@@ -1133,6 +1133,82 @@ impl RedDBRuntime {
         })
     }
 
+    pub(super) fn resident_search_matches<T>(
+        manager: &crate::storage::unified::manager::SegmentManager,
+        snapshot: &crate::runtime::impl_core::SnapshotContext,
+        limit: usize,
+        mut select: impl FnMut(&UnifiedEntity) -> Option<T>,
+    ) -> Vec<T> {
+        let mut matches = Vec::new();
+        if limit == 0 {
+            return matches;
+        }
+        manager.scan_batches(
+            Some(snapshot),
+            || true,
+            |batch| {
+                for raw in batch {
+                    let mut restored;
+                    let entity = if matches!(&raw.data, EntityData::Row(row) if row.named.is_none() && row.schema.is_none()) {
+                        restored = raw.clone();
+                        manager.restore_owned_row_schemas(std::iter::once(&mut restored));
+                        &restored
+                    } else {
+                        raw
+                    };
+                    if let Some(hit) = select(entity) {
+                        matches.push(hit);
+                        if matches.len() == limit {
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+        );
+        matches
+    }
+
+    fn context_scan_matches(
+        store: &crate::storage::UnifiedStore,
+        manager: &crate::storage::unified::manager::SegmentManager,
+        snapshot: &crate::runtime::impl_core::SnapshotContext,
+        limit: usize,
+        mut score: impl FnMut(&UnifiedEntity) -> Option<f32>,
+    ) -> RedDBResult<Vec<(UnifiedEntity, f32)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let paged_cursor = || {
+            let _publication = store.vault_publication_lock.lock();
+            manager.try_paged_entity_cursor(Some(snapshot.clone()))
+        };
+        let mut cursor = paged_cursor()?;
+        if cursor.is_none() {
+            #[cfg(test)]
+            search_scan_tests::run_before_memory_scan();
+            let hits = Self::resident_search_matches(manager, snapshot, limit, |entity| {
+                score(entity).map(|value| (entity.clone(), value))
+            });
+            cursor = paged_cursor()?;
+            if cursor.is_none() {
+                return Ok(hits);
+            }
+        }
+        let mut hits = Vec::new();
+        for record in cursor.into_iter().flatten() {
+            super::function_budget::charge(1)?;
+            let (entity, _) = record?;
+            if let Some(value) = score(&entity) {
+                hits.push((entity, value));
+                if hits.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(hits)
+    }
+
     /// Visit the visible rows of a collection, from disk and memory, until
     /// `visit` returns false.
     pub(crate) fn visit_search_rows(
@@ -1791,49 +1867,58 @@ impl RedDBRuntime {
                     let denied = self.denied_columns(collection_name);
                     let schema = denied.as_ref().and_then(|_| manager.column_schema());
                     let schema = schema.as_deref().map(Vec::as_slice);
-                    Self::visit_search_rows(&store, &manager, Some(&view.snapshot), |entity| {
-                        if scored.contains_key(&entity.id.raw()) {
-                            return true;
-                        }
-                        if !self.search_entity_rls_allowed(collection_name, &entity, &mut rls_cache)
-                        {
-                            return true;
-                        }
-                        let entity_tokens = entity_tokens_for_search(&entity);
-                        let overlap = query_tokens
-                            .iter()
-                            .filter(|t| entity_tokens.binary_search(t).is_ok())
-                            .count();
-                        if overlap == 0 {
-                            return true;
-                        }
-                        // The other steps ask `search_entity_allowed`.
-                        if denied
-                            .as_ref()
-                            .is_some_and(|denied| denied.check_entity(&entity, schema).is_err())
-                        {
-                            return true;
-                        }
-                        let score =
-                            (overlap as f32 / query_tokens.len().max(1) as f32).min(1.0) * 0.9;
-                        if score >= min_score {
-                            scan_found = true;
-                            if do_reindex {
-                                store.context_index().index_entity(collection_name, &entity);
-                                entities_reindexed += 1;
+                    let remaining = result_limit.saturating_mul(2).saturating_sub(scored.len());
+                    let hits = Self::context_scan_matches(
+                        &store,
+                        &manager,
+                        &view.snapshot,
+                        remaining,
+                        |entity| {
+                            if scored.contains_key(&entity.id.raw()) {
+                                return None;
                             }
-                            scored.insert(
-                                entity.id.raw(),
-                                (
-                                    entity,
-                                    score,
-                                    DiscoveryMethod::GlobalScan,
-                                    collection_name.clone(),
-                                ),
-                            );
+                            if !self.search_entity_rls_allowed(
+                                collection_name,
+                                entity,
+                                &mut rls_cache,
+                            ) {
+                                return None;
+                            }
+                            let entity_tokens = entity_tokens_for_search(entity);
+                            let overlap = query_tokens
+                                .iter()
+                                .filter(|t| entity_tokens.binary_search(t).is_ok())
+                                .count();
+                            if overlap == 0 {
+                                return None;
+                            }
+                            if denied
+                                .as_ref()
+                                .is_some_and(|denied| denied.check_entity(entity, schema).is_err())
+                            {
+                                return None;
+                            }
+                            let score =
+                                (overlap as f32 / query_tokens.len().max(1) as f32).min(1.0) * 0.9;
+                            (score >= min_score).then_some(score)
+                        },
+                    )?;
+                    for (entity, score) in hits {
+                        scan_found = true;
+                        if do_reindex {
+                            store.context_index().index_entity(collection_name, &entity);
+                            entities_reindexed += 1;
                         }
-                        scored.len() < result_limit.saturating_mul(2)
-                    })?;
+                        scored.insert(
+                            entity.id.raw(),
+                            (
+                                entity,
+                                score,
+                                DiscoveryMethod::GlobalScan,
+                                collection_name.clone(),
+                            ),
+                        );
+                    }
                     if scored.len() >= result_limit.saturating_mul(2) {
                         break;
                     }
@@ -8217,6 +8302,43 @@ mod search_scan_tests {
     fn b188_multimodal_limits_count_only_the_requested_types() {
         assert_limits_cut_the_full_ranking(Some(&["graph_node"]), 60);
         assert_limits_cut_the_full_ranking(Some(&["table"]), 60);
+    }
+
+    #[test]
+    fn context_fallback_stops_at_the_limit_and_restarts_after_publication() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let rt = open_paged(&directory.path().join("bounded-search.rdb"));
+        execute(&rt, "CREATE TABLE people (name TEXT)");
+        let values = (0..600)
+            .map(|i| format!("('person-{i}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        execute(&rt, &format!("INSERT INTO people (name) VALUES {values}"));
+        let view = rt.read_view().expect("read view");
+        let store = rt.db().store();
+        let manager = store.get_collection("people").expect("people");
+        let mut seen = 0;
+        let hits = RedDBRuntime::context_scan_matches(&store, &manager, &view.snapshot, 2, |_| {
+            seen += 1;
+            Some(1.0)
+        })
+        .expect("bounded resident scan");
+        assert_eq!(seen, 2);
+        assert_eq!(hits.len(), 2);
+        let mut checkpointed = false;
+        let hits = RedDBRuntime::context_scan_matches(&store, &manager, &view.snapshot, 3, |_| {
+            if !checkpointed {
+                rt.checkpoint().expect("publish while scoring");
+                checkpointed = true;
+            }
+            Some(1.0)
+        })
+        .expect("bounded scan during checkpoint");
+        assert!(checkpointed);
+        assert_eq!(rows_on_disk(&rt, "people"), 600);
+        let unique: std::collections::HashSet<_> = hits.iter().map(|(row, _)| row.id).collect();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(unique.len(), 3);
     }
 
     #[test]

@@ -1129,53 +1129,29 @@ pub fn filter_values(
             .map(|v| v.as_slice())
             .unwrap_or(&[]);
 
-        let exhausted = manager.scan_batches(
-            Some(&snapshot),
-            || true,
-            |batch| {
-                for raw in batch {
-                    let EntityData::Row(row) = &raw.data else {
-                        continue;
-                    };
-                    let mut restored;
-                    let entity = if row.named.is_none() && row.schema.is_none() {
-                        restored = raw.clone();
-                        manager.restore_owned_row_schemas(std::iter::once(&mut restored));
-                        &restored
-                    } else {
-                        raw
-                    };
-                    if !ask_scanned_entity_allowed(
-                        runtime,
-                        scope,
-                        collection,
-                        entity,
-                        &mut rls_cache,
-                    ) || denied
+        out.extend(RedDBRuntime::resident_search_matches(
+            &manager,
+            &snapshot,
+            row_cap - out.len(),
+            |entity| {
+                if !ask_scanned_entity_allowed(runtime, scope, collection, entity, &mut rls_cache)
+                    || denied
                         .as_ref()
                         .is_some_and(|denied| denied.check_entity(entity, schema).is_err())
-                    {
-                        continue;
-                    }
-                    let Some((matched_literal, matched_column)) =
-                        literal_match_in_entity(entity, &tokens.literals, hint_columns)
-                    else {
-                        continue;
-                    };
-                    out.push(FilteredRow {
-                        collection: collection.clone(),
-                        entity: entity.clone(),
-                        matched_literal,
-                        matched_column,
-                    });
-                    if out.len() == row_cap {
-                        return false;
-                    }
+                {
+                    return None;
                 }
-                true
+                let (matched_literal, matched_column) =
+                    literal_match_in_entity(entity, &tokens.literals, hint_columns)?;
+                Some(FilteredRow {
+                    collection: collection.clone(),
+                    entity: entity.clone(),
+                    matched_literal,
+                    matched_column,
+                })
             },
-        );
-        if !exhausted {
+        ));
+        if out.len() == row_cap {
             break;
         }
     }
