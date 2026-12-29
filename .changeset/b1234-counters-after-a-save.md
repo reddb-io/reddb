@@ -2,6 +2,6 @@
 "@reddb-io/cli": patch
 ---
 
-On restart, the server now loads counter fields, modes, aggregation rules and worker intervals from saved settings as well as from memory.
+RedDB reloads saved counter fields, modes, aggregation rules and worker intervals on restart and database replacement. Replicas keep pending amounts until the primary consolidates them or the replica is promoted. The primary commits each counter value with its applied markers and refuses a new amount before saving if the group would exceed the replication limit.
 
-Replicas load counter settings from replacement databases and replayed configuration changes. Direct field registrations take precedence. Pending amounts stay pending on replicas. Background consolidation resumes after promotion when enabled.
+Upgrade all nodes and verify counter state against the primary before failover. Older primaries did not replicate counter writes, and older replicas could consolidate amounts independently.
