@@ -248,7 +248,7 @@ impl Session<'_, '_> {
         let mut config = AiTransportConfig::from_runtime(r.runtime);
         config.timeout = config.timeout.min(remaining);
         config.retry.max_attempts = 1;
-        let transport = AiTransport::new(config);
+        let transport = AiTransport::new(config).for_ask();
         self.calls += 1;
         let start = Instant::now();
         let mut reported = (None, None);

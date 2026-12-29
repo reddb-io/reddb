@@ -1861,6 +1861,7 @@ impl RedDBRuntime {
             ));
         }
         let history = self.inner.ask_threads.open(token, &scope, &ask.question)?;
+        crate::runtime::ask_progress::stage("preparing");
         let question = history.prompt(&ask.question);
         let mut result =
             self.execute_ask_turn(raw_query, ask, &question, credential, stream_emit)?;
@@ -1990,6 +1991,7 @@ impl RedDBRuntime {
         let row_cap = ask
             .limit
             .unwrap_or(crate::runtime::ask_pipeline::DEFAULT_ROW_CAP);
+        crate::runtime::ask_progress::stage("retrieving");
         let ask_context = crate::runtime::ask_pipeline::AskPipeline::retrieve(
             self,
             &scope,
@@ -2186,6 +2188,7 @@ impl RedDBRuntime {
                     }
                     Ok(())
                 };
+                crate::runtime::ask_progress::stage("synthesizing");
                 let prompt_response = call_ask_llm(
                     &provider,
                     transport.clone(),
@@ -2617,6 +2620,7 @@ impl RedDBRuntime {
                     prompt_tokens,
                     settings.max_completion_tokens,
                 )?;
+                crate::runtime::ask_progress::stage("planning");
                 let response = match call_ask_chat(
                     &provider,
                     transport.clone(),
@@ -2690,6 +2694,7 @@ impl RedDBRuntime {
                              messages: &[crate::ai::AiChatMessage]| {
             let sent = flatten_ask_chat(messages, &tools).len();
             let limit = planner_observation_limit(settings.max_prompt_tokens, sent);
+            crate::runtime::ask_progress::tool(call.name());
             self.execute_ask_planner_tool(&scope, call, limit)
         };
         let (route, observations) = match ask_planner::run_bounded_chat_agent_loop(
@@ -2801,6 +2806,7 @@ impl RedDBRuntime {
         transport: crate::runtime::ai::transport::AiTransport,
         spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
+        crate::runtime::ask_progress::tool(crate::runtime::agent_tools::FINAL_QUERY_TOOL);
         let executed = self.execute_planner_candidate(scope, candidate_rql, candidate_params)?;
         let (mut sources_flat_json, mut source_urns, source_payloads) =
             planner_sources_from_result(&executed.result);
@@ -2838,6 +2844,7 @@ impl RedDBRuntime {
             crate::runtime::ai::strict_validator::Mode::Lenient
         };
         let mut failed_attempts = Vec::new();
+        crate::runtime::ask_progress::stage("synthesizing");
         let mut synthesized: Option<PlannerSynthesis> = None;
         for provider_name in provider_names {
             match self.synthesize_over_rows(

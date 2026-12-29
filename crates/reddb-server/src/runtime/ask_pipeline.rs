@@ -1058,7 +1058,7 @@ fn embed_question(runtime: &RedDBRuntime, question: &str) -> Option<Vec<f32>> {
     let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
     let crate::ai::AiConnection { api_key, api_base } =
         crate::ai::resolve_connection_from_runtime(&provider, None, runtime).ok()?;
-    let transport = crate::runtime::ai::transport::AiTransport::from_runtime(runtime);
+    let transport = crate::runtime::ai::transport::AiTransport::from_runtime(runtime).for_ask();
     let request = crate::ai::OpenAiEmbeddingRequest {
         api_key,
         model,

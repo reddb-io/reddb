@@ -16,18 +16,6 @@ use reddb_types::types::Value;
 /// depth cap is co-located with [`crate::limits::ParserLimits`].
 pub(crate) use crate::limits::JSON_LITERAL_MAX_DEPTH;
 
-fn ask_budget_microusd(raw: &str) -> Option<u64> {
-    let (whole, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-    if fraction.len() > 6 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let dollars = whole.parse::<u64>().ok()?.checked_mul(1_000_000)?;
-    let digits = fraction
-        .bytes()
-        .fold(0_u64, |n, b| n * 10 + u64::from(b - b'0'));
-    dollars.checked_add(digits * 10_u64.pow(6 - fraction.len() as u32))
-}
-
 /// Walk a `JsonValue` tree and bail out if nesting exceeds
 /// `JSON_LITERAL_MAX_DEPTH`.
 ///
@@ -1124,7 +1112,7 @@ impl<'a> Parser<'a> {
                         .lexer
                         .source()
                         .get(token.start.offset as usize..token.end.offset as usize)
-                        .and_then(ask_budget_microusd),
+                        .and_then(AskQuery::parse_budget_usd),
                     _ => None,
                 };
                 budget_microusd = Some(amount.ok_or_else(|| {
