@@ -65,7 +65,7 @@ impl Spend {
             // retries and provider failover still go through reserve each time.
             config.retry.max_attempts = 1;
         }
-        AiTransport::new(config)
+        AiTransport::new(config).for_ask()
     }
 
     fn rates(&self, provider: &str, model: &str) -> RedDBResult<Rates> {
@@ -115,6 +115,9 @@ impl Spend {
         prompt: u32,
         max_output: u32,
     ) -> RedDBResult<Reservation<'_>> {
+        if crate::runtime::query_budget::request_cancelled() {
+            return Err(RedDBError::Query("ASK cancelled".into()));
+        }
         let Some(limit) = self.limit else {
             return Ok(Reservation {
                 ledger: self,

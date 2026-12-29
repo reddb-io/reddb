@@ -160,17 +160,17 @@ const MAX_CONCURRENT_HTTP2_STREAMS: u32 = 256;
 /// observing the blocking worker's completion. Hyper may drop that future when
 /// the client disconnects, so relying only on the handler timeout would strand
 /// the worker and its admission permits without degrading readiness.
-struct BufferedExecutionCancellation<'a> {
-    cancellation: &'a crate::runtime::query_budget::RequestCancellation,
-    ticket: Option<&'a Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
+struct BufferedExecutionCancellation {
+    cancellation: crate::runtime::query_budget::RequestCancellation,
+    ticket: Option<Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
     queued: Option<Registration>,
     armed: bool,
 }
 
-impl<'a> BufferedExecutionCancellation<'a> {
+impl BufferedExecutionCancellation {
     fn new(
-        cancellation: &'a crate::runtime::query_budget::RequestCancellation,
-        ticket: Option<&'a Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
+        cancellation: crate::runtime::query_budget::RequestCancellation,
+        ticket: Option<Arc<crate::runtime::execution_watchdog::ExecutionTicket>>,
     ) -> Self {
         Self {
             cancellation,
@@ -188,7 +188,11 @@ impl<'a> BufferedExecutionCancellation<'a> {
         if self.cancel_queued() {
             return;
         }
-        if let Some(ticket) = self.ticket.filter(|ticket| ticket.mark_timed_out()) {
+        if let Some(ticket) = self
+            .ticket
+            .as_ref()
+            .filter(|ticket| ticket.mark_timed_out())
+        {
             ticket.report_until_settled();
             self.cancellation.cancel();
         }
@@ -206,7 +210,7 @@ impl<'a> BufferedExecutionCancellation<'a> {
     }
 }
 
-impl Drop for BufferedExecutionCancellation<'_> {
+impl Drop for BufferedExecutionCancellation {
     fn drop(&mut self) {
         self.cancel_if_running();
     }
@@ -530,8 +534,10 @@ impl RedDBServer {
             )
             .await
         };
-        self.http_metrics
-            .record_duration(transport, started.elapsed().as_secs_f64());
+        if response.extensions().get::<AskStream>().is_none() {
+            self.http_metrics
+                .record_duration(transport, started.elapsed().as_secs_f64());
+        }
         response
     }
 
@@ -623,11 +629,29 @@ impl RedDBServer {
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let worker_cancellation = cancellation.clone();
         let mut execution_cancellation =
-            BufferedExecutionCancellation::new(&cancellation, execution_ticket.as_ref());
+            BufferedExecutionCancellation::new(cancellation, execution_ticket);
         let submitted = (request.method == "POST"
             && request.path == "/query"
             && tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE))
         .then(Instant::now);
+        let ask = request.method == "POST"
+            && matches!(
+                request.path.as_str(),
+                "/ai/ask" | "/v1/ai/ask" | "/ai/ask/stream"
+            );
+        let stream_ask = ask
+            && (request.path == "/ai/ask/stream"
+                || request.headers.get("accept").is_some_and(|accept| {
+                    accept
+                        .split(',')
+                        .any(|item| item.trim().eq_ignore_ascii_case("text/event-stream"))
+                }));
+        let (progress, events) = if stream_ask {
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_DEPTH);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let execute = move |execution_permit: Option<ExecutionPermit>| {
             let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
             if let Some(permit) = &execution_permit {
@@ -664,7 +688,31 @@ impl RedDBServer {
             if !is_health_request || !server.test_slow_inject_is_blocking_gate() {
                 server.apply_test_slow_inject();
             }
-            server.route(request)
+            match progress {
+                Some(sender) => {
+                    let (response, streamed) =
+                        crate::runtime::ask_progress::with_events(sender, || {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                server.route_with_connection(request)
+                            }))
+                            .unwrap_or_else(|_| json_error(500, "ASK interrupted"))
+                        });
+                    if streamed {
+                        server
+                            .http_metrics
+                            .record_duration(transport, started.elapsed().as_secs_f64());
+                        if response.status != 200 {
+                            server.http_metrics.record_ask_stream_error(transport);
+                        }
+                    } else {
+                        server
+                            .http_request_metrics()
+                            .record("POST", "/ai/ask", response.status);
+                    }
+                    response
+                }
+                None => server.route(request),
+            }
         };
         let (reply, join) = oneshot::channel();
         if let Some(pool) = pool {
@@ -700,7 +748,35 @@ impl RedDBServer {
             });
         }
         let remaining = self.handler_timeout.saturating_sub(started.elapsed());
-        match tokio::time::timeout(remaining, join).await {
+        let result = if let Some(mut events) = events {
+            let first = match tokio::time::timeout(remaining, events.recv()).await {
+                Ok(event) => event,
+                Err(_) if execution_cancellation.cancel_queued() => {
+                    execution_cancellation.disarm();
+                    return self.reject_buffered_queue(transport, true);
+                }
+                Err(_) => events.recv().await,
+            };
+            if let Some(first) = first {
+                self.http_request_metrics().record("POST", "/ai/ask", 200);
+                return ask_event_stream(first, events, join, execution_cancellation);
+            }
+            drop(events);
+            Ok(join.await)
+        } else {
+            let mut join = join;
+            match tokio::time::timeout(remaining, &mut join).await {
+                Err(_) if ask => {
+                    if execution_cancellation.cancel_queued() {
+                        execution_cancellation.disarm();
+                        return self.reject_buffered_queue(transport, true);
+                    }
+                    Ok(join.await)
+                }
+                result => result,
+            }
+        };
+        match result {
             Ok(Ok(None)) => {
                 execution_cancellation.disarm();
                 self.reject_buffered_queue(transport, true)
@@ -1038,6 +1114,68 @@ async fn read_edge_request(
         headers,
         body,
     })
+}
+
+#[derive(Clone, Copy)]
+struct AskStream;
+
+fn ask_event_stream(
+    first: crate::runtime::ask_progress::Progress,
+    events: mpsc::Receiver<crate::runtime::ask_progress::Progress>,
+    reply: oneshot::Receiver<Option<HttpResponse>>,
+    cancellation: BufferedExecutionCancellation,
+) -> Response {
+    use crate::runtime::ask_progress::Progress;
+    use axum::response::{
+        sse::{Event, KeepAlive},
+        IntoResponse, Sse,
+    };
+    use std::convert::Infallible;
+    use tokio_stream::{self as stream, StreamExt};
+
+    let progress = stream::iter([first])
+        .chain(ReceiverStream::new(events))
+        .map(|item| {
+            let event = match item {
+                Progress::Stage(stage) => Event::default().event("stage").data(stage),
+                Progress::Tool(name) => Event::default().event("tool").data(name),
+            };
+            Ok::<_, Infallible>(event)
+        });
+    let terminal =
+        stream::once((reply, cancellation)).then(|(reply, mut cancellation)| async move {
+            let response = reply.await;
+            cancellation.disarm();
+            let event = match response {
+                Ok(Some(response)) => {
+                    let kind = if response.status == 200 {
+                        "result"
+                    } else {
+                        "error"
+                    };
+                    Event::default()
+                        .event(kind)
+                        .data(String::from_utf8_lossy(&response.body))
+                }
+                _ => Event::default()
+                    .event("error")
+                    .data(r#"{"error":"ASK interrupted"}"#),
+            };
+            Ok(event)
+        });
+    let mut response = Sse::new(progress.chain(terminal))
+        .keep_alive(KeepAlive::default())
+        .into_response();
+    for (name, value) in cors_header_pairs() {
+        if let Ok(value) = value.parse() {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response.extensions_mut().insert(AskStream);
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", http::HeaderValue::from_static("no"));
+    response
 }
 
 /// Build a hyper response from a buffered [`HttpResponse`], applying the
@@ -1939,6 +2077,135 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_queued_past_deadline_releases_its_slot() {
+        let server = Arc::new(
+            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+                .with_http_execution_workers(1)
+                .with_handler_timeout(Duration::from_millis(50)),
+        );
+        let gate = server.runtime.execution_admission();
+        let busy = gate.acquire().await.unwrap();
+        for path in ["/ai/ask", "/ai/ask/stream"] {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = tokio::time::timeout(
+                Duration::from_secs(3),
+                server.handle_edge_request(request, HttpTransport::Http),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), 503);
+            assert_eq!((gate.active(), gate.queued()), (1, 0));
+        }
+        drop(busy);
+        assert!(server.runtime.execution_watchdog().is_ready());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_dropped_stream_cancels_provider_dispatch() {
+        use crate::runtime::ai::transport::{AiHttpRequest, AiTransport, AiTransportConfig};
+        let watchdog = crate::runtime::execution_watchdog::ExecutionWatchdog::default();
+        let ticket = watchdog.start();
+        let _completion = ticket.completion();
+        let cancellation = crate::runtime::query_budget::RequestCancellation::new();
+        let transport = {
+            let _scope = cancellation.install();
+            AiTransport::new(AiTransportConfig::default()).for_ask()
+        };
+        let (_events, rx) = mpsc::channel(1);
+        let (_reply, reply_rx) = oneshot::channel();
+        let response = ask_event_stream(
+            crate::runtime::ask_progress::Progress::Stage("preparing"),
+            rx,
+            reply_rx,
+            BufferedExecutionCancellation::new(cancellation, Some(ticket.clone())),
+        );
+        drop(response);
+        let error = transport
+            .request(AiHttpRequest::post_json(
+                "stub",
+                "http://127.0.0.1:0",
+                "{}".into(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("query_cancelled"), "{error}");
+        assert_eq!(error.attempt_count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_deadline_only_applies_to_admission() {
+        let server = Arc::new(
+            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+                .with_http_execution_workers(1)
+                .with_handler_timeout(Duration::from_millis(100)),
+        );
+        server.set_test_slow_inject_ms(240);
+        let request = |path: &'static str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap()
+        };
+        for path in ["/ai/ask", "/v1/ai/ask", "/ai/ask/stream"] {
+            let response = server
+                .handle_edge_request(request(path), HttpTransport::Http)
+                .await;
+            assert_eq!(response.status(), 400, "{path}");
+        }
+        let other = server
+            .handle_edge_request(request("/ai/prompt"), HttpTransport::Http)
+            .await;
+        assert_eq!(other.status(), 503);
+        let body = axum::body::to_bytes(other.into_body(), 8192).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("handler_deadline_exceeded"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ask_controls_are_validated_before_streaming() {
+        let server = Arc::new(RedDBServer::new(
+            crate::runtime::RedDBRuntime::in_memory().unwrap(),
+        ));
+        for controls in [
+            r#""thread":"expired""#,
+            r#""effort":"auto""#,
+            r#""budget_usd":"1.0000001""#,
+            r#""budget_usd":0.1"#,
+            r#""budget_usd":"-1""#,
+        ] {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/ai/ask/stream")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"question":"q","provider":"openai",{controls}}}"#
+                )))
+                .unwrap();
+            let response = server
+                .handle_edge_request(request, HttpTransport::Http)
+                .await;
+            if controls.contains("thread") {
+                assert!(response.status().is_client_error(), "{response:?}");
+                continue;
+            }
+            assert_eq!(response.status(), 400);
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains("budget_usd") || text.contains("effort"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn aborted_http_future_cancels_worker_and_marks_readiness_unready() {
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime)
@@ -2012,8 +2279,8 @@ mod tests {
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let _cancellation_scope = cancellation.install();
         drop(BufferedExecutionCancellation::new(
-            &cancellation,
-            Some(&ticket),
+            cancellation.clone(),
+            Some(ticket.clone()),
         ));
 
         assert!(
