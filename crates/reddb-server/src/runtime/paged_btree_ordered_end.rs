@@ -1384,13 +1384,18 @@ impl IndexStore {
             || snapshot.serializable_reader.is_some()
             || snapshot.requires_index_fallback
             || !snapshot.own_xids.is_empty()
-            || !snapshot.snapshot.in_progress.is_empty()
+            || snapshot
+                .manager
+                .snapshot_hides_real_writers(&snapshot.snapshot)
             || !snapshot.manager.is_idle_for_point_read()
         {
             return Ok(None);
         }
         let fresh = snapshot.manager.fresh_read_snapshot();
-        if !fresh.in_progress.is_empty() || snapshot.snapshot.xid != fresh.xid {
+        if snapshot.manager.snapshot_hides_real_writers(&fresh)
+            || snapshot.snapshot.xid != fresh.xid
+            || snapshot.snapshot.in_progress != fresh.in_progress
+        {
             return Ok(None);
         }
         if self.indexed_mutation_active_for(req.table) {

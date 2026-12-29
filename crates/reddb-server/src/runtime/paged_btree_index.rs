@@ -2572,53 +2572,8 @@ impl RuntimeBtreeIndex {
             )?;
             return Ok(found.map(|()| HashCandidates::owned(ids, Box::new(output))));
         }
-        let needs_scan = std::cell::Cell::new(false);
-        let mut accept = |entity: &UnifiedEntity| -> Result<(), StoreError> {
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
-            if required_bytes > read_bytes_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            // WAL recovery may retire a row referenced by the last published
-            // tree before its replacement is present in the runtime overlay.
-            // Ignoring that posting would make an incomplete range authoritative.
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
-            {
-                needs_scan.set(true);
-                return Ok(());
-            }
-            let Some(length) = self.projection.project(entity, &mut key)? else {
-                return Ok(());
-            };
-            for scope in &range.families {
-                match scope.admits(&key[..length]) {
-                    Some(true) => {}
-                    Some(false) => return Ok(()),
-                    None => {
-                        needs_scan.set(true);
-                        return Ok(());
-                    }
-                }
-            }
-            if range.contains(&key[..length]) {
-                if ids.len() == ids_max {
-                    return Err(StoreError::ReadLimitExceeded {
-                        required_bytes: read_bytes_max
-                            .saturating_add(std::mem::size_of::<EntityId>()),
-                        limit_bytes: read_bytes_max,
-                    });
-                }
-                ids.push(entity.id);
-            }
-            Ok(())
-        };
-
         let mut posting = [0; SECONDARY_KEY_BYTES_MAX];
-        // Every candidate costs a separate verified read of its row, far more
-        // than that row costs a walk of the collection, and this read holds
+        // Every candidate costs a verified read of its row and this read holds
         // the publication fence throughout. A range that covers a sizeable
         // part of the collection is answered by the walk instead. Counting
         // stops at the bound, so it never costs more than the range it admits.
@@ -2668,6 +2623,10 @@ impl RuntimeBtreeIndex {
             })
             .peekable();
         let has_touched = !overlay.touched.is_empty();
+        let mut ordered_candidates = Vec::new();
+        ordered_candidates
+            .try_reserve(counted.min(ids_max))
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
         loop {
             let take_physical = match (physical, live.peek()) {
                 (Some((length, _)), Some((live_key, _))) => posting[..length] <= **live_key,
@@ -2685,20 +2644,132 @@ impl RuntimeBtreeIndex {
             } else {
                 live.next().expect("live candidate is present").1
             };
-            if let Some(entity) = manager.try_get(entity_id, read_bytes_max)? {
-                accept(&entity)?;
-            } else {
-                // A persisted posting without its physical row cannot prove
-                // that the indexed range is empty or complete.
-                needs_scan.set(true);
+            if ordered_candidates.len() == ids_max {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes: counted
+                        .max(ids_max.saturating_add(1))
+                        .saturating_mul(std::mem::size_of::<EntityId>()),
+                    limit_bytes: read_bytes_max,
+                });
             }
+            ordered_candidates.push(entity_id);
         }
+        if ordered_candidates.is_empty() {
+            return Ok(Some(HashCandidates::owned(ids, Box::new(output))));
+        }
+
+        // Probe primary-table records in physical EntityId order via a single
+        // leaf-sharing `SortedRecordProbe` with selective projected decode so
+        // ordered BTREE range scans avoid N repeated root-to-leaf descents and
+        // skip decompressing wide non-indexed columns.
+        let mut sorted_ids = if preserve_index_order {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(ordered_candidates.len())
+                .map_err(|error| StoreError::Serialization(error.to_string()))?;
+            copy.extend_from_slice(&ordered_candidates);
+            copy
+        } else {
+            std::mem::take(&mut ordered_candidates)
+        };
+        sorted_ids.sort_unstable();
+        sorted_ids.dedup();
+
+        let mut accepted = Vec::new();
+        accepted
+            .try_reserve_exact(sorted_ids.len())
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
+        accepted.resize(sorted_ids.len(), false);
+
+        let projection_safe = !self.projection.is_document
+            && !self.projection.columns.is_empty()
+            && !self.projection.columns.iter().any(|c| c.contains('.'))
+            && !manager
+                .column_schema()
+                .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")));
+        let needed_refs: Vec<&str> = if projection_safe {
+            self.projection.columns.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+
+        let needs_scan = std::cell::Cell::new(false);
+        manager.try_visit_ids_projected(
+            &sorted_ids,
+            read_bytes_max,
+            &needed_refs,
+            |pos, entity_opt| {
+                let Some(entity) = entity_opt else {
+                    // A persisted posting without its physical row cannot prove
+                    // that the indexed range is empty or complete.
+                    needs_scan.set(true);
+                    return Ok(false);
+                };
+                let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+                if required_bytes > read_bytes_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                // WAL recovery may retire a row referenced by the last published
+                // tree before its replacement is present in the runtime overlay.
+                // Ignoring that posting would make an incomplete range authoritative.
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
+                {
+                    needs_scan.set(true);
+                    return Ok(false);
+                }
+                let Some(length) = self.projection.project(&entity, &mut key)? else {
+                    return Ok(true);
+                };
+                for scope in &range.families {
+                    match scope.admits(&key[..length]) {
+                        Some(true) => {}
+                        Some(false) => return Ok(true),
+                        None => {
+                            needs_scan.set(true);
+                            return Ok(false);
+                        }
+                    }
+                }
+                if range.contains(&key[..length]) {
+                    accepted[pos] = true;
+                }
+                Ok(true)
+            },
+        )?;
         if needs_scan.get() {
             return Ok(None);
         }
-        if !preserve_index_order {
-            ids.sort_unstable();
-            ids.dedup();
+        if preserve_index_order {
+            for entity_id in ordered_candidates {
+                if let Ok(pos) = sorted_ids.binary_search(&entity_id) {
+                    if accepted[pos] {
+                        if ids.len() == ids_max {
+                            return Err(StoreError::ReadLimitExceeded {
+                                required_bytes: read_bytes_max
+                                    .saturating_add(std::mem::size_of::<EntityId>()),
+                                limit_bytes: read_bytes_max,
+                            });
+                        }
+                        ids.push(entity_id);
+                    }
+                }
+            }
+        } else {
+            for (entity_id, keep) in sorted_ids.into_iter().zip(accepted) {
+                if keep {
+                    if ids.len() == ids_max {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes: read_bytes_max
+                                .saturating_add(std::mem::size_of::<EntityId>()),
+                            limit_bytes: read_bytes_max,
+                        });
+                    }
+                    ids.push(entity_id);
+                }
+            }
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
