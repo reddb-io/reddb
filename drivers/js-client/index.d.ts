@@ -201,6 +201,13 @@ export interface KvWatchEvent {
   dropped_event_count: number
 }
 
+export interface KvWatchOptions {
+  collection?: string
+  sinceLsn?: number | bigint
+  limit?: number
+  onCursor?: (nextLsn: bigint) => void | Promise<void>
+}
+
 export class KvClient {
   put(
     key: string,
@@ -217,14 +224,8 @@ export class KvClient {
     items: Array<{ key: string; value: unknown }>
   }>
   invalidateTags(tags: string[], options?: { collection?: string }): Promise<number>
-  watch(
-    key: string,
-    options?: { collection?: string; sinceLsn?: number; limit?: number },
-  ): AsyncIterable<KvWatchEvent>
-  watchPrefix(
-    prefix: string,
-    options?: { collection?: string; sinceLsn?: number; limit?: number },
-  ): AsyncIterable<KvWatchEvent>
+  watch(key: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
+  watchPrefix(prefix: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
 }
 
 export interface DocumentInsertResult<T extends Record<string, unknown> = Record<string, unknown>> {
