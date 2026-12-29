@@ -163,6 +163,28 @@ for (const trial of ['true', 'false']) {
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
 
+    def test_only_arm_static_trial_keeps_pgo_dependencies(self):
+        job = RELEASE['jobs']['build-static']
+        cache = next(s['with'] for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
+        self.assertNotIn('cache-workspace-crates', cache)
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const [job, cache] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+for (const trial of ['true', 'false', '']) {
+  for (const target of ['aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl']) {
+    const ctx = {matrix:{target}, needs:{plan:{outputs:{native_trial:trial}}}};
+    const render = text => text.replace(/\$\{\{(.*?)\}\}/g, (_, expr) => vm.runInNewContext(expr, ctx));
+    ctx.env = {CACHE_PGO_DEPS:render(job.env.CACHE_PGO_DEPS)};
+    const enabled = trial === 'true' && target.startsWith('aarch64');
+    assert.equal(ctx.env.CACHE_PGO_DEPS, String(enabled));
+    assert.equal(render(cache['shared-key']), (enabled ? 'trial-pgo-musl-' : 'release-musl-') + target);
+    assert.equal(render(cache['cache-on-failure']), String(!enabled));
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job, cache]), text=True, check=True)
+
     def test_parallel_native_builds_and_async_docs(self):
         jobs = RELEASE['jobs']
         self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
