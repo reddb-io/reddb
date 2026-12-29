@@ -166,6 +166,7 @@ const FINDS_NOTHING: &[&str] = &[
     "JSON_EXTRACT_PATH_TEXT('{}', 'a')",
     "JSONB_EXTRACT_PATH_TEXT('{}', 'a')",
     "JSON_SET('[]', '$[4294967296]', n)",
+    "JSON_TYPE('{}', '$.a')",
     "KV('red.config', 'none')",
     "NULLIF(n, n)",
     "PG_ADVISORY_LOCK(n)",

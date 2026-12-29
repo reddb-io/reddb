@@ -27,6 +27,9 @@ use reddb_rql::sql_lowering::{
     effective_table_group_by_exprs, effective_table_having_filter, effective_table_projections,
 };
 
+#[path = "rid_lookup.rs"]
+mod rid_lookup;
+
 thread_local! {
     static LAST_SEGMENT_SCAN_STATS: std::cell::Cell<SegmentScanStats> =
         const { std::cell::Cell::new(SegmentScanStats {
@@ -2754,17 +2757,15 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── FAST PATH: `WHERE rid IN (...)` resolves O(k) candidates directly ──
-    if !is_universal_query_source(&query.table) {
-        if let Some(candidate_ids) =
-            super::helpers::extract_entity_ids_in_from_filter(&effective_filter)
-        {
-            if candidate_ids.is_empty() {
-                cluster_scatter_read_mark_enforced(&query.table);
-                return Ok(Vec::new());
-            }
-            return execute_table_plan_with_candidates(db, query, Some(&candidate_ids));
-        }
+    // ── FAST PATH: `WHERE rid IN (...)` direct primary-B-tree point lookups ──
+    if let Some(records) = rid_lookup::try_execute_rid_in_lookup(
+        db,
+        query,
+        effective_filter.as_ref(),
+        &effective_projections,
+        uses_document_projection,
+    )? {
+        return Ok(records);
     }
 
     let filter_touches_masked = effective_filter.as_ref().is_some_and(|filter| {

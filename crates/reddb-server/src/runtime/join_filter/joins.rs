@@ -1374,6 +1374,257 @@ pub(crate) fn runtime_graph_join_probe_indexes(
     candidates.into_iter().collect()
 }
 
+/// Hash-join key for expression equi-joins (`lhs_expr = rhs_expr`).
+///
+/// Back-of-the-envelope data-plane sketch:
+/// Evaluating `lhs_expr` once per left row (N) and `rhs_expr` once per right
+/// row (M) with flat linked-list hash buckets gives O(N + M) key evaluations
+/// plus O(matches) merges (~5-15 ms on 2,000 x 2,000 rows) instead of O(N x M)
+/// nested-loop re-evaluation (4,000,000 expression evaluations, stalling for
+/// minutes when `rhs_expr` parses JSON).
+///
+/// Each variant normalizes a cross-type equality family (`Integer`/`BigInt`/
+/// `UnsignedInteger`/whole `Float`/`Timestamp`/`Duration`) so equal values
+/// always land in the same bucket. Every bucket hit is still verified with
+/// `compare_runtime_values(..., CompareOp::Eq)` so collisions never emit false
+/// positives.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum ExprJoinHashKey {
+    Int(i128),
+    Float(u64),
+    Bool(bool),
+    Text(std::sync::Arc<str>),
+    TimestampMs(i64),
+    Date(i32),
+    Time(u32),
+    RowOrVectorRef(std::sync::Arc<str>, u64),
+    DocRef(std::sync::Arc<str>, u64),
+}
+
+enum ExprJoinKeyOutcome {
+    /// SQL NULL (or NaN) — never matches any row in an equi-join.
+    Null,
+    /// Hashable key with exact equality-class bucket parity.
+    Key(ExprJoinHashKey),
+    /// Value relies on cross-type coercion (e.g. UUID/Decimal/Enum/Secret);
+    /// decline before emitting any rows so the caller falls back cleanly.
+    Unsupported,
+}
+
+fn classify_expr_join_key(value: &Value) -> ExprJoinKeyOutcome {
+    match value {
+        Value::Null => ExprJoinKeyOutcome::Null,
+        Value::Integer(n) | Value::BigInt(n) => {
+            ExprJoinKeyOutcome::Key(ExprJoinHashKey::Int(i128::from(*n)))
+        }
+        Value::UnsignedInteger(n) => ExprJoinKeyOutcome::Key(ExprJoinHashKey::Int(i128::from(*n))),
+        Value::Timestamp(n) | Value::Duration(n) => {
+            ExprJoinKeyOutcome::Key(ExprJoinHashKey::Int(i128::from(*n)))
+        }
+        Value::Float(f) => {
+            if f.is_nan() {
+                ExprJoinKeyOutcome::Null
+            } else if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= i64::MIN as f64
+                && *f < 9_223_372_036_854_775_808.0
+            {
+                ExprJoinKeyOutcome::Key(ExprJoinHashKey::Int(i128::from(*f as i64)))
+            } else if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= 0.0
+                && *f < 18_446_744_073_709_551_616.0
+            {
+                ExprJoinKeyOutcome::Key(ExprJoinHashKey::Int(i128::from(*f as u64)))
+            } else {
+                let normalized = if *f == 0.0 { 0.0_f64 } else { *f };
+                ExprJoinKeyOutcome::Key(ExprJoinHashKey::Float(normalized.to_bits()))
+            }
+        }
+        Value::Boolean(b) => ExprJoinKeyOutcome::Key(ExprJoinHashKey::Bool(*b)),
+        Value::Text(text) => {
+            ExprJoinKeyOutcome::Key(ExprJoinHashKey::Text(std::sync::Arc::clone(text)))
+        }
+        Value::TimestampMs(ms) => ExprJoinKeyOutcome::Key(ExprJoinHashKey::TimestampMs(*ms)),
+        Value::Date(days) => ExprJoinKeyOutcome::Key(ExprJoinHashKey::Date(*days)),
+        Value::Time(ms) => ExprJoinKeyOutcome::Key(ExprJoinHashKey::Time(*ms)),
+        Value::RowRef(table, id) | Value::VectorRef(table, id) => ExprJoinKeyOutcome::Key(
+            ExprJoinHashKey::RowOrVectorRef(std::sync::Arc::clone(table), *id),
+        ),
+        Value::DocRef(table, id) => {
+            ExprJoinKeyOutcome::Key(ExprJoinHashKey::DocRef(std::sync::Arc::clone(table), *id))
+        }
+        _ => ExprJoinKeyOutcome::Unsupported,
+    }
+}
+
+/// Expression equi-join executed as an O(N + M) hash join.
+///
+/// Evaluates `eval_right_key` once per right row and `eval_left_key` once per
+/// left row, respecting memory-admission budgets and SQL `NULL != NULL`
+/// non-matching semantics. Returns `Ok(true)` when executed, or `Ok(false)`
+/// (with zero rows emitted to `records`) if memory admission declines or an
+/// exotic cross-type coercion value requires the general nested-loop path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_runtime_expr_hash_join<EL, ER, AM>(
+    runtime: &RedDBRuntime,
+    left_query: &TableQuery,
+    left_records: &[UnifiedRecord],
+    right_records: &[UnifiedRecord],
+    right_alias_or_name: Option<&str>,
+    join_type: JoinType,
+    mut eval_left_key: EL,
+    mut eval_right_key: ER,
+    mut accept_merged: AM,
+    records: &mut dyn JoinOutput,
+) -> RedDBResult<bool>
+where
+    EL: FnMut(&UnifiedRecord) -> RedDBResult<Option<Value>>,
+    ER: FnMut(&UnifiedRecord) -> RedDBResult<Option<Value>>,
+    AM: FnMut(&UnifiedRecord) -> RedDBResult<bool>,
+{
+    assert!(
+        matches!(
+            join_type,
+            JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter | JoinType::FullOuter
+        ),
+        "invariant: expression hash join requires an equi-join type"
+    );
+
+    if left_records.is_empty() || right_records.is_empty() {
+        let mut merger = JoinRecordMerger::new(left_query, right_alias_or_name);
+        if matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
+            for left_record in left_records {
+                crate::runtime::function_budget::charge(1)?;
+                records.push(merger.merge(Some(left_record), None))?;
+            }
+        }
+        if matches!(join_type, JoinType::RightOuter | JoinType::FullOuter) {
+            for right_record in right_records {
+                crate::runtime::function_budget::charge(1)?;
+                records.push(merger.merge(None, Some(right_record)))?;
+            }
+        }
+        return Ok(true);
+    }
+
+    if right_records.len() >= u32::MAX as usize {
+        return Ok(false);
+    }
+
+    // Reserve hash-table + evaluated-key workspace against the query buffer
+    // admission ledger before allocating.
+    let key_slot_bytes = std::mem::size_of::<Option<(ExprJoinHashKey, Value)>>();
+    let estimated_bytes = right_records
+        .len()
+        .saturating_mul(key_slot_bytes.saturating_add(std::mem::size_of::<u32>() + 32))
+        .saturating_add(left_records.len().saturating_mul(key_slot_bytes))
+        .max(64);
+    let Some(_reservation) = runtime.try_reserve_query_buffer(estimated_bytes) else {
+        return Ok(false);
+    };
+
+    // Pre-evaluate both sides before emitting a single row so an unsupported
+    // value type on either side can fall back cleanly without duplicate output.
+    let mut right_keys: Vec<Option<(ExprJoinHashKey, Value)>> =
+        Vec::with_capacity(right_records.len());
+    for right_record in right_records {
+        crate::runtime::function_budget::charge(1)?;
+        match eval_right_key(right_record)? {
+            None => right_keys.push(None),
+            Some(value) => match classify_expr_join_key(&value) {
+                ExprJoinKeyOutcome::Null => right_keys.push(None),
+                ExprJoinKeyOutcome::Key(key) => right_keys.push(Some((key, value))),
+                ExprJoinKeyOutcome::Unsupported => return Ok(false),
+            },
+        }
+    }
+
+    let mut left_keys: Vec<Option<(ExprJoinHashKey, Value)>> =
+        Vec::with_capacity(left_records.len());
+    for left_record in left_records {
+        crate::runtime::function_budget::charge(1)?;
+        match eval_left_key(left_record)? {
+            None => left_keys.push(None),
+            Some(value) => match classify_expr_join_key(&value) {
+                ExprJoinKeyOutcome::Null => left_keys.push(None),
+                ExprJoinKeyOutcome::Key(key) => left_keys.push(Some((key, value))),
+                ExprJoinKeyOutcome::Unsupported => return Ok(false),
+            },
+        }
+    }
+
+    // Build flat linked-list hash buckets with SipHash (safe for user-controlled
+    // strings). Iterating in reverse preserves ascending right-row emission order.
+    let mut heads: HashMap<ExprJoinHashKey, u32> = HashMap::with_capacity(right_records.len());
+    let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_records.len()];
+    for (idx, slot) in right_keys.iter().enumerate().rev() {
+        let Some((key, _)) = slot else {
+            continue;
+        };
+        let idx_u32 = u32::try_from(idx).expect("invariant: right index fits in u32");
+        if let Some(head) = heads.get_mut(key) {
+            next[idx] = *head;
+            *head = idx_u32;
+        } else {
+            heads.insert(key.clone(), idx_u32);
+        }
+    }
+
+    let need_matched_right = matches!(join_type, JoinType::RightOuter | JoinType::FullOuter);
+    let mut matched_right = if need_matched_right {
+        vec![false; right_records.len()]
+    } else {
+        Vec::new()
+    };
+    let mut merger = JoinRecordMerger::new(left_query, right_alias_or_name);
+    records.reserve(left_records.len().min(right_records.len()));
+
+    for (left_idx, left_record) in left_records.iter().enumerate() {
+        crate::runtime::function_budget::charge(1)?;
+        let mut matched = false;
+        if let Some((left_hash_key, left_val)) = &left_keys[left_idx] {
+            if let Some(&head) = heads.get(left_hash_key) {
+                let mut cur = head;
+                while cur != FLAT_CHAIN_END {
+                    crate::runtime::function_budget::charge(1)?;
+                    let right_idx = cur as usize;
+                    let (_, right_val) = right_keys[right_idx]
+                        .as_ref()
+                        .expect("invariant: indexed right slot carries evaluated key");
+                    refuse_unnamed_variant(left_val, right_val)?;
+                    if compare_runtime_values(left_val, right_val, CompareOp::Eq) {
+                        let merged =
+                            merger.merge(Some(left_record), Some(&right_records[right_idx]));
+                        if accept_merged(&merged)? {
+                            matched = true;
+                            if need_matched_right {
+                                matched_right[right_idx] = true;
+                            }
+                            records.push(merged)?;
+                        }
+                    }
+                    cur = next[right_idx];
+                }
+            }
+        }
+        if !matched && matches!(join_type, JoinType::LeftOuter | JoinType::FullOuter) {
+            records.push(merger.merge(Some(left_record), None))?;
+        }
+    }
+
+    if need_matched_right {
+        for (matched, right_record) in matched_right.into_iter().zip(right_records.iter()) {
+            crate::runtime::function_budget::charge(1)?;
+            if !matched {
+                records.push(merger.merge(None, Some(right_record)))?;
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 pub(crate) fn execute_runtime_full_scan_join(
     left_query: &TableQuery,
     left_records: &[UnifiedRecord],
