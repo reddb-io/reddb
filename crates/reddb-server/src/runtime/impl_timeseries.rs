@@ -4804,15 +4804,18 @@ mod hydration_tests {
         rt.execute_query("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'")
             .unwrap();
         let base = 1_799_944_463_820_000_000i64;
+        let mut seed = 42_u64;
+        let overflow: String = (0..32768)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                char::from(b'A' + (seed >> 59) as u8)
+            })
+            .collect();
         for start in (0..1025).step_by(205) {
             let rows = (start..start + 205)
                 .map(|i| {
                     let ts = base + if i == 1024 { 1 } else { i };
-                    let payload = if i == 2 {
-                        "x".repeat(32768)
-                    } else {
-                        String::new()
-                    };
+                    let payload = if i == 2 { overflow.as_str() } else { "" };
                     format!("({ts}, {i}, '{payload}')")
                 })
                 .collect::<Vec<_>>()
