@@ -1184,7 +1184,7 @@ mod tests {
     #[test]
     fn cold_replica_promotes_and_publishes_one_counter_transaction() {
         use crate::replication::cdc::ChangeRecord;
-        use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
+        use crate::replication::logical::{ApplyMode, ApplyOutcome, LogicalChangeApplier};
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
         use std::time::{Duration, Instant};
@@ -1297,10 +1297,11 @@ mod tests {
             }));
         }
         let replay = LogicalChangeApplier::new(before);
-        for _ in 0..2 {
-            replay
+        for expected in [ApplyOutcome::Applied, ApplyOutcome::Idempotent] {
+            let outcome = replay
                 .apply(&original.db(), &update, ApplyMode::Replica)
                 .expect("replay consolidation");
+            assert_eq!(outcome, expected);
             check(&original, (17.0, 0), true);
         }
         drop(replica);

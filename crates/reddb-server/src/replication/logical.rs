@@ -3026,7 +3026,16 @@ mod tests {
                     marker.data.as_row().expect("row").get_field("applied"),
                     Some(&Value::Boolean(applied))
                 );
-                assert_eq!(metadata.is_some(), applied);
+                let expected = if applied {
+                    crate::json!({"source":"after"})
+                } else {
+                    crate::json!({})
+                };
+                assert_eq!(
+                    crate::application::entity::metadata_to_json(&metadata.unwrap_or_default()),
+                    expected,
+                    "marker metadata: batch={batch}, progress={progress}, applied={applied}"
+                );
                 let metadata = store
                     .try_get_metadata("wallets", id, usize::MAX)
                     .expect("read metadata")
