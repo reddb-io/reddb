@@ -511,65 +511,6 @@ impl RedDBRuntime {
         Err(RedDBError::Query(format!("unknown table function: {name}")))
     }
 
-    fn execute_components_tvf(
-        &self,
-        _collection: &str,
-    ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        use crate::storage::engine::graph_algorithms;
-        use crate::storage::query::unified::UnifiedResult;
-        use reddb_types::Value;
-
-        let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
-
-        let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-        let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
-            .iter_all_edges()
-            .into_iter()
-            .map(|e| (e.source_id, e.target_id, e.weight))
-            .collect();
-
-        let assignment = graph_algorithms::connected_components(&nodes, &edges);
-
-        let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "island_id".into()]);
-        for (node_id, island_id) in assignment {
-            let mut record = UnifiedRecord::new();
-            record.set("node_id", Value::text(node_id));
-            record.set("island_id", Value::Integer(island_id as i64));
-            result.push(record);
-        }
-        Ok(result)
-    }
-
-    fn execute_louvain_tvf(
-        &self,
-        _collection: &str,
-        resolution: f64,
-    ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        use crate::storage::engine::graph_algorithms;
-        use crate::storage::query::unified::UnifiedResult;
-        use reddb_types::Value;
-
-        let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
-
-        let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-        let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
-            .iter_all_edges()
-            .into_iter()
-            .map(|e| (e.source_id, e.target_id, e.weight))
-            .collect();
-
-        let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
-
-        let mut result = UnifiedResult::with_columns(vec!["node_id".into(), "community_id".into()]);
-        for (node_id, community_id) in assignment {
-            let mut record = UnifiedRecord::new();
-            record.set("node_id", Value::text(node_id));
-            record.set("community_id", Value::Integer(community_id as i64));
-            result.push(record);
-        }
-        Ok(result)
-    }
-
     fn centrality_result(
         rows: Vec<(String, f64)>,
     ) -> crate::storage::query::unified::UnifiedResult {

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{RedDBOptions, RedDBResult};
-use crate::auth::middleware::{check_permission, AuthResult, AuthSource};
+use crate::auth::middleware::{AuthResult, AuthSource};
 use crate::auth::store::AuthStore;
 use crate::auth::Role;
 use crate::health::{HealthProvider, HealthState};
@@ -41,9 +41,7 @@ use crate::server::handlers_auth::{
     api_key_deadline, create_api_key_for, create_user_for, delete_user_for, revoke_api_key_for,
     AccountCaller, AuthCaller,
 };
-use crate::storage::unified::devx::refs::{NodeRef, TableRef};
-use crate::storage::unified::{Metadata, MetadataValue};
-use crate::storage::{EntityData, EntityId, UnifiedEntity};
+use crate::storage::{EntityId, UnifiedEntity};
 use crate::transport::ingress_connection::IngressConnection;
 use prost::Message;
 use reddb_types::Value;

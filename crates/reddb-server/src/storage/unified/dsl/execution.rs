@@ -6,7 +6,7 @@ use crate::runtime::RedDBRuntime;
 use crate::storage::engine::{DistanceMetric, HnswConfig, HnswIndex};
 use crate::storage::query::unified::ExecutionError;
 
-use super::super::entity::{EntityData, EntityId, EntityKind, RefType, UnifiedEntity};
+use super::super::entity::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use super::super::store::UnifiedStore;
 use super::builders::{
     CrossModalMatch, GraphQueryBuilder, GraphStartPoint, HybridQueryBuilder, JoinPhase, JoinStep,

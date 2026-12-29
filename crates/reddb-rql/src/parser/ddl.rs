@@ -1960,10 +1960,6 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn check_ttl_keyword(&self) -> bool {
-        matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ttl"))
-    }
-
     fn parse_bool_assign(&mut self) -> Result<bool, ParseError> {
         self.expect(Token::Eq)?;
         match self.peek() {
@@ -2219,18 +2215,6 @@ impl<'a> Parser<'a> {
             provider,
             model,
         })
-    }
-
-    fn expect_ident_ci_ddl(&mut self, expected: &str) -> Result<(), ParseError> {
-        if self.consume_ident_ci(expected)? {
-            Ok(())
-        } else {
-            Err(ParseError::expected(
-                vec![expected],
-                self.peek(),
-                self.position(),
-            ))
-        }
     }
 
     fn parse_create_table_ttl_clause(&mut self) -> Result<Option<u64>, ParseError> {

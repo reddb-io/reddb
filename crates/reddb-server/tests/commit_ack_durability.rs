@@ -268,12 +268,6 @@ fn redwire_reply(runtime: &RedDBRuntime, frames: &[Frame]) -> Frame {
         })
 }
 
-fn primary_with_jobs() -> RedDBRuntime {
-    let runtime = primary();
-    create_jobs(&runtime);
-    runtime
-}
-
 fn create_jobs(runtime: &RedDBRuntime) {
     for sql in [
         "CREATE QUEUE jobs WORK",

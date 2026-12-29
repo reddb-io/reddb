@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::replication::bookmark::CausalBookmark;
-use crate::replication::election::{Member, MemberKind, VotingState};
+use crate::replication::election::{Member, MemberKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReplicaClass {

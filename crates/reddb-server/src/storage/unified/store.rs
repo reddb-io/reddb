@@ -13,9 +13,9 @@ use super::entity::{
     TimeSeriesPointKind, UnifiedEntity,
 };
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
-use super::metadata::{Metadata, MetadataFilter, MetadataValue};
+use super::metadata::{Metadata, MetadataFilter};
 use crate::api::{DurabilityMode, GroupCommitOptions};
-use crate::physical::{ManifestEvent, ManifestEventKind};
+use crate::physical::ManifestEvent;
 use crate::storage::engine::pager::PagerError;
 use crate::storage::engine::{BTree, BTreeError, Pager, PagerConfig, PhysicalFileHeader};
 use crate::storage::primitives::encoding::read_varu64;
@@ -402,7 +402,6 @@ pub(crate) use checkpoint_delta::{
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
-pub use commit::DurableWalCommitBatch;
 pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::{PacedPrimaryTelemetry, PreparedPrimary};
 #[cfg(test)]
@@ -484,7 +483,6 @@ pub mod secondary_index;
 
 use self::commit::StoreCommitCoordinator;
 pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard, TheseRows};
-use self::native_helpers::*;
 
 #[cfg(test)]
 mod shared_state_tests {

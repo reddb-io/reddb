@@ -221,37 +221,6 @@ impl<'rt> MutationEngine<'rt> {
         }
     }
 
-    pub(crate) fn apply_columnar(
-        &self,
-        collection: String,
-        schema: Arc<Vec<String>>,
-        rows: Vec<Vec<Value>>,
-    ) -> RedDBResult<MutationResult> {
-        let (result, pending) =
-            self.apply_columnar_inner(collection, schema, rows, ColumnarApplyHints::default())?;
-        debug_assert!(pending.is_none());
-        Ok(result)
-    }
-
-    pub(crate) fn apply_columnar_after_contract_unique(
-        &self,
-        collection: String,
-        schema: Arc<Vec<String>>,
-        rows: Vec<Vec<Value>>,
-    ) -> RedDBResult<MutationResult> {
-        let (result, pending) = self.apply_columnar_inner(
-            collection,
-            schema,
-            rows,
-            ColumnarApplyHints {
-                skip_contract_unique: true,
-                ..Default::default()
-            },
-        )?;
-        debug_assert!(pending.is_none());
-        Ok(result)
-    }
-
     pub(crate) fn apply_columnar_after_contract_unique_deferred(
         &self,
         collection: String,

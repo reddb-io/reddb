@@ -109,27 +109,6 @@ impl UnifiedExecutor {
             .or_else(|| Self::node_stored_property_value(node, property))
     }
 
-    fn node_property_value_by_id(&self, node_id: &str, property: &str) -> Option<Value> {
-        if property == "id" {
-            return Some(Value::text(node_id.to_string()));
-        }
-        if property == "label" {
-            if let Some(node) = self.graph.get_node(node_id).as_ref() {
-                return Some(Value::text(node.label.clone()));
-            }
-            return None;
-        }
-        if property == "type" || property == "node_type" {
-            return self
-                .graph
-                .get_node(node_id)
-                .map(|node| Value::text(node.node_type.as_str().to_string()));
-        }
-        self.node_properties
-            .get(node_id)
-            .and_then(|properties| properties.get(property).cloned())
-    }
-
     pub fn execute_on(
         graph: &GraphStore,
         query: &QueryExpr,

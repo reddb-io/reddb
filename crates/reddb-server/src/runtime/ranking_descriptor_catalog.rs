@@ -1,5 +1,5 @@
 use crate::api::{RedDBError, RedDBResult};
-use crate::storage::unified::{EntityData, UnifiedStore};
+use crate::storage::unified::UnifiedStore;
 use crate::utils::json::{parse_json, JsonValue};
 use reddb_types::Value;
 
@@ -328,15 +328,6 @@ pub fn save_sketch(
         &sketch_key(table, column),
         &crate::serde_json::Value::String(sketch.to_json().to_string()),
     );
-}
-
-pub fn load_sketch(
-    store: &UnifiedStore,
-    table: &str,
-    column: &str,
-) -> Option<super::score_sketch::ScoreSketch> {
-    let raw = read_latest_config_value(store, &sketch_key(table, column))?;
-    super::score_sketch::ScoreSketch::from_json_str(&raw)
 }
 
 fn load(store: &UnifiedStore) -> Vec<RankingDescriptor> {

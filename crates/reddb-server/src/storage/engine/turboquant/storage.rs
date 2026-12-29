@@ -1,7 +1,7 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 
-use super::assigner::{BlockAssigner, BlockPlacement};
+use super::assigner::BlockAssigner;
 
 pub const BLOCK_LANES: usize = 32;
 

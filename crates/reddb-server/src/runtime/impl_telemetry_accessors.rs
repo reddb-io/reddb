@@ -189,12 +189,6 @@ impl RedDBRuntime {
             .count_active_by_group(now_ns, ttl_ms)
     }
 
-    pub(crate) fn vector_introspection_registry(
-        &self,
-    ) -> &std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry> {
-        &self.inner.vector_introspection
-    }
-
     pub fn vector_introspection_snapshot(
         &self,
     ) -> Vec<crate::storage::vector::introspection::VectorIntrospection> {

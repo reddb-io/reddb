@@ -17,13 +17,11 @@ pub mod tokenization;
 pub mod ts_block_summary;
 pub(super) mod visibility_map;
 
-pub use bitmap_index::{BitmapColumnIndex, BitmapIndexManager, BitmapIndexStats};
 pub use column_block::{
     read_column_block, read_column_block_projected, write_column_block, ColumnBlockError,
     ColumnInput, DecodedColumn, DecodedColumnBlock, GranuleBloom, GranuleIndex, GranuleStats,
     COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1,
 };
-pub use context_index::{ContextIndex, ContextIndexStats, ContextPosting, ContextSearchHit};
 pub use devx::{
     BatchBuilder, BatchResult, DevXError, EdgeBuilder, IndexConfig, LinkedEntity,
     MetadataFilter as DevXMetadataFilter, NativeHeaderRepairPolicy,
@@ -59,7 +57,7 @@ pub use segment::{
     ColZone, SegmentConfig, SegmentError, SegmentId, SegmentState, SegmentStats, UnifiedSegment,
     ZoneColPred, ZoneColPredKind,
 };
-pub use segment_codec::{select_codecs, ColumnSemantics};
+pub use segment_codec::ColumnSemantics;
 pub(crate) use store::DeferredStoreWalActions;
 pub use store::{StoreError, StoreStats, UnifiedStore, UnifiedStoreConfig};
 pub use ts_block_summary::{

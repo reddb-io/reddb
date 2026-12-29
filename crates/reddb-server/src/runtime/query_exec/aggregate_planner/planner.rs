@@ -127,15 +127,3 @@ fn canonical_group_key(value: &Value) -> GroupKey {
         None => GroupKey::Fallback(format!("{:?}", value)),
     }
 }
-
-pub(crate) fn op_is_supported(op: AggregateOp) -> bool {
-    matches!(
-        op,
-        AggregateOp::CountStar
-            | AggregateOp::CountColumn
-            | AggregateOp::Sum
-            | AggregateOp::Avg
-            | AggregateOp::Min
-            | AggregateOp::Max
-    )
-}

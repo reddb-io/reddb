@@ -202,27 +202,12 @@ impl GraphAdjacencyIndex {
         *self.edge_count.write() = 0;
         *self.node_count.write() = 0;
     }
-
-    fn update_node_count(&self) {
-        let out_nodes: HashSet<_> = self.outgoing.read().keys().copied().collect();
-        let in_nodes: HashSet<_> = self.incoming.read().keys().copied().collect();
-
-        let total: HashSet<_> = out_nodes.union(&in_nodes).collect();
-        *self.node_count.write() = total.len();
-    }
 }
 
 impl Default for GraphAdjacencyIndex {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct TokenPosition {
-    pub entity_id: EntityId,
-    pub field: String,
-    pub position: u32,
 }
 
 #[derive(Debug, Clone)]

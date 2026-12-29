@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use super::super::extended_ttl::{EffectiveExpiry, ExpiryDecision, ExtendedTtlPolicy};
+use super::super::extended_ttl::{EffectiveExpiry, ExtendedTtlPolicy};
 use super::cache::BlobCacheKey;
 use super::{BlobCacheHit, BlobCachePolicy};
 

@@ -815,24 +815,6 @@ pub(crate) fn runtime_iam_context(
     }
 }
 
-pub(crate) fn explicit_table_projection_columns(query: &reddb_rql::ast::TableQuery) -> Vec<String> {
-    use reddb_rql::ast::{FieldRef, Projection};
-
-    let mut columns = Vec::new();
-    for projection in reddb_rql::sql_lowering::effective_table_projections(query) {
-        match projection {
-            Projection::Column(column) | Projection::Alias(column, _) => {
-                push_unique(&mut columns, column)
-            }
-            Projection::Field(FieldRef::TableColumn { column, .. }, _) => {
-                push_unique(&mut columns, column)
-            }
-            _ => {}
-        }
-    }
-    columns
-}
-
 pub(crate) fn explicit_graph_projection_properties(
     query: &reddb_rql::ast::GraphQuery,
 ) -> Vec<String> {

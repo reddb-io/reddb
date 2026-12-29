@@ -1115,14 +1115,6 @@ impl<'a> Parser<'a> {
         Ok(idents)
     }
 
-    fn parse_dml_value_list(&mut self) -> Result<Vec<Value>, ParseError> {
-        self.parse_dml_expr_list()?
-            .into_iter()
-            .map(fold_expr_to_value)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|msg| ParseError::new(msg, self.position()))
-    }
-
     pub(super) fn parse_dml_expr_list(&mut self) -> Result<Vec<Expr>, ParseError> {
         let mut values = Vec::new();
         loop {

@@ -478,17 +478,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         self.store.delete_with_state(txn, queue, message_id)
     }
 
-    pub(crate) fn move_between_queues(
-        &self,
-        source: &str,
-        dest: &str,
-        side: QueueSide,
-        count: usize,
-        txn: &QueueTxn,
-    ) -> Result<usize> {
-        self.store.move_to_queue(txn, source, dest, side, count)
-    }
-
     fn record(&self, outcome: RetirementOutcome) {
         self.outcomes
             .lock()

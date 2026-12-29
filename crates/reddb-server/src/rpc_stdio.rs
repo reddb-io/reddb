@@ -252,11 +252,6 @@ impl Session {
         self.current_tx.as_mut()
     }
 
-    #[allow(dead_code)]
-    fn has_tx(&self) -> bool {
-        self.current_tx.is_some()
-    }
-
     fn insert_cursor(&mut self, cursor: Cursor) -> Result<u64, (&'static str, String)> {
         if self.cursors.len() >= MAX_CURSORS_PER_SESSION {
             return Err((

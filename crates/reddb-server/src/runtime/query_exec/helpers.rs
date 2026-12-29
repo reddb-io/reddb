@@ -20,26 +20,6 @@ pub(super) fn sealed_time_filter<'a>(
     crate::storage::query::planner::hypertable_pruning::sealed_time_filter(spec, alias, filter)
 }
 
-pub(crate) fn extract_equality_prefilter(filter: &Filter) -> Option<(String, Value)> {
-    use reddb_rql::ast::{CompareOp, FieldRef};
-    match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let col = match field {
-                FieldRef::TableColumn { column, .. } => column.clone(),
-                _ => return None,
-            };
-            if col.starts_with('_') {
-                return None;
-            }
-            Some((col, value.clone()))
-        }
-        Filter::And(left, right) => {
-            extract_equality_prefilter(left).or_else(|| extract_equality_prefilter(right))
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn extract_entity_id_from_filter(
     filter: &Option<reddb_rql::ast::Filter>,
 ) -> Option<u64> {

@@ -119,15 +119,6 @@ impl EntityColumnResolver {
             other => resolve_kind(other, entity),
         }
     }
-
-    pub fn is_all_fast(&self) -> bool {
-        self.kinds.iter().all(|k| {
-            !matches!(
-                k,
-                EntityFieldKind::DocumentPath(_) | EntityFieldKind::Unknown
-            )
-        })
-    }
 }
 
 pub(crate) fn resolve_kind<'a>(
@@ -499,14 +490,6 @@ impl CompiledEntityFilterDecision {
         match self {
             Self::Match => Ok(true),
             Self::Reject => Ok(false),
-            Self::NeedsFallback => fallback(),
-        }
-    }
-
-    pub fn resolve_with_fallback(self, fallback: impl FnOnce() -> bool) -> bool {
-        match self {
-            Self::Match => true,
-            Self::Reject => false,
             Self::NeedsFallback => fallback(),
         }
     }

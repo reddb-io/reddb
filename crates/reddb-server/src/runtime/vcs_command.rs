@@ -236,10 +236,6 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
     None
 }
 
-fn peek_top_level_as_of(sql: &str) -> Option<crate::application::vcs::AsOfSpec> {
-    peek_top_level_as_of_with_table(sql).map(|(spec, _)| spec)
-}
-
 pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
     match expr {
         QueryExpr::Table(t) => {

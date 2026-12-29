@@ -839,13 +839,6 @@ impl SortedCompositeIndex {
         Some(((p_ord, lo_ord), (p_ord, hi_ord)))
     }
 
-    fn extract_composite_key(
-        columns: &[String],
-        fields: &[(String, Value)],
-    ) -> Option<CompositeKey> {
-        Self::extract_composite_key_for_entity(columns, fields, false, EntityId::new(0))
-    }
-
     fn extract_composite_key_for_entity(
         columns: &[String],
         fields: &[(String, Value)],
@@ -2317,10 +2310,6 @@ pub(crate) fn value_to_sorted_key(val: &Value) -> Option<CanonicalKey> {
         CanonicalizedValue::Exact(key) => Some(key),
         CanonicalizedValue::Unsupported => None,
     }
-}
-
-pub(crate) fn sorted_key_to_value(key: CanonicalKey) -> Value {
-    key.into_value()
 }
 
 #[derive(Debug, Clone)]

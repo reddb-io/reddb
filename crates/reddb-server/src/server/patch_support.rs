@@ -72,12 +72,6 @@ pub(crate) fn parse_patch_payload(
     })
 }
 
-pub(crate) fn parse_patch_operations(
-    payload: &JsonValue,
-) -> Result<Vec<PatchOperation>, HttpResponse> {
-    parse_patch_operations_inner(payload).map_err(|err| patch_error_response(400, &err))
-}
-
 fn parse_patch_operations_inner(
     payload: &JsonValue,
 ) -> Result<Vec<PatchOperation>, PatchValidationError> {

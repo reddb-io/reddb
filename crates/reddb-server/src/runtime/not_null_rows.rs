@@ -1,5 +1,4 @@
 use reddb_rql::ast::AlterOperation;
-use reddb_types::Value;
 
 use super::index_store::index_field_value_from_entity;
 use super::*;

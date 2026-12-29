@@ -27,7 +27,6 @@ use crate::runtime::{
     RuntimeGraphTraversalStrategy, RuntimeQueryResult,
 };
 use crate::storage::engine::PhysicalFileHeader;
-use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
 use crate::storage::unified::devx::{
     NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection, PhysicalAuthorityStatus,
 };

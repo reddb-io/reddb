@@ -16,7 +16,6 @@ use reddb::runtime::ai::local_embedding::{
 };
 use reddb::server::RedDBServer;
 use reddb::{RedDBResult, RedDBRuntime};
-use reddb_types::Value;
 
 fn backend_lock() -> &'static Mutex<()> {
     super::support::backend_lock()

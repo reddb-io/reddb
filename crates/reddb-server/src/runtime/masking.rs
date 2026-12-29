@@ -616,23 +616,6 @@ fn kept_policy_admits(db: &RedDB, table: &str, entity: &UnifiedEntity) -> bool {
 }
 
 #[inline]
-pub(crate) fn mask_entity_ref<'a>(
-    table: &str,
-    entity: &'a UnifiedEntity,
-    fallback_schema: Option<&[String]>,
-) -> Cow<'a, UnifiedEntity> {
-    if !any_active_masking() {
-        return Cow::Borrowed(entity);
-    }
-    let Some(plan) = active_plan_for_table(table) else {
-        return Cow::Borrowed(entity);
-    };
-    let mut cloned = entity.clone();
-    plan.mask_entity_in_place(&mut cloned, fallback_schema);
-    Cow::Owned(cloned)
-}
-
-#[inline]
 pub(crate) fn mask_entity_cow<'a>(
     table: &str,
     entity: Cow<'a, UnifiedEntity>,

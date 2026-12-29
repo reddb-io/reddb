@@ -2,7 +2,6 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{QueryExpr, SearchCommand};
 use crate::lexer::Token;
-use reddb_types::types::Value;
 
 impl<'a> Parser<'a> {
     pub fn parse_search_command(&mut self) -> Result<QueryExpr, ParseError> {

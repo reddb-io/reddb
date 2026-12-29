@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 pub(crate) fn analytics_job_json(job: &crate::PhysicalAnalyticsJob) -> JsonValue {
     crate::presentation::admin_json::analytics_job_json(job)

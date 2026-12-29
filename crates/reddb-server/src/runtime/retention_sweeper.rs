@@ -11,21 +11,6 @@ thread_local! {
     static DELETE_CANDIDATES: RefCell<Option<Vec<crate::storage::EntityId>>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn with_ttl_delete_candidates<T>(
-    candidates: Vec<crate::storage::EntityId>,
-    collection: &str,
-    now_ms: u64,
-    f: impl FnOnce() -> T,
-) -> T {
-    with_ttl_delete_candidates_and_cascades(
-        candidates,
-        std::collections::HashSet::new(),
-        collection,
-        now_ms,
-        f,
-    )
-}
-
 pub(crate) fn with_ttl_delete_candidates_and_cascades<T>(
     candidates: Vec<crate::storage::EntityId>,
     cascade_ids: std::collections::HashSet<crate::storage::EntityId>,

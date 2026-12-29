@@ -1,4 +1,3 @@
-use super::super::*;
 use super::aggregate::NativeAggregateHost;
 use super::*;
 use crate::runtime::join_filter::refuse_unnamed_variant;
@@ -1694,26 +1693,6 @@ pub(crate) fn resolve_runtime_join_field(
     }
 }
 
-pub(crate) fn project_runtime_join_record(
-    source: &UnifiedRecord,
-    projections: &[Projection],
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> UnifiedRecord {
-    project_runtime_join_record_with_db(
-        None,
-        source,
-        projections,
-        left_table_name,
-        left_table_alias,
-        right_table_name,
-        right_table_alias,
-    )
-    .unwrap_or_else(|_| UnifiedRecord::new())
-}
-
 pub(crate) fn project_runtime_join_record_with_db(
     db: Option<&RedDB>,
     source: &UnifiedRecord,
@@ -3397,25 +3376,6 @@ fn try_project_join_records_columnar(
         ));
     }
     Some(out)
-}
-
-pub(crate) fn evaluate_runtime_join_filter(
-    record: &UnifiedRecord,
-    filter: &Filter,
-    left_table_name: Option<&str>,
-    left_table_alias: Option<&str>,
-    right_table_name: Option<&str>,
-    right_table_alias: Option<&str>,
-) -> bool {
-    evaluate_runtime_join_filter_with_db(
-        None,
-        record,
-        filter,
-        left_table_name,
-        left_table_alias,
-        right_table_name,
-        right_table_alias,
-    )
 }
 
 pub(crate) fn evaluate_runtime_join_filter_with_db(

@@ -6,8 +6,7 @@ use crate::runtime::query_request::{
     ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use crate::runtime::RedDBRuntime;
-use crate::storage::unified::{EntityData, EntityId};
-use reddb_rql::sql_lowering::effective_table_filter;
+use crate::storage::unified::EntityData;
 use reddb_types::Value;
 use reddb_wire::legacy::{
     build_legacy_bulk_ok_frame, build_legacy_bulk_stream_ack_frame,
@@ -73,45 +72,6 @@ pub(crate) fn handle_query_binary_or_moved(
     payload: &[u8],
 ) -> Result<LegacyQueryResponse, reddb_wire::MovedRedirect> {
     handle_query_or_moved(runtime, payload)
-}
-
-fn encode_entity_binary(entity: &crate::storage::unified::UnifiedEntity) -> Vec<u8> {
-    let mut cols: Vec<String> = vec!["rid".into(), "created_at".into(), "updated_at".into()];
-    if let EntityData::Row(ref row) = entity.data {
-        if let Some(ref named) = row.named {
-            cols.extend(named.keys().cloned());
-        }
-    }
-
-    let mut body = Vec::with_capacity(256);
-    encode_result_payload_header(&mut body, cols.iter().map(String::as_str), 1);
-    for col in &cols {
-        let val = match col.as_str() {
-            "rid" => Value::UnsignedInteger(entity.logical_id().raw()),
-            "created_at" => Value::UnsignedInteger(entity.created_at),
-            "updated_at" => Value::UnsignedInteger(entity.updated_at),
-            other => {
-                if let EntityData::Row(ref r) = entity.data {
-                    r.named
-                        .as_ref()
-                        .and_then(|n| n.get(other))
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                }
-            }
-        };
-        encode_value(&mut body, &val);
-    }
-
-    build_legacy_result_frame(&body)
-}
-
-fn encode_empty_result() -> Vec<u8> {
-    let mut body = Vec::with_capacity(6);
-    encode_result_payload_header(&mut body, std::iter::empty::<&str>(), 0);
-    build_legacy_result_frame(&body)
 }
 
 pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<u8> {

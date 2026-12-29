@@ -249,25 +249,6 @@ pub(crate) fn find_document_body_json(
     }
 }
 
-pub(super) fn find_column_value_f64(
-    columns: &[String],
-    values: &[Value],
-    name: &str,
-) -> RedDBResult<f64> {
-    let val = find_column_value(columns, values, name)?;
-    match val {
-        Value::Float(n) => Ok(n),
-        Value::Integer(n) => Ok(n as f64),
-        Value::UnsignedInteger(n) => Ok(n as f64),
-        Value::Text(s) => s
-            .parse::<f64>()
-            .map_err(|_| RedDBError::Query(format!("column '{name}' expected number, got '{s}'"))),
-        other => Err(RedDBError::Query(format!(
-            "column '{name}' expected number, got {other:?}"
-        ))),
-    }
-}
-
 pub(super) fn find_column_value_opt_string(
     columns: &[String],
     values: &[Value],
@@ -413,25 +394,6 @@ pub(super) fn resolve_edge_endpoint_any(
     )))
 }
 
-pub(super) fn find_column_value_u64(
-    columns: &[String],
-    values: &[Value],
-    name: &str,
-) -> RedDBResult<u64> {
-    let val = find_column_value(columns, values, name)?;
-    match val {
-        Value::Integer(n) => Ok(n as u64),
-        Value::UnsignedInteger(n) => Ok(n),
-        Value::Float(n) if n >= 0.0 && n.fract() == 0.0 => Ok(n as u64),
-        Value::Text(s) => s
-            .parse::<u64>()
-            .map_err(|_| RedDBError::Query(format!("column '{name}' expected integer, got '{s}'"))),
-        other => Err(RedDBError::Query(format!(
-            "column '{name}' expected integer, got {other:?}"
-        ))),
-    }
-}
-
 pub(super) fn find_column_value_f32_opt(
     columns: &[String],
     values: &[Value],
@@ -532,20 +494,6 @@ pub(super) fn validate_timeseries_insert_columns(columns: &[String]) -> RedDBRes
             invalid.join(", ")
         )))
     }
-}
-
-pub(super) fn is_timeseries_insert_column(column: &str) -> bool {
-    matches!(
-        column.to_ascii_lowercase().as_str(),
-        "metric"
-            | "value"
-            | "tags"
-            | "timestamp"
-            | "timestamp_ns"
-            | "time"
-            | "event_name"
-            | "payload"
-    )
 }
 
 pub(super) fn find_timeseries_timestamp_ns(

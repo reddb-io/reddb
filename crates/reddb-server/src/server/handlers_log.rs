@@ -1,7 +1,7 @@
 use super::transport::{json_response, HttpResponse};
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::log::id::LogId;
-use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry, LogRetention};
+use crate::log::store::{LogCollection, LogCollectionConfig, LogEntry};
 use crate::query_payload_render::storage_value_to_json;
 use crate::runtime::execution_context::CurrentSnapshotGuard;
 use crate::runtime::write_gate::WriteKind;

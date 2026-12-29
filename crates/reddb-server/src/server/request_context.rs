@@ -5,18 +5,6 @@ use crate::runtime::write_gate::WriteKind;
 use super::RedDBServer;
 
 impl RedDBServer {
-    pub(crate) fn build_read_context(
-        &self,
-        request_id: Option<&str>,
-        principal: Option<&str>,
-    ) -> OperationContext {
-        OperationContextFactory::build(OperationContextInput {
-            request_id: request_id.map(str::to_string),
-            principal: principal.map(str::to_string),
-            ..OperationContextInput::default()
-        })
-    }
-
     pub(crate) fn build_write_context(
         &self,
         kind: WriteKind,

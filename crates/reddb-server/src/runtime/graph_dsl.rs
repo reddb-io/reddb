@@ -1,10 +1,6 @@
 use super::execution_context::current_auth_identity;
 use super::*;
 
-pub(super) fn materialize_graph(runtime: &RedDBRuntime) -> RedDBResult<GraphStore> {
-    materialize_graph_with_projection(runtime, None)
-}
-
 pub(super) fn materialize_graph_with_projection(
     runtime: &RedDBRuntime,
     projection: Option<&RuntimeGraphProjection>,
@@ -77,29 +73,6 @@ pub(super) fn resolve_graph_node_properties(
         denied.check_entity(&entity, None)?;
     }
     Ok(runtime.mask_entity_for_caller(&collection, entity))
-}
-
-pub(super) fn materialize_graph_edge_properties(
-    store: &UnifiedStore,
-) -> RedDBResult<crate::storage::query::unified::EdgeProperties> {
-    let mut edge_properties = HashMap::new();
-
-    for (_, entity) in store.query_all(|_| true) {
-        if let (EntityKind::GraphEdge(edge), EntityData::Edge(edge_data)) =
-            (&entity.kind, &entity.data)
-        {
-            edge_properties.insert(
-                (
-                    edge.from_node.clone(),
-                    graph_edge_label(&edge.label),
-                    edge.to_node.clone(),
-                ),
-                edge_data.properties.clone(),
-            );
-        }
-    }
-
-    Ok(edge_properties)
 }
 
 pub(super) fn normalize_token_filter_list(values: Option<Vec<String>>) -> Option<BTreeSet<String>> {

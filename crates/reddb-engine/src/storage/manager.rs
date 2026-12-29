@@ -2167,25 +2167,6 @@ impl SegmentManager {
         REMAINING_SCRATCH.with(|cell| cell.set(remaining));
     }
 
-    #[allow(dead_code)]
-    fn scan_for_entity(&self, id: EntityId) -> Option<UnifiedEntity> {
-        if let Some(growing_arc) = self.growing.read().as_ref() {
-            let growing = growing_arc.read();
-            if let Some(entity) = growing.get(id) {
-                return Some(entity.clone());
-            }
-        }
-
-        let sealed = self.sealed.read();
-        for segment in sealed.iter() {
-            if let Some(entity) = segment.get(id) {
-                return Some(entity.clone());
-            }
-        }
-
-        None
-    }
-
     fn update_sealed(
         &self,
         entity: &UnifiedEntity,

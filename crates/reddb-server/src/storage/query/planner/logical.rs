@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 #[path = "logical_helpers.rs"]
 mod logical_helpers;
 
-use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::RedDB;
 use reddb_engine::query::runtime::aggregation::has_aggregate_projections;
 use reddb_rql::ast::{
@@ -15,7 +14,6 @@ use reddb_rql::sql_lowering::{
     effective_join_projections, effective_path_filter, effective_path_projections,
     effective_vector_filter,
 };
-use reddb_types::Value;
 
 use super::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate, CostEstimator};
 use logical_helpers::*;

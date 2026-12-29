@@ -243,11 +243,6 @@ impl TurboCollectionState {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn snapshot_error_is_fatal(err: &SnapshotError) -> bool {
-        matches!(err, SnapshotError::Io(_))
-    }
-
     pub fn background_rebuild(
         &self,
         store: &UnifiedStore,

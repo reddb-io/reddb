@@ -4688,16 +4688,6 @@ fn provider_list_from_json_value(value: &crate::json::Value) -> Option<Vec<Strin
     }
 }
 
-fn json_string_array_bytes(values: &[String]) -> Vec<u8> {
-    crate::json::to_vec(&crate::json::Value::Array(
-        values
-            .iter()
-            .map(|value| crate::json::Value::String(value.clone()))
-            .collect(),
-    ))
-    .unwrap_or_else(|_| b"[]".to_vec())
-}
-
 fn parse_provider_list_text(raw: &str) -> Option<Vec<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

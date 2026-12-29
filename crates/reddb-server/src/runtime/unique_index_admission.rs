@@ -198,33 +198,6 @@ impl RedDBRuntime {
         }
     }
 
-    pub(crate) fn unique_conflict_for_single_column_value(
-        &self,
-        collection: &str,
-        column: &str,
-        value: &Value,
-    ) -> RedDBResult<Option<EntityId>> {
-        if matches!(value, Value::Null) {
-            return Ok(None);
-        }
-        let target = [column.to_string()];
-        let mut stack = [0u8; 16];
-        for index in self.index_store_ref().unique_indexes(collection) {
-            if !matches_target(&index, Some(&target)) {
-                continue;
-            }
-            let bound = self
-                .index_store_ref()
-                .bind_column_value(collection, column, value);
-            let val_ref = bound.as_ref().unwrap_or(value);
-            let key = super::index_store::value_to_bytes_cow(val_ref, &mut stack);
-            if let Some(id) = self.unique_key_conflict(&index, &key, None)? {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-
     fn unique_key_conflict(
         &self,
         index: &RegisteredIndex,
@@ -517,15 +490,6 @@ impl RedDBRuntime {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn enforce_unique_columnar_rows(
-        &self,
-        collection: &str,
-        schema: &[String],
-        rows: &[Vec<Value>],
-    ) -> RedDBResult<()> {
-        self.enforce_unique_columnar_rows_with_options(collection, schema, rows, false)
     }
 
     pub(crate) fn enforce_unique_columnar_rows_with_options(

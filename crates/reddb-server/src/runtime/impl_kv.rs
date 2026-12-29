@@ -4780,15 +4780,6 @@ pub(super) fn kv_value_from_entity(entity: &crate::storage::UnifiedEntity) -> Op
     None
 }
 
-fn kv_entity_has_key(entity: &crate::storage::UnifiedEntity, key: &str) -> bool {
-    if let crate::storage::EntityData::Row(ref row) = entity.data {
-        if let Some(reddb_types::Value::Text(ref k)) = row.get_field("key") {
-            return &**k == key;
-        }
-    }
-    false
-}
-
 fn insert_kv_json_path(root: &mut crate::json::Value, path: &str, value: crate::json::Value) {
     let segments: Vec<&str> = path
         .split('.')

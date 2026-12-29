@@ -2189,6 +2189,3 @@ fn coalesce_modifications(
     });
     out
 }
-
-#[allow(dead_code)]
-fn _touch_types(_: BTreeSet<()>) {}

@@ -1,6 +1,5 @@
 pub(crate) use super::authz::policy_columns::*;
 use super::*;
-use crate::auth::column_policy_gate::ColumnAccessRequest;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeRecord;
@@ -31,7 +30,7 @@ pub(super) use super::impl_core_outer_scope::{
 pub(crate) use super::impl_core_result_cache_scopes::collect_table_refs;
 pub(super) use super::impl_core_result_cache_scopes::query_expr_result_cache_scopes;
 
-pub(crate) use super::impl_lifecycle::{table_row_index_fields, view_records_to_entities};
+pub(crate) use super::impl_lifecycle::view_records_to_entities;
 
 #[cfg(test)]
 thread_local! {

@@ -7,7 +7,6 @@ use reddb::runtime::ai::local_embedding::{
     LocalEmbeddingBackend, LocalEmbeddingRequest,
 };
 use reddb::{RedDBError, RedDBResult, RedDBRuntime};
-use reddb_types::Value;
 
 use super::support::backend_lock;
 

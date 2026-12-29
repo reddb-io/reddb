@@ -272,9 +272,6 @@ impl SchemaVocabulary {
     }
 }
 
-#[allow(dead_code)]
-fn _force_hashset_use(_: HashSet<String>) {}
-
 pub fn normalise(raw: &str) -> Option<String> {
     let mut buf = String::with_capacity(raw.len());
     for ch in nfkd_decompose(raw) {

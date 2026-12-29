@@ -370,13 +370,6 @@ pub(super) struct QueuePendingEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct QueueAckEntry {
-    entity_id: EntityId,
-    group: String,
-    pub(super) message_id: EntityId,
-}
-
-#[derive(Debug, Clone)]
 pub(super) struct QueueMessageView {
     pub(super) id: EntityId,
     position: u64,
@@ -389,14 +382,7 @@ pub(super) struct QueueMessageView {
     pub(super) ordering_key: Option<String>,
 }
 
-impl QueueMessageView {
-    pub(super) fn is_available_now(&self) -> bool {
-        match self.available_at_ns {
-            Some(at) => at <= now_ns(),
-            None => true,
-        }
-    }
-}
+impl QueueMessageView {}
 
 impl RedDBRuntime {
     pub(crate) fn execute_prepared_query_clustered(
@@ -3975,35 +3961,6 @@ pub(super) fn require_queue_group(
     }
 }
 
-pub(super) fn resolve_read_group(
-    store: &UnifiedStore,
-    queue: &str,
-    group: Option<&str>,
-    consumer: &str,
-    config: &QueueRuntimeConfig,
-) -> RedDBResult<String> {
-    if let Some(group) = group {
-        require_queue_group(store, queue, group)?;
-        return Ok(group.to_string());
-    }
-
-    match config.mode {
-        QueueMode::Work => {
-            if !queue_group_exists(store, queue, WORK_DEFAULT_GROUP)? {
-                let _ = save_queue_group(store, queue, WORK_DEFAULT_GROUP)?;
-            }
-            Ok(WORK_DEFAULT_GROUP.to_string())
-        }
-        QueueMode::Fanout => {
-            let fanout_group = format!("{FANOUT_GROUP_PREFIX}{consumer}");
-            if !queue_group_exists(store, queue, &fanout_group)? {
-                let _ = save_queue_group(store, queue, &fanout_group)?;
-            }
-            Ok(fanout_group)
-        }
-    }
-}
-
 fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<QueueGroupEntry>> {
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
         return Ok(Vec::new());
@@ -4046,10 +4003,6 @@ fn load_queue_groups(store: &UnifiedStore, queue: &str) -> RedDBResult<Vec<Queue
         },
     )?;
     Ok(groups)
-}
-
-fn save_queue_group(store: &UnifiedStore, queue: &str, group: &str) -> RedDBResult<EntityId> {
-    insert_meta_row(store, queue_group_fields(queue, group))
 }
 
 fn queue_group_fields(queue: &str, group: &str) -> HashMap<String, Value> {
@@ -4182,120 +4135,6 @@ pub(super) fn load_pending_entries(
             })
         })
         .collect())
-}
-
-pub(super) fn require_pending_entry(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<QueuePendingEntry> {
-    load_pending_entries(store, queue, Some(group), Some(message_id))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            RedDBError::NotFound(format!(
-                "message '{}' is not pending in group '{}' on queue '{}'",
-                message_id.raw(),
-                group,
-                queue
-            ))
-        })
-}
-
-pub(super) fn load_ack_entries(
-    store: &UnifiedStore,
-    queue: &str,
-    group: Option<&str>,
-    message_id: Option<EntityId>,
-) -> RedDBResult<Vec<QueueAckEntry>> {
-    let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
-        return Ok(Vec::new());
-    };
-    let rows = match super::queue_storage_index::subject_rows_store(
-        store,
-        "queue_ack",
-        queue,
-        group,
-        message_id.map(|id| id.raw()),
-    )? {
-        Some(rows) => rows,
-        None => manager
-            .query_all(|entity| {
-                entity.data.as_row().is_some_and(|row| {
-                    row_text(row, "kind").as_deref() == Some("queue_ack")
-                        && row_text(row, "queue").as_deref() == Some(queue)
-                        && group
-                            .map(|group_name| row_text(row, "group").as_deref() == Some(group_name))
-                            .unwrap_or(true)
-                        && message_id
-                            .map(|candidate| row_u64(row, "message_id") == Some(candidate.raw()))
-                            .unwrap_or(true)
-                })
-            })
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                EntityData::Row(row) => Some((entity.id, row)),
-                _ => None,
-            })
-            .collect(),
-    };
-    Ok(rows
-        .into_iter()
-        .filter_map(|(entity_id, row)| {
-            Some(QueueAckEntry {
-                entity_id,
-                group: row_text(&row, "group")?,
-                message_id: EntityId::new(row_u64(&row, "message_id")?),
-            })
-        })
-        .collect())
-}
-
-pub(super) fn save_queue_ack(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<()> {
-    let existing = load_ack_entries(store, queue, Some(group), Some(message_id))?;
-    if !existing.is_empty() {
-        return Ok(());
-    }
-
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_ack".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("group".to_string(), Value::text(group.to_string()));
-    fields.insert(
-        "message_id".to_string(),
-        Value::UnsignedInteger(message_id.raw()),
-    );
-    fields.insert("acked_at_ns".to_string(), Value::UnsignedInteger(now_ns()));
-    insert_meta_row(store, fields).map(|_| ())
-}
-
-pub(super) fn queue_message_completed_for_all_groups(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    let groups = load_queue_groups(store, queue)?;
-    let pending = load_pending_entries(store, queue, None, Some(message_id))?;
-    if !pending.is_empty() {
-        return Ok(false);
-    }
-    if groups.is_empty() {
-        return Ok(true);
-    }
-
-    let acked_groups = load_ack_entries(store, queue, None, Some(message_id))?
-        .into_iter()
-        .map(|entry| entry.group)
-        .collect::<HashSet<_>>();
-    Ok(groups
-        .into_iter()
-        .all(|group| acked_groups.contains(&group.group)))
 }
 
 fn load_queue_message_views(
@@ -4879,108 +4718,6 @@ fn next_queue_position(store: &UnifiedStore, queue: &str, side: QueueSide) -> Re
     })
 }
 
-pub(super) fn increment_queue_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    let manager = queue_manager(store, queue)?;
-    let mut entity = manager
-        .get(message_id)
-        .ok_or_else(|| RedDBError::NotFound(format!("message '{}' not found", message_id.raw())))?;
-    match &mut entity.data {
-        EntityData::QueueMessage(message) => {
-            message.attempts = message.attempts.saturating_add(1);
-            let attempts = message.attempts;
-            manager
-                .update(entity)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            Ok(attempts)
-        }
-        _ => Err(RedDBError::Query(format!(
-            "entity '{}' is not a queue message",
-            message_id.raw()
-        ))),
-    }
-}
-
-pub(super) fn queue_message_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    Ok(queue_message_data(store, queue, message_id)?.attempts)
-}
-
-pub(super) fn queue_message_max_attempts(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<u32> {
-    Ok(queue_message_data(store, queue, message_id)?.max_attempts)
-}
-
-pub(super) fn queue_message_payload(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<Value> {
-    Ok(queue_message_data(store, queue, message_id)?.payload)
-}
-
-pub(super) fn queue_message_pending_any(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_pending_entries(store, queue, None, Some(message_id))?.is_empty())
-}
-
-pub(super) fn queue_message_pending_for_group(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_pending_entries(store, queue, Some(group), Some(message_id))?.is_empty())
-}
-
-pub(super) fn queue_message_acked_for_group(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-) -> RedDBResult<bool> {
-    Ok(!load_ack_entries(store, queue, Some(group), Some(message_id))?.is_empty())
-}
-
-fn queue_manager(
-    store: &UnifiedStore,
-    queue: &str,
-) -> RedDBResult<Arc<crate::storage::unified::SegmentManager>> {
-    store
-        .get_collection(queue)
-        .ok_or_else(|| RedDBError::NotFound(format!("queue '{}' not found", queue)))
-}
-
-pub(super) fn queue_message_data(
-    store: &UnifiedStore,
-    queue: &str,
-    message_id: EntityId,
-) -> RedDBResult<QueueMessageData> {
-    let manager = queue_manager(store, queue)?;
-    let entity = manager
-        .get(message_id)
-        .ok_or_else(|| RedDBError::NotFound(format!("message '{}' not found", message_id.raw())))?;
-    match entity.data {
-        EntityData::QueueMessage(message) => Ok(*message),
-        _ => Err(RedDBError::Query(format!(
-            "entity '{}' is not a queue message",
-            message_id.raw()
-        ))),
-    }
-}
-
 pub(super) fn insert_meta_row(
     store: &UnifiedStore,
     fields: HashMap<String, Value>,
@@ -5117,10 +4854,6 @@ fn queue_dedup_fields(
         Value::UnsignedInteger(expires_at_ns),
     );
     fields
-}
-
-pub(super) fn delete_meta_entity(store: &UnifiedStore, entity_id: EntityId) {
-    let _ = super::vcs_queue::delete_metadata(store, entity_id);
 }
 
 fn queue_message_lock_key(queue: &str, message_id: EntityId) -> String {

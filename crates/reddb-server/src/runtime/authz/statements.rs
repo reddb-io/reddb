@@ -282,7 +282,6 @@ impl RedDBRuntime {
         query: &str,
         stmt: &reddb_rql::ast::AlterUserStmt,
     ) -> RedDBResult<RuntimeQueryResult> {
-        use crate::auth::privileges::UserAttributes;
         use crate::auth::UserId;
         use reddb_rql::ast::AlterUserAttribute;
 

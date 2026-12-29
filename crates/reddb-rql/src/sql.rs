@@ -18,7 +18,7 @@ use crate::ast::{
     VcsResetMode, VectorQuery,
 };
 use crate::lexer::Token;
-use crate::parser::{ParseError, Parser, SafeTokenDisplay};
+use crate::parser::{ParseError, Parser};
 use crate::sql_lowering::filter_to_expr;
 use reddb_types::catalog::CollectionModel;
 use reddb_types::types::Value;

@@ -8,7 +8,6 @@ pub use reddb_file::{COLUMN_BLOCK_MAGIC, COLUMN_BLOCK_VERSION_V1};
 
 const HEADER_LEN: usize = reddb_file::COLUMN_BLOCK_HEADER_LEN;
 const DIR_ENTRY_LEN: usize = reddb_file::COLUMN_BLOCK_DIR_ENTRY_LEN;
-const FOOTER_LEN: usize = reddb_file::COLUMN_BLOCK_FOOTER_LEN;
 
 #[derive(Debug, Clone)]
 pub struct ColumnInput<'a> {

@@ -1736,9 +1736,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[allow(dead_code)]
-fn _expr_module_used(_: Expr) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

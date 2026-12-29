@@ -227,30 +227,6 @@ pub(super) fn manifest_event_from_json(value: &JsonValue) -> io::Result<Manifest
         .map_err(|err| invalid_data(format!("decode physical manifest event: {err}")))
 }
 
-pub(super) fn manifest_pointers_to_json(pointers: &ManifestPointers) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_manifest_pointers_json(pointers)
-            .expect("reddb-file must encode physical manifest pointers JSON"),
-    )
-}
-
-pub(super) fn manifest_pointers_from_json(value: &JsonValue) -> io::Result<ManifestPointers> {
-    reddb_file::decode_physical_manifest_pointers_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical manifest pointers: {err}")))
-}
-
-pub(super) fn block_reference_to_json(reference: BlockReference) -> JsonValue {
-    file_json_to_server_json(
-        reddb_file::encode_physical_block_reference_json(reference)
-            .expect("reddb-file must encode physical block reference JSON"),
-    )
-}
-
-pub(super) fn block_reference_from_json(value: &JsonValue) -> io::Result<BlockReference> {
-    reddb_file::decode_physical_block_reference_json(&value.to_string_compact())
-        .map_err(|err| invalid_data(format!("decode physical block reference: {err}")))
-}
-
 fn file_json_to_server_json(json: String) -> JsonValue {
     crate::serde_json::from_str(&json).expect("reddb-file emitted JSON the server can parse")
 }

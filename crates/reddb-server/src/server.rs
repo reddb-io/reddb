@@ -17,14 +17,14 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use std::sync::Arc;
 
 use crate::api::{RedDBError, RedDBOptions, RedDBResult};
 use crate::auth::store::AuthStore;
-use crate::catalog::{CatalogModelSnapshot, CollectionDescriptor, CollectionModel, SchemaMode};
-use crate::health::{HealthProvider, HealthReport, HealthState};
+use crate::catalog::CollectionModel;
+use crate::health::{HealthProvider, HealthReport};
 use crate::json::{parse_json, to_vec as json_to_vec, Map, Value as JsonValue};
 use crate::runtime::{
     RedDBRuntime, RuntimeFilter, RuntimeFilterValue, RuntimeGraphCentralityAlgorithm,
@@ -36,10 +36,9 @@ use crate::runtime::{
     RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy, RuntimeIvfSearchResult,
     RuntimeQueryWeights, RuntimeStats, ScanCursor, ScanPage,
 };
-use crate::storage::unified::devx::refs::{NodeRef, TableRef, VectorRef};
-use crate::storage::unified::dsl::{MatchComponents, QueryResult as DslQueryResult};
-use crate::storage::unified::{MetadataValue, RefTarget, SparseVector};
-use crate::storage::{CrossRef, EntityData, EntityId, EntityKind, SimilarResult, UnifiedEntity};
+use crate::storage::unified::devx::refs::TableRef;
+use crate::storage::unified::MetadataValue;
+use crate::storage::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use crate::transport::execution_admission::ExecutionAdmission;
 use reddb_types::Value;
 
@@ -168,12 +167,6 @@ pub fn command_coverage_matrix() -> String {
     route_catalog::render_command_coverage_matrix(routes::discovered_route_catalog())
 }
 
-use self::handlers_ai::*;
-use self::handlers_entity::*;
-use self::handlers_graph::*;
-use self::handlers_keyed::*;
-use self::handlers_metrics::*;
-use self::handlers_ops::*;
 use self::handlers_query::*;
 use self::http_connection_limiter::{
     HandlerDeadline, HttpConnectionLimiter, MonotonicClock, SystemMonotonicClock,

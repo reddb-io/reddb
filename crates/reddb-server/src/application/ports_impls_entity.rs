@@ -287,29 +287,6 @@ fn apply_row_field_assignments_raw<I>(
     }
 }
 
-fn apply_row_field_assignments_incremental<I>(
-    collection: &str,
-    row: &mut crate::storage::unified::entity::RowData,
-    field_assignments: I,
-    row_contract_plan: Option<&RowUpdateContractPlan>,
-) -> RedDBResult<()>
-where
-    I: IntoIterator<Item = (String, Value)>,
-{
-    for (column, value) in field_assignments {
-        let value = normalize_row_update_assignment_with_plan(
-            collection,
-            &column,
-            value,
-            row_contract_plan,
-        )?;
-
-        set_row_field(row, &column, value);
-    }
-
-    Ok(())
-}
-
 fn dedupe_modified_columns(mut modified_columns: Vec<String>) -> Vec<String> {
     if modified_columns.is_empty() {
         return modified_columns;

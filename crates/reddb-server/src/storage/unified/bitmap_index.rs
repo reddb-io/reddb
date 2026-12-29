@@ -130,17 +130,6 @@ pub fn bitmap_or(a: &RoaringBitmap, b: &RoaringBitmap) -> RoaringBitmap {
     a | b
 }
 
-pub fn bitmap_not(universe: &RoaringBitmap, a: &RoaringBitmap) -> RoaringBitmap {
-    universe - a
-}
-
-pub fn resolve_offsets(bitmap: &RoaringBitmap, offset_to_id: &[EntityId]) -> Vec<EntityId> {
-    bitmap
-        .iter()
-        .filter_map(|off| offset_to_id.get(off as usize).copied())
-        .collect()
-}
-
 pub struct BitmapIndexManager {
     indices: RwLock<HashMap<(String, String), BitmapColumnIndex>>,
 }

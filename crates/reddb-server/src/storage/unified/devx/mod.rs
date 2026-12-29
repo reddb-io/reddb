@@ -62,7 +62,6 @@ pub use builders::{
     DocumentBuilder, EdgeBuilder, KvBuilder, NodeBuilder, RowBuilder, VectorBuilder,
 };
 pub use error::DevXError;
-pub use helpers::cosine_similarity;
 pub use query::{
     ExpandedEntity, MetadataFilter, PropertyFilter, QueryBuilder, QueryResult, QueryResultItem,
 };
@@ -70,7 +69,7 @@ pub use reddb::{
     NativeHeaderRepairPolicy, NativeVectorArtifactBatchInspection, NativeVectorArtifactInspection,
     PhysicalAuthorityStatus, RedDB,
 };
-pub use refs::{AnyRef, NodeRef, TableRef, VectorRef};
+pub use refs::{NodeRef, TableRef, VectorRef};
 pub use types::{LinkedEntity, SimilarResult};
 
 #[cfg(test)]
