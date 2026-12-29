@@ -89,7 +89,8 @@ pub(super) fn enter_query_scope(db: &RedDB, query: &TableQuery) -> ProjectedDeco
 }
 
 fn push_scope(next: Option<ActiveProjectedDecode>) -> ProjectedDecodeScopeGuard {
-    let previous = ACTIVE_PROJECTED_DECODE.with(|slot| slot.borrow_mut().replace(next));
+    let previous =
+        ACTIVE_PROJECTED_DECODE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next));
     ProjectedDecodeScopeGuard { previous }
 }
 

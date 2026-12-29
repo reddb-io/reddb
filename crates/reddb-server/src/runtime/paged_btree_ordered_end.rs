@@ -748,16 +748,20 @@ fn covering_narrow_range(mut left: Range, right: Range) -> Range {
     if left.families[0].family != right.families[0].family {
         return left;
     }
-    let lower_rank = |bound: &Bound<Vec<u8>>| match bound {
-        Unbounded => None,
-        Included(key) => Some((key.as_slice(), false)),
-        Excluded(key) => Some((key.as_slice(), true)),
-    };
-    let upper_rank = |bound: &Bound<Vec<u8>>| match bound {
-        Unbounded => None,
-        Included(key) => Some((key.as_slice(), true)),
-        Excluded(key) => Some((key.as_slice(), false)),
-    };
+    fn lower_rank(bound: &Bound<Vec<u8>>) -> Option<(&[u8], bool)> {
+        match bound {
+            Bound::Unbounded => None,
+            Bound::Included(key) => Some((key.as_slice(), false)),
+            Bound::Excluded(key) => Some((key.as_slice(), true)),
+        }
+    }
+    fn upper_rank(bound: &Bound<Vec<u8>>) -> Option<(&[u8], bool)> {
+        match bound {
+            Bound::Unbounded => None,
+            Bound::Included(key) => Some((key.as_slice(), true)),
+            Bound::Excluded(key) => Some((key.as_slice(), false)),
+        }
+    }
     let take_right_lower = match (lower_rank(&left.lower), lower_rank(&right.lower)) {
         (Some(mine), Some(theirs)) => theirs > mine,
         (None, Some(_)) => true,
