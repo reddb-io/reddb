@@ -335,27 +335,10 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         }
         "JSON_PARSE" => json_parse_impl(args.first()?),
         "JSON_SET" => json_set_impl(args.first()?, args.get(1)?, args.get(2)?),
-        "JSON_ARRAY_LENGTH" => {
-            if let [Value::Array(values)] = args {
-                return Some(Value::Integer(values.len() as i64));
-            }
-            let v = value_to_json(args.first()?)?;
-            match v {
-                crate::json::Value::Array(a) => Some(Value::Integer(a.len() as i64)),
-                _ => Some(Value::Null),
-            }
-        }
+        "JSON_ARRAY_LENGTH" => json_array_length_impl(args.first()?, args.get(1)),
+        "JSON_TYPE" => json_type_impl(args.first()?, args.get(1)),
         "JSON_TYPEOF" => super::sql_json::json_typeof(args.first()?),
-        "JSON_VALID" => {
-            let text: String = match args.first()? {
-                Value::Text(s) => s.to_string(),
-                Value::Json(b) => String::from_utf8_lossy(b).to_string(),
-                _ => return Some(Value::Boolean(false)),
-            };
-            Some(Value::Boolean(
-                crate::json::from_str::<crate::json::Value>(&text).is_ok(),
-            ))
-        }
+        "JSON_VALID" => json_valid_impl(args.first()?),
         "JSON_ARRAY" => {
             let arr: Vec<crate::json::Value> = args.iter().map(value_as_json).collect();
             let json = crate::json::Value::Array(arr);

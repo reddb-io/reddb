@@ -1847,6 +1847,36 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
+        if let Some(target) = if self.consume(&Token::True)? {
+            Some(true)
+        } else if self.consume(&Token::False)? {
+            Some(false)
+        } else {
+            None
+        } {
+            let op = if negated {
+                BinOp::IsDistinctFrom
+            } else {
+                BinOp::IsNotDistinctFrom
+            };
+            let span = Span::new(start, self.position());
+            return Ok(Expr::BinaryOp {
+                op,
+                lhs: Box::new(left),
+                rhs: Box::new(Expr::Literal {
+                    value: Value::Boolean(target),
+                    span,
+                }),
+                span,
+            });
+        }
+        if self.consume_ident_ci("UNKNOWN")? {
+            return Ok(Expr::IsNull {
+                operand: Box::new(left),
+                negated,
+                span: Span::new(start, self.position()),
+            });
+        }
         self.expect(Token::Null)?;
         Ok(Expr::IsNull {
             operand: Box::new(left),
@@ -3031,5 +3061,36 @@ mod tests {
             let err = try_parse(input).expect_err("window syntax should fail");
             assert!(!err.to_string().is_empty(), "{input}");
         }
+    }
+
+    #[test]
+    fn order_by_is_null_and_boolean_predicates_parse() {
+        for sql in [
+            "SELECT id, col FROM t ORDER BY (col IS NULL) DESC, col ASC",
+            "SELECT id, col FROM t ORDER BY (col IS NOT NULL) ASC, col DESC",
+            "SELECT id, col FROM t ORDER BY col IS NULL DESC, col ASC",
+            "SELECT id, flag FROM t ORDER BY (flag IS TRUE) DESC, (flag IS NOT FALSE) ASC",
+            "SELECT id, flag FROM t ORDER BY (flag IS UNKNOWN) DESC, (flag IS NOT UNKNOWN) ASC",
+            "SELECT id FROM t WHERE flag IS TRUE AND (other IS NOT FALSE)",
+        ] {
+            let parsed = crate::parser::parse(sql)
+                .unwrap_or_else(|err| panic!("failed to parse {sql:?}: {err}"));
+            assert!(matches!(parsed.query, crate::ast::QueryExpr::Table(_)));
+        }
+
+        let parsed =
+            crate::parser::parse("SELECT id, col FROM t ORDER BY (col IS NULL) DESC, col ASC")
+                .expect("ORDER BY (col IS NULL) DESC, col ASC should parse");
+        let crate::ast::QueryExpr::Table(table) = parsed.query else {
+            panic!("expected TableQuery");
+        };
+        assert_eq!(table.order_by.len(), 2);
+        assert!(matches!(
+            table.order_by[0].expr,
+            Some(Expr::IsNull { negated: false, .. })
+        ));
+        assert!(!table.order_by[0].ascending);
+        assert!(table.order_by[1].expr.is_none());
+        assert!(table.order_by[1].ascending);
     }
 }
