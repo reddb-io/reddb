@@ -49,6 +49,7 @@ pub mod column_block;
 pub mod control_store;
 #[cfg(feature = "full")]
 pub mod dst;
+pub mod edge_journal;
 pub mod embedded;
 pub mod file_format;
 pub mod fs_probe;

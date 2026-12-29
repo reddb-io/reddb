@@ -19,6 +19,7 @@
 
 pub mod auth;
 pub mod conn_string;
+pub mod edge_sync;
 pub mod grpc_address;
 pub mod jsonrpc;
 pub mod knowledge;
