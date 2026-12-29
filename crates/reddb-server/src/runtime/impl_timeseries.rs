@@ -2481,12 +2481,11 @@ fn verified_projection(
                     && view.total_entities() == proof.rows
                     && view.source().sealed_primary_image() == image
                 {
-                    hypertable_block_cache::store_cached_fence(
+                    hypertable_block_cache::cache_verified_fence(
                         &spec.name,
                         &spec.time_column,
                         view,
                         fence,
-                        true,
                     );
                 }
                 Ok(())
@@ -3361,6 +3360,30 @@ pub(crate) mod hypertable_block_cache {
         let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) else {
             return arc;
         };
+        cache_fence(key, Arc::clone(&arc));
+        if from_agg {
+            TELEMETRY.agg_fences_learned.fetch_add(1, Ordering::Relaxed);
+        } else {
+            TELEMETRY
+                .topk_fences_learned
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        note_projection_rebuild();
+        arc
+    }
+
+    pub(super) fn cache_verified_fence(
+        table_name: &str,
+        time_column: &str,
+        view: &PinnedBackingView<'_>,
+        fence: HypertableBlockFence,
+    ) {
+        if let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) {
+            cache_fence(key, Arc::new(fence));
+        }
+    }
+
+    fn cache_fence(key: HypertableFenceKey, fence: Arc<HypertableBlockFence>) {
         let mut cache = FENCE_CACHE.lock();
         cache.retain(|entry| {
             !(entry.key == key
@@ -3371,21 +3394,7 @@ pub(crate) mod hypertable_block_cache {
         if cache.len() >= MAX_CACHED_FENCES {
             cache.remove(0);
         }
-        cache.push(CachedFenceEntry {
-            key,
-            fence: Arc::clone(&arc),
-        });
-        if from_agg {
-            TELEMETRY.agg_fences_learned.fetch_add(1, Ordering::Relaxed);
-        } else {
-            TELEMETRY
-                .topk_fences_learned
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        TELEMETRY
-            .projection_rebuilds
-            .fetch_add(1, Ordering::Relaxed);
-        arc
+        cache.push(CachedFenceEntry { key, fence });
     }
 
     /// Lazily build a [`HypertableBlockFence`] from an immutable pinned backing
@@ -3416,12 +3425,12 @@ pub(crate) mod hypertable_block_cache {
         let limit = view.read_bytes_max();
         let mut decode = view.base_record_decoder(limit);
         let mut learner = HypertableFenceLearner::new(time_column);
-        let handled = view
-            .source()
-            .try_visit_all_borrowed_records(limit, &mut |id, payload| {
-                if learner.cur_count == 0 && cancelled() {
-                    return Ok(false);
-                }
+        let mut cursor = view.source().cursor()?;
+        loop {
+            if learner.cur_count == 0 && cancelled() {
+                return Ok(None);
+            }
+            let visited = cursor.visit_next_record_payload(limit, &mut |id, payload| {
                 if let ProjectedRowOutcome::Projected(row) =
                     view.project_base_record(id, &payload, limit, &spec, &mut vocab)?
                 {
@@ -3429,22 +3438,17 @@ pub(crate) mod hypertable_block_cache {
                         row.group_value
                     {
                         learner.observe_sql_row(id, ts, row.xmin, row.xmax);
-                        return Ok(learner.valid);
+                        return Ok(());
                     }
                 }
                 learner.observe(&decode(&payload.to_owned_record(id))?);
-                Ok(learner.valid)
+                Ok(())
             })?;
-        if !handled {
-            let mut cursor = view.source().cursor()?;
-            while let Some(record) = cursor.next_record(limit)? {
-                if learner.cur_count == 0 && cancelled() {
-                    return Ok(None);
-                }
-                learner.observe(&decode(&record)?);
-                if !learner.valid {
-                    return Ok(None);
-                }
+            if !visited {
+                break;
+            }
+            if !learner.valid {
+                return Ok(None);
             }
         }
         let Some(fence) = learner.finish(view.total_entities()) else {
@@ -4804,12 +4808,17 @@ mod hydration_tests {
             let rows = (start..start + 205)
                 .map(|i| {
                     let ts = base + if i == 1024 { 1 } else { i };
-                    format!("({ts}, {i})")
+                    let payload = if i == 2 {
+                        "x".repeat(32768)
+                    } else {
+                        String::new()
+                    };
+                    format!("({ts}, {i}, '{payload}')")
                 })
                 .collect::<Vec<_>>()
                 .join(",");
             rt.execute_query(&format!(
-                "INSERT INTO exact_ns (ts_ns, value) VALUES {rows}"
+                "INSERT INTO exact_ns (ts_ns, value, payload) VALUES {rows}"
             ))
             .unwrap();
         }
