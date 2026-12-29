@@ -1018,6 +1018,9 @@ mod tests {
                 "ALTER TABLE rls_indexed ENABLE ROW LEVEL SECURITY",
             );
             runtime.flush().expect("checkpoint rls + masking tables");
+            runtime
+                .flush()
+                .expect("publish secondary btree indexes for rls + masking tables");
         });
 
         install_zero_heap_guard(&runtime, "rls_indexed");

@@ -4575,6 +4575,17 @@ impl RedDBRuntime {
             }
             QueryExpr::SearchCommand(ref cmd) => self.execute_search_command(query_str, cmd),
             QueryExpr::Ask(ref ask) => self.execute_ask(query_str, ask),
+            QueryExpr::Explain(ref explain) => {
+                let inner_sql = strip_explain_prefix(query_str).unwrap_or(query_str);
+                let inner_mode = detect_mode(inner_sql);
+                let explained = self.explain_query_expr(
+                    inner_sql,
+                    inner_mode,
+                    explain.inner.as_ref().clone(),
+                    Vec::new(),
+                )?;
+                self.explain_as_rows_from_explain(query_str, explained)
+            }
             _ => Err(RedDBError::Query(format!(
                 "prepared-statement execution does not support {statement} statements"
             ))),

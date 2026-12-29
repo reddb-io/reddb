@@ -3261,6 +3261,141 @@ impl SegmentManager {
         Ok(())
     }
 
+    /// Visit every physical ID in `ids` in caller order, invoking
+    /// `visit(position, entity)` for EVERY position — including `None` for
+    /// missing or tombstoned rows so paged index validators can detect
+    /// dangling postings and fail closed.
+    ///
+    /// - Shares a single `SortedRecordProbe` leaf across ascending IDs
+    ///   (`ids.len() >= 2 && ids.is_sorted()`), avoiding repeated B-tree root
+    ///   descents on clustered index candidates.
+    /// - When `needed_columns` is non-empty, decodes only those columns for
+    ///   paged SQL `TableRow` records (skipping unneeded Zstd payloads); when
+    ///   empty, decodes full entities while still sharing `SortedRecordProbe`.
+    /// - Borrows resident entities zero-copy when their schema is intact.
+    pub fn try_visit_ids_projected(
+        &self,
+        ids: &[EntityId],
+        read_bytes_max: usize,
+        needed_columns: &[&str],
+        mut visit: impl FnMut(
+            usize,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+        ) -> Result<bool, StoreError>,
+    ) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let source = self.backing_source();
+        let mut probe = if ids.len() >= 2 && ids.is_sorted() {
+            source.as_ref().and_then(|s| s.sorted_record_probe())
+        } else {
+            None
+        };
+        let mut plan = (!needed_columns.is_empty())
+            .then(|| TableRowProjectionPlan::new(needed_columns, self.column_schema()));
+        let mut sealed_cache = SealedBlockCache::default();
+
+        for (position, &id) in ids.iter().enumerate() {
+            enum ResidentFetch {
+                Visited(bool),
+                NeedsSchema(UnifiedEntity),
+            }
+            let effective_limit = self.backing.read().as_ref().map_or(read_bytes_max, |base| {
+                read_bytes_max.min(base.read_bytes_max)
+            });
+            let resident = self.get_with(id, |entity| {
+                let required_bytes = if effective_limit == usize::MAX {
+                    0
+                } else {
+                    crate::storage::memory_size::entity_bytes(entity)
+                };
+                if required_bytes > effective_limit {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes: effective_limit,
+                    });
+                }
+                let needs_schema = matches!(
+                    &entity.data,
+                    EntityData::Row(row) if row.named.is_none() && row.schema.is_none()
+                );
+                if needs_schema {
+                    Ok(ResidentFetch::NeedsSchema(entity.clone()))
+                } else {
+                    Ok(ResidentFetch::Visited(visit(
+                        position,
+                        Some(std::borrow::Cow::Borrowed(entity)),
+                    )?))
+                }
+            });
+            match resident {
+                Some(Ok(ResidentFetch::Visited(true))) => continue,
+                Some(Ok(ResidentFetch::Visited(false))) => return Ok(()),
+                Some(Ok(ResidentFetch::NeedsSchema(mut entity))) => {
+                    self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                    if !visit(position, Some(std::borrow::Cow::Owned(entity)))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Some(Err(err)) => return Err(err),
+                None => {}
+            }
+
+            let cold_entity = {
+                let backing_guard = self.backing.read();
+                let Some(backing) = backing_guard.as_ref() else {
+                    drop(backing_guard);
+                    if !visit(position, None)? {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                if !backing.removed.is_empty() && backing.removed.contains(&id) {
+                    drop(backing_guard);
+                    if !visit(position, None)? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let limit = read_bytes_max.min(backing.read_bytes_max);
+                let record = match (&source, &mut probe) {
+                    (Some(pinned), Some(sorted_probe)) if Arc::ptr_eq(pinned, &backing.source) => {
+                        sorted_probe(id, limit)?
+                    }
+                    _ => backing.source.get_record(id, limit)?,
+                };
+                let Some(record) = record else {
+                    drop(backing_guard);
+                    if !visit(position, None)? {
+                        return Ok(());
+                    }
+                    continue;
+                };
+                let (mut entity, _) = match plan.as_mut() {
+                    Some(proj_plan) => record.decode_projected_with_plan(
+                        backing.format_version,
+                        limit,
+                        proj_plan,
+                        Some(&mut sealed_cache),
+                    )?,
+                    None => record.decode_with_sealed_cache(
+                        backing.format_version,
+                        limit,
+                        Some(&mut sealed_cache),
+                    )?,
+                };
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                entity
+            };
+            if !visit(position, Some(std::borrow::Cow::Owned(cold_entity)))? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts must not overwrite a physical identity in the published base.
     pub(super) fn reject_backing_duplicate(&self, id: EntityId) -> Result<(), SegmentError> {
         let backing = self.backing.read();

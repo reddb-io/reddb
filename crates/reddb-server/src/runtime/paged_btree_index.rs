@@ -2300,63 +2300,111 @@ impl RuntimeBtreeIndex {
                 *staged = None;
             }
         }
-        let cancel = super::query_budget::QueryCancellationHandle::capture();
-        for (position, entity_id) in candidates.into_iter().enumerate() {
-            // The walk of the collection reports the cancellation at its start.
-            if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
-                return Ok(Unfenced::Done(None));
-            }
-            let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
-                return Ok(Unfenced::Fenced);
-            };
-            let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
-            if required_bytes > read_bytes_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes,
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
-            {
-                return Ok(Unfenced::Fenced);
-            }
-            let Some(length) = self.projection.project(&entity, &mut key)? else {
-                continue;
-            };
-            let mut outside = false;
-            for scope in &range.families {
-                match scope.admits(&key[..length]) {
-                    Some(true) => {}
-                    Some(false) => {
-                        outside = true;
-                        break;
+        let projection_safe = !self.projection.is_document
+            && !self.projection.columns.is_empty()
+            && !self.projection.columns.iter().any(|c| c.contains('.'))
+            && !manager
+                .column_schema()
+                .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")));
+        let needed_owned: Option<Vec<String>> = if !projection_safe {
+            None
+        } else if staged.is_none() {
+            Some(self.projection.columns.clone())
+        } else {
+            super::query_exec::active_projected_columns_for_collection(&self.collection).map(
+                |mut active| {
+                    for col in &self.projection.columns {
+                        if !active.contains(col) {
+                            active.push(col.clone());
+                        }
                     }
-                    None => return Ok(Unfenced::Fenced),
+                    active
+                },
+            )
+        };
+        let needed_refs: Vec<&str> = needed_owned
+            .as_deref()
+            .map(|cols| cols.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+
+        let cancel = super::query_budget::QueryCancellationHandle::capture();
+        let mut early: Option<Unfenced> = None;
+        manager.try_visit_ids_projected(
+            &candidates,
+            read_bytes_max,
+            &needed_refs,
+            |position, entity_opt| {
+                // The walk of the collection reports the cancellation at its start.
+                if wide && position % 1024 == 0 && cancel.is_active() && cancel.check().is_err() {
+                    early = Some(Unfenced::Done(None));
+                    return Ok(false);
                 }
-            }
-            if outside || !range.contains(&key[..length]) {
-                continue;
-            }
-            if ids.len() == ids_max {
-                return Err(StoreError::ReadLimitExceeded {
-                    required_bytes: read_bytes_max.saturating_add(std::mem::size_of::<EntityId>()),
-                    limit_bytes: read_bytes_max,
-                });
-            }
-            ids.push(entity.id);
-            if let Some(batch) = staged {
-                retained = retained.saturating_add(
-                    required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
-                );
-                if retained <= batch.limit_bytes
-                    && matches!(entity.kind, EntityKind::TableRow { .. })
+                let Some(entity) = entity_opt else {
+                    early = Some(Unfenced::Fenced);
+                    return Ok(false);
+                };
+                let required_bytes = crate::storage::unified::memory_size::entity_bytes(&entity);
+                if required_bytes > read_bytes_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes,
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                if matches!(entity.kind, EntityKind::TableRow { .. })
+                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
                 {
-                    batch.rows.push(entity);
-                } else {
+                    early = Some(Unfenced::Fenced);
+                    return Ok(false);
+                }
+                let Some(length) = self.projection.project(&entity, &mut key)? else {
+                    return Ok(true);
+                };
+                let mut outside = false;
+                for scope in &range.families {
+                    match scope.admits(&key[..length]) {
+                        Some(true) => {}
+                        Some(false) => {
+                            outside = true;
+                            break;
+                        }
+                        None => {
+                            early = Some(Unfenced::Fenced);
+                            return Ok(false);
+                        }
+                    }
+                }
+                if outside || !range.contains(&key[..length]) {
+                    return Ok(true);
+                }
+                if ids.len() == ids_max {
+                    return Err(StoreError::ReadLimitExceeded {
+                        required_bytes: read_bytes_max
+                            .saturating_add(std::mem::size_of::<EntityId>()),
+                        limit_bytes: read_bytes_max,
+                    });
+                }
+                ids.push(entity.id);
+                let mut drop_staged = false;
+                if let Some(batch) = staged.as_mut() {
+                    retained = retained.saturating_add(
+                        required_bytes.saturating_sub(std::mem::size_of::<UnifiedEntity>()),
+                    );
+                    if retained <= batch.limit_bytes
+                        && matches!(entity.kind, EntityKind::TableRow { .. })
+                    {
+                        batch.rows.push(entity.into_owned());
+                    } else {
+                        drop_staged = true;
+                    }
+                }
+                if drop_staged {
                     *staged = None;
                 }
-            }
+                Ok(true)
+            },
+        )?;
+        if let Some(result) = early {
+            return Ok(result);
         }
         // Validate again after hydration, before handing any rows to the
         // executor. An invalidated batch is discarded with this attempt.

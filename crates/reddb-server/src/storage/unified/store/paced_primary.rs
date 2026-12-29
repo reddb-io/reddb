@@ -3939,8 +3939,11 @@ mod tests {
         run_with_server_stack(|| {
             let dir = tempfile::tempdir().expect("invariant: create temp dir");
             let path = dir.path().join("coalesced_bulk.rdb");
-            let total_rows = 36_864i64; // Exact multiple of 32, 64, and 512.
-            let pad = "p".repeat(512);
+            // Stay below the 32,768-row / 32 MiB volume-delta auto-flush
+            // threshold while keeping ~20 MiB of primary + index payload so
+            // `prepare_paced_primary` exercises first-publication staging.
+            let total_rows = 24_576i64; // Exact multiple of 32, 64, and 512.
+            let pad = "p".repeat(800);
 
             {
                 let rt = open_disk_runtime(&path);
@@ -3967,6 +3970,13 @@ mod tests {
                 }
 
                 let store = rt.db().store();
+                assert!(
+                    !store
+                        .get_collection("bulk_stage")
+                        .expect("invariant: bulk_stage exists")
+                        .has_backing(),
+                    "bulk_stage should still be uncheckpointed before prepare_paced_primary"
+                );
                 STAGED_PUBLICATIONS.with(|count| count.set(0));
                 let prepared = store
                     .prepare_paced_primary(16 * 1024 * 1024)

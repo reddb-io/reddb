@@ -94,19 +94,23 @@ fn push_scope(next: Option<ActiveProjectedDecode>) -> ProjectedDecodeScopeGuard 
     ProjectedDecodeScopeGuard { previous }
 }
 
-fn active_columns_for_manager(manager: &SegmentManager) -> Option<Vec<String>> {
-    if !manager.has_backing() {
-        return None;
-    }
+pub(crate) fn active_columns_for_collection(collection: &str) -> Option<Vec<String>> {
     ACTIVE_PROJECTED_DECODE.with(|slot| {
         let guard = slot.borrow();
         let active = guard.as_ref()?;
-        if active.table == manager.collection() && !active.columns.is_empty() {
+        if active.table == collection && !active.columns.is_empty() {
             Some(active.columns.clone())
         } else {
             None
         }
     })
+}
+
+fn active_columns_for_manager(manager: &SegmentManager) -> Option<Vec<String>> {
+    if !manager.has_backing() {
+        return None;
+    }
+    active_columns_for_collection(manager.collection())
 }
 
 /// Visit index candidate physical IDs using projected decoding when an active

@@ -1114,6 +1114,7 @@ fn needs_every_row(query: &TableQuery) -> bool {
 
 #[path = "projected_decode.rs"]
 mod projected_decode;
+pub(crate) use projected_decode::active_columns_for_collection as active_projected_columns_for_collection;
 
 // Feed either source through the same MVCC resolution, masking, residual
 // filter and projection. A finite window must stop at the same accepted row.
