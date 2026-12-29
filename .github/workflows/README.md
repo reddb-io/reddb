@@ -239,6 +239,14 @@ the server and embedded library in one Cargo invocation. The minimal client
 stays separate. Compare queue time, build steps, cache status, memory and disk
 usage, and confirm the ABI, CLI and SDK checks pass.
 
+In this trial the static ARM64 build stays on GitHub and uses a separate
+cache for dependencies built with profile instrumentation. Run the trial
+twice on the same commit. Check the cache restore and the time for Static
+Pass 1 on both runs. Training starts with an empty profile directory every
+time. Compare runs only if training succeeded on both. The final build keeps
+the release optimization settings. Ordinary releases keep their original
+cache and discard the instrumented build directory.
+
 The remaining release jobs, including publication, use GitHub runners:
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `macos-15`.
 The ARM64 release leg remains native. Platform switches below retain their
