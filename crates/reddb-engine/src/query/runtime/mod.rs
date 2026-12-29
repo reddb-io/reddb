@@ -4,6 +4,7 @@ pub mod expression;
 pub mod field_resolution;
 pub mod filter;
 pub mod geographic;
+pub mod histogram;
 mod json_functions;
 pub mod numeric;
 pub mod ordering;
