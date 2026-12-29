@@ -113,7 +113,7 @@ run ID. The optional `only` filter matches check titles.
 
 ```sh
 gh workflow run ci.yml -f component=release-behaviour -f tag=v1.2.3
-gh workflow run ci.yml -f component=release-behaviour -f run=123456789 -f only=recovery
+gh workflow run ci.yml -f component=release-behaviour -f run=123456789 -f only=restart
 ```
 
 The full suite includes extra feature, driver and platform checks. To run it

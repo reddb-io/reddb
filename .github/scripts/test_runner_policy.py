@@ -71,7 +71,7 @@ const component = 'release-behaviour';
 assert.deepEqual(selected({}, 'schedule'), ['platforms']);
 assert.deepEqual(selected({component: 'none'}), ['platforms']);
 assert.deepEqual(selected({component, tag: 'v1.2.3'}), ['standalone-release-behaviour']);
-assert.deepEqual(selected({component, run: '123', only: 'recovery'}), ['standalone-release-behaviour']);
+assert.deepEqual(selected({component, run: '123', only: 'restart'}), ['standalone-release-behaviour']);
 assert.deepEqual(selected({component, preview_platforms: true}), ['platforms']);
 assert.deepEqual(selected({component, server_libc: true}), ['server-libc']);
 const mode = concurrency.group.match(/\$\{\{ inputs\..*?\}\}/)[0];
