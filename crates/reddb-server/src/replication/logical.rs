@@ -2956,6 +2956,10 @@ mod tests {
         for (batch, progress) in [(false, false), (true, false), (true, true)] {
             let dir = tempfile::tempdir().expect("directory");
             let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+                .with_storage_profile(
+                    crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+                )
+                .expect("replication profile")
                 .with_background_work(false)
                 .with_replica_loop_enabled(false)
                 .with_auto_checkpoint(0);
@@ -3166,6 +3170,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+            .with_storage_profile(
+                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("replication profile")
             .with_background_work(false)
             .with_replica_loop_enabled(false)
             .with_auto_checkpoint(0);
