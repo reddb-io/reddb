@@ -70,6 +70,18 @@ pub(in crate::runtime) fn may_have_undeclared_field(
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
+    }
+
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.resolve(
             field,

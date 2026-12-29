@@ -114,6 +114,11 @@ macro_rules! exact_function_cases {
         $case!("JSON_SET", "SELECT JSON_SET('{\"a\":1}', '$.b', 'x') AS value", Value::Json(br#"{"a":1,"b":"x"}"#.to_vec()));
         $case!("JSON_ARRAY_LENGTH", "SELECT JSON_ARRAY_LENGTH('[1,2,3]') AS value", Value::Integer(3));
         $case!("JSON_TYPEOF", "SELECT JSON_TYPEOF('{\"a\":1}') AS value", Value::text("object"));
+        $case!("JSONB_TYPEOF", "SELECT JSONB_TYPEOF(CAST('[1,2]' AS JSONB)) AS value", Value::text("array"));
+        $case!("JSON_BUILD_ARRAY", "SELECT JSON_BUILD_ARRAY(1, '2', true, NULL) AS value", Value::Json(br#"[1,"2",true,null]"#.to_vec()));
+        $case!("JSON_BUILD_OBJECT", "SELECT JSON_BUILD_OBJECT('n', 42, 'x', NULL) AS value", Value::Json(br#"{"n":42,"x":null}"#.to_vec()));
+        $case!("JSON_EXTRACT_PATH_TEXT", "SELECT JSON_EXTRACT_PATH_TEXT(CAST('{\"a\":{\"b\":5}}' AS JSON),'a','b') AS value", Value::text("5"));
+        $case!("JSONB_EXTRACT_PATH_TEXT", "SELECT JSONB_EXTRACT_PATH_TEXT(CAST('[1,2]' AS JSONB),'-1') AS value", Value::text("2"));
         $case!("JSON_VALID", "SELECT JSON_VALID('{\"a\":1}') AS value", Value::Boolean(true));
         $case!("JSON_ARRAY", "SELECT JSON_ARRAY_LENGTH(JSON_ARRAY(1, 'x', true)) AS value", Value::Integer(3));
         $case!("JSON_OBJECT", "SELECT JSON_EXTRACT_TEXT(JSON_OBJECT('k', 'v'), '$.k') AS value", Value::text("v"));
@@ -166,6 +171,254 @@ fn pure_native_functions_return_their_documented_values() {
     }
     exact_function_cases!(exact_case);
     float_function_cases!(float_case);
+}
+
+#[test]
+fn json_paths_preserve_keys_and_distinguish_json_null_from_sql_null() {
+    let rt = runtime();
+    for (expression, expected) in [
+        ("JSON_BUILD_ARRAY()", Value::Json(b"[]".to_vec())),
+        ("JSON_BUILD_OBJECT()", Value::Json(b"{}".to_vec())),
+        ("JSONB_TYPEOF(NULL)", Value::Null),
+        ("JSONB_TYPEOF('null')", Value::text("null")),
+        (
+            r#"JSON_EXTRACT_PATH_TEXT('{"a.b":["x","y"]}', 'a.b', '-1')"#,
+            Value::text("y"),
+        ),
+        (
+            r#"JSON_EXTRACT_PATH_TEXT('{"a":1}', 'missing')"#,
+            Value::Null,
+        ),
+        ("JSON_EXTRACT_PATH_TEXT('[null]', '0')", Value::Null),
+        ("JSON_EXTRACT_PATH_TEXT('[1]', '2')", Value::Null),
+        ("JSON_EXTRACT_PATH_TEXT('[1]', NULL)", Value::Null),
+        (
+            "JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('01', JSON_BUILD_ARRAY('003')), '01', '0')",
+            Value::text("003"),
+        ),
+        (
+            "JSON_BUILD_ARRAY(9007199254740993)",
+            Value::Json(b"[9007199254740993]".to_vec()),
+        ),
+    ] {
+        assert_eq!(
+            scalar(&rt, &format!("SELECT {expression} AS value")),
+            expected,
+            "{expression}"
+        );
+    }
+    for call in [
+        "JSON_BUILD_OBJECT('k')",
+        "JSON_BUILD_OBJECT(NULL,1)",
+        "JSON_BUILD_ARRAY(JSON_BUILD_OBJECT(NULL,1))",
+        "JSON_EXTRACT_PATH_TEXT('{}')",
+        "JSONB_TYPEOF('1', '2')",
+    ] {
+        assert!(
+            rt.execute_query(&format!("SELECT {call} AS value"))
+                .is_err(),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn json_paths_filter_and_project_document_columns() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    exec(
+        &rt,
+        r#"INSERT INTO orders DOCUMENT VALUES ({"items":[{"sku":"A"}],"ship":{"city":"Rio"}})"#,
+    );
+    exec(&rt, r#"INSERT INTO orders DOCUMENT VALUES ({"items":[]})"#);
+    assert!(rt
+        .execute_query("SELECT JSON_BUILD_OBJECT(body.missing, 1) AS value FROM orders")
+        .is_err());
+    let city = "SELECT JSON_BUILD_OBJECT('city', JSON_EXTRACT_PATH_TEXT(body, 'ship', 'city')) \
+                AS value FROM orders WHERE JSON_ARRAY_LENGTH(body.items) = 0";
+    assert_eq!(scalar(&rt, city), Value::Json(br#"{"city":null}"#.to_vec()));
+    let nested = "SELECT JSON_EXTRACT_PATH_TEXT(body,'ship','city') AS value \
+                  FROM orders WHERE JSONB_EXTRACT_PATH_TEXT(body,'items','0','sku') = 'A'";
+    assert_eq!(scalar(&rt, nested), Value::text("Rio"));
+    let items = "SELECT JSONB_TYPEOF(body.items) AS value FROM orders \
+                 WHERE JSON_EXTRACT_PATH_TEXT(body.items,'-1','sku') = 'A'";
+    assert_eq!(scalar(&rt, items), Value::text("array"));
+}
+
+#[test]
+fn json_document_mutations_only_touch_matching_arrays() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    for doc in [
+        r#"{"name":"empty","items":[]}"#,
+        r#"{"name":"one","items":[{"sku":"A"}]}"#,
+        r#"{"name":"two","items":[{"sku":"A"},{"sku":"B"}]}"#,
+        r#"{"name":"missing"}"#,
+        r#"{"name":"absent","items":null}"#,
+    ] {
+        exec(&rt, &format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
+    }
+    let changed = exec(
+        &rt,
+        "UPDATE orders SET name = 'changed' WHERE JSON_ARRAY_LENGTH(body.items) = 0",
+    );
+    assert_eq!(changed.affected_rows, 1);
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT name AS value FROM orders WHERE JSON_ARRAY_LENGTH(body.items) = 0"
+        ),
+        Value::text("changed")
+    );
+    let removed = exec(
+        &rt,
+        "DELETE FROM orders WHERE JSONB_EXTRACT_PATH_TEXT(body.items,'-1','sku') = 'A'",
+    );
+    assert_eq!(removed.affected_rows, 1);
+    let rows = exec(&rt, "SELECT name FROM orders ORDER BY name");
+    let expected = ["absent", "changed", "missing", "two"];
+    assert_eq!(rows.result.records.len(), expected.len());
+    for (row, name) in rows.result.records.iter().zip(expected) {
+        assert_eq!(row.get("name"), Some(&Value::text(name)));
+    }
+}
+
+#[test]
+fn null_json_paths_never_match_negated_comparisons_in_writes() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE targets (id INTEGER, n INTEGER)");
+    exec(
+        &rt,
+        "INSERT INTO targets (id,n) VALUES (1,10),(2,20),(3,NULL)",
+    );
+    for (expr, count) in [
+        ("JSON_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(id,NULL),'1')", 3),
+        (
+            "JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('n',n),'missing')",
+            3,
+        ),
+        ("JSON_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(n),'0')", 1),
+    ] {
+        let nulls = exec(&rt, &format!("SELECT id FROM targets WHERE {expr} IS NULL"));
+        assert_eq!(nulls.result.records.len(), count);
+        for filter in [
+            format!("{expr} <> 'keep'"),
+            format!("NOT ({expr} = 'keep')"),
+        ] {
+            let condition = format!("({filter}) AND n IS NULL");
+            let query = if count == 3 { &filter } else { &condition };
+            for prefix in [
+                "SELECT id FROM targets",
+                "UPDATE targets SET n=7",
+                "DELETE FROM targets",
+            ] {
+                let sql = format!("{prefix} WHERE {query}");
+                let answer = exec(&rt, &sql);
+                assert!(answer.result.records.is_empty(), "{sql}");
+                assert_eq!(answer.affected_rows, 0, "{sql}");
+            }
+        }
+    }
+    assert_eq!(exec(&rt, "SELECT id FROM targets").result.records.len(), 3);
+}
+
+#[test]
+fn json_keys_and_path_types_are_checked_before_mutations() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT orders");
+    exec(
+        &rt,
+        r#"INSERT INTO orders DOCUMENT VALUES ({"name":"only","items":[1]})"#,
+    );
+    for expression in [
+        "JSON_BUILD_OBJECT(NULL,body)",
+        "JSON_EXTRACT_PATH_TEXT('[1]',0)",
+        "JSONB_EXTRACT_PATH_TEXT(body,'items',0)",
+    ] {
+        for sql in [
+            format!("SELECT {expression} AS value FROM orders"),
+            format!("SELECT name FROM orders WHERE {expression} IS NOT NULL"),
+            format!("UPDATE orders SET name = 'changed' WHERE {expression} IS NULL"),
+            format!("DELETE FROM orders WHERE {expression} IS NULL"),
+        ] {
+            assert!(rt.execute_query(&sql).is_err(), "{sql}");
+        }
+    }
+    assert_eq!(
+        scalar(&rt, "SELECT name AS value FROM orders"),
+        Value::text("only")
+    );
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('k',1,'k',2),'k') AS value"
+        ),
+        Value::text("2")
+    );
+}
+
+#[test]
+fn json_array_projection_keeps_nested_lengths_and_types() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE nested (id INTEGER, p TEXT)");
+    exec(&rt, "INSERT INTO nested (id,p) VALUES (1,'[]'),(2,'[1]')");
+    let rows = exec(
+        &rt,
+        "SELECT DISTINCT JSON_BUILD_ARRAY(JSON_ARRAY_LENGTH(p)) AS v FROM nested",
+    );
+    let mut arrays: Vec<_> = rows
+        .result
+        .records
+        .iter()
+        .map(|r| {
+            let Some(Value::Json(bytes)) = r.get("v") else {
+                panic!("expected array")
+            };
+            bytes.as_slice()
+        })
+        .collect();
+    arrays.sort();
+    assert_eq!(arrays, [b"[0]".as_slice(), b"[1]".as_slice()]);
+    assert_eq!(scalar(&rt, "SELECT JSONB_TYPEOF(JSON_BUILD_ARRAY(JSON_ARRAY_LENGTH(p))) AS value FROM nested WHERE id=1"), Value::text("array"));
+}
+
+#[test]
+fn document_json_paths_keep_numbers_distinct_from_tagged_objects() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"a":[18446744073709551615],"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    let Value::Json(wire) = scalar(&rt, "SELECT body AS value FROM docs") else {
+        panic!("expected a JSON body");
+    };
+    let text = std::str::from_utf8(&wire).unwrap();
+    assert_eq!(text.matches("$decimal").count(), 2, "{text}");
+    for input in [
+        "CAST(body AS JSONB)",
+        "COALESCE(body,body)",
+        "CASE WHEN body IS NOT NULL THEN body ELSE NULL END",
+    ] {
+        let expr = format!("JSON_EXTRACT_PATH_TEXT({input},'n')");
+        let sql = format!("SELECT {expr} AS value FROM docs WHERE {expr}='18446744073709551615'");
+        assert_eq!(scalar(&rt, &sql), Value::text("18446744073709551615"));
+        let sql =
+            format!("SELECT JSONB_EXTRACT_PATH_TEXT({input},'n','$decimal') AS value FROM docs");
+        assert_eq!(scalar(&rt, &sql), Value::Null);
+    }
+    for path in ["'n'", "'a','0'", "'obj','$decimal'"] {
+        let expr = format!("JSON_EXTRACT_PATH_TEXT(body,{path})");
+        let sql = format!("SELECT {expr} AS value FROM docs WHERE {expr} = '18446744073709551615'");
+        assert_eq!(scalar(&rt, &sql), Value::text("18446744073709551615"));
+    }
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSONB_EXTRACT_PATH_TEXT(body,'n','$decimal') AS value FROM docs"
+        ),
+        Value::Null
+    );
 }
 
 #[test]
@@ -641,6 +894,485 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
 }
 
 #[test]
+fn json_build_array_preserves_document_numbers_qualified_by_table_or_alias() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"d":0,"items":[1],"n":18446744073709551615})"#,
+    );
+
+    for sql in [
+        "SELECT JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
+         FROM docs WHERE id=2",
+        "SELECT JSON_BUILD_ARRAY(d.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
+         FROM docs AS d WHERE id=2",
+    ] {
+        assert_eq!(
+            scalar(&rt, sql),
+            Value::Json(b"[18446744073709551615,1]".to_vec()),
+            "{sql}"
+        );
+    }
+    let sql = "SELECT JSON_EXTRACT_PATH_TEXT(\
+        JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)), '0') AS value \
+        FROM docs WHERE id=2";
+    assert_eq!(
+        scalar(&rt, sql),
+        Value::text("18446744073709551615"),
+        "{sql}"
+    );
+}
+
+#[test]
+fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    let delete_tag = "DELETE FROM docs WHERE \
+        JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.n),'0','$decimal') IS NOT NULL";
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT JSON_BUILD_ARRAY(body.n,body.obj) AS value FROM docs"
+        ),
+        Value::Json(br#"[18446744073709551615,{"$decimal":"18446744073709551615"}]"#.to_vec())
+    );
+    let delete_number = "DELETE FROM docs WHERE \
+        JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('v',docs.body.n),'v') = '18446744073709551615' \
+        AND JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.obj),'0','$decimal') = '18446744073709551615'";
+    assert_eq!(exec(&rt, delete_number).affected_rows, 1);
+
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"N":18446744073709551615,"OBJ":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
+    );
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
+    assert_eq!(exec(&rt, delete_number).affected_rows, 1);
+
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"body.n":{"$decimal":"18446744073709551615"}})"#,
+    );
+    assert_eq!(exec(&rt, delete_tag).affected_rows, 1);
+}
+
+#[test]
+fn json_types_and_builders_distinguish_qualified_numbers_from_tag_objects() {
+    for predicate in [
+        "JSONB_TYPEOF(body.n) = 'object'",
+        "JSON_TYPEOF(docs.body.n) = 'object'",
+        "JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(docs.body.n),'0','$decimal') IS NOT NULL",
+    ] {
+        let rt = runtime();
+        exec(&rt, "CREATE DOCUMENT docs");
+        exec(
+            &rt,
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"docs":0,"n":18446744073709551615})"#,
+        );
+        exec(
+            &rt,
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"n":{"$decimal":"18446744073709551615"}})"#,
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                "SELECT JSONB_TYPEOF(body.n) AS value FROM docs WHERE id = 1"
+            ),
+            Value::text("number")
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {predicate}")
+            ),
+            Value::Integer(2),
+        );
+        assert_eq!(
+            exec(&rt, &format!("UPDATE docs SET id = 9 WHERE {predicate}")).affected_rows,
+            1
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                "SELECT id AS value FROM docs WHERE JSONB_TYPEOF(docs.body.n) = 'object'"
+            ),
+            Value::Integer(9)
+        );
+        assert_eq!(
+            exec(&rt, &format!("DELETE FROM docs WHERE {predicate}")).affected_rows,
+            1
+        );
+        assert_eq!(
+            scalar(&rt, "SELECT id AS value FROM docs"),
+            Value::Integer(1)
+        );
+    }
+}
+
+#[test]
+fn document_type_filters_preserve_json_scalars_and_distinguish_missing_fields() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    for (i, value) in [
+        "1",
+        "18446744073709551615",
+        "1.5",
+        "false",
+        r#""1""#,
+        r#""hello""#,
+        "null",
+        r#"{"$decimal":"18446744073709551615"}"#,
+        "[]",
+    ]
+    .iter()
+    .enumerate()
+    {
+        exec(
+            &rt,
+            &format!(
+                r#"INSERT INTO docs DOCUMENT VALUES ({{"id":{},"docs":0,"n":{value}}})"#,
+                i + 1
+            ),
+        );
+    }
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":10,"docs":0})"#,
+    );
+    for name in ["JSONB_TYPEOF", "JSON_TYPEOF"] {
+        let result = exec(
+            &rt,
+            &format!("SELECT {name}(body.n) AS value FROM docs ORDER BY id"),
+        );
+        let kinds: Vec<_> = result
+            .result
+            .records
+            .iter()
+            .map(|row| row.get("value").and_then(Value::as_text))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("number"),
+                Some("number"),
+                Some("number"),
+                Some("boolean"),
+                Some("string"),
+                Some("string"),
+                Some("null"),
+                Some("object"),
+                Some("array"),
+                None
+            ]
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {name}(docs.body.n) IS NULL")
+            ),
+            Value::Integer(10)
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT id AS value FROM docs WHERE {name}(body.n) = 'null'")
+            ),
+            Value::Integer(7)
+        );
+        assert_eq!(
+            scalar(
+                &rt,
+                &format!("SELECT JSON_BUILD_ARRAY({name}(body.n)) AS value FROM docs WHERE id = 5")
+            ),
+            Value::Json(br#"["string"]"#.to_vec())
+        );
+    }
+    assert_eq!(
+        exec(
+            &rt,
+            "UPDATE docs SET id = 11 WHERE JSON_TYPEOF(body.n) = 'boolean'"
+        )
+        .affected_rows,
+        1
+    );
+    assert_eq!(
+        scalar(
+            &rt,
+            "SELECT id AS value FROM docs WHERE JSONB_TYPEOF(body.n)='boolean'"
+        ),
+        Value::Integer(11)
+    );
+    assert_eq!(
+        exec(
+            &rt,
+            "DELETE FROM docs WHERE JSONB_TYPEOF(docs.body.n) = 'number'"
+        )
+        .affected_rows,
+        3
+    );
+    let remaining = exec(&rt, "SELECT id FROM docs ORDER BY id");
+    let ids: Vec<_> = remaining
+        .result
+        .records
+        .iter()
+        .map(|row| row.get("id").cloned().unwrap())
+        .collect();
+    assert_eq!(ids, [5, 6, 7, 8, 9, 10, 11].map(Value::Integer));
+}
+
+#[test]
+fn wrapped_document_numbers_and_numeric_strings_keep_their_types() {
+    for kind in [
+        "JSONB_TYPEOF(COALESCE(body.n,body.n))",
+        "JSON_TYPEOF(CASE WHEN body.n IS NOT NULL THEN body.n ELSE NULL END)",
+    ] {
+        let rt = runtime();
+        exec(&rt, "CREATE DOCUMENT docs");
+        for doc in [r#"{"id":1,"n":1}"#, r#"{"id":2,"n":"1"}"#] {
+            exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+        }
+        exec(&rt, &format!("UPDATE docs SET kind = {kind}"));
+        for (id, expected) in [(1, "number"), (2, "string")] {
+            for expr in [kind, "body.kind"] {
+                let sql = format!("SELECT {expr} AS value FROM docs WHERE id = {id}");
+                assert_eq!(scalar(&rt, &sql), Value::text(expected), "{sql}");
+            }
+        }
+        let sql = format!("DELETE FROM docs WHERE {kind} = 'number'");
+        assert_eq!(exec(&rt, &sql).affected_rows, 1, "{sql}");
+        assert_eq!(
+            scalar(&rt, "SELECT id AS value FROM docs"),
+            Value::Integer(2)
+        );
+    }
+}
+
+#[test]
+fn json_paths_do_not_reparse_document_strings_as_arrays() {
+    for name in ["JSON_EXTRACT_PATH_TEXT", "JSONB_EXTRACT_PATH_TEXT"] {
+        let rt = runtime();
+        exec(&rt, "CREATE DOCUMENT docs");
+        for doc in [r#"{"id":1,"items":[1]}"#, r#"{"id":2,"items":"[1]"}"#] {
+            exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+        }
+        for (id, expected) in [(1, Value::text("1")), (2, Value::Null)] {
+            for path in ["body.items,'0'", "body,'items','0'"] {
+                let sql = format!("SELECT {name}({path}) AS value FROM docs WHERE id = {id}");
+                assert_eq!(scalar(&rt, &sql), expected, "{sql}");
+            }
+        }
+        let predicate = format!("{name}(body.items,'0') = '1'");
+        let update = format!("UPDATE docs SET id = 3 WHERE {predicate}");
+        assert_eq!(exec(&rt, &update).affected_rows, 1, "{update}");
+        let select = format!("SELECT id AS value FROM docs WHERE {predicate}");
+        assert_eq!(scalar(&rt, &select), Value::Integer(3), "{select}");
+        let delete = format!("DELETE FROM docs WHERE {predicate}");
+        assert_eq!(exec(&rt, &delete).affected_rows, 1, "{delete}");
+        let invalid = format!("DELETE FROM docs WHERE {name}(body.items,body.id) IS NULL");
+        assert!(rt.execute_query(&invalid).is_err(), "{invalid}");
+        assert_eq!(
+            scalar(&rt, "SELECT id AS value FROM docs"),
+            Value::Integer(2)
+        );
+    }
+}
+
+#[test]
+fn json_functions_parse_identical_text_only_from_the_selected_sql_literal() {
+    for input in [
+        "COALESCE(body.candidate,'[1]')",
+        "CASE WHEN id = 1 THEN body.items ELSE '[1]' END",
+    ] {
+        let rt = runtime();
+        exec(&rt, "CREATE DOCUMENT docs");
+        for doc in [
+            r#"{"id":1,"items":"[1]","candidate":"[1]"}"#,
+            r#"{"id":2,"items":"[1]"}"#,
+        ] {
+            exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+        }
+        let path = format!("JSONB_EXTRACT_PATH_TEXT({input},'0')");
+        for (id, kind, item) in [(1, "string", Value::Null), (2, "array", Value::text("1"))] {
+            let sql = format!("SELECT JSON_TYPEOF({input}) AS value FROM docs WHERE id = {id}");
+            assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
+            let sql = format!("SELECT {path} AS value FROM docs WHERE id = {id}");
+            assert_eq!(scalar(&rt, &sql), item, "{sql}");
+        }
+        let sql = format!("DELETE FROM docs WHERE {path} = '1'");
+        assert_eq!(exec(&rt, &sql).affected_rows, 1, "{sql}");
+        assert_eq!(
+            scalar(&rt, "SELECT id AS value FROM docs"),
+            Value::Integer(1)
+        );
+    }
+}
+
+#[test]
+fn native_json_projection_keeps_array_like_document_strings_as_text() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"n":"[1]","items":[1]})"#,
+    );
+    for family in ["JSON", "JSONB"] {
+        let sql = format!(
+            "SELECT n, body, JSON_BUILD_ARRAY({family}_TYPEOF(COALESCE(body.n,body.n)), \
+             {family}_EXTRACT_PATH_TEXT(body.n,'0'), JSON_ARRAY_LENGTH(body.items)) AS value FROM docs"
+        );
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::Json(br#"["string",null,1]"#.to_vec()),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn document_assignments_keep_json_strings_distinct_from_sql_text_columns() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":1,"items":"[1]"})"#,
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"items":[1]})"#,
+    );
+    let update = "UPDATE docs SET first_item = JSON_EXTRACT_PATH_TEXT(body.items, '0')";
+    assert_eq!(exec(&rt, update).affected_rows, 2);
+    for (id, expected) in [(1, Value::Null), (2, Value::text("1"))] {
+        let sql = format!("SELECT body.first_item AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), expected, "{sql}");
+    }
+
+    exec(
+        &rt,
+        "CREATE TABLE plain (id INTEGER, body JSON, n TEXT, label TEXT)",
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO plain (id, body, n, label) VALUES (1, JSON_PARSE('{"n":"[1]"}'), '[1]', 'old')"#,
+    );
+    exec(&rt, "UPDATE plain SET label = JSONB_TYPEOF(plain.n)");
+    assert_eq!(
+        scalar(&rt, "SELECT label AS value FROM plain"),
+        Value::text("array")
+    );
+    let sql = "SELECT body.body, body.n, JSON_BUILD_ARRAY(JSONB_TYPEOF(body.n), \
+               JSONB_EXTRACT_PATH_TEXT(body.n,'0'), JSON_ARRAY_LENGTH(body.n)) AS value \
+               FROM plain AS body";
+    assert_eq!(
+        scalar(&rt, sql),
+        Value::Json(br#"["array","1",1]"#.to_vec())
+    );
+}
+
+#[test]
+fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    for doc in [
+        r#"{"id":1,"label":"old","items":[1]}"#,
+        r#"{"id":2,"label":"old","items":[1],"kind":"real"}"#,
+        r#"{"id":3,"label":"old","items":[1],"kind":null}"#,
+        r#"{"id":4,"label":"old","items":[1],"Kind":null}"#,
+        r#"{"id":5,"label":"old","items":[1],"Kind":false,"N":1}"#,
+    ] {
+        exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+    }
+    let update = "UPDATE docs SET label = CASE WHEN JSONB_TYPEOF(body.kind) = 'string' \
+                  THEN 'changed' ELSE label END";
+    assert_eq!(exec(&rt, update).affected_rows, 5);
+    for (id, label, projected) in [
+        (1, "old", "[null,1]"),
+        (2, "changed", r#"["string",1]"#),
+        (3, "old", r#"["null",1]"#),
+        (4, "old", r#"["null",1]"#),
+        (5, "old", r#"["boolean",1]"#),
+    ] {
+        let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::text(label), "{sql}");
+        let sql = format!(
+            "SELECT id, body, JSON_BUILD_ARRAY(JSONB_TYPEOF(body.kind), \
+                           JSON_ARRAY_LENGTH(body.items)) AS value FROM docs WHERE id = {id}"
+        );
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::Json(projected.as_bytes().to_vec()),
+            "{sql}"
+        );
+    }
+    let update = "UPDATE docs SET label = JSON_TYPEOF(COALESCE(docs.body.kind, '[1]'))";
+    assert_eq!(exec(&rt, update).affected_rows, 5);
+    for (id, kind) in [
+        (1, "array"),
+        (2, "string"),
+        (3, "array"),
+        (4, "array"),
+        (5, "boolean"),
+    ] {
+        let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
+    }
+    exec(
+        &rt,
+        "UPDATE docs SET label = JSONB_TYPEOF(body.n) WHERE id = 5",
+    );
+    assert_eq!(
+        scalar(&rt, "SELECT label AS value FROM docs WHERE id = 5"),
+        Value::text("number")
+    );
+    let delete = "DELETE FROM docs WHERE JSONB_TYPEOF(body.kind) = 'string'";
+    assert_eq!(exec(&rt, delete).affected_rows, 1);
+    for id in [1, 3, 4, 5] {
+        let sql = format!("SELECT id AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), Value::Integer(id), "{sql}");
+    }
+}
+
+#[test]
+fn native_json_typeof_distinguishes_missing_fields_from_explicit_null() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT docs");
+    for doc in [
+        r#"{"id":1,"items":[1],"kind":"before"}"#,
+        r#"{"id":2,"items":[1],"kind":"before","n":null}"#,
+    ] {
+        exec(&rt, &format!("INSERT INTO docs DOCUMENT VALUES ({doc})"));
+    }
+    let projection = "JSON_BUILD_ARRAY(JSON_TYPEOF(body.n),JSON_ARRAY_LENGTH(body.items))";
+    exec(&rt, "UPDATE docs SET kind = JSON_TYPEOF(body.n)");
+    for (id, json, kind) in [
+        (1, "[null,1]", Value::Null),
+        (2, r#"["null",1]"#, Value::text("null")),
+    ] {
+        let sql = format!("SELECT {projection} AS value FROM docs WHERE id = {id}");
+        assert_eq!(
+            scalar(&rt, &sql),
+            Value::Json(json.as_bytes().to_vec()),
+            "{sql}"
+        );
+        let sql = format!("SELECT body.kind AS value FROM docs WHERE id = {id}");
+        assert_eq!(scalar(&rt, &sql), kind, "{sql}");
+    }
+    let delete = "DELETE FROM docs WHERE JSON_TYPEOF(body.n) = 'null'";
+    assert_eq!(exec(&rt, delete).affected_rows, 1);
+    assert_eq!(
+        scalar(&rt, "SELECT id AS value FROM docs"),
+        Value::Integer(1)
+    );
+    let delete = "DELETE FROM docs WHERE JSON_TYPEOF(body.n) IS NULL";
+    assert_eq!(exec(&rt, delete).affected_rows, 1);
+}
+
+#[test]
 fn every_catalog_function_has_a_public_sql_contract() {
     let catalog = FUNCTION_CATALOG
         .iter()
@@ -663,4 +1395,178 @@ fn every_catalog_function_has_a_public_sql_contract() {
         covered, catalog,
         "update the public-SQL journey whenever the native catalog changes"
     );
+}
+
+#[test]
+fn json_ranges_use_the_decisive_bound_in_reads_and_writes() {
+    let rt = runtime();
+    exec(
+        &rt,
+        "CREATE TABLE bounds_t (id INTEGER, p TEXT, flag BOOLEAN)",
+    );
+    exec(
+        &rt,
+        r#"INSERT INTO bounds_t (id,p,flag) VALUES (1,'["a"]',FALSE),(2,'["c"]',FALSE),(3,'[]',FALSE)"#,
+    );
+    let target = "JSON_EXTRACT_PATH_TEXT(p,'0')";
+    let missing = "JSON_EXTRACT_PATH_TEXT(p,'9')";
+    for (bounds, id) in [
+        (format!("'b' AND {missing}"), 1),
+        (format!("{missing} AND 'b'"), 2),
+    ] {
+        let predicate = format!("{target} NOT BETWEEN {bounds}");
+        let read = format!("SELECT id AS value FROM bounds_t WHERE {predicate}");
+        assert_eq!(scalar(&rt, &read), Value::Integer(id));
+        let projected = format!("SELECT ({predicate}) AS value FROM bounds_t WHERE id={id}");
+        assert_eq!(scalar(&rt, &projected), Value::Boolean(true));
+        let unknown = format!("SELECT id FROM bounds_t WHERE ({predicate}) IS NULL");
+        assert_eq!(exec(&rt, &unknown).result.records.len(), 2);
+        let write = format!("UPDATE bounds_t SET flag=TRUE WHERE {predicate}");
+        assert_eq!(exec(&rt, &write).affected_rows, 1);
+        let remove = format!("DELETE FROM bounds_t WHERE ({predicate}) IS NULL AND id={id}");
+        assert_eq!(exec(&rt, &remove).affected_rows, 0);
+    }
+    let check = format!(
+        "SELECT ({missing} NOT BETWEEN 'a' AND JSON_TYPEOF(p)) AS value FROM bounds_t WHERE id=1"
+    );
+    assert_eq!(scalar(&rt, &check), Value::Null);
+    let remove = format!("DELETE FROM bounds_t WHERE {target} NOT BETWEEN 'b' AND {missing}");
+    assert_eq!(exec(&rt, &remove).affected_rows, 1);
+    assert_eq!(
+        scalar(&rt, "SELECT id AS value FROM bounds_t WHERE flag=TRUE"),
+        Value::Integer(2)
+    );
+}
+
+#[test]
+fn json_coalesce_skips_unneeded_object_keys_and_checks_required_ones() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE choices (v TEXT, tagname TEXT)");
+    exec(&rt, "INSERT INTO choices (v,tagname) VALUES ('kept',NULL)");
+    let fallback = "JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT(tagname,1),'x')";
+    exec(&rt, &format!("UPDATE choices SET v=COALESCE(v,{fallback})"));
+    assert!(rt
+        .execute_query(&format!("UPDATE choices SET v=COALESCE(NULL,{fallback})"))
+        .is_err());
+    assert_eq!(
+        scalar(&rt, "SELECT v AS value FROM choices"),
+        Value::text("kept")
+    );
+}
+
+#[test]
+fn mixed_document_fields_do_not_abort_valid_json_path_filters() {
+    let rt = runtime();
+    exec(&rt, "CREATE DOCUMENT mixed_items");
+    for doc in [
+        r#"{"id":1,"items":[1]}"#,
+        r#"{"id":2,"items":1}"#,
+        r#"{"id":3,"items":"other"}"#,
+        r#"{"id":4,"items":null}"#,
+    ] {
+        exec(
+            &rt,
+            &format!("INSERT INTO mixed_items DOCUMENT VALUES ({doc})"),
+        );
+    }
+    let predicate = "JSON_EXTRACT_PATH_TEXT(body.items,'0')='1'";
+    assert_eq!(
+        exec(
+            &rt,
+            &format!("SELECT id FROM mixed_items WHERE {predicate}")
+        )
+        .result
+        .records
+        .len(),
+        1
+    );
+    assert!(rt
+        .execute_query("DELETE FROM mixed_items WHERE JSON_EXTRACT_PATH_TEXT(body.items,0) IS NULL")
+        .is_err());
+    assert_eq!(
+        exec(
+            &rt,
+            &format!("DELETE FROM mixed_items WHERE NOT ({predicate})")
+        )
+        .affected_rows,
+        0
+    );
+    assert_eq!(
+        exec(&rt, &format!("DELETE FROM mixed_items WHERE {predicate}")).affected_rows,
+        1
+    );
+    assert_eq!(
+        exec(&rt, "SELECT id FROM mixed_items").result.records.len(),
+        3
+    );
+}
+
+#[test]
+fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
+    let rt = runtime();
+    exec(&rt, "CREATE TABLE t (id INTEGER, p TEXT, flag BOOLEAN)");
+    exec(
+        &rt,
+        "INSERT INTO t (id,p,flag) VALUES (1,'[]',TRUE),(2,'[1]',FALSE)",
+    );
+    let deleted = exec(
+        &rt,
+        "DELETE FROM t WHERE JSON_EXTRACT_PATH_TEXT(p,'9') NOT BETWEEN 'a' AND JSON_TYPEOF(p)",
+    );
+    assert_eq!(deleted.affected_rows, 0);
+
+    for (predicate, expected) in [
+        ("JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a'", Value::Null),
+        ("'a' = JSON_EXTRACT_PATH_TEXT(p,'9')", Value::Null),
+        ("NOT (JSON_EXTRACT_PATH_TEXT(p,'9') = 'a')", Value::Null),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') = 'a' OR TRUE",
+            Value::Boolean(true),
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a' AND FALSE",
+            Value::Boolean(false),
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') IS DISTINCT FROM 'a'",
+            Value::Boolean(true),
+        ),
+    ] {
+        let sql = format!("UPDATE t SET flag = {predicate}");
+        exec(&rt, &sql);
+        let rows = exec(&rt, "SELECT flag FROM t");
+        assert_eq!(rows.result.records.len(), 2, "{sql}");
+        for row in &rows.result.records {
+            assert_eq!(row.get("flag"), Some(&expected), "{sql}");
+        }
+    }
+
+    exec(
+        &rt,
+        r#"INSERT INTO t (id,p,flag) VALUES (3,'["abc"]',TRUE)"#,
+    );
+    for (bounds, expected) in [
+        (
+            "'a' AND JSON_TYPEOF(p)",
+            [Value::Null, Value::Boolean(true), Value::Boolean(false)],
+        ),
+        (
+            "'a' AND JSON_EXTRACT_PATH_TEXT(p,'9')",
+            [Value::Null, Value::Boolean(true), Value::Null],
+        ),
+        (
+            "JSON_EXTRACT_PATH_TEXT(p,'9') AND 'a'",
+            [Value::Null, Value::Null, Value::Boolean(true)],
+        ),
+    ] {
+        let sql = format!(
+            "UPDATE t SET flag = LOWER(JSONB_EXTRACT_PATH_TEXT(p,'0')) NOT BETWEEN {bounds}"
+        );
+        exec(&rt, &sql);
+        let rows = exec(&rt, "SELECT id, flag FROM t ORDER BY id");
+        assert_eq!(rows.result.records.len(), expected.len(), "{sql}");
+        for (row, flag) in rows.result.records.iter().zip(expected) {
+            assert_eq!(row.get("flag"), Some(&flag), "{sql}");
+        }
+    }
 }

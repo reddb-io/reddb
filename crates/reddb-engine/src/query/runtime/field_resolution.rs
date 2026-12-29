@@ -49,6 +49,13 @@ pub fn legacy_runtime_system_alias(column: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct DocumentSource<'a> {
+    pub record: &'a UnifiedRecord,
+    pub table_name: Option<&'a str>,
+    pub table_alias: Option<&'a str>,
+}
+
 pub fn resolve_runtime_field(
     record: &UnifiedRecord,
     field: &FieldRef,

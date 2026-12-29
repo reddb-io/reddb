@@ -32,6 +32,13 @@ use crate::value_codec;
 /// Decode a self-describing binary document body into its canonical JSON value.
 /// Returns `None` for non-container bytes or invalid container data.
 pub fn decode_container_to_json(bytes: &[u8]) -> Option<JsonValue> {
+    decode_container_with_fields(bytes, |_, _, _| {})
+}
+
+pub fn decode_container_with_fields(
+    bytes: &[u8],
+    mut visit: impl FnMut(&str, &Value, &JsonValue),
+) -> Option<JsonValue> {
     if !bytes.starts_with(MAGIC) {
         return None;
     }
@@ -42,6 +49,7 @@ pub fn decode_container_to_json(bytes: &[u8]) -> Option<JsonValue> {
             Value::Integer(n) => JsonValue::Integer(*n),
             other => other.to_json(),
         };
+        visit(&key, &value, &json);
         map.insert(key, json);
     }
     Some(JsonValue::Object(map))

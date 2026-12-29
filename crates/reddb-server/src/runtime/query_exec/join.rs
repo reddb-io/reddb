@@ -1841,7 +1841,13 @@ pub(crate) fn project_runtime_join_record_with_db(
                 super::super::join_filter::try_evaluate_embed(args, source)?
             }
             Projection::Function(name, args) => {
-                super::super::expr_eval::try_evaluate_projection_function(db, name, args, source)?
+                super::super::expr_eval::try_evaluate_projection_function(
+                    db,
+                    name,
+                    args,
+                    source,
+                    (None, None),
+                )?
             }
             Projection::All => None,
             Projection::Window { .. } => None,

@@ -210,7 +210,13 @@ impl CoercionSpine for BuiltinSpine {
             if !entry.variadic && entry.arg_types.len() != args.len() {
                 continue;
             }
-            if entry.variadic && args.is_empty() {
+            if matches!(entry.name, "JSON_BUILD_ARRAY" | "JSON_BUILD_OBJECT") {
+                if entry.name == "JSON_BUILD_OBJECT" && !args.len().is_multiple_of(2) {
+                    return None;
+                }
+                return Some((entry, OperandCoercions::identity(args.len())));
+            }
+            if entry.variadic && args.len() < entry.arg_types.len() {
                 continue;
             }
 
@@ -226,11 +232,11 @@ impl CoercionSpine for BuiltinSpine {
                     // dispatcher stringifies whatever it gets).
                     (true, OperandCoercions::identity(args.len()), args.len())
                 } else {
-                    let target = entry.arg_types[0];
                     let mut casts = Vec::with_capacity(args.len());
                     let mut ok = true;
                     let mut exact = 0usize;
-                    for arg in args {
+                    for (index, arg) in args.iter().enumerate() {
+                        let target = entry.arg_types[index.min(entry.arg_types.len() - 1)];
                         if *arg == target {
                             casts.push(None);
                             exact += 1;
@@ -340,6 +346,27 @@ pub fn resolve_function(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_constructors_and_paths_resolve_heterogeneous_arguments() {
+        use DataType::{Boolean, Integer, Json, Text};
+        for (name, args, output) in [
+            (
+                "json_build_object",
+                vec![Text, Integer, Text, Boolean],
+                Json,
+            ),
+            ("json_build_array", vec![], Json),
+            ("json_extract_path_text", vec![Json, Text, Text], Text),
+            ("jsonb_extract_path_text", vec![Text, Text], Text),
+        ] {
+            let (entry, coercions) = resolve_function(name, &args).unwrap();
+            assert_eq!(entry.return_type, output);
+            assert!(coercions.is_identity());
+        }
+        assert!(resolve_function("json_build_object", &[Text]).is_none());
+        assert!(resolve_function("json_extract_path_text", &[Json]).is_none());
+    }
 
     /// Pin: an exact-match binop returns the overload with NO
     /// implicit casts. This is the hot path for typical queries —

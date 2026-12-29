@@ -127,7 +127,11 @@ pub(in crate::runtime) fn try_eval_projection_value_with_db(
                 match projection {
                     Projection::Function(name, arguments) => {
                         crate::runtime::expr_eval::try_evaluate_projection_function(
-                            db, name, arguments, source,
+                            db,
+                            name,
+                            arguments,
+                            source,
+                            (None, None),
                         )?
                     }
                     Projection::Expression(filter, _) => Some(Value::Boolean(

@@ -131,6 +131,7 @@ pub(super) fn try_evaluate_projection_function(
     name: &str,
     arguments: &[reddb_rql::ast::Projection],
     source: &UnifiedRecord,
+    tables: TableNames<'_>,
 ) -> crate::RedDBResult<Option<Value>> {
     if is_embed(name) {
         return super::join_filter::try_evaluate_embed(arguments, source);
@@ -150,7 +151,7 @@ pub(super) fn try_evaluate_projection_function(
                 "CRON" | "CRON_NEXT" | "CRON_OVERLAPS"
             )
         {
-            return try_evaluate_runtime_expr_with_db(db, &expression, source, None, None);
+            return try_evaluate_runtime_expr_with_db(db, &expression, source, tables.0, tables.1);
         }
         refuse_numeric_overflow(db, &expression, source)?;
     }
@@ -190,7 +191,18 @@ fn expression_requires_fallible_evaluation(expression: &Expr) -> bool {
             Expr::FunctionCall { name, args, .. } => {
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "CONFIG" | "KV" | "__SECRET_REF" | "__KV_REF" | "CHR" | "SPLIT_PART" | "EMBED"
+                    "CONFIG"
+                        | "KV"
+                        | "__SECRET_REF"
+                        | "__KV_REF"
+                        | "CHR"
+                        | "SPLIT_PART"
+                        | "EMBED"
+                        | "JSON_BUILD_OBJECT"
+                        | "JSON_BUILD_ARRAY"
+                        | "JSONB_TYPEOF"
+                        | "JSON_EXTRACT_PATH_TEXT"
+                        | "JSONB_EXTRACT_PATH_TEXT"
                 ) || (args.len() > 1 && name.eq_ignore_ascii_case("ROUND"))
                     || ConditionalFunction::from_name(name).is_some()
                     || reddb_types::sql_array::is_array_function(name)
@@ -313,6 +325,17 @@ pub(super) fn has_odd_value(
 impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     for NativeExpressionHost<'_>
 {
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
+    }
     type Error = crate::RedDBError;
     fn unevaluated(
         &self,
@@ -431,11 +454,28 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 ))
             });
         }
-        Ok(
+        let result =
             reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
                 self, name, args,
-            ),
-        )
+            );
+        if result.is_none() {
+            let message = match name {
+                "JSON_BUILD_OBJECT" => {
+                    "JSON_BUILD_OBJECT requires non-null scalar keys and valid JSON values"
+                }
+                "JSON_EXTRACT_PATH_TEXT" | "JSONB_EXTRACT_PATH_TEXT" => {
+                    self.wrong_type.set(
+                        args.iter()
+                            .skip(1)
+                            .all(|value| value.is_null() || value.as_text().is_some()),
+                    );
+                    "JSON path extraction requires a JSON value and text path segments"
+                }
+                _ => return Ok(result),
+            };
+            return Err(crate::RedDBError::Query(message.into()));
+        }
+        Ok(result)
     }
     fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
         Err(crate::RedDBError::Query(format!(
@@ -517,6 +557,18 @@ struct NativeExpressionHost<'a> {
     wrong_type: Cell<bool>,
 }
 impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn document_source(
+        &self,
+    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
+        Some(
+            reddb_engine::query::runtime::field_resolution::DocumentSource {
+                record: self.record,
+                table_name: self.table_name,
+                table_alias: self.table_alias,
+            },
+        )
+    }
+
     fn secret_query_input(&self, value: Value) -> Option<Value> {
         super::execution_context::secret_query_input(value)
     }

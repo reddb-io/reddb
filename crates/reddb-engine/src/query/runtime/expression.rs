@@ -9,6 +9,12 @@ use reddb_types::Value;
 /// calls receive raw arguments; their evaluated defaults must use the supplied
 /// callback so nesting limits and lazy evaluation remain in the same walk.
 pub trait RuntimeExpressionHost {
+    fn document_source(
+        &self,
+    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+        None
+    }
+
     fn secret_query_input(&self, value: Value) -> Option<Value>;
     fn resolve_field(&self, field: &FieldRef) -> Option<Value>;
     fn evaluate_special_function(
@@ -24,6 +30,12 @@ pub trait RuntimeExpressionHost {
 /// A missing value remains distinct from an operating error, including in lazy
 /// defaults, CASE, boolean branches and function arguments.
 pub trait FallibleRuntimeExpressionHost {
+    fn document_source(
+        &self,
+    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+        None
+    }
+
     type Error;
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error>;
     fn resolve_field(&self, field: &FieldRef) -> Result<Option<Value>, Self::Error>;
@@ -57,6 +69,11 @@ pub trait FallibleRuntimeExpressionHost {
 struct OptionalExpressionHost<'a, H>(&'a H);
 impl<H: RuntimeExpressionHost> FallibleRuntimeExpressionHost for OptionalExpressionHost<'_, H> {
     type Error = std::convert::Infallible;
+    fn document_source(
+        &self,
+    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+        self.0.document_source()
+    }
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error> {
         Ok(self.0.secret_query_input(value))
     }
@@ -102,13 +119,14 @@ pub fn try_evaluate_runtime_expr_with_host<H: FallibleRuntimeExpressionHost>(
     host: &H,
     expression: &Expr,
 ) -> Result<Option<Value>, H::Error> {
-    evaluate_runtime_expr_at_depth(host, expression, 0)
+    evaluate_runtime_expr_at_depth(host, expression, 0, false)
 }
 
 fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
     host: &H,
     expr: &Expr,
     depth: u32,
+    document_input: bool,
 ) -> Result<Option<Value>, H::Error> {
     if depth > reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
         return host.unevaluated(false, format_args!("the expression is nested too deeply"));
@@ -121,12 +139,20 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             }
         };
     }
-    let evaluate = |expression: &Expr| evaluate_runtime_expr_at_depth(host, expression, depth + 1);
+    let evaluate = |expression: &Expr| {
+        evaluate_runtime_expr_at_depth(host, expression, depth + 1, document_input)
+    };
     match expr {
         Expr::Literal { value, .. } => host.secret_query_input(value.clone()),
         Expr::Column { field, .. } => {
             let value = resolved!(host.resolve_field(field)?);
-            host.secret_query_input(value)
+            let value = resolved!(host.secret_query_input(value)?);
+            if document_input {
+                if let Some(source) = host.document_source() {
+                    return Ok(Some(super::sql_json::document_input(source, field, value)));
+                }
+            }
+            Ok(Some(value))
         }
         Expr::Parameter { .. } => host.unevaluated(false, format_args!("a parameter has no value")),
         Expr::UnaryOp { op, operand, .. } => {
@@ -136,6 +162,9 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                     negate_value(value).or_else(|NumericOverflow| host.numeric_overflow("Neg"))?
                 }
                 (UnaryOp::Not, Value::Boolean(value)) => Some(Value::Boolean(!value)),
+                (UnaryOp::Not, Value::Null) if super::filter::contains_json_function(operand) => {
+                    Some(Value::Null)
+                }
                 (UnaryOp::Not, _) => None,
             };
             if result.is_some() || value.is_null() {
@@ -163,6 +192,26 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let right = resolved!(evaluate(rhs)?);
             let types = (left.data_type(), right.data_type());
             let has_null = left.is_null() || right.is_null();
+            if has_null
+                && matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                )
+                && super::filter::contains_json_function(expr)
+            {
+                return Ok(Some(match (op, right) {
+                    (BinOp::And, Value::Boolean(false)) => Value::Boolean(false),
+                    (BinOp::Or, Value::Boolean(true)) => Value::Boolean(true),
+                    _ => Value::Null,
+                }));
+            }
             let result = match op {
                 BinOp::And | BinOp::Or => match (left, right) {
                     (Value::Boolean(left), Value::Boolean(right)) => {
@@ -189,6 +238,16 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             cast_or_unevaluated(host, &value, *target)
         }
         Expr::FunctionCall { name, args, .. } => {
+            if let Some((arg, path)) = super::sql_json::normalized_document_field(expr) {
+                let Some(source) = host.document_source() else {
+                    return evaluate(arg);
+                };
+                if !matches!(source.record.get("body"), Some(Value::Json(_))) {
+                    return evaluate(arg);
+                }
+                let field = FieldRef::column("", &format!("body.{path}"));
+                return evaluate(&Expr::col(field)).map(|value| Some(value.unwrap_or(Value::Null)));
+            }
             let upper = name.to_uppercase();
             if matches!(
                 upper.as_str(),
@@ -221,10 +280,31 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
                     Some(value) => cast_or_unevaluated(host, &value, target),
                 };
             }
-            let mut values = Vec::with_capacity(args.len());
-            for argument in args {
-                values.push(evaluate(argument)?.unwrap_or(Value::Null));
+            if upper == "COALESCE" && super::filter::contains_json_function(expr) {
+                for argument in args {
+                    if let Some(value) = evaluate(argument)? {
+                        if !value.is_null() {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
+                return Ok(Some(Value::Null));
             }
+            let as_document = document_input || super::sql_json::takes_document_input(&upper);
+            let inputs = super::sql_json::function_inputs(
+                &upper,
+                args,
+                host.document_source(),
+                depth + 1,
+                |arg, arg_depth| {
+                    evaluate_runtime_expr_at_depth(host, arg, arg_depth, as_document)
+                        .map(|v| v.unwrap_or(Value::Null))
+                },
+            )?;
+            if let Some(kind) = inputs.document_type {
+                return Ok(Some(kind));
+            }
+            let values = inputs.values;
             let types: Vec<_> = values.iter().map(Value::data_type).collect();
             // Before the call, because some of these change something.
             if reddb_rql::known_functions::has_wrong_argument(&upper, &types) {
@@ -306,6 +386,22 @@ fn evaluate_runtime_expr_at_depth<H: FallibleRuntimeExpressionHost>(
             let target = resolved!(evaluate(target)?);
             let low = resolved!(evaluate(low)?);
             let high = resolved!(evaluate(high)?);
+            if (target.is_null() || low.is_null() || high.is_null())
+                && super::filter::contains_json_function(expr)
+            {
+                let (bound, outside) = if low.is_null() {
+                    (&high, CompareOp::Gt)
+                } else {
+                    (&low, CompareOp::Lt)
+                };
+                if !target.is_null()
+                    && !bound.is_null()
+                    && compare_values(host, &target, bound, outside)?
+                {
+                    return Ok(Some(Value::Boolean(*negated)));
+                }
+                return Ok(Some(Value::Null));
+            }
             let in_range = compare_values(host, &target, &low, CompareOp::Ge)?
                 && compare_values(host, &target, &high, CompareOp::Le)?;
             Ok(Some(Value::Boolean(if *negated {
@@ -385,7 +481,13 @@ fn constant_arguments_can_fit(name: &str, arguments: &[Expr]) -> bool {
     overloads.peek().is_none()
         || overloads.any(|entry| {
             let types: Vec<DataType> = if entry.variadic {
-                any_or(entry.arg_types[0])
+                constants
+                    .iter()
+                    .enumerate()
+                    .map(|(i, constant)| {
+                        constant.unwrap_or(entry.arg_types[i.min(entry.arg_types.len() - 1)])
+                    })
+                    .collect()
             } else {
                 constants
                     .iter()
