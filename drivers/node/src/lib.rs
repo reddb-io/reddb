@@ -26,9 +26,11 @@ use reddb::runtime::query_request::PreparedRegistry;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
+#[doc(hidden)]
+pub use crate::direct::DirectQueryOutcome;
 use crate::direct::{
     decode_js_params, execute_prepared_handle, execute_with_cached_plan, outcome_to_napi,
-    reddb_error, DirectQueryOutcome, PlanCache, PreparedTable,
+    reddb_error, PlanCache, PreparedTable,
 };
 
 /// Installs a connection ID on the current worker thread for the duration of a

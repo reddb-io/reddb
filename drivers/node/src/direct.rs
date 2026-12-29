@@ -242,7 +242,8 @@ fn scan_sql_tokens(sql: &str) -> (bool, bool) {
 // Direct query outcome (Send across libuv worker -> V8 main thread)
 // ---------------------------------------------------------------------------
 
-pub(crate) enum DirectQueryOutcome {
+#[doc(hidden)]
+pub enum DirectQueryOutcome {
     FastSelect {
         columns: Arc<[Arc<str>]>,
         rows: Vec<Vec<Value>>,
