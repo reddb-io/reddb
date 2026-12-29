@@ -267,44 +267,44 @@ fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -
     JsonValue::Object(obj)
 }
 
-fn string_field(description: &str) -> JsonValue {
+fn typed_field(field_type: &str, description: &str) -> JsonValue {
     let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("string".to_string()));
+    f.insert(
+        "type".to_string(),
+        JsonValue::String(field_type.to_string()),
+    );
     f.insert(
         "description".to_string(),
         JsonValue::String(description.to_string()),
     );
     JsonValue::Object(f)
+}
+
+fn array_field(item_type: &str, description: &str) -> JsonValue {
+    let mut f = Map::new();
+    f.insert("type".to_string(), JsonValue::String("array".to_string()));
+    f.insert("items".to_string(), type_field(item_type));
+    f.insert(
+        "description".to_string(),
+        JsonValue::String(description.to_string()),
+    );
+    JsonValue::Object(f)
+}
+
+fn string_field(description: &str) -> JsonValue {
+    typed_field("string", description)
 }
 
 fn number_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("number".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    typed_field("number", description)
 }
 
 fn integer_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("integer".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    typed_field("integer", description)
 }
 
 fn boolean_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("boolean".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    typed_field("boolean", description)
 }
 
 fn type_field(field_type: &str) -> JsonValue {
@@ -317,41 +317,15 @@ fn type_field(field_type: &str) -> JsonValue {
 }
 
 fn object_field(description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("object".to_string()));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    typed_field("object", description)
 }
 
 fn number_array_field(description: &str) -> JsonValue {
-    let mut items = Map::new();
-    items.insert("type".to_string(), JsonValue::String("number".to_string()));
-
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), JsonValue::Object(items));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    array_field("number", description)
 }
 
 fn string_array_field(description: &str) -> JsonValue {
-    let mut items = Map::new();
-    items.insert("type".to_string(), JsonValue::String("string".to_string()));
-
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), JsonValue::Object(items));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    array_field("string", description)
 }
 
 pub fn all_tools() -> Vec<ToolDef> {

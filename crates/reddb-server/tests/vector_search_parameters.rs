@@ -10,15 +10,11 @@ fn a_vector_query_literal_does_not_need_parameter_state() {
     use reddb_rql::ast::{VectorQuery, VectorSearchMode, VectorSource};
     let search = VectorQuery {
         mode: VectorSearchMode::Exact,
-        alias: None,
         collection: "v".into(),
         query_vector: VectorSource::Literal(vec![1.0]),
         k: 10,
-        filter: None,
-        metric: None,
-        include_vectors: false,
         include_metadata: true,
-        threshold: None,
+        ..Default::default()
     };
     let expected = VectorQuery::new("v", VectorSource::Literal(vec![1.0]));
     assert_eq!(format!("{search:?}"), format!("{expected:?}"));

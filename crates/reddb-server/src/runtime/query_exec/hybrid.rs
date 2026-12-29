@@ -15,8 +15,7 @@ pub(crate) fn execute_runtime_hybrid_query(
     Ok(UnifiedResult {
         columns: collect_visible_columns(&records),
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     })
 }
 

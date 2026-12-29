@@ -324,8 +324,7 @@ mod tests {
         let base = VisionRequest {
             model: "m".to_string(),
             image_bytes: b"img".to_vec(),
-            want_detections: false,
-            want_embedding: false,
+            ..Default::default()
         };
         let none = DeterministicFakeVisionBackend.analyze(&base).expect("none");
         assert!(none.detections.is_empty());

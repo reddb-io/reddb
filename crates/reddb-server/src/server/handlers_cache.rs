@@ -358,11 +358,10 @@ impl RedDBServer {
                 let context = EvalContext {
                     principal_tenant: caller.id.tenant.clone(),
                     current_tenant: caller.id.tenant.clone(),
-                    peer_ip: None,
-                    mfa_present: false,
                     now_ms,
                     principal_is_admin_role: caller.role.can_admin(),
                     principal_is_platform_scoped: tenant.is_none(),
+                    ..Default::default()
                 };
                 if !store.check_policy_authz_with_role(
                     &caller.id,

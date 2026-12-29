@@ -154,19 +154,11 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let mut record = ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation: ChangeOperation::Insert,
             collection: collection.to_string(),
-            entity_id: 0,
             entity_kind: kind.to_string(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut record);
         let mut records = Vec::with_capacity(ids.len());

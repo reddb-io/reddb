@@ -29,10 +29,7 @@ fn make_node(uc: &EntityUseCases<'_, RedDBRuntime>, collection: &str, label: &st
             label: label.into(),
             node_type: Some("Host".into()),
             properties: vec![("name".into(), Value::text(label))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .unwrap();
     NodeHandle {
@@ -498,9 +495,7 @@ fn test_catalog_collections() {
             .create_row(CreateRowInput {
                 collection: name.to_string(),
                 fields: vec![("key".into(), Value::text("val"))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
     }
@@ -524,9 +519,7 @@ fn test_catalog_stats() {
             .create_row(CreateRowInput {
                 collection: "stats_col".into(),
                 fields: vec![("idx".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
     }
@@ -560,9 +553,7 @@ fn test_health_report() {
             .create_row(CreateRowInput {
                 collection: "health_col".into(),
                 fields: vec![("idx".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
     }
@@ -626,9 +617,7 @@ fn test_checkpoint() {
             .create_row(CreateRowInput {
                 collection: "ckpt_col".into(),
                 fields: vec![("idx".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
     }
@@ -655,18 +644,14 @@ fn test_multiple_collections() {
                         ("col_idx".into(), Value::Integer(idx as i64)),
                         ("row_idx".into(), Value::Integer(j)),
                     ],
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 })
                 .unwrap();
         }
     }
     for col in &collections {
         let result = query
-            .execute(ExecuteQueryInput {
-                query: format!("SELECT * FROM {col}"),
-            })
+            .execute_query(&format!("SELECT * FROM {col}"))
             .expect("query should succeed");
 
         let count = result.result.records.len();
@@ -692,9 +677,7 @@ fn test_large_batch_insert() {
                     ("idx".into(), Value::Integer(i)),
                     ("label".into(), Value::text(format!("row_{i}"))),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
     }
@@ -707,9 +690,7 @@ fn test_large_batch_insert() {
     );
     let query = &rt;
     let result = query
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT * FROM {col}"),
-        })
+        .execute_query(&format!("SELECT * FROM {col}"))
         .expect("query after large batch should succeed");
     assert_eq!(
         result.result.records.len(),
@@ -731,15 +712,11 @@ fn test_concurrent_read_after_write() {
             .create_row(CreateRowInput {
                 collection: col.into(),
                 fields: vec![("step".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap();
         let result = query
-            .execute(ExecuteQueryInput {
-                query: format!("SELECT * FROM {col}"),
-            })
+            .execute_query(&format!("SELECT * FROM {col}"))
             .expect("immediate read-after-write should succeed");
 
         let count = result.result.records.len();

@@ -12,14 +12,7 @@ fn column(name: &str, ty: &str) -> CreateTableColumnInput {
     CreateTableColumnInput {
         name: name.to_string(),
         data_type: ty.to_string(),
-        not_null: false,
-        default: None,
-        compress: None,
-        unique: false,
-        primary_key: false,
-        enum_variants: Vec::new(),
-        array_element: None,
-        decimal_precision: None,
+        ..Default::default()
     }
 }
 

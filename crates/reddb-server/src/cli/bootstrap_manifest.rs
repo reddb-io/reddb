@@ -865,11 +865,10 @@ fn registry_context(user: &User) -> EvalContext {
     EvalContext {
         principal_tenant: user.tenant_id.clone(),
         current_tenant: user.tenant_id.clone(),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: current_unix_ms(),
         principal_is_admin_role: user.role == Role::Admin,
         principal_is_platform_scoped: user.tenant_id.is_none(),
+        ..Default::default()
     }
 }
 
@@ -877,11 +876,10 @@ fn manifest_user_context(user: &ManifestUser) -> EvalContext {
     EvalContext {
         principal_tenant: user.tenant.clone(),
         current_tenant: user.tenant.clone(),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: current_unix_ms(),
         principal_is_admin_role: user.role == Role::Admin,
         principal_is_platform_scoped: user.tenant.is_none(),
+        ..Default::default()
     }
 }
 

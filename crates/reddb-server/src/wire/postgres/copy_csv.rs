@@ -1149,17 +1149,7 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             table: table.clone(),
             entity_type: InsertEntityType::Row,
             columns: columns.clone(),
-            values: Vec::new(),
-            value_exprs: Vec::new(),
-            source: None,
-            on_conflict: None,
-            returning: None,
-            keyword_names: Vec::new(),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
-            auto_embed: None,
-            suppress_events: false,
+            ..Default::default()
         };
         runtime
             .check_query_privilege(&QueryExpr::Insert(insert))

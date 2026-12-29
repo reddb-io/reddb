@@ -3628,9 +3628,8 @@ impl RedDBRuntime {
                 engine: "runtime-table",
                 result: crate::storage::query::unified::UnifiedResult {
                     columns: plan.out_columns.clone(),
-                    records: Vec::new(),
                     stats: crate::storage::query::unified::QueryStats::default(),
-                    pre_serialized_json: None,
+                    ..Default::default()
                 },
                 affected_rows: 0,
                 statement_type: "select",
@@ -4084,13 +4083,12 @@ impl RedDBRuntime {
             statement: "select",
             engine: "fast-entity-lookup",
             result: crate::storage::query::unified::UnifiedResult {
-                columns: Vec::new(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
                     rows_scanned: count,
                     ..Default::default()
                 },
-                pre_serialized_json: None,
+                ..Default::default()
             },
             affected_rows: 0,
             statement_type: "select",

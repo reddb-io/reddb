@@ -197,10 +197,8 @@ impl BlobCachePut {
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             bytes: bytes.into(),
-            content_metadata: BTreeMap::new(),
-            tags: BTreeSet::new(),
-            dependencies: BTreeSet::new(),
             policy: BlobCachePolicy::default(),
+            ..Default::default()
         }
     }
 

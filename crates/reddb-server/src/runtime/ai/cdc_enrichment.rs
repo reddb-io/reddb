@@ -73,10 +73,8 @@ pub struct CdcEnrichmentConsumer {
 impl CdcEnrichmentConsumer {
     pub fn new(config: EnrichmentConfig) -> Self {
         Self {
-            cursor: 0,
             config,
-            pending: Vec::new(),
-            dead_letters: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -463,9 +461,7 @@ impl RedDBRuntime {
             collection: collection.to_string(),
             dense,
             content: Some(text),
-            metadata: Vec::new(),
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })?;
         Ok(())
     }
@@ -532,9 +528,7 @@ impl RedDBRuntime {
                         collection: collection.to_string(),
                         dense: embedding,
                         content: Some(reference),
-                        metadata: Vec::new(),
-                        link_row: None,
-                        link_node: None,
+                        ..Default::default()
                     })?;
                 }
             }

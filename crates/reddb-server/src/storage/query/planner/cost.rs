@@ -25,10 +25,9 @@ impl PlanCost {
         Self {
             cpu,
             io,
-            network: 0.0,
             memory,
-            startup_cost: 0.0,
             total,
+            ..Default::default()
         }
     }
 
@@ -158,97 +157,7 @@ impl CostEstimator {
             QueryExpr::Vector(vq) => self.estimate_vector(vq),
             QueryExpr::Hybrid(hq) => self.estimate_hybrid(hq),
             QueryExpr::Explain(explain) => self.estimate(&explain.inner),
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => PlanCost::new(1.0, 1.0, 0.0),
+            _ => PlanCost::new(1.0, 1.0, 0.0),
         }
     }
 
@@ -261,97 +170,7 @@ impl CostEstimator {
             QueryExpr::Vector(vq) => self.estimate_vector_cardinality(vq),
             QueryExpr::Hybrid(hq) => self.estimate_hybrid_cardinality(hq),
             QueryExpr::Explain(explain) => self.estimate_cardinality(&explain.inner),
-            QueryExpr::Insert(_)
-            | QueryExpr::Update(_)
-            | QueryExpr::Delete(_)
-            | QueryExpr::Function(_)
-            | QueryExpr::CreateTable(_)
-            | QueryExpr::CreateCollection(_)
-            | QueryExpr::CreateVector(_)
-            | QueryExpr::DropTable(_)
-            | QueryExpr::DropGraph(_)
-            | QueryExpr::DropVector(_)
-            | QueryExpr::DropDocument(_)
-            | QueryExpr::DropKv(_)
-            | QueryExpr::DropCollection(_)
-            | QueryExpr::Truncate(_)
-            | QueryExpr::AlterTable(_)
-            | QueryExpr::CreateVcsRef(_)
-            | QueryExpr::DropVcsRef(_)
-            | QueryExpr::ForkStore(_)
-            | QueryExpr::PromoteFork(_)
-            | QueryExpr::DropFork(_)
-            | QueryExpr::VcsCommand(_)
-            | QueryExpr::GraphCommand(_)
-            | QueryExpr::SearchCommand(_)
-            | QueryExpr::CreateIndex(_)
-            | QueryExpr::DropIndex(_)
-            | QueryExpr::ProbabilisticCommand(_)
-            | QueryExpr::Ask(_)
-            | QueryExpr::SetConfig { .. }
-            | QueryExpr::ShowConfig { .. }
-            | QueryExpr::Scrub { .. }
-            | QueryExpr::SetSecret { .. }
-            | QueryExpr::DeleteSecret { .. }
-            | QueryExpr::SetKv { .. }
-            | QueryExpr::DeleteKv { .. }
-            | QueryExpr::ShowSecrets { .. }
-            | QueryExpr::SetTenant(_)
-            | QueryExpr::ShowTenant
-            | QueryExpr::CreateTimeSeries(_)
-            | QueryExpr::CreateMetric(_)
-            | QueryExpr::AlterMetric(_)
-            | QueryExpr::CreateSlo(_)
-            | QueryExpr::DropTimeSeries(_)
-            | QueryExpr::CreateQueue(_)
-            | QueryExpr::AlterQueue(_)
-            | QueryExpr::DropQueue(_)
-            | QueryExpr::QueueSelect(_)
-            | QueryExpr::QueueCommand(_)
-            | QueryExpr::KvCommand(_)
-            | QueryExpr::ConfigCommand(_)
-            | QueryExpr::CreateTree(_)
-            | QueryExpr::DropTree(_)
-            | QueryExpr::TreeCommand(_)
-            | QueryExpr::ExplainAlter(_)
-            | QueryExpr::TransactionControl(_)
-            | QueryExpr::MaintenanceCommand(_)
-            | QueryExpr::CreateSchema(_)
-            | QueryExpr::DropSchema(_)
-            | QueryExpr::CreateSequence(_)
-            | QueryExpr::DropSequence(_)
-            | QueryExpr::CopyFrom(_)
-            | QueryExpr::CreateView(_)
-            | QueryExpr::DropView(_)
-            | QueryExpr::RefreshMaterializedView(_)
-            | QueryExpr::CreatePolicy(_)
-            | QueryExpr::DropPolicy(_)
-            | QueryExpr::CreateServer(_)
-            | QueryExpr::DropServer(_)
-            | QueryExpr::CreateForeignTable(_)
-            | QueryExpr::DropForeignTable(_)
-            | QueryExpr::Grant(_)
-            | QueryExpr::Revoke(_)
-            | QueryExpr::AlterUser(_)
-            | QueryExpr::CreateUser(_)
-            | QueryExpr::CreateIamPolicy { .. }
-            | QueryExpr::DropIamPolicy { .. }
-            | QueryExpr::AttachPolicy { .. }
-            | QueryExpr::DetachPolicy { .. }
-            | QueryExpr::ShowPolicies { .. }
-            | QueryExpr::ShowEffectivePermissions { .. }
-            | QueryExpr::RankOf(_)
-            | QueryExpr::ApproxRankOf(_)
-            | QueryExpr::RankRange(_)
-            | QueryExpr::SimulatePolicy { .. }
-            | QueryExpr::LintPolicy { .. }
-            | QueryExpr::MigratePolicyMode { .. }
-            | QueryExpr::CreateMigration(_)
-            | QueryExpr::ApplyMigration(_)
-            | QueryExpr::RollbackMigration(_)
-            | QueryExpr::ExplainMigration(_)
-            | QueryExpr::EventsBackfill(_)
-            | QueryExpr::EventsBackfillStatus { .. } => CardinalityEstimate::new(1.0, 1.0),
+            _ => CardinalityEstimate::new(1.0, 1.0),
         }
     }
 
@@ -763,27 +582,9 @@ mod tests {
     fn table_query(name: &str, filter: Option<AstFilter>) -> TableQuery {
         TableQuery {
             table: name.to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
             filter,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -915,27 +716,8 @@ mod tests {
 
         let query = QueryExpr::Table(TableQuery {
             table: "hosts".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         });
 
         let cost = estimator.estimate(&query);
@@ -985,27 +767,9 @@ mod tests {
 
         let query = TableQuery {
             table: "hosts".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
             limit: Some(10),
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         };
 
         let card = estimator.estimate_table_cardinality(&query);
@@ -1069,18 +833,16 @@ mod tests {
         let low_total = PlanCost {
             cpu: 50.0,
             io: 5.0,
-            network: 0.0,
-            memory: 0.0,
             startup_cost: 30.0,
             total: 100.0,
+            ..Default::default()
         };
         let high_total = PlanCost {
             cpu: 100.0,
             io: 10.0,
-            network: 0.0,
-            memory: 0.0,
             startup_cost: 5.0,
             total: 200.0,
+            ..Default::default()
         };
         assert_eq!(
             low_total.prefer_over(&high_total, None, 10_000.0),
@@ -1093,18 +855,16 @@ mod tests {
         let low_total = PlanCost {
             cpu: 50.0,
             io: 5.0,
-            network: 0.0,
-            memory: 0.0,
             startup_cost: 30.0,
             total: 100.0,
+            ..Default::default()
         };
         let low_startup = PlanCost {
             cpu: 100.0,
             io: 10.0,
-            network: 0.0,
-            memory: 0.0,
             startup_cost: 5.0,
             total: 200.0,
+            ..Default::default()
         };
         assert_eq!(
             low_total.prefer_over(&low_startup, Some(5000), 10_000.0),

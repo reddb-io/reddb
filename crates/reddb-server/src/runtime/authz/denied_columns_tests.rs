@@ -86,18 +86,9 @@ fn context_search_leaves_out_rows_with_a_denied_column() {
         let search = |query: &str, global_scan: bool| {
             let input = crate::application::SearchContextInput {
                 query: query.to_string(),
-                field: None,
-                vector: None,
-                collections: None,
-                graph_depth: None,
-                graph_max_edges: None,
-                max_cross_refs: None,
-                follow_cross_refs: None,
-                expand_graph: None,
                 global_scan: Some(global_scan),
                 reindex: Some(reindex),
-                limit: None,
-                min_score: None,
+                ..Default::default()
             };
             let found = runtime.search_context(input).expect(query);
             let rows = found.tables.iter().chain(&found.documents);

@@ -193,13 +193,8 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
 
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
-        principal_tenant: None,
-        current_tenant: None,
-        peer_ip: None,
-        mfa_present: false,
-        now_ms: 0,
-        principal_is_admin_role: false,
         principal_is_platform_scoped: true,
+        ..Default::default()
     };
     let principal = reddb::auth::UserId::platform("alice");
     assert!(store.check_policy_authz_with_role(
@@ -236,13 +231,8 @@ fn vector_admin_verb_is_independently_grantable() {
 
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
-        principal_tenant: None,
-        current_tenant: None,
-        peer_ip: None,
-        mfa_present: false,
-        now_ms: 0,
-        principal_is_admin_role: false,
         principal_is_platform_scoped: true,
+        ..Default::default()
     };
     let principal = reddb::auth::UserId::platform("alice");
     assert!(store.check_policy_authz_with_role(

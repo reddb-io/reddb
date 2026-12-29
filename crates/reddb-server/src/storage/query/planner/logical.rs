@@ -48,13 +48,12 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             let mut node = CanonicalLogicalNode {
                 operator: access.path.to_string(),
-                source: None,
                 details,
                 estimated_rows: estimate.rows,
                 estimated_selectivity: estimate.selectivity,
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
+                ..Default::default()
             };
             if let Some(filter) = &effective_filter {
                 node = wrap_unary_plan(
@@ -274,13 +273,12 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
             );
             let mut node = CanonicalLogicalNode {
                 operator: access.path.to_string(),
-                source: None,
                 details,
                 estimated_rows: estimate.rows,
                 estimated_selectivity: estimate.selectivity,
                 estimated_confidence: estimate.confidence,
                 operator_cost: operator_cost_estimate(access.path, estimate.rows),
-                children: Vec::new(),
+                ..Default::default()
             };
             if let Some(filter) = &effective_filter {
                 node = wrap_unary_plan(
@@ -476,108 +474,16 @@ pub(super) fn logical_plan_node_with_catalog(db: &RedDB, expr: &QueryExpr) -> Ca
                 node
             }
         }
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::Function(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::ForkStore(_)
-        | QueryExpr::PromoteFork(_)
-        | QueryExpr::DropFork(_)
-        | QueryExpr::VcsCommand(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::SearchCommand(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::Ask(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::Scrub { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::QueueSelect(_)
-        | QueryExpr::QueueCommand(_)
-        | QueryExpr::KvCommand(_)
-        | QueryExpr::ConfigCommand(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::TreeCommand(_)
-        | QueryExpr::ExplainAlter(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreatePolicy(_)
-        | QueryExpr::DropPolicy(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::EventsBackfillStatus { .. } => {
+        _ => {
             let mut details = BTreeMap::new();
             details.insert("type".to_string(), "dml_ddl".to_string());
             CanonicalLogicalNode {
                 operator: "dml_ddl".to_string(),
-                source: None,
                 details,
-                estimated_rows: 0.0,
                 estimated_selectivity: 1.0,
                 estimated_confidence: 1.0,
                 operator_cost: 1.0,
-                children: Vec::new(),
+                ..Default::default()
             }
         }
     }

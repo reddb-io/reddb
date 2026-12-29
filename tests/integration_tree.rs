@@ -12,10 +12,8 @@ fn rt() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn uint(result: &reddb::runtime::RuntimeQueryResult, column: &str) -> u64 {

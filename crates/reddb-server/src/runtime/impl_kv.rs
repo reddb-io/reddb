@@ -4845,40 +4845,16 @@ fn kv_list_json_result(
 fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: name.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::KV,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
@@ -5652,12 +5628,9 @@ mod tests {
         }
 
         let bundle = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::platform("alice")),
-            tenant: None,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || {
             let events = runtime

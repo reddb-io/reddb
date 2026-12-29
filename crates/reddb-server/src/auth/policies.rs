@@ -49,7 +49,7 @@ pub enum ResourcePattern {
     Wildcard,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Condition {
     pub expires_at: Option<u128>,
     pub valid_from: Option<u128>,
@@ -1819,12 +1819,7 @@ mod tests {
     fn condition_expires_at() {
         let c = Condition {
             expires_at: Some(2_000),
-            valid_from: None,
-            tenant_match: None,
-            source_ip: None,
-            mfa: None,
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "x");
         assert!(condition_holds(Some(&c), &r, &ctx_now(1_000)));
@@ -1835,13 +1830,8 @@ mod tests {
     #[test]
     fn condition_valid_from() {
         let c = Condition {
-            expires_at: None,
             valid_from: Some(2_000),
-            tenant_match: None,
-            source_ip: None,
-            mfa: None,
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "x");
         assert!(!condition_holds(Some(&c), &r, &ctx_now(1_999)));
@@ -1852,13 +1842,8 @@ mod tests {
     #[test]
     fn condition_source_ip_v4() {
         let c = Condition {
-            expires_at: None,
-            valid_from: None,
-            tenant_match: None,
             source_ip: Some(vec![parse_cidr("10.0.0.0/8").unwrap()]),
-            mfa: None,
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "x");
         let mut ctx = ctx_now(1);
@@ -1876,13 +1861,8 @@ mod tests {
         assert_eq!(cidr.prefix_len, 32);
 
         let c = Condition {
-            expires_at: None,
-            valid_from: None,
-            tenant_match: None,
             source_ip: Some(vec![cidr]),
-            mfa: None,
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "public.x");
         let mut ctx = ctx_now(1);
@@ -1953,13 +1933,8 @@ mod tests {
     #[test]
     fn condition_tenant_match() {
         let c = Condition {
-            expires_at: None,
-            valid_from: None,
             tenant_match: Some(true),
-            source_ip: None,
-            mfa: None,
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "x").with_tenant("acme");
         let mut ctx = ctx_now(1);
@@ -1972,13 +1947,8 @@ mod tests {
     #[test]
     fn condition_mfa() {
         let c = Condition {
-            expires_at: None,
-            valid_from: None,
-            tenant_match: None,
-            source_ip: None,
             mfa: Some(true),
-            time_window: None,
-            platform_scoped: None,
+            ..Default::default()
         };
         let r = ResourceRef::new("table", "x");
         let mut ctx = ctx_now(1);

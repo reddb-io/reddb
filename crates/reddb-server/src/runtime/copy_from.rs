@@ -129,16 +129,7 @@ impl RedDBRuntime {
                 entity_type: InsertEntityType::Row,
                 columns: names.clone(),
                 values,
-                value_exprs: Vec::new(),
-                source: None,
-                on_conflict: None,
-                returning: None,
-                keyword_names: Vec::new(),
-                ttl_ms: None,
-                expires_at_ms: None,
-                with_metadata: Vec::new(),
-                auto_embed: None,
-                suppress_events: false,
+                ..Default::default()
             });
             #[cfg(test)]
             if stored > 0 {

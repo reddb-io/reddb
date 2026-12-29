@@ -660,7 +660,7 @@ pub struct DropIndexQuery {
     pub if_exists: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AskQuery {
     pub explain: bool,
     pub question: String,
@@ -733,7 +733,7 @@ impl QueryExpr {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TableQuery {
     pub table: String,
     pub source: Option<TableSource>,
@@ -831,27 +831,7 @@ impl TableQuery {
     pub fn new(table: &str) -> Self {
         Self {
             table: table.to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
-            columns: Vec::new(),
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -864,25 +844,7 @@ impl TableQuery {
             table: sentinel,
             source: Some(TableSource::Subquery(Box::new(subquery))),
             alias,
-            select_items: Vec::new(),
-            columns: Vec::new(),
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -1237,15 +1199,11 @@ impl VectorQuery {
     pub fn new(collection: &str, query: VectorSource) -> Self {
         Self {
             mode: VectorSearchMode::Exact,
-            alias: None,
             collection: collection.to_string(),
             query_vector: query,
             k: 10,
-            filter: None,
-            metric: None,
-            include_vectors: false,
             include_metadata: true,
-            threshold: None,
+            ..Default::default()
         }
     }
 
@@ -1402,7 +1360,7 @@ pub enum OnConflictAction {
     DoSelect,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InsertQuery {
     pub table: String,
     pub entity_type: InsertEntityType,
@@ -1435,7 +1393,7 @@ pub struct EventsBackfillQuery {
     pub limit: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UpdateQuery {
     pub table: String,
     pub source: Option<SqlDmlSource>,
@@ -1457,7 +1415,7 @@ pub struct UpdateQuery {
     pub suppress_events: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DeleteQuery {
     pub table: String,
     pub source: Option<SqlDmlSource>,
@@ -1489,7 +1447,7 @@ pub struct CreateUniqueConstraint {
     pub columns: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateTableQuery {
     pub temporary: bool,
     pub as_select: Option<CreateTableSelect>,
@@ -1549,7 +1507,7 @@ pub struct CreateSloQuery {
     pub window_ms: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateCollectionQuery {
     pub name: String,
     pub description: Option<String>,
@@ -1581,7 +1539,7 @@ pub enum PartitionKind {
     Hash,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateColumnDef {
     pub name: String,
     pub description: Option<String>,

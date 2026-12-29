@@ -116,27 +116,6 @@ pub enum MessageDirection {
 impl MessageKind {
     pub fn class(&self) -> MessageClass {
         match self {
-            Self::Query
-            | Self::Result
-            | Self::Error
-            | Self::BulkInsert
-            | Self::BulkOk
-            | Self::BulkInsertBinary
-            | Self::QueryBinary
-            | Self::BulkInsertPrevalidated
-            | Self::Prepare
-            | Self::PreparedOk
-            | Self::ExecutePrepared
-            | Self::Get
-            | Self::Delete
-            | Self::DeleteOk
-            | Self::VectorSearch
-            | Self::GraphTraverse
-            | Self::QueryWithParams
-            | Self::TypedInsert
-            | Self::QueueAck
-            | Self::QueuePush
-            | Self::MovedRedirect => MessageClass::DataPlane,
             Self::BulkStreamStart
             | Self::BulkStreamRows
             | Self::BulkStreamCommit
@@ -164,21 +143,15 @@ impl MessageKind {
             Self::Cancel | Self::Compress | Self::SetSession | Self::Notice | Self::Topology => {
                 MessageClass::ControlPlane
             }
+            _ => MessageClass::DataPlane,
         }
     }
 
     pub fn allowed_flags(&self) -> Flags {
-        match self {
-            Self::Hello
-            | Self::HelloAck
-            | Self::AuthRequest
-            | Self::AuthResponse
-            | Self::AuthOk
-            | Self::AuthFail
-            | Self::Bye
-            | Self::Ping
-            | Self::Pong => Flags::MORE_FRAMES,
-            _ => Flags::COMPRESSED.insert(Flags::MORE_FRAMES),
+        if self.is_handshake() {
+            Flags::MORE_FRAMES
+        } else {
+            Flags::COMPRESSED.insert(Flags::MORE_FRAMES)
         }
     }
 
@@ -193,35 +166,7 @@ impl MessageKind {
 
     pub fn direction(&self) -> MessageDirection {
         match self {
-            Self::Hello
-            | Self::AuthResponse
-            | Self::Query
-            | Self::QueryBinary
-            | Self::BulkInsert
-            | Self::BulkInsertBinary
-            | Self::BulkInsertPrevalidated
-            | Self::BulkStreamStart
-            | Self::BulkStreamRows
-            | Self::BulkStreamCommit
-            | Self::Prepare
-            | Self::ExecutePrepared
-            | Self::Get
-            | Self::Delete
-            | Self::Cancel
-            | Self::Compress
-            | Self::SetSession
-            | Self::VectorSearch
-            | Self::GraphTraverse
-            | Self::QueryWithParams
-            | Self::TypedInsert
-            | Self::Topology
-            | Self::OpenStream
-            | Self::StreamCancel
-            | Self::QueueWaitOpen
-            | Self::QueueSubscribe
-            | Self::QueueAck
-            | Self::QueuePush => MessageDirection::ClientToServer,
-            Self::StreamChunk => MessageDirection::Both,
+            Self::StreamChunk | Self::Bye | Self::Ping | Self::Pong => MessageDirection::Both,
             Self::HelloAck
             | Self::AuthRequest
             | Self::AuthOk
@@ -240,7 +185,7 @@ impl MessageKind {
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
             | Self::MovedRedirect => MessageDirection::ServerToClient,
-            Self::Bye | Self::Ping | Self::Pong => MessageDirection::Both,
+            _ => MessageDirection::ClientToServer,
         }
     }
 

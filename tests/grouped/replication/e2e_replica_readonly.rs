@@ -88,9 +88,7 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
         entity.create_row(CreateRowInput {
             collection: "accounts".into(),
             fields: vec![("id".into(), reddb_types::Value::Integer(99))],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         }),
         "EntityPort::create_row",
         "replica",

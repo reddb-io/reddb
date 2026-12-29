@@ -2860,9 +2860,7 @@ mod tests {
                 rows: vec![CreateRowInput {
                     collection: "unique_prevalidated".to_string(),
                     fields: vec![("id".to_string(), Value::Integer(1))],
-                    metadata: Vec::new(),
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
+                    ..Default::default()
                 }],
                 suppress_events: false,
             })

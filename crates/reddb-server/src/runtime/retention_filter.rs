@@ -261,40 +261,16 @@ mod tests {
 
     fn base_contract() -> CollectionContract {
         CollectionContract {
-            graph_contract: None,
             name: "events".to_string(),
-            description: None,
-            description_generated: false,
             declared_model: CollectionModel::TABLE,
             schema_mode: SchemaMode::SemiStructured,
             origin: ContractOrigin::Explicit,
             version: 1,
-            created_at_unix_ms: 0,
-            updated_at_unix_ms: 0,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
             timestamps_enabled: true,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            append_only: false,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
             retention_duration_ms: Some(60_000),
-            retention_column: None,
-            analytical_storage: None,
 
-            ai_policy: None,
+            ..Default::default()
         }
     }
 
@@ -330,21 +306,8 @@ mod tests {
         contract.timestamps_enabled = false;
         contract.declared_columns.push(DeclaredColumnContract {
             name: "ts".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "TIMESTAMP".to_string(),
-            sql_type: None,
-            not_null: false,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
         let schema = Arc::new(vec![Arc::<str>::from("other_col")]);
         let mut records = vec![UnifiedRecord::with_schema(schema, vec![Value::text("v")])];
@@ -358,21 +321,8 @@ mod tests {
         contract.timestamps_enabled = false;
         contract.declared_columns.push(DeclaredColumnContract {
             name: "ts".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "TIMESTAMPMS".to_string(),
-            sql_type: None,
-            not_null: false,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
         assert_eq!(resolve_timestamp_column(&contract).as_deref(), Some("ts"));
     }

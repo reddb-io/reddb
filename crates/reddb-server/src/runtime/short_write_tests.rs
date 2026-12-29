@@ -69,12 +69,10 @@ fn statements() -> Vec<(&'static str, Vec<Value>, bool)> {
 
 fn bundle((name, role): Caller) -> SnapshotBundle {
     SnapshotBundle {
-        anonymous: false,
         peer: RequestPeer::default(),
-        snapshot: None,
         auth: Some((name.to_string(), role)),
         auth_principal: Some(UserId::platform(name)),
-        tenant: None,
+        ..Default::default()
     }
 }
 

@@ -826,23 +826,9 @@ impl<'a> Parser<'a> {
                 alias,
                 select_items,
                 columns,
-                where_expr: None,
-                filter: None,
-                group_by_exprs: Vec::new(),
-                group_by: Vec::new(),
-                having_expr: None,
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                limit_param: None,
-                offset: None,
-                offset_param: None,
-                expand: None,
-                as_of: None,
-                sessionize: None,
                 distinct,
                 distinct_on,
-                grouping_sets: Vec::new(),
+                ..Default::default()
             }
         };
 
@@ -1783,7 +1769,7 @@ impl<'a> Parser<'a> {
         };
 
         if let Token::Ident(unit) = self.peek().clone() {
-            if is_duration_unit(&unit) {
+            if super::expr::is_duration_unit(&unit) {
                 self.advance()?;
                 literal.push_str(&unit.to_ascii_lowercase());
             }
@@ -1791,33 +1777,6 @@ impl<'a> Parser<'a> {
 
         Ok(literal)
     }
-}
-
-fn is_duration_unit(unit: &str) -> bool {
-    matches!(
-        unit.to_ascii_lowercase().as_str(),
-        "ms" | "msec"
-            | "millisecond"
-            | "milliseconds"
-            | "s"
-            | "sec"
-            | "secs"
-            | "second"
-            | "seconds"
-            | "m"
-            | "min"
-            | "mins"
-            | "minute"
-            | "minutes"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "hour"
-            | "hours"
-            | "d"
-            | "day"
-            | "days"
-    )
 }
 
 fn render_group_by_expr(expr: &Expr) -> Option<String> {

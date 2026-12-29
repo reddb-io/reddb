@@ -508,9 +508,7 @@ fn typed_rows(table: &str, first_id: i64, rows: i64, password: &str) -> CreateRo
                     ("n".to_string(), Value::Integer(1)),
                     ("pw".to_string(), Value::Password(password.to_string())),
                 ],
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .collect(),
         suppress_events: false,

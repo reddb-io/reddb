@@ -484,20 +484,15 @@ impl McpServer {
         let invocation =
             crate::runtime::ai::mcp_ask_tool::parse(args).map_err(format_mcp_ask_parse_error)?;
         let ask = reddb_rql::ast::AskQuery {
-            explain: false,
             question: invocation.question,
-            question_param: None,
-            thread: None,
             provider: invocation.using,
             model: invocation.model,
             depth: invocation.depth.map(|v| v as usize),
             limit: invocation.limit.map(|v| v as usize),
             min_score: invocation.min_score.map(|v| v as f32),
-            collection: None,
             temperature: invocation.temperature.map(|v| v as f32),
             seed: invocation.seed,
             strict: invocation.strict.unwrap_or(true),
-            stream: false,
             cache: if matches!(invocation.nocache, Some(true)) {
                 reddb_rql::ast::AskCacheClause::NoCache
             } else if let Some(ttl) = invocation.cache_ttl {
@@ -505,9 +500,7 @@ impl McpServer {
             } else {
                 reddb_rql::ast::AskCacheClause::Default
             },
-            plan_only: false,
-            steps: None,
-            budget_microusd: None,
+            ..Default::default()
         };
         let result = self
             .runtime
@@ -601,8 +594,7 @@ impl McpServer {
                 collection: collection.to_string(),
                 fields,
                 metadata,
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -643,9 +635,7 @@ impl McpServer {
                 node_type,
                 properties,
                 metadata,
-                embeddings: vec![],
-                table_links: vec![],
-                node_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -737,8 +727,7 @@ impl McpServer {
                 dense,
                 content,
                 metadata,
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 
@@ -761,8 +750,7 @@ impl McpServer {
                 collection: collection.to_string(),
                 body: body.clone(),
                 metadata,
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .map_err(|e| format!("{}", e))?;
 

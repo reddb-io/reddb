@@ -411,20 +411,13 @@ impl RedDBServer {
         let context_input = crate::application::SearchContextInput {
             query: question.clone(),
             field: json_string_field(&payload, "field"),
-            vector: None,
             collections: crate::application::json_input::json_string_list_field(
                 &payload,
                 "collections",
             ),
             graph_depth: json_usize_field(&payload, "depth"),
-            graph_max_edges: None,
-            max_cross_refs: None,
-            follow_cross_refs: None,
-            expand_graph: None,
-            global_scan: None,
-            reindex: None,
             limit: json_usize_field(&payload, "limit"),
-            min_score: None,
+            ..Default::default()
         };
 
         let steps = match payload.get("effort") {
@@ -515,19 +508,12 @@ impl RedDBServer {
                 model: Some(model.clone()),
                 limit: json_usize_field(&payload, "limit"),
                 depth: json_usize_field(&payload, "depth"),
-                question_param: None,
                 thread,
-                explain: false,
-                min_score: None,
-                collection: None,
-                temperature: None,
-                seed: None,
                 strict: true,
-                stream: false,
                 cache: reddb_rql::ast::AskCacheClause::Default,
-                plan_only: false,
                 steps,
                 budget_microusd,
+                ..Default::default()
             };
             let result = match self.runtime.execute_ask_with_options(
                 "ASK via HTTP",
@@ -829,8 +815,7 @@ impl RedDBServer {
                         None
                     },
                     metadata,
-                    link_row: None,
-                    link_node: None,
+                    ..Default::default()
                 });
                 let output = match create_result {
                     Ok(output) => output,
@@ -996,8 +981,7 @@ impl RedDBServer {
                         None
                     },
                     metadata,
-                    link_row: None,
-                    link_node: None,
+                    ..Default::default()
                 });
                 let output = match create_result {
                     Ok(output) => output,
@@ -1266,8 +1250,7 @@ impl RedDBServer {
                         ("index".to_string(), Value::Integer(index as i64)),
                     ],
                     metadata,
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
+                    ..Default::default()
                 });
                 let output = match create_result {
                     Ok(output) => output,

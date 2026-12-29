@@ -145,9 +145,7 @@ fn document_by_call(runtime: &RedDBRuntime, n: u64) {
     let _ = runtime.create_document(CreateDocumentInput {
         collection: "d".into(),
         body: crate::json::json!({"k": (n % 40) as i64}),
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     });
 }
 

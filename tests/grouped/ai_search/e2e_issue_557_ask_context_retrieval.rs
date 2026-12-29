@@ -72,18 +72,14 @@ fn seed_multi_model(rt: &RedDBRuntime) {
 fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult {
     rt.search_context_input(SearchContextInput {
         query: query.to_string(),
-        field: None,
-        vector: None,
-        collections: None,
         limit: Some(20),
         graph_depth: Some(2),
-        graph_max_edges: None,
-        max_cross_refs: None,
         follow_cross_refs: Some(true),
         expand_graph: Some(true),
         global_scan: Some(true),
         reindex: Some(true),
         min_score: Some(0.0),
+        ..Default::default()
     })
     .expect("search_context should succeed")
 }

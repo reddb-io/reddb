@@ -265,7 +265,7 @@ pub struct PhysicalAuthorityStatus {
     pub native_metadata_generated_at_unix_ms: Option<u128>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NativeVectorArtifactInspection {
     pub collection: String,
     pub artifact_kind: String,

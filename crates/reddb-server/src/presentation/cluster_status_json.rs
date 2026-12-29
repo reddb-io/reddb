@@ -615,10 +615,8 @@ mod tests {
                 db_size_bytes: Some(4096),
                 volume_bytes: Some((50_000_000_000, 0)),
                 disk_used_bytes: vec![("data", 4096), ("wal", 512)],
-                remote_backend: None,
                 encryption_state: "off".to_string(),
-                encryption_error: None,
-                paged_mode: false,
+                ..Default::default()
             },
             wal: WalSnapshot {
                 current_lsn: 100,
@@ -638,10 +636,7 @@ mod tests {
             replication: ReplicationSnapshot {
                 role: ProcessRoleView::Standalone,
                 commit_policy: "local".to_string(),
-                replicas: vec![],
-                apply_health: None,
-                apply_errors: vec![],
-                reconnects_total: 0,
+                ..Default::default()
             },
             latency: None,
             load: None,

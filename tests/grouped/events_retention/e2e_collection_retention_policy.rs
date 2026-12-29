@@ -11,25 +11,17 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
-    })
-    .expect("create events table");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO events (id, msg) VALUES (1, 'hello')".into(),
-    })
-    .expect("insert row");
-    q.execute(ExecuteQueryInput {
-        query: "ALTER COLLECTION events SET RETENTION 1 s".into(),
-    })
-    .expect("set retention");
+    q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
+        .expect("create events table");
+    q.execute_query("INSERT INTO events (id, msg) VALUES (1, 'hello')")
+        .expect("insert row");
+    q.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+        .expect("set retention");
 
     std::thread::sleep(std::time::Duration::from_millis(1_100));
 
     let after = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM events".into(),
-        })
+        .execute_query("SELECT id FROM events")
         .expect("select after retention set");
     assert_eq!(
         after.result.records.len(),
@@ -38,15 +30,11 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
     );
     rt.sweep_retention_tick(1_000);
 
-    q.execute(ExecuteQueryInput {
-        query: "ALTER COLLECTION events UNSET RETENTION".into(),
-    })
-    .expect("unset retention");
+    q.execute_query("ALTER COLLECTION events UNSET RETENTION")
+        .expect("unset retention");
 
     let after_sweep = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM events".into(),
-        })
+        .execute_query("SELECT id FROM events")
         .expect("select after sweep + unset");
     assert_eq!(
         after_sweep.result.records.len(),
@@ -60,14 +48,10 @@ fn lazy_filter_drops_expired_then_unset_reveals_them_again() {
 fn alter_set_retention_without_timestamp_column_is_rejected() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE plain (id INTEGER, name TEXT)".into(),
-    })
-    .expect("create plain table");
+    q.execute_query("CREATE TABLE plain (id INTEGER, name TEXT)")
+        .expect("create plain table");
     let err = q
-        .execute(ExecuteQueryInput {
-            query: "ALTER COLLECTION plain SET RETENTION 7 DAYS".into(),
-        })
+        .execute_query("ALTER COLLECTION plain SET RETENTION 7 DAYS")
         .expect_err("retention without timestamp column must error");
     let msg = err.to_string();
     assert!(
@@ -83,14 +67,10 @@ fn retention_policy_persists_across_restart() {
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
-        q.execute(ExecuteQueryInput {
-            query: "CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true".into(),
-        })
-        .expect("create events");
-        q.execute(ExecuteQueryInput {
-            query: "ALTER COLLECTION events SET RETENTION 7 DAYS".into(),
-        })
-        .expect("set retention");
+        q.execute_query("CREATE TABLE events (id INTEGER, msg TEXT) WITH timestamps = true")
+            .expect("create events");
+        q.execute_query("ALTER COLLECTION events SET RETENTION 7 DAYS")
+            .expect("set retention");
         let snapshot = rt.db().catalog_model_snapshot();
         let desc = snapshot
             .collections

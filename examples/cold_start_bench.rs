@@ -58,9 +58,7 @@ fn populate(rt: &RedDBRuntime, target_bytes: u64) {
                         Value::text("x".repeat(TARGET_BYTES_PER_ROW as usize / 2)),
                     ),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             });
         }
         uc.create_rows_batch(CreateRowsBatchInput {

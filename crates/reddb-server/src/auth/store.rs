@@ -1479,11 +1479,8 @@ impl AuthStore {
             AuthError::Forbidden("vault KV export requires an enabled, unsealed vault".to_string())
         })?;
         let state = VaultState {
-            users: Vec::new(),
-            api_keys: Vec::new(),
-            bootstrapped: false,
-            master_secret: None,
             kv,
+            ..Default::default()
         };
         Ok(Some(vault.seal_logical_export(&state)?))
     }
@@ -1989,11 +1986,10 @@ impl AuthStore {
         EvalContext {
             principal_tenant: principal.tenant.clone(),
             current_tenant,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: now_ms(),
             principal_is_admin_role: role == Role::Admin,
             principal_is_platform_scoped: principal.tenant.is_none(),
+            ..Default::default()
         }
     }
 
@@ -7404,13 +7400,10 @@ mod tests {
 
     fn enforcement_eval_ctx(role: Role) -> EvalContext {
         EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: role == Role::Admin,
             principal_is_platform_scoped: true,
+            ..Default::default()
         }
     }
 

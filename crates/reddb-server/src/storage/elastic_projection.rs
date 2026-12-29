@@ -80,11 +80,8 @@ impl CompactProjRow {
     pub const fn absent(entity_id: u64) -> Self {
         Self {
             entity_id,
-            xmin: 0,
-            xmax: 0,
-            group_raw: 0,
             val_bits: [0; MAX_ELASTIC_AGG_SLOTS],
-            flags: 0,
+            ..Default::default()
         }
     }
     #[inline]
@@ -3088,8 +3085,7 @@ mod tests {
             HostPressureSample {
                 cgroup_cpu: Some(CgroupCpuTick {
                     usage_usec: 1_000_000,
-                    throttled_usec: 0,
-                    nr_throttled: 0,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

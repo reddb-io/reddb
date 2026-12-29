@@ -2110,18 +2110,13 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     let stale_record = ChangeRecord {
         term: 1,
         lsn: 9999,
-        timestamp: 0,
         operation: ChangeOperation::Delete,
         collection: "accounts".into(),
         entity_id: 42,
         entity_kind: "table".into(),
-        entity_bytes: None,
-        metadata: None,
-        publication: None,
-        old_key: None,
-        refresh_records: None,
         range_id: Some(n2_range_id),
         ownership_epoch: Some(1),
+        ..Default::default()
     };
     let mut survivor_client = RedDbSupervisorClient::connect(nodes[1].grpc_addr.clone())
         .await

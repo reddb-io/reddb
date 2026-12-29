@@ -2,7 +2,7 @@ use crate::application::ports::RuntimeSchemaPort;
 use crate::runtime::RuntimeQueryResult;
 use crate::RedDBResult;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateTableColumnInput {
     pub name: String,
     pub data_type: String,

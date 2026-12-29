@@ -904,11 +904,7 @@ impl LiveClusterCoordinator {
                 entity_bytes: Some(bytes),
                 metadata: Self::snapshot_metadata(&coll, entity.id).ok()?,
                 operation: ChangeOperation::Insert,
-                lsn: 0,
-                timestamp: 0,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
+                ..Default::default()
             });
         }
         let version = store.format_version();
@@ -2589,12 +2585,9 @@ mod tests {
             entity_id: updated_entity.id.raw(),
             entity_kind: "row".into(),
             entity_bytes: Some(UnifiedStore::serialize_entity(&updated_entity, version)),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let delete_rec = ChangeRecord {
             term: 1,
@@ -2604,13 +2597,9 @@ mod tests {
             collection: "items".into(),
             entity_id: row2_id,
             entity_kind: "row".into(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(0),
             ownership_epoch: Some(1),
+            ..Default::default()
         };
         let insert_rec = ChangeRecord { lsn: 5, ..row3 };
         let dml_suffix = vec![update_rec, delete_rec, insert_rec];
@@ -2747,13 +2736,9 @@ mod tests {
                 collection: "notes".into(),
                 entity_id: doc_initial[0].entity_id,
                 entity_kind: "row".into(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(0),
                 ownership_epoch: Some(1),
+                ..Default::default()
             },
         ];
 
@@ -2920,12 +2905,9 @@ mod tests {
                     entity_id: lsn,
                     entity_kind: "row".into(),
                     entity_bytes: Some(vec![1, 2, 3, 4]),
-                    metadata: None,
-                    old_key: None,
-                    publication: None,
-                    refresh_records: None,
                     range_id: Some(3),
                     ownership_epoch: Some(epoch),
+                    ..Default::default()
                 };
                 records.push(rec);
             }

@@ -224,43 +224,9 @@ fn scalar_heap_bytes(value: &Value) -> usize {
         Value::Money(money) => std::mem::size_of::<reddb_types::MoneyValue>()
             .saturating_add(money.asset_code.capacity()),
         Value::Array(_) => unreachable!("arrays use the bounded stack"),
-        Value::Null
-        | Value::Integer(_)
-        | Value::UnsignedInteger(_)
-        | Value::Float(_)
-        | Value::Boolean(_)
-        | Value::Timestamp(_)
-        | Value::Duration(_)
-        | Value::IpAddr(_)
-        | Value::MacAddr(_)
-        | Value::Uuid(_)
-        | Value::Color(_)
-        | Value::Phone(_)
-        | Value::Semver(_)
-        | Value::Cidr(_, _)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::Decimal(_)
-        | Value::EnumValue(_)
-        | Value::TimestampMs(_)
-        | Value::Ipv4(_)
-        | Value::Ipv6(_)
-        | Value::Subnet(_, _)
-        | Value::Port(_)
-        | Value::Latitude(_)
-        | Value::Longitude(_)
-        | Value::GeoPoint(_, _)
-        | Value::Country2(_)
-        | Value::Country3(_)
-        | Value::Lang2(_)
-        | Value::Lang5(_)
-        | Value::Currency(_)
-        | Value::ColorAlpha(_)
-        | Value::BigInt(_)
-        | Value::PageRef(_)
-        | Value::Temperature(_) => 0,
         Value::Cron(value) => {
             std::mem::size_of::<reddb_types::CronSchedule>() + value.as_str().len()
         }
+        _ => 0,
     }
 }

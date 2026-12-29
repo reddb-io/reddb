@@ -761,9 +761,7 @@ impl RedDBRuntime {
             node_type: node.node_type.clone(),
             properties: node.properties.clone(),
             metadata,
-            embeddings: Vec::new(),
-            table_links: Vec::new(),
-            node_links: Vec::new(),
+            ..Default::default()
         })
     }
 

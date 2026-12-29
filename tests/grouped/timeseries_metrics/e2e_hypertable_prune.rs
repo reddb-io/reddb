@@ -153,10 +153,8 @@ fn explain_ops(rt: &RedDBRuntime, query: &str) -> Vec<String> {
 fn prune_chunks_returns_overlapping_window() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     let db = rt.db();
     let reg = db.hypertables();
     reg.route("metrics", 0).expect("route 0");
@@ -184,10 +182,8 @@ fn prune_chunks_returns_overlapping_window() {
 fn prune_wide_window_keeps_everything() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     let db = rt.db();
     let reg = db.hypertables();
     reg.route("metrics", 0);
@@ -212,10 +208,8 @@ fn prune_wide_window_keeps_everything() {
 fn prune_narrow_window_keeps_nothing() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     let db = rt.db();
     let reg = db.hypertables();
     reg.route("metrics", 0);
@@ -240,10 +234,8 @@ fn prune_narrow_window_keeps_nothing() {
 fn prune_after_real_inserts_returns_expected_chunk() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
 
     for hour in 0..3u64 {
         q.execute(ExecuteQueryInput {
@@ -276,17 +268,14 @@ fn prune_after_real_inserts_returns_expected_chunk() {
 fn insert_routes_rows_into_chunks_automatically() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO metrics (ts, load) VALUES (0, 1.0)".into(),
-    })
-    .expect("ins1");
-    q.execute(ExecuteQueryInput {
-        query: format!("INSERT INTO metrics (ts, load) VALUES ({}, 2.0)", HOUR_NS),
-    })
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
+    q.execute_query("INSERT INTO metrics (ts, load) VALUES (0, 1.0)")
+        .expect("ins1");
+    q.execute_query(&format!(
+        "INSERT INTO metrics (ts, load) VALUES ({}, 2.0)",
+        HOUR_NS
+    ))
     .expect("ins2");
     q.execute(ExecuteQueryInput {
         query: format!(
@@ -321,10 +310,8 @@ fn ts_values(records: &[reddb::storage::query::UnifiedRecord], col: &str) -> Vec
 fn select_temporal_predicate_matches_unpruned_full_scan() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     for hour in 0..6u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -338,14 +325,12 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
     let lo = 2 * HOUR_NS;
     let hi = 4 * HOUR_NS;
     let pruned = q
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT ts FROM metrics WHERE ts >= {lo} AND ts < {hi}"),
-        })
+        .execute_query(&format!(
+            "SELECT ts FROM metrics WHERE ts >= {lo} AND ts < {hi}"
+        ))
         .expect("pruned select");
     let full = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ts FROM metrics".into(),
-        })
+        .execute_query("SELECT ts FROM metrics")
         .expect("full select");
 
     let pruned_ts = ts_values(&pruned.result.records, "ts");
@@ -364,10 +349,8 @@ fn select_temporal_predicate_matches_unpruned_full_scan() {
 fn geo_within_time_range_matches_unindexed_timeseries_scan() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
 
     for (vehicle, hour, location) in [
         ("van-1", 0, r#"{"lat":38.75,"lon":-77.15}"#),
@@ -427,10 +410,8 @@ fn geo_within_time_range_matches_unindexed_timeseries_scan() {
 fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE vehicle_positions TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
 
     for hour in 0..4u64 {
         q.execute(ExecuteQueryInput {
@@ -474,10 +455,8 @@ fn geo_within_time_range_explain_shows_spatial_and_chunk_pruning() {
 fn select_window_outside_all_chunks_returns_empty() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     for hour in 0..3u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -488,9 +467,10 @@ fn select_window_outside_all_chunks_returns_empty() {
         .expect("insert");
     }
     let r = q
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT ts FROM metrics WHERE ts >= {}", 100 * HOUR_NS),
-        })
+        .execute_query(&format!(
+            "SELECT ts FROM metrics WHERE ts >= {}",
+            100 * HOUR_NS
+        ))
         .expect("select");
     assert!(
         r.result.records.is_empty(),
@@ -503,10 +483,8 @@ fn select_window_outside_all_chunks_returns_empty() {
 fn select_without_temporal_predicate_is_unaffected() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     for hour in 0..4u64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -518,9 +496,7 @@ fn select_without_temporal_predicate_is_unaffected() {
         .expect("insert");
     }
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ts FROM metrics WHERE load >= 1.0".into(),
-        })
+        .execute_query("SELECT ts FROM metrics WHERE load >= 1.0")
         .expect("select");
     assert_eq!(ts_values(&r.result.records, "ts").len(), 4);
 }
@@ -529,10 +505,8 @@ fn select_without_temporal_predicate_is_unaffected() {
 fn select_on_non_hypertable_collection_is_unaffected() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE events (id INT, ts INT, label TEXT)".into(),
-    })
-    .expect("create table");
+    q.execute_query("CREATE TABLE events (id INT, ts INT, label TEXT)")
+        .expect("create table");
     for i in 0..3i64 {
         q.execute(ExecuteQueryInput {
             query: format!(
@@ -544,9 +518,7 @@ fn select_on_non_hypertable_collection_is_unaffected() {
         .expect("insert");
     }
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM events WHERE ts BETWEEN 10 AND 100".into(),
-        })
+        .execute_query("SELECT * FROM events WHERE ts BETWEEN 10 AND 100")
         .expect("select");
     assert_eq!(
         r.result.records.len(),
@@ -561,9 +533,7 @@ fn prune_unknown_hypertable_returns_null() {
     let rt = rt();
     let q = &rt;
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT HYPERTABLE_PRUNE_CHUNKS('nope', 0, 1) AS kept".into(),
-        })
+        .execute_query("SELECT HYPERTABLE_PRUNE_CHUNKS('nope', 0, 1) AS kept")
         .expect("ok");
     let kept = r.result.records[0].get("kept").expect("kept");
     assert!(matches!(kept, Value::Null), "expected Null, got {kept:?}");

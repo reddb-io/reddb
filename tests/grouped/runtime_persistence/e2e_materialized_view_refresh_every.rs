@@ -27,14 +27,10 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE signups (id INTEGER, name TEXT)".into(),
-    })
-    .expect("create table");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')".into(),
-    })
-    .expect("insert source rows");
+    q.execute_query("CREATE TABLE signups (id INTEGER, name TEXT)")
+        .expect("create table");
+    q.execute_query("INSERT INTO signups (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+        .expect("insert source rows");
     q.execute(ExecuteQueryInput {
         query: "CREATE MATERIALIZED VIEW daily_signups AS \
                 SELECT id FROM signups REFRESH EVERY 150 ms"
@@ -75,22 +71,14 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE t (id INTEGER)".into(),
-    })
-    .expect("create source");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO t (id) VALUES (1), (2)".into(),
-    })
-    .expect("insert");
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t".into(),
-    })
-    .expect("create mv");
-    q.execute(ExecuteQueryInput {
-        query: "REFRESH MATERIALIZED VIEW mv".into(),
-    })
-    .expect("initial refresh");
+    q.execute_query("CREATE TABLE t (id INTEGER)")
+        .expect("create source");
+    q.execute_query("INSERT INTO t (id) VALUES (1), (2)")
+        .expect("insert");
+    q.execute_query("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t")
+        .expect("create mv");
+    q.execute_query("REFRESH MATERIALIZED VIEW mv")
+        .expect("initial refresh");
 
     let prior = rt
         .materialized_view_metadata()
@@ -99,14 +87,9 @@ fn refresh_failure_preserves_prior_content_and_records_error() {
         .expect("mv metadata");
     assert_eq!(prior.current_row_count, 2);
     assert!(prior.last_error.is_none());
-    q.execute(ExecuteQueryInput {
-        query: "DROP TABLE t".into(),
-    })
-    .expect("drop source");
+    q.execute_query("DROP TABLE t").expect("drop source");
     let err = q
-        .execute(ExecuteQueryInput {
-            query: "REFRESH MATERIALIZED VIEW mv".into(),
-        })
+        .execute_query("REFRESH MATERIALIZED VIEW mv")
         .expect_err("refresh against missing source must error");
     let _ = err.to_string();
 
@@ -130,33 +113,23 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE t (id INTEGER)".into(),
-    })
-    .expect("create");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO t (id) VALUES (1)".into(),
-    })
-    .expect("insert");
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
-    })
-    .expect("create mv");
+    q.execute_query("CREATE TABLE t (id INTEGER)")
+        .expect("create");
+    q.execute_query("INSERT INTO t (id) VALUES (1)")
+        .expect("insert");
+    q.execute_query("CREATE MATERIALIZED VIEW mv AS SELECT id FROM t REFRESH EVERY 100 ms")
+        .expect("create mv");
 
     wait_for_refresh(&rt, "mv");
-    q.execute(ExecuteQueryInput {
-        query: "DROP MATERIALIZED VIEW mv".into(),
-    })
-    .expect("drop mv");
+    q.execute_query("DROP MATERIALIZED VIEW mv")
+        .expect("drop mv");
     let after = rt.materialized_view_metadata();
     assert!(
         after.iter().all(|m| m.name != "mv"),
         "dropped view must not remain in red.materialized_views"
     );
-    q.execute(ExecuteQueryInput {
-        query: "CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
-    })
-    .expect("create a second scheduled view");
+    q.execute_query("CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms")
+        .expect("create a second scheduled view");
     wait_for_refresh(&rt, "next_mv");
     let still_gone = rt.materialized_view_metadata();
     assert!(

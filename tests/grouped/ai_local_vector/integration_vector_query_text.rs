@@ -19,10 +19,8 @@ fn rt() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn text(record: &UnifiedRecord, column: &str) -> String {
@@ -104,9 +102,7 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
             collection: "refs".into(),
             dense: vec![1.0, 0.0],
             content: Some("anchor".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("anchor vector insert should succeed");
 
@@ -115,9 +111,7 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
             collection: "refs".into(),
             dense: vec![0.0, 1.0],
             content: Some("other".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("second vector insert should succeed");
 
@@ -174,9 +168,7 @@ fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
     );
     exec(&rt, "INSERT INTO notes (id, body) VALUES (1, 'alpha')");
     let pending = rt
-        .execute(ExecuteQueryInput {
-            query: "VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5".to_string(),
-        })
+        .execute_query("VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5")
         .map(|r| r.result.records.len())
         .unwrap_or(0);
     assert_eq!(

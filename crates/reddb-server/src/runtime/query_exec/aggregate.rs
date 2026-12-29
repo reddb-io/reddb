@@ -6001,8 +6001,7 @@ fn try_execute_btree_subtree_range_agg(
     Ok(Some(UnifiedResult {
         columns: outputs.into_iter().map(|(name, _)| name).collect(),
         records: vec![UnifiedRecord::with_schema(output_schema, values)],
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }))
 }
 
@@ -6351,8 +6350,7 @@ fn try_execute_btree_subtree_grouped_agg(
     Ok(Some(UnifiedResult {
         columns: outputs.into_iter().map(|(name, _)| name).collect(),
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }))
 }
 
@@ -10463,21 +10461,9 @@ mod dense_document_count_tests {
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
                 name: "email".into(),
-                description: None,
-                description_generated: false,
                 data_type: "TEXT".into(),
-                sql_type: None,
-                not_null: false,
-                default: None,
-                generated: None,
-                check: None,
                 masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
-                compress: None,
-                unique: false,
-                primary_key: false,
-                enum_variants: Vec::new(),
-                array_element: None,
-                decimal_precision: None,
+                ..Default::default()
             });
         masked
             .db()

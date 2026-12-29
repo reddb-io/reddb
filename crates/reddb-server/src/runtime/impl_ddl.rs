@@ -2805,10 +2805,9 @@ impl RedDBRuntime {
             self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
                 name: query.name.clone(),
                 table: query.table.clone(),
-                columns: Vec::new(),
                 method: "drop".to_string(),
-                unique: false,
                 drop: true,
+                ..Default::default()
             })?;
         }
 
@@ -3187,40 +3186,16 @@ fn default_collection_contract_for_existing_table(
 ) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: name.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
-        version: 0,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
         table_def: Some(reddb_types::TableDef::new(name.to_string())),
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
@@ -3231,50 +3206,26 @@ fn keyed_collection_contract(
 ) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: name.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: model,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
         timestamps_enabled: model == crate::catalog::CollectionModel::Stream,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
         append_only: model == crate::catalog::CollectionModel::Stream,
-        subscriptions: Vec::new(),
         analytics_config,
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
 fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: query.name.clone(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::METRICS,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
@@ -3282,16 +3233,8 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
         default_ttl_ms: query.default_ttl_ms,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
         metrics_raw_retention_ms: query.default_ttl_ms,
-        pg_publications: Vec::new(),
         metrics_rollup_policies: query.metrics_rollup_policies.clone(),
         metrics_tenant_identity: Some(
             query
@@ -3301,55 +3244,26 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         ),
         metrics_namespace: Some("default".to_string()),
         append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
 fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: query.name.clone(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::Vector,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
         vector_dimension: Some(query.dimension),
         vector_metric: Some(query.metric),
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Turbo,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
@@ -4003,40 +3917,17 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
 fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: queue.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
         append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
@@ -6126,8 +6017,7 @@ mod tests {
                 table: "rep_orders".to_string(),
                 columns: vec!["status".to_string()],
                 method: "bitmap".to_string(),
-                unique: false,
-                drop: false,
+                ..Default::default()
             })
             .expect("apply replicated bitmap index");
         let rep_open = runtime
@@ -6562,8 +6452,7 @@ mod tests {
                     table: "b93_rec".to_string(),
                     columns: vec!["amount".to_string()],
                     method: "hash".to_string(),
-                    unique: false,
-                    drop: false,
+                    ..Default::default()
                 })
                 .expect("replace stale same-name index");
             let replaced = replica
@@ -6580,8 +6469,7 @@ mod tests {
                     table: "b93_rec".to_string(),
                     columns: vec!["doc_id".to_string()],
                     method: "btree".to_string(),
-                    unique: false,
-                    drop: false,
+                    ..Default::default()
                 })
                 .expect("restore btree idx_x");
 

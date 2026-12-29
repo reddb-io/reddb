@@ -2102,12 +2102,10 @@ mod fast_classify_tests {
         let users = crate::auth::store::AuthStore::new(crate::auth::AuthConfig::default());
         runtime.set_auth_store(std::sync::Arc::new(users));
         let clerk = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("clerk".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "clerk")),
             tenant: Some("acme".to_string()),
+            ..Default::default()
         };
         let registry = PreparedRegistry::new();
         let executor = QueryRequestExecutor::new(&runtime, &registry);
@@ -2127,12 +2125,9 @@ mod fast_classify_tests {
     fn a_prepared_statement_follows_its_table_as_it_is_now() {
         use crate::runtime::mvcc::{with_snapshot_bundle, SnapshotBundle};
         let reader = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
+            ..Default::default()
         };
         for (changes, rows) in [
             (

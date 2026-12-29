@@ -229,12 +229,10 @@ pub fn column_batch_from_block_lazy(
             batch,
             LazyScanStats {
                 blocks_scanned: 1,
-                blocks_pruned_empty: 0,
-                predicate_columns_decoded: 0,
                 payload_columns_decoded: projection.len(),
-                payload_columns_skipped: 0,
                 rows_scanned: len,
                 rows_surviving: len,
+                ..Default::default()
             },
         ));
     };
@@ -246,12 +244,10 @@ pub fn column_batch_from_block_lazy(
             batch,
             LazyScanStats {
                 blocks_scanned: 1,
-                blocks_pruned_empty: 0,
-                predicate_columns_decoded: 0,
                 payload_columns_decoded: projection.len(),
-                payload_columns_skipped: 0,
                 rows_scanned: len,
                 rows_surviving: len,
+                ..Default::default()
             },
         ));
     }
@@ -278,10 +274,9 @@ pub fn column_batch_from_block_lazy(
                 blocks_scanned: 1,
                 blocks_pruned_empty: usize::from(surviving == 0),
                 predicate_columns_decoded: projection.len(),
-                payload_columns_decoded: 0,
-                payload_columns_skipped: 0,
                 rows_scanned: row_count,
                 rows_surviving: surviving,
+                ..Default::default()
             },
         ));
     }
@@ -314,10 +309,9 @@ pub fn column_batch_from_block_lazy(
                 blocks_scanned: 1,
                 blocks_pruned_empty: 1,
                 predicate_columns_decoded: pred_col_ids.len(),
-                payload_columns_decoded: 0,
                 payload_columns_skipped: payload_positions.len(),
                 rows_scanned: row_count,
-                rows_surviving: 0,
+                ..Default::default()
             },
         ));
     }
@@ -362,12 +356,11 @@ pub fn column_batch_from_block_lazy(
         ColumnBatch::new(full_schema, out_columns),
         LazyScanStats {
             blocks_scanned: 1,
-            blocks_pruned_empty: 0,
             predicate_columns_decoded: pred_col_ids.len(),
             payload_columns_decoded: payload_col_ids.len(),
-            payload_columns_skipped: 0,
             rows_scanned: row_count,
             rows_surviving: sel.len(),
+            ..Default::default()
         },
     ))
 }

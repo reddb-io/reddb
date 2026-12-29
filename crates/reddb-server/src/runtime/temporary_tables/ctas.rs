@@ -128,20 +128,11 @@ impl TemporaryTables {
         let mut result = engine.execute_create_table(sql, table)?;
         if !values.is_empty() {
             let insert = InsertQuery {
-                source: None,
                 table: table.name.clone(),
                 entity_type: InsertEntityType::Row,
                 columns: names,
-                value_exprs: Vec::new(),
                 values,
-                on_conflict: None,
-                returning: None,
-                keyword_names: Vec::new(),
-                ttl_ms: None,
-                expires_at_ms: None,
-                with_metadata: Vec::new(),
-                auto_embed: None,
-                suppress_events: false,
+                ..Default::default()
             };
             match engine.execute_insert(sql, &insert) {
                 Ok(inserted) => result.affected_rows = inserted.affected_rows,
@@ -209,22 +200,12 @@ fn ctas_column(
     let name = alias.get_or_insert_with(|| projection_name(expr)).clone();
     Ok(CreateColumnDef {
         name,
-        description: None,
         data_type,
         sql_type,
-        not_null: false,
-        default: None,
-        default_current_timestamp: false,
-        identity: None,
-        generated: None,
-        check: None,
-        masking: None,
-        compress: None,
-        unique: false,
-        primary_key: false,
         enum_variants: original.map_or_else(Vec::new, |column| column.enum_variants.clone()),
         array_element: original.and_then(|column| column.array_element.clone()),
         decimal_precision: original.and_then(|column| column.decimal_precision),
+        ..Default::default()
     })
 }
 

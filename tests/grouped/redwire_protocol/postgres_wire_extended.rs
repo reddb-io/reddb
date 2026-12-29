@@ -1217,9 +1217,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     uc.create_row(CreateRowInput {
         collection: mixed.into(),
         fields: vec![("title".into(), Value::text("table_item"))],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     })
     .unwrap();
     uc.create_row(CreateRowInput {
@@ -1228,9 +1226,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
             "body".into(),
             Value::Json(br#"{"title":"doc_item"}"#.to_vec()),
         )],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     })
     .unwrap();
     uc.create_node(CreateNodeInput {
@@ -1238,10 +1234,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         label: "n1".into(),
         node_type: Some("Person".into()),
         properties: vec![("title".into(), Value::text("graph_item"))],
-        metadata: vec![],
-        embeddings: vec![],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     })
     .unwrap();
     uc.create_node(CreateNodeInput {
@@ -1252,10 +1245,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
             ("title".into(), Value::text("custom_prop_node")),
             ("collection".into(), Value::text("user_custom_tag")),
         ],
-        metadata: vec![],
-        embeddings: vec![],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     })
     .unwrap();
 

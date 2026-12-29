@@ -9,10 +9,8 @@ fn main() {
     let uc_e = EntityUseCases::new(&rt);
     let uc_q = &rt;
 
-    uc_q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE t (id INT, name TEXT)".into(),
-    })
-    .expect("create");
+    uc_q.execute_query("CREATE TABLE t (id INT, name TEXT)")
+        .expect("create");
     let rows: Vec<_> = (0..100u64)
         .map(|i| CreateRowInput {
             collection: "t".into(),
@@ -20,9 +18,7 @@ fn main() {
                 ("id".into(), Value::Integer(i as i64)),
                 ("name".into(), Value::text(format!("A{i}"))),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .collect();
     let r = uc_e
@@ -38,10 +34,8 @@ fn main() {
         r.len(),
         found_a
     );
-    uc_q.execute(ExecuteQueryInput {
-        query: "CREATE INDEX idx_name ON t (name) USING HASH".into(),
-    })
-    .expect("idx");
+    uc_q.execute_query("CREATE INDEX idx_name ON t (name) USING HASH")
+        .expect("idx");
     for i in 10..13u64 {
         let r = uc_e
             .create_rows_batch(CreateRowsBatchInput {
@@ -52,9 +46,7 @@ fn main() {
                         ("id".into(), Value::Integer(i as i64)),
                         ("name".into(), Value::text(format!("B{i}"))),
                     ],
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 }],
                 suppress_events: false,
             })
@@ -73,9 +65,7 @@ fn main() {
                 ("id".into(), Value::Integer(i as i64)),
                 ("name".into(), Value::text(format!("C{i}"))),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .collect();
     let r = uc_e

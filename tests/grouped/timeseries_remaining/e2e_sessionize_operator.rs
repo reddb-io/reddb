@@ -22,17 +22,15 @@ fn id_int(row: &reddb::storage::query::unified::UnifiedRecord) -> i64 {
 fn setup_events() -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)".into(),
-    })
-    .expect("create events table");
+    q.execute_query("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)")
+        .expect("create events table");
     rt
 }
 
 fn insert(rt: &RedDBRuntime, id: i64, user: &str, ts: i64) {
-    rt.execute(ExecuteQueryInput {
-        query: format!("INSERT INTO events (id, user_id, ts) VALUES ({id}, '{user}', {ts})"),
-    })
+    rt.execute_query(&format!(
+        "INSERT INTO events (id, user_id, ts) VALUES ({id}, '{user}', {ts})"
+    ))
     .expect("insert event");
 }
 
@@ -159,9 +157,7 @@ fn missing_descriptor_and_clause_yields_typed_error() {
     let rt = setup_events();
     insert(&rt, 1, "u1", 0);
     let err = &rt
-        .execute(ExecuteQueryInput {
-            query: "SELECT id, session_id FROM events SESSIONIZE ORDER BY ts".into(),
-        })
+        .execute_query("SELECT id, session_id FROM events SESSIONIZE ORDER BY ts")
         .expect_err("expected MissingSessionKey error");
     let msg = format!("{err}");
     assert!(

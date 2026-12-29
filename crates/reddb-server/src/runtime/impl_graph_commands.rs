@@ -1,3 +1,4 @@
+use super::ask_pipeline::partial_top_k;
 use super::spatial_read::SpatialRead;
 use super::*;
 use reddb_rql::ast::GraphCommandOrderBy;
@@ -769,17 +770,10 @@ impl RedDBRuntime {
                 let input = SearchContextInput {
                     query: query.clone(),
                     field: field.clone(),
-                    vector: None,
                     collections: collection.as_ref().map(|c| vec![c.clone()]),
                     graph_depth: Some(*depth),
-                    graph_max_edges: None,
-                    max_cross_refs: None,
-                    follow_cross_refs: None,
-                    expand_graph: None,
-                    global_scan: None,
-                    reindex: None,
                     limit: Some(*limit),
-                    min_score: None,
+                    ..Default::default()
                 };
                 let scope = self.ai_scope();
                 let res =
@@ -1119,27 +1113,6 @@ fn entities_by_id(entities: &[UnifiedEntity]) -> Vec<&UnifiedEntity> {
     let mut ordered: Vec<&UnifiedEntity> = entities.iter().collect();
     ordered.sort_by_cached_key(|entity| entity.id.raw());
     ordered
-}
-
-fn partial_top_k<T: Clone>(items: &mut Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering) {
-    let n = items.len();
-    if k == 0 {
-        items.clear();
-        return;
-    }
-    if n <= k.saturating_mul(2) {
-        items.sort_by(|a, b| cmp(a, b));
-        items.truncate(k);
-        return;
-    }
-    let mut idxs: Vec<usize> = (0..n).collect();
-    idxs.select_nth_unstable_by(k - 1, |&a, &b| {
-        cmp(&items[a], &items[b]).then_with(|| a.cmp(&b))
-    });
-    idxs.truncate(k);
-    idxs.sort_by(|&a, &b| cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
-    let orig = std::mem::take(items);
-    *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
 fn apply_graph_order_and_limit(

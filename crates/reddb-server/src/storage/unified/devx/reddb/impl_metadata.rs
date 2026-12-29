@@ -1759,10 +1759,6 @@ impl RedDB {
             manifest_oldest_root: metadata.superblock.manifest.oldest.index,
             manifest_root: metadata.superblock.manifest.newest.index,
             free_set_root: metadata.superblock.free_set.index,
-            manifest_page: 0,
-            manifest_checksum: 0,
-            collection_roots_page: 0,
-            collection_roots_checksum: 0,
             collection_root_count: metadata.superblock.collection_roots.len() as u32,
             snapshot_count: metadata.snapshots.len() as u32,
             index_count: metadata.indexes.len() as u32,
@@ -1772,16 +1768,7 @@ impl RedDB {
             graph_projection_count: metadata.graph_projections.len() as u32,
             analytics_job_count: metadata.analytics_jobs.len() as u32,
             manifest_event_count: metadata.manifest_events.len() as u32,
-            registry_page: 0,
-            registry_checksum: 0,
-            recovery_page: 0,
-            recovery_checksum: 0,
-            catalog_page: 0,
-            catalog_checksum: 0,
-            metadata_state_page: 0,
-            metadata_state_checksum: 0,
-            vector_artifact_page: 0,
-            vector_artifact_checksum: 0,
+            ..Default::default()
         }
     }
 }

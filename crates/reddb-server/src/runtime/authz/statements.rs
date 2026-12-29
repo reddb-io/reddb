@@ -1240,12 +1240,11 @@ mod b178_tests {
         sql: &str,
     ) -> Result<usize, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((id.username.clone(), role)),
             auth_principal: Some(id),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || rt.execute_query(sql))
             .map(|result| result.result.records.len())

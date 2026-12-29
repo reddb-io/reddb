@@ -9,10 +9,8 @@ fn rt() -> RedDBRuntime {
 fn create_hypertable_registers_spec() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'".into(),
-    })
-    .expect("create hypertable ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
+        .expect("create hypertable ok");
     let db = rt.db();
     let reg = db.hypertables();
     let spec = reg.get("metrics").expect("hypertable registered");
@@ -25,10 +23,8 @@ fn create_hypertable_registers_spec() {
 fn create_hypertable_with_ttl() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'".into(),
-    })
-    .expect("create hypertable with ttl ok");
+    q.execute_query("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '7d'")
+        .expect("create hypertable with ttl ok");
     let db = rt.db();
     let spec = db.hypertables().get("events").expect("registered");
     assert_eq!(spec.chunk_interval_ns, 3_600_000_000_000);
@@ -40,9 +36,7 @@ fn create_hypertable_requires_time_column() {
     let rt = rt();
     let q = &rt;
     let err = q
-        .execute(ExecuteQueryInput {
-            query: "CREATE HYPERTABLE bad CHUNK_INTERVAL '1d'".into(),
-        })
+        .execute_query("CREATE HYPERTABLE bad CHUNK_INTERVAL '1d'")
         .unwrap_err()
         .to_string();
     assert!(err.contains("TIME_COLUMN"), "unexpected error: {err}");
@@ -53,9 +47,7 @@ fn create_hypertable_requires_chunk_interval() {
     let rt = rt();
     let q = &rt;
     let err = q
-        .execute(ExecuteQueryInput {
-            query: "CREATE HYPERTABLE bad TIME_COLUMN ts".into(),
-        })
+        .execute_query("CREATE HYPERTABLE bad TIME_COLUMN ts")
         .unwrap_err()
         .to_string();
     assert!(err.contains("CHUNK_INTERVAL"), "unexpected error: {err}");
@@ -65,10 +57,8 @@ fn create_hypertable_requires_chunk_interval() {
 fn create_hypertable_backing_collection_exists() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'".into(),
-    })
-    .expect("create hypertable ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '5m'")
+        .expect("create hypertable ok");
     let db = rt.db();
     assert!(
         db.store().get_collection("metrics").is_some(),
@@ -80,18 +70,12 @@ fn create_hypertable_backing_collection_exists() {
 fn list_hypertables_surfaces_registered_entries() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'".into(),
-    })
-    .expect("ok");
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
+        .expect("ok");
+    q.execute_query("CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("ok");
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT LIST_HYPERTABLES() AS names".into(),
-        })
+        .execute_query("SELECT LIST_HYPERTABLES() AS names")
         .expect("list ok");
     let names = r.result.records[0].get("names").expect("names");
     use reddb_types::Value;
@@ -118,17 +102,12 @@ fn list_hypertables_surfaces_registered_entries() {
 fn drop_hypertable_removes_registry_entry() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'")
+        .expect("create ok");
     let db = rt.db();
     assert!(db.hypertables().get("metrics").is_some());
 
-    q.execute(ExecuteQueryInput {
-        query: "DROP HYPERTABLE metrics".into(),
-    })
-    .expect("drop ok");
+    q.execute_query("DROP HYPERTABLE metrics").expect("drop ok");
     let db = rt.db();
     assert!(
         db.hypertables().get("metrics").is_none(),
@@ -144,13 +123,9 @@ fn drop_hypertable_removes_registry_entry() {
 fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TIMESERIES legacy RETENTION 30 DAYS".into(),
-    })
-    .expect("create timeseries ok");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)".into(),
-    })
+    q.execute_query("CREATE TIMESERIES legacy RETENTION 30 DAYS")
+        .expect("create timeseries ok");
+    q.execute_query("INSERT INTO legacy (metric, value, timestamp) VALUES ('cpu.idle', 94.8, 1704067200000000000)")
     .expect("insert timeseries point");
     let db = rt.db();
     let spec = db
@@ -170,10 +145,8 @@ fn plain_create_timeseries_registers_default_chunk_spec_and_routes_points() {
 fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TIMESERIES cpu RETENTION 7 DAYS".into(),
-    })
-    .expect("create timeseries ok");
+    q.execute_query("CREATE TIMESERIES cpu RETENTION 7 DAYS")
+        .expect("create timeseries ok");
     q.execute(ExecuteQueryInput {
         query: "INSERT INTO cpu (metric, value, tags, timestamp) VALUES \
                 ('cpu.usage', 10.0, {host: 'srv1'}, 0), \
@@ -195,9 +168,7 @@ fn plain_create_timeseries_batch_insert_seals_columnar_and_keeps_sql_reads() {
     assert_eq!(rows.result.records.len(), 2);
 
     let tag_filtered = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT metric, value, timestamp, tags FROM cpu WHERE tags.host = 'srv1' ORDER BY timestamp ASC".into(),
-        })
+        .execute_query("SELECT metric, value, timestamp, tags FROM cpu WHERE tags.host = 'srv1' ORDER BY timestamp ASC")
         .expect("tag filtered read");
     assert_eq!(tag_filtered.result.records.len(), 2);
 

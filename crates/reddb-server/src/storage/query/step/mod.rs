@@ -45,6 +45,38 @@ pub trait Step: Send + Sync + Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+macro_rules! step_common_methods {
+    () => {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn labels(&self) -> &[String] {
+            &self.labels
+        }
+        fn add_label(&mut self, label: String) {
+            if !self.labels.contains(&label) {
+                self.labels.push(label);
+            }
+        }
+        fn clone_step(&self) -> Box<dyn super::Step> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn ::std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+            self
+        }
+    };
+    ($name:expr) => {
+        super::step_common_methods!();
+        fn name(&self) -> &str {
+            $name
+        }
+    };
+}
+pub(super) use step_common_methods;
+
 #[derive(Debug, Clone)]
 pub enum StepResult {
     Emit(Vec<Traverser>),

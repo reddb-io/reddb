@@ -133,11 +133,10 @@ pub(super) fn record_document_scan(db: &RedDB, table: &str, materialized: usize,
         })
     {
         scan_metrics::record_document_scan(DocumentScan {
-            borrowed: false,
             scanned: materialized as u64 + rejected as u64,
             materialized: materialized as u64,
-            fully_decoded: None,
             rejected_before_materialization: rejected as u64,
+            ..Default::default()
         });
     }
 }

@@ -534,30 +534,7 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_field_ref_segment(&mut self) -> Result<String, ParseError> {
         match &self.current.token {
             Token::Ident(_) | Token::QuotedIdent(_) => self.expect_ident(),
-            Token::Eof
-            | Token::LParen
-            | Token::RParen
-            | Token::LBracket
-            | Token::RBracket
-            | Token::Comma
-            | Token::Dot
-            | Token::Eq
-            | Token::Lt
-            | Token::Gt
-            | Token::Le
-            | Token::Ge
-            | Token::Arrow
-            | Token::ArrowText
-            | Token::JsonContains
-            | Token::ArrowLeft
-            | Token::Dash
-            | Token::Colon
-            | Token::DoubleColon
-            | Token::Tilde
-            | Token::Semi
-            | Token::Star
-            | Token::Plus
-            | Token::Slash => Err(ParseError::expected(
+            tok if Self::is_non_ident_token(tok) => Err(ParseError::expected(
                 vec!["identifier or field name"],
                 &self.current.token,
                 self.position(),

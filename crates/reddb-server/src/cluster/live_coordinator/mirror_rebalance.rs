@@ -1208,12 +1208,9 @@ mod tests {
             entity_id: lsn,
             entity_kind: "table_row".to_string(),
             entity_bytes: Some(vec![lsn as u8; 16]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(1),
             ownership_epoch: Some(epoch),
+            ..Default::default()
         }
     }
 

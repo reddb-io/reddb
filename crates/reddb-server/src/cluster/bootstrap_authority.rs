@@ -449,11 +449,9 @@ mod tests {
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
-            users: vec![],
-            api_keys: vec![],
             bootstrapped: true,
             master_secret: Some(kp.master_secret.clone()),
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         vault.save(&pager, &state).unwrap();
         let restart_plan = plan_vault_bootstrap(BootstrapDisposition::AlreadyComplete);
@@ -483,11 +481,9 @@ mod tests {
             .save(
                 &pager,
                 &VaultState {
-                    users: vec![],
-                    api_keys: vec![],
                     bootstrapped: true,
                     master_secret: Some(owner.master_secret.clone()),
-                    kv: std::collections::HashMap::new(),
+                    ..Default::default()
                 },
             )
             .unwrap();

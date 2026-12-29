@@ -178,12 +178,8 @@ fn a_replica_gets_the_edges_of_a_new_node() {
             let input = CreateNodeInput {
                 collection: "people".into(),
                 label: label.into(),
-                node_type: None,
-                properties: Vec::new(),
-                metadata: Vec::new(),
-                embeddings: Vec::new(),
-                table_links: Vec::new(),
                 node_links: links.collect(),
+                ..Default::default()
             };
             entities.create_node(input).expect("node").id
         };

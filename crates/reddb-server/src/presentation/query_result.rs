@@ -302,28 +302,7 @@ fn write_value_json(buf: &mut String, value: &Value) {
             buf.push(']');
         }
         Value::Secret(_) | Value::Password(_) => buf.push_str("\"***\""),
-        Value::IpAddr(_)
-        | Value::MacAddr(_)
-        | Value::VectorRef(_, _)
-        | Value::RowRef(_, _)
-        | Value::Color(_)
-        | Value::Semver(_)
-        | Value::Cidr(_, _)
-        | Value::Ipv4(_)
-        | Value::Ipv6(_)
-        | Value::Subnet(_, _)
-        | Value::GeoPoint(_, _)
-        | Value::Country2(_)
-        | Value::Country3(_)
-        | Value::Lang2(_)
-        | Value::Lang5(_)
-        | Value::Currency(_)
-        | Value::Temperature(_)
-        | Value::Money(_)
-        | Value::ColorAlpha(_)
-        | Value::KeyRef(_)
-        | Value::DocRef(_, _)
-        | Value::Cron(_) => {
+        _ => {
             buf.push_str(&super::entity_json::storage_value_to_json(value).to_string_compact());
         }
     }

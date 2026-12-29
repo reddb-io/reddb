@@ -181,8 +181,7 @@ async fn bridge_runs_query_over_remote_tcp() {
         RemoteRedwireTarget {
             host: remote.ip().to_string(),
             port: remote.port(),
-            tls: false,
-            ca_pem: None,
+            ..Default::default()
         },
         UiBridgeConfig::default(),
     )

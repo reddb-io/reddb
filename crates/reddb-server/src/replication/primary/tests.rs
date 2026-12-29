@@ -128,12 +128,7 @@ fn logical_wal_spool_roundtrip_and_prune() {
         entity_id: 10,
         entity_kind: "row".to_string(),
         entity_bytes: Some(vec![1, 2, 3]),
-        metadata: None,
-        publication: None,
-        old_key: None,
-        refresh_records: None,
-        range_id: None,
-        ownership_epoch: None,
+        ..Default::default()
     };
     let record2 = ChangeRecord {
         term: 2,
@@ -144,12 +139,7 @@ fn logical_wal_spool_roundtrip_and_prune() {
         entity_id: 10,
         entity_kind: "row".to_string(),
         entity_bytes: Some(vec![4, 5, 6]),
-        metadata: None,
-        publication: None,
-        old_key: None,
-        refresh_records: None,
-        range_id: None,
-        ownership_epoch: None,
+        ..Default::default()
     };
 
     spool
@@ -203,12 +193,7 @@ fn logical_wal_spool_preserves_range_authority() {
         entity_id: 99,
         entity_kind: "row".to_string(),
         entity_bytes: Some(vec![7, 7, 7]),
-        metadata: None,
-        publication: None,
-        old_key: None,
-        refresh_records: None,
-        range_id: None,
-        ownership_epoch: None,
+        ..Default::default()
     }
     .with_range_authority(13, 4);
 

@@ -187,8 +187,7 @@ impl RangeLoad {
     pub fn idle(bytes_used: u64) -> Self {
         Self {
             bytes_used,
-            read_ops: 0,
-            write_ops: 0,
+            ..Default::default()
         }
     }
 

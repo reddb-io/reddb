@@ -4893,40 +4893,16 @@ fn citation_markers(citations: &[crate::runtime::ai::citation_parser::Citation])
 fn ask_audit_collection_contract() -> crate::physical::CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: ASK_AUDIT_COLLECTION.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
+        ..Default::default()
     }
 }
 
@@ -6758,16 +6734,12 @@ mod citation_wedge_tests {
             cost_usd: 0.000_015,
             answer: "answer",
             citations: &citations,
-            cache_hit: false,
             effective_mode: crate::runtime::ai::strict_validator::Mode::Strict,
             temperature: Some(0.0),
             seed: Some(1),
             validation_ok: true,
-            retry_count: 0,
             errors: &errors,
-            intent: None,
-            plan_summary: None,
-            executed_query: None,
+            ..Default::default()
         };
         let audit_row = crate::runtime::ai::audit_record_builder::build(
             &state,
@@ -7016,16 +6988,12 @@ mod citation_wedge_tests {
                 cost_usd: 0.000_002,
                 answer: "answer",
                 citations: &citations,
-                cache_hit: false,
                 effective_mode: crate::runtime::ai::strict_validator::Mode::Strict,
                 temperature: Some(0.0),
                 seed: Some(1),
                 validation_ok: true,
-                retry_count: 0,
                 errors: &errors,
-                intent: None,
-                plan_summary: None,
-                executed_query: None,
+                ..Default::default()
             };
             let row = crate::runtime::ai::audit_record_builder::build(
                 &state,
@@ -7267,18 +7235,13 @@ mod search_scan_tests {
         let result = runtime
             .search_context(SearchContextInput {
                 query: query.into(),
-                field: None,
-                vector: None,
                 collections: owned(collections),
-                graph_depth: None,
-                graph_max_edges: None,
-                max_cross_refs: None,
                 follow_cross_refs: Some(false),
                 expand_graph: Some(false),
                 global_scan: Some(true),
                 reindex: Some(false),
                 limit: Some(limit),
-                min_score: None,
+                ..Default::default()
             })
             .expect("context search");
         let mut found: Vec<_> = [
@@ -7530,12 +7493,9 @@ mod search_scan_tests {
         runtime.set_auth_store(auth);
         let check = |user: &str, scope: Option<&[&str]>, expected: &[&str]| {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::from_parts(None, user)),
-                tenant: None,
-                peer: Default::default(),
+                ..Default::default()
             };
             with_snapshot_bundle(&bundle, || {
                 assert_eq!(
@@ -7947,18 +7907,8 @@ mod search_scan_tests {
                 let context = runtime
                     .search_context(SearchContextInput {
                         query: "zebra".into(),
-                        field: None,
-                        vector: None,
                         collections: scope,
-                        graph_depth: None,
-                        graph_max_edges: None,
-                        max_cross_refs: None,
-                        follow_cross_refs: None,
-                        expand_graph: None,
-                        global_scan: None,
-                        reindex: None,
-                        limit: None,
-                        min_score: None,
+                        ..Default::default()
                     })
                     .expect("context search");
                 let found = context.documents.len() + context.tables.len();

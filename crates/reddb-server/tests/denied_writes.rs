@@ -321,16 +321,12 @@ fn new_rows_without_sql_hold_no_denied_field() {
             ("id".to_string(), Value::Integer(5)),
             ("home".to_string(), Value::Json(home.as_bytes().to_vec())),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let document = |body: &str| CreateDocumentInput {
         collection: "docs".to_string(),
         body: json(body),
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     for (user, _) in USERS {
         let errors = [

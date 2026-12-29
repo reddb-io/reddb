@@ -1249,12 +1249,10 @@ mod tests {
 
     fn as_user<T>(tenant: Option<&str>, user: &str, run: impl FnOnce() -> T) -> T {
         let caller = crate::runtime::mvcc::SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some((user.to_string(), crate::auth::Role::Write)),
             auth_principal: Some(crate::auth::UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         crate::runtime::mvcc::with_snapshot_bundle(&caller, run)
     }
@@ -1929,12 +1927,9 @@ mod tests {
             )],
         );
         let reader = crate::runtime::mvcc::SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
+            ..Default::default()
         };
 
         crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
@@ -1967,12 +1962,9 @@ mod tests {
         assert!(handle_stream_rows(&runtime, &rows, &mut session).is_empty());
 
         let reader = crate::runtime::mvcc::SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("reader".to_string(), crate::auth::Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
+            ..Default::default()
         };
         let response = crate::runtime::mvcc::with_snapshot_bundle(&reader, || {
             handle_stream_commit(&runtime, &mut session)

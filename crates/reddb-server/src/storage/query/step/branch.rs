@@ -50,23 +50,7 @@ impl Default for ChooseStep {
 }
 
 impl Step for ChooseStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "ChooseStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("ChooseStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -81,18 +65,6 @@ impl Step for ChooseStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,23 +96,7 @@ impl UnionStep {
 }
 
 impl Step for UnionStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "UnionStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("UnionStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -155,18 +111,6 @@ impl Step for UnionStep {
         for branch in &mut self.branches {
             branch.reset();
         }
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -188,23 +132,7 @@ impl CoalesceStep {
 }
 
 impl Step for CoalesceStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "CoalesceStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("CoalesceStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -222,18 +150,6 @@ impl Step for CoalesceStep {
         for branch in &mut self.branches {
             branch.reset();
         }
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -255,23 +171,7 @@ impl OptionalStep {
 }
 
 impl Step for OptionalStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "OptionalStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("OptionalStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -283,18 +183,6 @@ impl Step for OptionalStep {
 
     fn reset(&mut self) {
         self.traversal.reset();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -365,23 +253,7 @@ impl RepeatStep {
 }
 
 impl Step for RepeatStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "RepeatStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("RepeatStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
@@ -409,18 +281,6 @@ impl Step for RepeatStep {
             t.reset();
         }
     }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -441,23 +301,7 @@ impl LocalStep {
 }
 
 impl Step for LocalStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "LocalStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("LocalStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -469,18 +313,6 @@ impl Step for LocalStep {
 
     fn reset(&mut self) {
         self.traversal.reset();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

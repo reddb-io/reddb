@@ -357,9 +357,7 @@ impl RedDBServer {
                     collection: collection.to_string(),
                     dense,
                     content: Some(combined.clone()),
-                    metadata: Vec::new(),
-                    link_row: None,
-                    link_node: None,
+                    ..Default::default()
                 })
                 .is_ok()
             {

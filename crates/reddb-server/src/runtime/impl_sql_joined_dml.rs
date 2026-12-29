@@ -552,17 +552,7 @@ impl RedDBRuntime {
             table: query.table.clone(),
             entity_type: InsertEntityType::Row,
             columns: insert_arm.columns.clone(),
-            value_exprs: Vec::new(),
-            values: Vec::new(),
-            source: None,
-            on_conflict: None,
-            returning: None,
-            keyword_names: Vec::new(),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
-            auto_embed: None,
-            suppress_events: false,
+            ..Default::default()
         };
         self.check_query_privilege(&QueryExpr::Insert(insert.clone()))
             .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;

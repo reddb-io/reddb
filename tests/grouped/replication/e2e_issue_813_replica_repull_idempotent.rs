@@ -5,7 +5,6 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::replication::cdc::ChangeRecord;
 use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
 use reddb::replication::primary::LogicalWalSpool;
@@ -19,9 +18,7 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
 
 fn exec(query: &RedDBRuntime, sql: &str) {
     query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
+        .execute_query(sql)
         .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"));
 }
 

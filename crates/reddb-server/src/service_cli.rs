@@ -3982,13 +3982,10 @@ mod tests {
         assert!(!policy.statements.is_empty());
         let actor = UserId::platform("ops");
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let arbitrary_resource = ResourceRef::new("config", "red.config.audit.enabled");
         assert!(
@@ -4062,13 +4059,10 @@ mod tests {
         assert_eq!(customer.tenant_id, None);
 
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         assert!(auth_store.check_policy_authz(
             &UserId::platform("customer"),
@@ -4490,13 +4484,10 @@ mod tests {
             )
             .expect("attach allow-all");
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         assert!(
             !auth_store.check_policy_authz(
@@ -4670,13 +4661,10 @@ mod tests {
 
         let actor = UserId::platform("ops");
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         assert!(auth_store.check_policy_authz(
             &actor,

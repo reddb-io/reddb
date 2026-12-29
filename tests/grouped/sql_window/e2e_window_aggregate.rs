@@ -5,10 +5,8 @@ use reddb_types::Value;
 fn setup_purchases() -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE purchases (id INTEGER, user_id TEXT, ts BIGINT, amount BIGINT)".into(),
-    })
-    .expect("create purchases table");
+    q.execute_query("CREATE TABLE purchases (id INTEGER, user_id TEXT, ts BIGINT, amount BIGINT)")
+        .expect("create purchases table");
     rt
 }
 
@@ -55,12 +53,7 @@ fn col_f64(row: &reddb::storage::query::unified::UnifiedRecord, col: &str) -> f6
 }
 
 fn run(rt: &RedDBRuntime, query: &str) -> Vec<reddb::storage::query::unified::UnifiedRecord> {
-    rt.execute(ExecuteQueryInput {
-        query: query.to_string(),
-    })
-    .expect("query")
-    .result
-    .records
+    rt.execute_query(query).expect("query").result.records
 }
 
 #[test]

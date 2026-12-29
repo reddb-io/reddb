@@ -88,7 +88,7 @@ pub struct SearchHybridInput {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchContextInput {
     pub query: String,
     pub field: Option<String>,

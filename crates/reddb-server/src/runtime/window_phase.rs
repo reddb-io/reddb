@@ -304,13 +304,12 @@ mod tests {
             rec(4, "u1", 400),
         ];
         let spec = WindowSpec {
-            partition_by: vec![],
             order_by: vec![WindowOrderItem {
                 expr: col_expr("ts"),
                 ascending: true,
                 nulls_first: false,
             }],
-            frame: None,
+            ..Default::default()
         };
         apply(
             None,

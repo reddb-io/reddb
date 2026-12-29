@@ -133,6 +133,12 @@ pub enum CollectionModel {
     Stream,
 }
 
+impl Default for CollectionModel {
+    fn default() -> Self {
+        Self::TABLE
+    }
+}
+
 impl CollectionModel {
     pub const TABLE: Self = Self::Table(TableProfile::Standard);
     pub const LEDGER: Self = Self::Table(TableProfile::Ledger);
@@ -188,10 +194,11 @@ impl CollectionModel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SchemaMode {
     Strict,
     SemiStructured,
+    #[default]
     Dynamic,
 }
 

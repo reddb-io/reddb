@@ -538,16 +538,11 @@ mod tests {
         executor.add_vector("test", 4, vec![0.9, 0.1, 0.0], None);
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0, 0.0]),
             k: 2,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();
@@ -579,8 +574,6 @@ mod tests {
         executor.add_vector("vulns", 2, vec![0.9, 0.1], Some(meta2));
         executor.add_vector("vulns", 3, vec![0.8, 0.2], Some(meta3));
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "vulns".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 10,
@@ -589,9 +582,8 @@ mod tests {
                 MetadataFilter::Gte("severity".to_string(), MetadataValue::Integer(7)),
             ])),
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
             include_metadata: true,
-            threshold: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();
@@ -607,16 +599,12 @@ mod tests {
         executor.add_vector("test", 2, vec![0.0, 1.0], None);
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 10,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
             threshold: Some(0.5),
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();
@@ -630,16 +618,12 @@ mod tests {
         executor.add_vector("test", 1, vec![1.0, 2.0, 3.0], None);
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "test".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 2.0, 3.0]),
             k: 1,
-            filter: None,
             metric: Some(DistanceMetric::L2),
             include_vectors: true,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();
@@ -659,19 +643,14 @@ mod tests {
 
         let executor = VectorExecutor::new(Arc::new(store));
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "refs".to_string(),
             query_vector: VectorSource::Reference {
                 collection: "refs".to_string(),
                 vector_id: ref_id,
             },
             k: 1,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();
@@ -688,28 +667,18 @@ mod tests {
 
         let executor = VectorExecutor::new(Arc::new(store));
         let inner = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "refs".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 1,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "refs".to_string(),
             query_vector: VectorSource::Subquery(Box::new(QueryExpr::Vector(inner))),
             k: 1,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
 
         let result = executor.execute(&query).unwrap();

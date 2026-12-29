@@ -962,8 +962,7 @@ mod tests {
             }),
             cgroup_cpu: Some(CgroupCpuTick {
                 usage_usec: 16_000_000,
-                throttled_usec: 0,
-                nr_throttled: 0,
+                ..Default::default()
             }),
         };
         let p = gov.evaluate_sample(contended, 0.65, 2.0);

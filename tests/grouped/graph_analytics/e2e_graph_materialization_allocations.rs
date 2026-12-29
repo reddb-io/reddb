@@ -308,18 +308,15 @@ fn search_graph_does_not_clone_unreachable_node_or_vector_payloads() {
         let runtime = mixed_graph_fixture(false, 64);
         let mut request = SearchContextInput {
             query: "alice".into(),
-            field: None,
-            vector: None,
             collections: Some(vec!["mixed_graph".into()]),
             limit: Some(20),
             graph_depth: Some(2),
             graph_max_edges: Some(2),
-            max_cross_refs: None,
             follow_cross_refs: Some(false),
             expand_graph: Some(true),
             global_scan: Some(true),
             reindex: Some(true),
-            min_score: None,
+            ..Default::default()
         };
         runtime
             .db()
@@ -374,18 +371,15 @@ fn search_graph_index_cost_does_not_grow_with_unreachable_graph() {
             .set_collection_enabled("mixed_graph", true);
         let mut request = SearchContextInput {
             query: "alice".into(),
-            field: None,
-            vector: None,
             collections: Some(vec!["mixed_graph".into()]),
             limit: Some(20),
             graph_depth: Some(1),
             graph_max_edges: Some(2),
-            max_cross_refs: None,
             follow_cross_refs: Some(false),
             expand_graph: Some(true),
             global_scan: Some(true),
             reindex: Some(true),
-            min_score: None,
+            ..Default::default()
         };
         assert_eq!(
             runtime

@@ -1,3 +1,4 @@
+use super::ask_pipeline::partial_top_k;
 use super::record_search::runtime_any_record_from_entity_ref;
 use super::*;
 use reddb_rql::ast::Expr;
@@ -218,27 +219,6 @@ pub(super) fn update_cdc_item_kind(
         | Some(crate::catalog::CollectionModel::VAULT) => "kv",
         _ => "row",
     }
-}
-
-fn partial_top_k<T: Clone>(items: &mut Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering) {
-    let n = items.len();
-    if k == 0 {
-        items.clear();
-        return;
-    }
-    if n <= k.saturating_mul(2) {
-        items.sort_by(|a, b| cmp(a, b));
-        items.truncate(k);
-        return;
-    }
-    let mut idxs: Vec<usize> = (0..n).collect();
-    idxs.select_nth_unstable_by(k - 1, |&a, &b| {
-        cmp(&items[a], &items[b]).then_with(|| a.cmp(&b))
-    });
-    idxs.truncate(k);
-    idxs.sort_by(|&a, &b| cmp(&items[a], &items[b]).then_with(|| a.cmp(&b)));
-    let orig = std::mem::take(items);
-    *items = idxs.into_iter().map(|i| orig[i].clone()).collect();
 }
 
 pub(super) fn ordered_update_target_ids(

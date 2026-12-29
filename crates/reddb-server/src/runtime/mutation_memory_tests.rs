@@ -754,11 +754,7 @@ fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
                     collection: "growth".to_string(),
                     label: "seed".to_string(),
                     node_type: Some("small".to_string()),
-                    properties: Vec::new(),
-                    metadata: Vec::new(),
-                    embeddings: Vec::new(),
-                    table_links: Vec::new(),
-                    node_links: Vec::new(),
+                    ..Default::default()
                 })
                 .expect("node")
                 .id;
@@ -769,9 +765,7 @@ fn mutation_memory_native_vector_content_and_graph_type_are_governed() {
                     collection: "growth".to_string(),
                     dense: vec![1.0, 0.0, 0.0],
                     content: Some("small".to_string()),
-                    metadata: Vec::new(),
-                    link_row: None,
-                    link_node: None,
+                    ..Default::default()
                 })
                 .expect("vector")
                 .id;

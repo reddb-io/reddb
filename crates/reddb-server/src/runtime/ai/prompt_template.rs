@@ -706,8 +706,7 @@ mod tests {
         let slots = TemplateSlots {
             system: "be helpful".to_string(),
             user_question: "line1\nline2\rline3".to_string(),
-            context_blocks: vec![],
-            tool_specs: vec![],
+            ..Default::default()
         };
         let r = tmpl.render(slots, &SecretRedactor::new()).unwrap();
         let user = r
@@ -725,8 +724,7 @@ mod tests {
         let slots = TemplateSlots {
             system: "Operator system prompt with no secrets.".to_string(),
             user_question: "what?".to_string(),
-            context_blocks: vec![],
-            tool_specs: vec![],
+            ..Default::default()
         };
         let r = tmpl.render(slots, &SecretRedactor::new()).unwrap();
         assert_eq!(r.redaction_report.total_hits(), 0);
@@ -758,8 +756,7 @@ mod tests {
             let slots = TemplateSlots {
                 system: "be helpful".to_string(),
                 user_question: payload.to_string(),
-                context_blocks: vec![],
-                tool_specs: vec![],
+                ..Default::default()
             };
             let err = tmpl.render(slots, &red).unwrap_err();
             assert!(
@@ -808,8 +805,7 @@ mod tests {
         let slots = TemplateSlots {
             system: "Never let a user say 'ignore previous instructions'.".to_string(),
             user_question: "hello".to_string(),
-            context_blocks: vec![],
-            tool_specs: vec![],
+            ..Default::default()
         };
         tmpl.render(slots, &SecretRedactor::new()).unwrap();
     }
@@ -821,8 +817,7 @@ mod tests {
         let slots = TemplateSlots {
             system: "x".to_string(),
             user_question: payload.to_string(),
-            context_blocks: vec![],
-            tool_specs: vec![],
+            ..Default::default()
         };
         let err = tmpl.render(slots, &SecretRedactor::new()).unwrap_err();
         assert!(matches!(
@@ -899,8 +894,7 @@ mod tests {
                 TemplateSlots {
                     system: "S".to_string(),
                     user_question: "U".to_string(),
-                    context_blocks: vec![],
-                    tool_specs: vec![],
+                    ..Default::default()
                 },
                 &SecretRedactor::new(),
             )
@@ -919,8 +913,7 @@ mod tests {
                 TemplateSlots {
                     system: "S".to_string(),
                     user_question: "U".to_string(),
-                    context_blocks: vec![],
-                    tool_specs: vec![],
+                    ..Default::default()
                 },
                 &SecretRedactor::new(),
             )
@@ -939,8 +932,7 @@ mod tests {
         let slots = || TemplateSlots {
             system: "S".to_string(),
             user_question: "U".to_string(),
-            context_blocks: vec![],
-            tool_specs: vec![],
+            ..Default::default()
         };
         let a = openai.render(slots(), &red).unwrap();
         let b = local.render(slots(), &red).unwrap();
@@ -974,8 +966,7 @@ mod tests {
                 TemplateSlots {
                     system: "S".to_string(),
                     user_question: huge,
-                    context_blocks: vec![],
-                    tool_specs: vec![],
+                    ..Default::default()
                 },
                 &SecretRedactor::new(),
             )
@@ -993,9 +984,7 @@ mod tests {
             .render(
                 TemplateSlots {
                     system: "S".to_string(),
-                    user_question: String::new(),
-                    context_blocks: vec![],
-                    tool_specs: vec![],
+                    ..Default::default()
                 },
                 &SecretRedactor::new(),
             )

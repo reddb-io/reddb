@@ -227,16 +227,12 @@ fn the_edges_of_a_new_node_reach_the_replicas() {
     let failed = runtime.create_node_unchecked(CreateNodeInput {
         collection: "t".into(),
         label: "d".into(),
-        node_type: None,
-        properties: Vec::new(),
-        metadata: Vec::new(),
-        embeddings: Vec::new(),
-        table_links: Vec::new(),
         node_links: vec![CreateNodeGraphLinkInput {
             target: linked,
             edge_label: "knows".into(),
             weight: 1.0,
         }],
+        ..Default::default()
     });
     assert!(failed.is_err());
     assert_eq!((labelled("d"), labelled("knows")), (0, edges));

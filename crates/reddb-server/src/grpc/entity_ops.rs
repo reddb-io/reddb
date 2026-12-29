@@ -55,9 +55,7 @@ pub(crate) fn create_row_typed_reply(
         .create_row(CreateRowInput {
             collection: request.collection,
             fields,
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)
@@ -125,8 +123,7 @@ pub(crate) fn create_document_reply(
             collection: request.collection,
             body,
             metadata,
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)
@@ -348,9 +345,7 @@ pub(crate) fn bulk_insert_binary(
         rows.push(crate::application::CreateRowInput {
             collection: collection.clone(),
             fields,
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         });
     }
 

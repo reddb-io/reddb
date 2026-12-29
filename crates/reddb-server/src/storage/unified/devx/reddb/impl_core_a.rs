@@ -1471,19 +1471,7 @@ impl RedDB {
                     total_connections: stats.total_connections as u64,
                     avg_connections: stats.avg_connections,
                     entry_point: stats.entry_point,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
+                    ..Default::default()
                 })
             }
             "ivf" => {
@@ -1498,23 +1486,10 @@ impl RedDB {
                     checksum: summary.checksum,
                     node_count: stats.total_vectors as u64,
                     dimension: stats.dimension as u32,
-                    max_layer: 0,
-                    total_connections: 0,
-                    avg_connections: 0.0,
-                    entry_point: None,
                     ivf_n_lists: Some(stats.n_lists as u32),
                     ivf_non_empty_lists: Some(stats.non_empty_lists as u32),
                     ivf_trained: Some(stats.trained),
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
+                    ..Default::default()
                 })
             }
             "graph.adjacency" => {
@@ -1528,28 +1503,16 @@ impl RedDB {
                     byte_len: summary.byte_len,
                     checksum: summary.checksum,
                     node_count: edge_count,
-                    dimension: 0,
-                    max_layer: 0,
                     total_connections: edge_count,
                     avg_connections: if node_count == 0 {
                         0.0
                     } else {
                         edge_count as f64 / node_count as f64
                     },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
                     graph_edge_count: Some(edge_count),
                     graph_node_count: Some(node_count),
                     graph_label_count: Some(label_count),
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
+                    ..Default::default()
                 })
             }
             "text.fulltext" => {
@@ -1563,7 +1526,6 @@ impl RedDB {
                     byte_len: summary.byte_len,
                     checksum: summary.checksum,
                     node_count: posting_count,
-                    dimension: 0,
                     max_layer: term_count as u32,
                     total_connections: posting_count,
                     avg_connections: if doc_count == 0 {
@@ -1571,20 +1533,10 @@ impl RedDB {
                     } else {
                         posting_count as f64 / doc_count as f64
                     },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
                     text_doc_count: Some(doc_count),
                     text_term_count: Some(term_count),
                     text_posting_count: Some(posting_count),
-                    document_doc_count: None,
-                    document_path_count: None,
-                    document_value_count: None,
-                    document_unique_value_count: None,
+                    ..Default::default()
                 })
             }
             "document.pathvalue" => {
@@ -1598,7 +1550,6 @@ impl RedDB {
                     byte_len: summary.byte_len,
                     checksum: summary.checksum,
                     node_count: value_count,
-                    dimension: 0,
                     max_layer: path_count as u32,
                     total_connections: value_count,
                     avg_connections: if doc_count == 0 {
@@ -1606,20 +1557,11 @@ impl RedDB {
                     } else {
                         value_count as f64 / doc_count as f64
                     },
-                    entry_point: None,
-                    ivf_n_lists: None,
-                    ivf_non_empty_lists: None,
-                    ivf_trained: None,
-                    graph_edge_count: None,
-                    graph_node_count: None,
-                    graph_label_count: None,
-                    text_doc_count: None,
-                    text_term_count: None,
-                    text_posting_count: None,
                     document_doc_count: Some(doc_count),
                     document_path_count: Some(path_count),
                     document_value_count: Some(value_count),
                     document_unique_value_count: Some(unique_value_count),
+                    ..Default::default()
                 })
             }
             other => Err(format!("unsupported native vector artifact kind '{other}'")),

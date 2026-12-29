@@ -60,9 +60,7 @@ fn ml_classify_returns_predicted_class_from_sql() {
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls".into(),
-        })
+        .execute_query("SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls")
         .expect("ML_CLASSIFY should run");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
@@ -70,9 +68,7 @@ fn ml_classify_returns_predicted_class_from_sql() {
         "expected class 0, got {cls:?}"
     );
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls".into(),
-        })
+        .execute_query("SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls")
         .expect("ML_CLASSIFY should run");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
@@ -87,9 +83,7 @@ fn ml_predict_proba_returns_normalised_probabilities() {
     train_and_register(&rt, "xor_toy2");
     let q = rt.runtime();
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs".into(),
-        })
+        .execute_query("SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs")
         .expect("ML_PREDICT_PROBA should run");
     let probs = r.result.records[0].get("probs").expect("probs present");
     let arr = match probs {
@@ -117,9 +111,7 @@ fn ml_classify_unknown_model_returns_null() {
     let rt = rt();
     let q = rt.runtime();
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls".into(),
-        })
+        .execute_query("SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls")
         .expect("call should not error — NULL on missing model");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
@@ -137,9 +129,7 @@ fn semantic_cache_roundtrip_via_sql() {
     })
     .expect("cache put ok");
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached".into(),
-        })
+        .execute_query("SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached")
         .expect("cache get ok");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(
@@ -157,9 +147,7 @@ fn check_missing_provider() {
     let rt = rt();
     let error = rt
         .runtime()
-        .execute(ExecuteQueryInput {
-            query: "SELECT EMBED('hello world', 'openai') AS emb".into(),
-        })
+        .execute_query("SELECT EMBED('hello world', 'openai') AS emb")
         .expect_err("a missing key is an error");
     let text = error.to_string();
     assert!(text.contains("missing openai API key"), "{text}");
@@ -203,9 +191,7 @@ fn model_register_then_classify_roundtrip() {
         "expected version id >= 1, got {v:?}"
     );
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls".into(),
-        })
+        .execute_query("SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls")
         .expect("classify ok");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(
@@ -219,14 +205,10 @@ fn model_drop_archives_versions() {
     let rt = rt();
     train_and_register(&rt, "drop_me");
     let q = rt.runtime();
-    q.execute(ExecuteQueryInput {
-        query: "SELECT MODEL_DROP('drop_me') AS ok".into(),
-    })
-    .expect("drop ok");
+    q.execute_query("SELECT MODEL_DROP('drop_me') AS ok")
+        .expect("drop ok");
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls".into(),
-        })
+        .execute_query("SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls")
         .expect("ok");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
@@ -237,9 +219,7 @@ fn semantic_cache_miss_returns_null() {
     let rt = rt();
     let q = rt.runtime();
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached".into(),
-        })
+        .execute_query("SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached")
         .expect("cache get ok");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(

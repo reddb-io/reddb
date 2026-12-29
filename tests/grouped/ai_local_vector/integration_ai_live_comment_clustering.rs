@@ -147,9 +147,7 @@ fn seed_comments(rt: &RedDBRuntime) {
                         ("author".into(), Value::text(format!("user-{index}"))),
                         ("category_id".into(), Value::Null),
                     ],
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 })
                 .expect("comment insert should succeed");
             inserted += 1;
@@ -379,9 +377,7 @@ fn live_comment_clustering_calls_real_models() {
     }
 
     let grouped = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC".into(),
-        })
+        .execute_query("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC")
         .expect("grouped category query should succeed");
 
     let total_rows: i64 = grouped

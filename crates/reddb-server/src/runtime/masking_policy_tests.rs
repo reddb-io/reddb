@@ -471,18 +471,9 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
                 runtime.search_text("boss".into(), None, None, None, None, None, true),
                 runtime.search_context(crate::application::SearchContextInput {
                     query: "example.com".to_string(),
-                    field: None,
-                    vector: None,
-                    collections: None,
-                    graph_depth: None,
-                    graph_max_edges: None,
-                    max_cross_refs: None,
-                    follow_cross_refs: None,
-                    expand_graph: None,
                     global_scan: Some(true),
                     reindex: Some(true),
-                    limit: None,
-                    min_score: None,
+                    ..Default::default()
                 }),
             )
         });

@@ -277,8 +277,7 @@ pub(super) fn try_execute_pushdown_aggregate(
     Ok(Some(UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }))
 }
 

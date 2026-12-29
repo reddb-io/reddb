@@ -113,9 +113,8 @@ pub struct SumAggregator {
 impl SumAggregator {
     pub fn new() -> Self {
         Self {
-            sum: 0.0,
-            has_value: false,
             all_integers: true,
+            ..Default::default()
         }
     }
 }

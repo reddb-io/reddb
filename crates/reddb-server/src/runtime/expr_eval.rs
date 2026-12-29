@@ -2958,12 +2958,9 @@ mod kv_function_tests {
         auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         rt.set_auth_store(auth);
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some(("reader".to_owned(), Role::Write)),
             auth_principal: Some(UserId::platform("reader")),
-            tenant: None,
-            peer: Default::default(),
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
     }

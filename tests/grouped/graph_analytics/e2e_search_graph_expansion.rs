@@ -13,18 +13,15 @@ fn execute(runtime: &RedDBRuntime, query: &str) {
 fn input(query: &str) -> SearchContextInput {
     SearchContextInput {
         query: query.into(),
-        field: None,
-        vector: None,
-        collections: None,
         limit: Some(50),
         graph_depth: Some(3),
         graph_max_edges: Some(20),
-        max_cross_refs: None,
         follow_cross_refs: Some(false),
         expand_graph: Some(true),
         global_scan: Some(true),
         reindex: Some(false),
         min_score: Some(0.0),
+        ..Default::default()
     }
 }
 

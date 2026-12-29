@@ -18,9 +18,7 @@ fn register_then_list_surfaces_aggregate() {
     .expect("register ok");
 
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT CA_LIST() AS names".into(),
-        })
+        .execute_query("SELECT CA_LIST() AS names")
         .expect("list ok");
     let names = r.result.records[0].get("names").expect("names");
     match names {
@@ -36,15 +34,11 @@ fn register_then_list_surfaces_aggregate() {
 fn state_returns_initial_watermark() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "SELECT CA_REGISTER('ca1', 'metrics', '1h', 'c', 'count', 'v') AS ok".into(),
-    })
-    .expect("register ok");
+    q.execute_query("SELECT CA_REGISTER('ca1', 'metrics', '1h', 'c', 'count', 'v') AS ok")
+        .expect("register ok");
 
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT CA_STATE('ca1') AS st".into(),
-        })
+        .execute_query("SELECT CA_STATE('ca1') AS st")
         .expect("state ok");
     let st = r.result.records[0].get("st").expect("st");
     match st {
@@ -62,18 +56,12 @@ fn state_returns_initial_watermark() {
 fn drop_removes_aggregate_from_list() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "SELECT CA_REGISTER('ca2', 'metrics', '1m', 'c', 'sum', 'v') AS ok".into(),
-    })
-    .expect("register ok");
-    q.execute(ExecuteQueryInput {
-        query: "SELECT CA_DROP('ca2') AS ok".into(),
-    })
-    .expect("drop ok");
+    q.execute_query("SELECT CA_REGISTER('ca2', 'metrics', '1m', 'c', 'sum', 'v') AS ok")
+        .expect("register ok");
+    q.execute_query("SELECT CA_DROP('ca2') AS ok")
+        .expect("drop ok");
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT CA_LIST() AS names".into(),
-        })
+        .execute_query("SELECT CA_LIST() AS names")
         .expect("list ok");
     let names = r.result.records[0].get("names").expect("names");
     match names {
@@ -86,18 +74,12 @@ fn drop_removes_aggregate_from_list() {
 fn refresh_absorbs_rows_and_query_returns_aggregate() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE metrics (ts BIGINT, load DOUBLE)".into(),
-    })
-    .expect("create source ok");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO metrics (ts, load) VALUES (1000000000, 10.0)".into(),
-    })
-    .expect("insert row1");
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO metrics (ts, load) VALUES (2000000000, 20.0)".into(),
-    })
-    .expect("insert row2");
+    q.execute_query("CREATE TABLE metrics (ts BIGINT, load DOUBLE)")
+        .expect("create source ok");
+    q.execute_query("INSERT INTO metrics (ts, load) VALUES (1000000000, 10.0)")
+        .expect("insert row1");
+    q.execute_query("INSERT INTO metrics (ts, load) VALUES (2000000000, 20.0)")
+        .expect("insert row2");
     q.execute(ExecuteQueryInput {
         query: "SELECT CA_REGISTER('avg_load', 'metrics', '5s', \
                 'avg_load', 'avg', 'load', '0s', '365d') AS ok"
@@ -106,9 +88,9 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
     .expect("register ok");
     let now_ns: i64 = 3_600_000_000_000;
     let r = q
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT CA_REFRESH('avg_load', {now_ns}) AS absorbed"),
-        })
+        .execute_query(&format!(
+            "SELECT CA_REFRESH('avg_load', {now_ns}) AS absorbed"
+        ))
         .expect("refresh ok");
     let absorbed = r.result.records[0].get("absorbed").expect("absorbed");
     assert!(
@@ -116,9 +98,7 @@ fn refresh_absorbs_rows_and_query_returns_aggregate() {
         "expected >= 2 rows absorbed, got {absorbed:?}"
     );
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT CA_QUERY('avg_load', 0, 'avg_load') AS v".into(),
-        })
+        .execute_query("SELECT CA_QUERY('avg_load', 0, 'avg_load') AS v")
         .expect("query ok");
     let v = r.result.records[0].get("v").expect("v");
     match v {
@@ -132,9 +112,7 @@ fn state_returns_null_for_unknown() {
     let rt = rt();
     let q = &rt;
     let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT CA_STATE('no_such_aggregate') AS st".into(),
-        })
+        .execute_query("SELECT CA_STATE('no_such_aggregate') AS st")
         .expect("state ok");
     let st = r.result.records[0].get("st").expect("st");
     assert!(matches!(st, Value::Null), "expected Null, got {st:?}");

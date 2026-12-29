@@ -1671,11 +1671,10 @@ mod tests {
 
         let caller = |user: Option<&str>, tenant: Option<&str>, anonymous| SnapshotBundle {
             anonymous,
-            peer: Default::default(),
-            snapshot: None,
             auth: user.map(|user| (user.to_string(), crate::auth::Role::Admin)),
             auth_principal: user.map(crate::auth::UserId::platform),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         for (who, bundle) in [
             ("a login", caller(Some("root"), None, false)),

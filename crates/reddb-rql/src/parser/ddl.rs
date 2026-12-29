@@ -59,29 +59,18 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: CollectionModel::TABLE,
             name,
-            description: None,
             columns,
             unique_constraints,
             foreign_keys,
             if_not_exists,
             default_ttl_ms,
-            metrics_rollup_policies: Vec::new(),
             context_index_fields,
             context_index_enabled,
             timestamps,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
             subscriptions,
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }))
     }
 
@@ -441,7 +430,6 @@ impl<'a> Parser<'a> {
             foreign_keys,
             if_not_exists,
             default_ttl_ms,
-            metrics_rollup_policies: Vec::new(),
             context_index_fields,
             context_index_enabled,
             timestamps,
@@ -449,11 +437,10 @@ impl<'a> Parser<'a> {
             tenant_by,
             append_only,
             subscriptions,
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
             ai_policy: (!ai_policy.is_empty()).then_some(ai_policy),
             durability,
             schema_mode,
+            ..Default::default()
         }))
     }
 
@@ -661,29 +648,13 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: model,
             name,
             description,
-            columns: Vec::new(),
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
             if_not_exists,
-            default_ttl_ms: None,
-            metrics_rollup_policies: Vec::new(),
-            context_index_fields: Vec::new(),
-            context_index_enabled: false,
-            timestamps: false,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
-            subscriptions: Vec::new(),
             analytics_config,
             vault_own_master_key,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }))
     }
 
@@ -1425,22 +1396,12 @@ impl<'a> Parser<'a> {
 
         let mut def = CreateColumnDef {
             name,
-            description: None,
             data_type,
             sql_type: sql_type.clone(),
-            not_null: false,
-            default: None,
-            default_current_timestamp: false,
-            identity: None,
-            generated: None,
-            check: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
             enum_variants: sql_type.enum_variants().unwrap_or_default(),
             array_element: sql_type.array_element_type(),
             decimal_precision: sql_type.decimal_precision(),
-            masking: None,
+            ..Default::default()
         };
         let mut explicit_not_null = false;
         let mut explicit_null = false;

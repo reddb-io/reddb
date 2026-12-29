@@ -101,8 +101,7 @@ pub(crate) fn execute_runtime_join_query(
             return Ok(UnifiedResult {
                 columns,
                 records,
-                stats: Default::default(),
-                pre_serialized_json: None,
+                ..Default::default()
             });
         }
         if effective_projections
@@ -119,8 +118,7 @@ pub(crate) fn execute_runtime_join_query(
     Ok(UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     })
 }
 
@@ -1443,60 +1441,25 @@ pub(crate) fn execute_runtime_canonical_join_base(
             left = left_records.len(), right = right_records.len(),
             input_us = start.elapsed().as_micros(), "join inputs ready");
     }
-    match join_strategy {
-        CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::HashJoin => execute_runtime_hash_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::NestedLoop => execute_runtime_full_scan_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-        CanonicalJoinStrategy::GraphLookupJoin => execute_runtime_graph_lookup_join(
-            left_query,
-            &left_records,
-            left_table_name,
-            left_table_alias,
-            &left_join_field,
-            &right_records,
-            right_table_name,
-            right_table_alias,
-            &right_join_field,
-            join_type,
-            output,
-        ),
-    }?;
+    let join_fn = match join_strategy {
+        CanonicalJoinStrategy::IndexedNestedLoop => execute_runtime_indexed_join,
+        CanonicalJoinStrategy::HashJoin => execute_runtime_hash_join,
+        CanonicalJoinStrategy::NestedLoop => execute_runtime_full_scan_join,
+        CanonicalJoinStrategy::GraphLookupJoin => execute_runtime_graph_lookup_join,
+    };
+    join_fn(
+        left_query,
+        &left_records,
+        left_table_name,
+        left_table_alias,
+        &left_join_field,
+        &right_records,
+        right_table_name,
+        right_table_alias,
+        &right_join_field,
+        join_type,
+        output,
+    )?;
     push_all(output, unmatched)
 }
 
@@ -1540,91 +1503,6 @@ pub(crate) fn runtime_join_table_context(
         QueryExpr::Vector(vector) => (Some("vector"), vector.alias.as_deref().or(Some("vector"))),
         QueryExpr::Hybrid(hybrid) => (Some("hybrid"), hybrid.alias.as_deref().or(Some("hybrid"))),
         QueryExpr::Join(_) => (Some("join"), Some("join")),
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::GraphCommand(_)
-        | QueryExpr::SearchCommand(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::Ask(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::QueueSelect(_)
-        | QueryExpr::QueueCommand(_)
-        | QueryExpr::KvCommand(_)
-        | QueryExpr::ConfigCommand(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::TreeCommand(_)
-        | QueryExpr::ExplainAlter(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreatePolicy(_)
-        | QueryExpr::DropPolicy(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::EventsBackfillStatus { .. } => (None, None),
         _ => (None, None),
     };
 

@@ -135,13 +135,9 @@ impl StorageLayout {
                 dedicated_metrics_dir: false,
             },
             Self::Standard => LayoutToggles {
-                dedicated_wal_dir: false,
                 dedicated_index_dir: true,
-                dedicated_cache_dir: false,
                 dedicated_snapshot_dir: true,
-                dedicated_blob_dir: false,
-                dedicated_temp_dir: false,
-                dedicated_metrics_dir: false,
+                ..Default::default()
             },
             Self::Performance => LayoutToggles {
                 dedicated_wal_dir: true,
@@ -149,8 +145,7 @@ impl StorageLayout {
                 dedicated_cache_dir: true,
                 dedicated_snapshot_dir: true,
                 dedicated_blob_dir: true,
-                dedicated_temp_dir: false,
-                dedicated_metrics_dir: false,
+                ..Default::default()
             },
             Self::Max => LayoutToggles {
                 dedicated_wal_dir: true,

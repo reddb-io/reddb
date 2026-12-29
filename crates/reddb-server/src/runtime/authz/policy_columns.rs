@@ -140,23 +140,10 @@ pub(crate) fn update_of_upsert(
     };
     Some(reddb_rql::ast::UpdateQuery {
         table: insert.table.clone(),
-        source: None,
-        target: Default::default(),
         assignment_exprs: assignments.clone(),
         compound_assignment_ops: vec![None; assignments.len()],
-        assignments: Vec::new(),
-        where_expr: None,
-        filter: None,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
-        keyword_names: Vec::new(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: insert.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -805,11 +792,10 @@ pub(crate) fn runtime_iam_context(
     crate::auth::policies::EvalContext {
         principal_tenant: account.tenant.clone(),
         current_tenant: tenant.map(|t| t.to_string()),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: crate::auth::now_ms(),
         principal_is_admin_role: role == crate::auth::Role::Admin,
         principal_is_platform_scoped: account.tenant.is_none(),
+        ..Default::default()
     }
 }
 

@@ -2822,17 +2822,10 @@ fn run_cli() {
                     table: collection,
                     entity_type,
                     columns: cols,
-                    value_exprs: Vec::new(),
                     values: vec![values],
-                    source: None,
-                    on_conflict: None,
-                    returning: None,
                     ttl_ms: expiry.ttl_ms,
                     expires_at_ms: expiry.expires_at_ms,
-                    with_metadata: Vec::new(),
-                    auto_embed: None,
-                    suppress_events: false,
-                    keyword_names: Vec::new(),
+                    ..Default::default()
                 };
                 match rt.import_dump_row(insert, own_expiry) {
                     Ok(_) => {
@@ -4239,8 +4232,7 @@ fn run_vcs_command(flags: &HashMap<String, FlagValue>, remaining: &[String]) {
                     to: flag_string(flags, "to").or_else(|| flag_string(flags, "branch")),
                     from: flag_string(flags, "from"),
                     limit: Some(limit),
-                    skip: None,
-                    no_merges: false,
+                    ..Default::default()
                 },
             })
             .map(|commits| {

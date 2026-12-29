@@ -308,61 +308,7 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
         | QueryExpr::SimulatePolicy { .. }
         | QueryExpr::LintPolicy { .. }
         | QueryExpr::MigratePolicyMode { .. } => McpCapability::Admin,
-        QueryExpr::Insert(_)
-        | QueryExpr::Update(_)
-        | QueryExpr::Delete(_)
-        | QueryExpr::CreateTable(_)
-        | QueryExpr::CreateCollection(_)
-        | QueryExpr::CreateVector(_)
-        | QueryExpr::DropTable(_)
-        | QueryExpr::DropGraph(_)
-        | QueryExpr::DropVector(_)
-        | QueryExpr::DropDocument(_)
-        | QueryExpr::DropKv(_)
-        | QueryExpr::DropCollection(_)
-        | QueryExpr::Truncate(_)
-        | QueryExpr::AlterTable(_)
-        | QueryExpr::CreateVcsRef(_)
-        | QueryExpr::DropVcsRef(_)
-        | QueryExpr::ForkStore(_)
-        | QueryExpr::PromoteFork(_)
-        | QueryExpr::DropFork(_)
-        | QueryExpr::CreateIndex(_)
-        | QueryExpr::DropIndex(_)
-        | QueryExpr::CreateTimeSeries(_)
-        | QueryExpr::CreateMetric(_)
-        | QueryExpr::AlterMetric(_)
-        | QueryExpr::CreateSlo(_)
-        | QueryExpr::DropTimeSeries(_)
-        | QueryExpr::CreateQueue(_)
-        | QueryExpr::AlterQueue(_)
-        | QueryExpr::DropQueue(_)
-        | QueryExpr::CreateTree(_)
-        | QueryExpr::DropTree(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::Scrub { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::EventsBackfill(_)
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::MaintenanceCommand(_)
-        | QueryExpr::VcsCommand(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::CopyFrom(_)
-        | QueryExpr::CreateView(_)
-        | QueryExpr::DropView(_)
-        | QueryExpr::RefreshMaterializedView(_)
-        | QueryExpr::CreateServer(_)
-        | QueryExpr::DropServer(_)
-        | QueryExpr::CreateForeignTable(_)
-        | QueryExpr::DropForeignTable(_) => McpCapability::Write,
+        _ => McpCapability::Write,
     }
 }
 

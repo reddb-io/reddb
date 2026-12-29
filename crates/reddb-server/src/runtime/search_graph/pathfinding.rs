@@ -543,12 +543,9 @@ pub(super) mod tests {
         runtime.set_auth_store(auth);
         let as_user = |user: &str, source: &str| {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::from_parts(None, user)),
-                tenant: None,
-                peer: Default::default(),
+                ..Default::default()
             };
             with_snapshot_bundle(&bundle, || route_between(&runtime, source, &b))
         };

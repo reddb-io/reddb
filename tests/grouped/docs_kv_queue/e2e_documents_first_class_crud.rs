@@ -515,9 +515,7 @@ fn runtime_document_patch_updates_nested_body_and_survives_reopen() {
     let reopened = checkpoint_and_reopen(&path, rt);
     let query = &reopened;
     let after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, body FROM profiles WHERE name = 'Ada'".into(),
-        })
+        .execute_query("SELECT name, body FROM profiles WHERE name = 'Ada'")
         .expect("select patched document");
     assert_eq!(after.result.records.len(), 1);
     let body = json_field(&after.result.records[0], "body");

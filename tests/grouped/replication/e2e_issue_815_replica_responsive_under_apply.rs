@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use reddb::application::ExecuteQueryInput;
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn temp_path(prefix: &str) -> support::TempDbFile {
@@ -16,9 +15,7 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
 
 fn exec(query: &RedDBRuntime, sql: &str) {
     query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
+        .execute_query(sql)
         .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"));
 }
 
@@ -50,13 +47,12 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
             let query = &rt;
             let mut n = 0u64;
             while !stop.load(Ordering::Relaxed) {
-                let _ = query.execute(ExecuteQueryInput {
-                    query: format!("CREATE TABLE reapply_{n} (id INT, val TEXT)"),
-                });
+                let _ =
+                    query.execute_query(&format!("CREATE TABLE reapply_{n} (id INT, val TEXT)"));
                 for r in 0..50 {
-                    let _ = query.execute(ExecuteQueryInput {
-                        query: format!("INSERT INTO reapply_{n} (id, val) VALUES ({r}, 'x{r}')"),
-                    });
+                    let _ = query.execute_query(&format!(
+                        "INSERT INTO reapply_{n} (id, val) VALUES ({r}, 'x{r}')"
+                    ));
                 }
                 n += 1;
                 writes.store(n, Ordering::Relaxed);

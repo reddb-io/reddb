@@ -618,19 +618,13 @@ impl RedDBRuntime {
     ) -> ChangeRecord {
         ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation: ChangeOperation::AccessRules,
             collection: collection.into(),
             entity_kind: kind.into(),
-            entity_id: 0,
             entity_bytes,
             metadata,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
     }
 

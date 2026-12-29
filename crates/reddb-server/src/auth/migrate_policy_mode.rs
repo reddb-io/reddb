@@ -34,11 +34,10 @@ pub fn simulate_migration_delta(
         let ctx = EvalContext {
             principal_tenant: uid.tenant.clone(),
             current_tenant: uid.tenant.clone(),
-            peer_ip: None,
-            mfa_present: false,
             now_ms,
             principal_is_admin_role,
             principal_is_platform_scoped,
+            ..Default::default()
         };
         let pols = store.effective_policies(&uid);
         let refs: Vec<&iam_policies::Policy> = pols.iter().map(|p| p.as_ref()).collect();

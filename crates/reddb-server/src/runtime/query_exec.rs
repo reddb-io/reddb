@@ -187,8 +187,7 @@ fn execute_runtime_table_query_materialized_with_exists(
         return Ok(UnifiedResult {
             columns,
             records,
-            stats: Default::default(),
-            pre_serialized_json: None,
+            ..Default::default()
         });
     }
     if has_aggregate_projections(&effective_projections)

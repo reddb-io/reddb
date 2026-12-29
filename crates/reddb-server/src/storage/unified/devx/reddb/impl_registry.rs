@@ -1269,26 +1269,31 @@ impl RedDB {
         })
     }
 
-    pub fn record_analytics_job(
+    fn transition_analytics_job(
         &self,
         kind: impl Into<String>,
         projection: Option<String>,
         metadata_entries: BTreeMap<String, String>,
+        state: &str,
+        require_projection: bool,
+        record_run_sequence: bool,
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         let kind = kind.into();
         let job_id = Self::analytics_job_id(&kind, projection.as_deref());
-        if let Some(projection_name) = projection.as_deref() {
-            if !self.graph_projection_is_declared(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is not declared in physical metadata"
-                )
-                .into());
-            }
-            if !self.graph_projection_is_operational(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )
-                .into());
+        if require_projection {
+            if let Some(projection_name) = projection.as_deref() {
+                if !self.graph_projection_is_declared(projection_name) {
+                    return Err(format!(
+                        "graph projection '{projection_name}' is not declared in physical metadata"
+                    )
+                    .into());
+                }
+                if !self.graph_projection_is_operational(projection_name) {
+                    return Err(format!(
+                        "graph projection '{projection_name}' is declared but not operationally materialized"
+                    )
+                    .into());
+                }
             }
         }
 
@@ -1302,11 +1307,13 @@ impl RedDB {
                 .analytics_jobs
                 .iter_mut()
                 .find(|job| job.id == job_id)?;
-            existing.state = "completed".to_string();
+            existing.state = state.to_string();
             existing.kind = kind.clone();
             existing.projection = projection.clone();
             existing.updated_at_unix_ms = now;
-            existing.last_run_sequence = Some(metadata.superblock.sequence);
+            if record_run_sequence {
+                existing.last_run_sequence = Some(metadata.superblock.sequence);
+            }
             existing.metadata = metadata_entries.clone();
             let job = existing.clone();
 
@@ -1320,6 +1327,15 @@ impl RedDB {
                 format!("analytics job '{job_id}' is not declared in physical metadata").into()
             })
         })
+    }
+
+    pub fn record_analytics_job(
+        &self,
+        kind: impl Into<String>,
+        projection: Option<String>,
+        metadata_entries: BTreeMap<String, String>,
+    ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
+        self.transition_analytics_job(kind, projection, metadata_entries, "completed", true, true)
     }
 
     pub fn queue_analytics_job(
@@ -1328,50 +1344,7 @@ impl RedDB {
         projection: Option<String>,
         metadata_entries: BTreeMap<String, String>,
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
-        let kind = kind.into();
-        let job_id = Self::analytics_job_id(&kind, projection.as_deref());
-        if let Some(projection_name) = projection.as_deref() {
-            if !self.graph_projection_is_declared(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is not declared in physical metadata"
-                )
-                .into());
-            }
-            if !self.graph_projection_is_operational(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )
-                .into());
-            }
-        }
-
-        self.update_physical_metadata(|metadata| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-
-            let existing = metadata
-                .analytics_jobs
-                .iter_mut()
-                .find(|job| job.id == job_id)?;
-            existing.state = "queued".to_string();
-            existing.kind = kind.clone();
-            existing.projection = projection.clone();
-            existing.updated_at_unix_ms = now;
-            existing.metadata = metadata_entries.clone();
-            let job = existing.clone();
-
-            metadata
-                .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
-            Some(job)
-        })
-        .and_then(|job| {
-            job.ok_or_else(|| {
-                format!("analytics job '{job_id}' is not declared in physical metadata").into()
-            })
-        })
+        self.transition_analytics_job(kind, projection, metadata_entries, "queued", true, false)
     }
 
     pub fn start_analytics_job(
@@ -1380,50 +1353,7 @@ impl RedDB {
         projection: Option<String>,
         metadata_entries: BTreeMap<String, String>,
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
-        let kind = kind.into();
-        let job_id = Self::analytics_job_id(&kind, projection.as_deref());
-        if let Some(projection_name) = projection.as_deref() {
-            if !self.graph_projection_is_declared(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is not declared in physical metadata"
-                )
-                .into());
-            }
-            if !self.graph_projection_is_operational(projection_name) {
-                return Err(format!(
-                    "graph projection '{projection_name}' is declared but not operationally materialized"
-                )
-                .into());
-            }
-        }
-
-        self.update_physical_metadata(|metadata| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-
-            let existing = metadata
-                .analytics_jobs
-                .iter_mut()
-                .find(|job| job.id == job_id)?;
-            existing.state = "running".to_string();
-            existing.kind = kind.clone();
-            existing.projection = projection.clone();
-            existing.updated_at_unix_ms = now;
-            existing.metadata = metadata_entries.clone();
-            let job = existing.clone();
-
-            metadata
-                .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
-            Some(job)
-        })
-        .and_then(|job| {
-            job.ok_or_else(|| {
-                format!("analytics job '{job_id}' is not declared in physical metadata").into()
-            })
-        })
+        self.transition_analytics_job(kind, projection, metadata_entries, "running", true, false)
     }
 
     pub fn fail_analytics_job(
@@ -1432,36 +1362,7 @@ impl RedDB {
         projection: Option<String>,
         metadata_entries: BTreeMap<String, String>,
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
-        let kind = kind.into();
-        let job_id = Self::analytics_job_id(&kind, projection.as_deref());
-
-        self.update_physical_metadata(|metadata| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-
-            let existing = metadata
-                .analytics_jobs
-                .iter_mut()
-                .find(|job| job.id == job_id)?;
-            existing.state = "failed".to_string();
-            existing.kind = kind.clone();
-            existing.projection = projection.clone();
-            existing.updated_at_unix_ms = now;
-            existing.metadata = metadata_entries.clone();
-            let job = existing.clone();
-
-            metadata
-                .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
-            Some(job)
-        })
-        .and_then(|job| {
-            job.ok_or_else(|| {
-                format!("analytics job '{job_id}' is not declared in physical metadata").into()
-            })
-        })
+        self.transition_analytics_job(kind, projection, metadata_entries, "failed", false, false)
     }
 
     pub fn mark_analytics_job_stale(
@@ -1470,36 +1371,7 @@ impl RedDB {
         projection: Option<String>,
         metadata_entries: BTreeMap<String, String>,
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
-        let kind = kind.into();
-        let job_id = Self::analytics_job_id(&kind, projection.as_deref());
-
-        self.update_physical_metadata(|metadata| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-
-            let existing = metadata
-                .analytics_jobs
-                .iter_mut()
-                .find(|job| job.id == job_id)?;
-            existing.state = "stale".to_string();
-            existing.kind = kind.clone();
-            existing.projection = projection.clone();
-            existing.updated_at_unix_ms = now;
-            existing.metadata = metadata_entries.clone();
-            let job = existing.clone();
-
-            metadata
-                .analytics_jobs
-                .sort_by(|left, right| left.id.cmp(&right.id));
-            Some(job)
-        })
-        .and_then(|job| {
-            job.ok_or_else(|| {
-                format!("analytics job '{job_id}' is not declared in physical metadata").into()
-            })
-        })
+        self.transition_analytics_job(kind, projection, metadata_entries, "stale", false, false)
     }
 
     pub fn create_named_export(

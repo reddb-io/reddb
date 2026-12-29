@@ -464,16 +464,9 @@ fn parameterize_insert_query(query: &InsertQuery, next_index: &mut usize) -> Opt
         entity_type: query.entity_type,
         columns: query.columns.clone(),
         value_exprs: vec![parameterized_row],
-        values: Vec::new(),
-        source: None,
-        on_conflict: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        auto_embed: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -505,15 +498,9 @@ fn bind_insert_query(query: &InsertQuery, binds: &[Value]) -> Option<InsertQuery
         columns: query.columns.clone(),
         value_exprs: vec![bound_exprs],
         values,
-        source: None,
-        on_conflict: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        auto_embed: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -547,23 +534,13 @@ fn parameterize_update_query(query: &UpdateQuery, next_index: &mut usize) -> Opt
         });
     Some(UpdateQuery {
         table: query.table.clone(),
-        source: None,
         target: query.target,
         assignment_exprs,
         compound_assignment_ops: query.compound_assignment_ops.clone(),
-        assignments: Vec::new(),
         where_expr,
-        filter: None,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -587,23 +564,15 @@ fn bind_update_query(query: &UpdateQuery, binds: &[Value]) -> Option<UpdateQuery
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(UpdateQuery {
         table: query.table.clone(),
-        source: None,
         target: query.target,
         assignment_exprs,
         compound_assignment_ops: query.compound_assignment_ops.clone(),
         assignments,
         where_expr,
         filter,
-        ttl_ms: None,
-        expires_at_ms: None,
-        with_metadata: Vec::new(),
-        returning: None,
         keyword_names: query.keyword_names.clone(),
-        claim_limit: None,
-        claim_exact: false,
-        order_by: Vec::new(),
-        limit: None,
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -623,12 +592,10 @@ fn parameterize_delete_query(query: &DeleteQuery, next_index: &mut usize) -> Opt
         });
     Some(DeleteQuery {
         table: query.table.clone(),
-        source: None,
         where_expr,
-        filter: None,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -637,12 +604,11 @@ fn bind_delete_query(query: &DeleteQuery, binds: &[Value]) -> Option<DeleteQuery
     let filter = where_expr.as_ref().map(expr_to_filter);
     Some(DeleteQuery {
         table: query.table.clone(),
-        source: None,
         where_expr,
         filter,
-        returning: None,
         keyword_names: query.keyword_names.clone(),
         suppress_events: query.suppress_events,
+        ..Default::default()
     })
 }
 
@@ -1866,8 +1832,6 @@ mod tests {
     fn table_shape_round_trips_with_new_binds() {
         let query = QueryExpr::Table(TableQuery {
             table: "users".to_string(),
-            source: None,
-            alias: None,
             select_items: vec![SelectItem::Expr {
                 expr: Expr::Column {
                     field: FieldRef::TableColumn {
@@ -1878,7 +1842,6 @@ mod tests {
                 },
                 alias: None,
             }],
-            columns: Vec::new(),
             where_expr: Some(Expr::BinaryOp {
                 op: BinOp::Eq,
                 lhs: Box::new(Expr::Column {
@@ -1894,22 +1857,7 @@ mod tests {
                 }),
                 span: reddb_rql::ast::Span::synthetic(),
             }),
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: Vec::new(),
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         });
 
         let prepared = parameterize_query_expr(&query).unwrap();

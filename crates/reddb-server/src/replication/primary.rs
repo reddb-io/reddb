@@ -503,10 +503,7 @@ impl LogicalWalSpool {
                 seek_index,
                 write_offset,
                 record_count,
-                writer: None,
-                dirty: false,
-                cut_before_append: false,
-                closed: false,
+                ..Default::default()
             }),
             cleanup: Mutex::new(()),
         })

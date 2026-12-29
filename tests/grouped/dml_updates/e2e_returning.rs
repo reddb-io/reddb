@@ -11,9 +11,7 @@ fn returning_star_on_insert_returns_inserted_row() {
     let rt = rt();
     let q = &rt;
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO users (name, age) VALUES ('alice', 30) RETURNING *".into(),
-        })
+        .execute_query("INSERT INTO users (name, age) VALUES ('alice', 30) RETURNING *")
         .expect("insert returning * should succeed");
 
     assert_eq!(result.affected_rows, 1);
@@ -42,9 +40,7 @@ fn returning_column_list_projects_subset() {
     let rt = rt();
     let q = &rt;
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO users (name, age) VALUES ('bob', 25) RETURNING name".into(),
-        })
+        .execute_query("INSERT INTO users (name, age) VALUES ('bob', 25) RETURNING name")
         .expect("returning name should succeed");
 
     assert_eq!(result.result.columns, vec!["name".to_string()]);
@@ -60,15 +56,13 @@ fn returning_column_list_projects_subset() {
 fn returning_surfaces_column_defaults() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE users (id INT, name TEXT DEFAULT = 'unknown', active BOOLEAN DEFAULT = true)".into(),
-    })
+    q.execute_query(
+        "CREATE TABLE users (id INT, name TEXT DEFAULT = 'unknown', active BOOLEAN DEFAULT = true)",
+    )
     .expect("create users with defaults");
 
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO users (id) VALUES (1) RETURNING id, name, active".into(),
-        })
+        .execute_query("INSERT INTO users (id) VALUES (1) RETURNING id, name, active")
         .expect("insert returning defaults");
 
     assert_eq!(result.affected_rows, 1);
@@ -86,15 +80,11 @@ fn returning_surfaces_column_defaults() {
 fn returning_expression_reports_not_yet_supported() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (id, name) VALUES (1, 'a')".into(),
-    })
-    .expect("seed users");
+    q.execute_query("INSERT INTO users (id, name) VALUES (1, 'a')")
+        .expect("seed users");
 
     let err = q
-        .execute(ExecuteQueryInput {
-            query: "UPDATE users SET name = 'b' RETURNING UPPER(name)".into(),
-        })
+        .execute_query("UPDATE users SET name = 'b' RETURNING UPPER(name)")
         .expect_err("RETURNING expression should be rejected");
     let msg = err.to_string();
     assert!(msg.contains("NOT_YET_SUPPORTED"), "{msg}");
@@ -120,9 +110,7 @@ fn no_returning_leaves_result_empty() {
     let rt = rt();
     let q = &rt;
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO users (name, age) VALUES ('x', 99)".into(),
-        })
+        .execute_query("INSERT INTO users (name, age) VALUES ('x', 99)")
         .expect("plain insert");
     assert_eq!(result.affected_rows, 1);
     assert!(
@@ -135,15 +123,11 @@ fn no_returning_leaves_result_empty() {
 fn returning_star_on_update_returns_post_image() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('u', 1)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('u', 1)")
+        .unwrap();
 
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "UPDATE users SET age = 2 WHERE name = 'u' RETURNING *".into(),
-        })
+        .execute_query("UPDATE users SET age = 2 WHERE name = 'u' RETURNING *")
         .expect("UPDATE RETURNING *");
 
     assert_eq!(result.affected_rows, 1);
@@ -164,15 +148,11 @@ fn returning_star_on_update_returns_post_image() {
 fn returning_column_list_on_update_projects_subset() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('v', 5)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('v', 5)")
+        .unwrap();
 
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "UPDATE users SET age = 6 WHERE name = 'v' RETURNING age".into(),
-        })
+        .execute_query("UPDATE users SET age = 6 WHERE name = 'v' RETURNING age")
         .expect("UPDATE RETURNING age");
 
     assert_eq!(result.result.columns, vec!["age".to_string()]);
@@ -188,15 +168,11 @@ fn returning_column_list_on_update_projects_subset() {
 fn returning_on_update_survives_where_column_mutation() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('w', 10)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('w', 10)")
+        .unwrap();
 
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "UPDATE users SET age = 99 WHERE age = 10 RETURNING *".into(),
-        })
+        .execute_query("UPDATE users SET age = 99 WHERE age = 10 RETURNING *")
         .expect("UPDATE RETURNING after WHERE column mutation");
 
     assert_eq!(result.affected_rows, 1);
@@ -211,14 +187,10 @@ fn returning_on_update_survives_where_column_mutation() {
 fn update_without_returning_leaves_result_empty() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('z', 0)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('z', 0)")
+        .unwrap();
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "UPDATE users SET age = 1 WHERE name = 'z'".into(),
-        })
+        .execute_query("UPDATE users SET age = 1 WHERE name = 'z'")
         .expect("plain update");
     assert_eq!(result.affected_rows, 1);
     assert!(
@@ -231,26 +203,18 @@ fn update_without_returning_leaves_result_empty() {
 fn returning_star_on_delete_returns_pre_image() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('d1', 11), ('d2', 22)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('d1', 11), ('d2', 22)")
+        .unwrap();
 
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "DELETE FROM users WHERE age = 11 RETURNING *".into(),
-        })
+        .execute_query("DELETE FROM users WHERE age = 11 RETURNING *")
         .expect("DELETE RETURNING *");
     assert_eq!(result.affected_rows, 1);
     assert_eq!(result.result.records.len(), 1);
     let rec = &result.result.records[0];
     assert!(matches!(rec.get("name"), Some(Value::Text(s)) if s.as_ref() == "d1"));
     assert!(matches!(rec.get("age"), Some(Value::Integer(11))));
-    let after = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT name FROM users".into(),
-        })
-        .unwrap();
+    let after = q.execute_query("SELECT name FROM users").unwrap();
     assert_eq!(after.result.records.len(), 1);
 }
 
@@ -258,14 +222,10 @@ fn returning_star_on_delete_returns_pre_image() {
 fn returning_column_list_on_delete_projects_subset() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO users (name, age) VALUES ('k', 9)".into(),
-    })
-    .unwrap();
+    q.execute_query("INSERT INTO users (name, age) VALUES ('k', 9)")
+        .unwrap();
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "DELETE FROM users WHERE name = 'k' RETURNING name".into(),
-        })
+        .execute_query("DELETE FROM users WHERE name = 'k' RETURNING name")
         .unwrap();
     assert_eq!(result.result.columns, vec!["name".to_string()]);
     let rec = &result.result.records[0];

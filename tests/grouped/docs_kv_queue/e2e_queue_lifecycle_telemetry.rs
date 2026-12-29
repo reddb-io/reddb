@@ -3,7 +3,6 @@ mod support;
 
 use std::time::Duration;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -14,10 +13,8 @@ fn rt(tag: &str) -> support::PersistentRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn message_id_of(result: &reddb::runtime::RuntimeQueryResult) -> String {

@@ -213,12 +213,11 @@ mod tests {
 
     fn act<T>((user, tenant, role): User, work: impl FnOnce() -> T) -> T {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, work)
     }

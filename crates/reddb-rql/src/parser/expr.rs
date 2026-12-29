@@ -5,7 +5,7 @@ use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, Span, TableSour
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
 
-fn is_duration_unit(unit: &str) -> bool {
+pub(super) fn is_duration_unit(unit: &str) -> bool {
     matches!(
         unit.to_ascii_lowercase().as_str(),
         "ms" | "msec"

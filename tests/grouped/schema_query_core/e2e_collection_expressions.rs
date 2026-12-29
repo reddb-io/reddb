@@ -210,9 +210,7 @@ fn expressions_native_insert_patch_and_bulk_share_contract() {
             ("id".into(), Value::Integer(id)),
             ("quantity".into(), Value::Integer(quantity)),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let api = EntityUseCases::new(&runtime);
     let created = api.create_row(input(1, 2)).expect("native insert");

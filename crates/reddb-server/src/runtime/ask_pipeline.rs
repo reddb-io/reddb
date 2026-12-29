@@ -670,7 +670,7 @@ pub fn match_schema(
     })
 }
 
-fn partial_top_k<T: Clone>(
+pub(super) fn partial_top_k<T: Clone>(
     items: &mut Vec<T>,
     k: usize,
     cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
@@ -785,11 +785,8 @@ pub fn graph_search_scoped(
     let _scope_guard = AskScopeGuard::install(runtime, scope);
     let input = SearchContextInput {
         query: question.to_string(),
-        field: None,
-        vector: None,
         collections: Some(candidates.collections.clone()),
         graph_depth: Some(depth),
-        graph_max_edges: None,
         max_cross_refs: Some(0),
         follow_cross_refs: Some(false),
         expand_graph: Some(true),
@@ -797,6 +794,7 @@ pub fn graph_search_scoped(
         reindex: Some(false),
         limit: Some(top_k),
         min_score,
+        ..Default::default()
     };
     let result = match if scope.visible_collections().is_some() {
         super::authorized_search::AuthorizedSearch::execute_context(runtime, scope, input)

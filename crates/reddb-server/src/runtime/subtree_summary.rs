@@ -1112,12 +1112,9 @@ impl SubtreeSummaryTree {
                 summary: NumericSummaryCell::default(),
                 telemetry: SubtreeAggTelemetry {
                     leaves_total: total_leaves,
-                    leaves_visited: 0,
-                    leaves_skipped: 0,
                     repaired_rows,
-                    repaired_extreme_leaves: 0,
                     used_summary: true,
-                    fallback_reason: None,
+                    ..Default::default()
                 },
             }));
         }
@@ -1133,11 +1130,9 @@ impl SubtreeSummaryTree {
                 telemetry: SubtreeAggTelemetry {
                     leaves_total: total_leaves,
                     leaves_visited: covered_spans,
-                    leaves_skipped: 0,
                     repaired_rows,
-                    repaired_extreme_leaves: 0,
-                    used_summary: false,
                     fallback_reason: Some(SubtreeFallbackReason::SmallGroup),
+                    ..Default::default()
                 },
             }));
         }
@@ -1187,11 +1182,9 @@ impl SubtreeSummaryTree {
                 telemetry: SubtreeAggTelemetry {
                     leaves_total: total_leaves,
                     leaves_visited: covered_spans,
-                    leaves_skipped: 0,
                     repaired_rows,
-                    repaired_extreme_leaves: 0,
-                    used_summary: false,
                     fallback_reason: Some(SubtreeFallbackReason::SmallGroup),
+                    ..Default::default()
                 },
             }));
         }

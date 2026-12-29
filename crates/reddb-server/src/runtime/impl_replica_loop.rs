@@ -3261,12 +3261,7 @@ mod tests {
                 entity_id: 99,
                 entity_kind: "row".into(),
                 entity_bytes: Some(vec![1, 2, 3, 4, 5]),
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             },
             ChangeRecord {
                 term: 7,
@@ -3277,12 +3272,9 @@ mod tests {
                 entity_id: 555,
                 entity_kind: "timeseries".into(),
                 entity_bytes: Some(vec![9u8; 64]),
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(3),
                 ownership_epoch: Some(11),
+                ..Default::default()
             },
             ChangeRecord {
                 term: 9,
@@ -3292,13 +3284,9 @@ mod tests {
                 collection: "kv".into(),
                 entity_id: 77,
                 entity_kind: "kv".into(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(1),
                 ownership_epoch: Some(4),
+                ..Default::default()
             },
             ChangeRecord::for_refresh(1003, 999999, "items", vec![vec![1, 2]]).with_term(9),
             ChangeRecord::for_transaction(1004, 999999, vec![]).with_term(9),

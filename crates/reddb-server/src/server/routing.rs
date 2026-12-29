@@ -2925,18 +2925,8 @@ mod tests {
             let context = runtime
                 .search_context(crate::application::SearchContextInput {
                     query: SECRET.to_string(),
-                    field: None,
-                    vector: None,
-                    collections: None,
-                    graph_depth: None,
-                    graph_max_edges: None,
-                    max_cross_refs: None,
-                    follow_cross_refs: None,
-                    expand_graph: None,
                     global_scan: Some(true),
-                    reindex: None,
-                    limit: None,
-                    min_score: None,
+                    ..Default::default()
                 })
                 .expect("context search");
             let context_entities = context

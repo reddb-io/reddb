@@ -38,13 +38,10 @@ pub fn is_unlock_policy(policy_id: &str) -> bool {
 
 pub fn synthetic_eval_context() -> EvalContext {
     EvalContext {
-        principal_tenant: None,
-        current_tenant: None,
         peer_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
-        mfa_present: false,
-        now_ms: 0,
         principal_is_admin_role: true,
         principal_is_platform_scoped: true,
+        ..Default::default()
     }
 }
 
@@ -276,13 +273,9 @@ mod tests {
                 trace_id: None,
             };
             let eval_ctx = EvalContext {
-                principal_tenant: None,
-                current_tenant: None,
-                peer_ip: None,
-                mfa_present: false,
-                now_ms: 0,
                 principal_is_admin_role: true,
                 principal_is_platform_scoped: true,
+                ..Default::default()
             };
             let control = PolicyMutationControl {
                 ctx: &ctx,

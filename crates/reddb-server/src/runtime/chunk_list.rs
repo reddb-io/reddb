@@ -212,9 +212,7 @@ mod tests {
                 "ts".into(),
                 reddb_types::Value::Integer((START + hour * HOUR) as i64),
             )],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         };
         crate::application::EntityUseCases::new(&runtime)
             .create_row(row(5))

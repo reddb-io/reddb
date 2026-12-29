@@ -724,21 +724,8 @@ mod tests {
                 .iter()
                 .map(|name| DeclaredColumnContract {
                     name: name.clone(),
-                    description: None,
-                    description_generated: false,
                     data_type: "INTEGER".to_owned(),
-                    sql_type: None,
-                    not_null: false,
-                    default: None,
-                    generated: None,
-                    check: None,
-                    masking: None,
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 })
                 .collect(),
             table_def: None,

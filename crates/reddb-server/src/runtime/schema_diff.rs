@@ -261,8 +261,6 @@ fn score_rename_pair(
 fn declared_column_contract_from_create(column: &CreateColumnDef) -> DeclaredColumnContract {
     DeclaredColumnContract {
         name: column.name.clone(),
-        description: None,
-        description_generated: false,
         data_type: column.data_type.clone(),
         sql_type: Some(column.sql_type.clone()),
         not_null: column.not_null,
@@ -276,6 +274,7 @@ fn declared_column_contract_from_create(column: &CreateColumnDef) -> DeclaredCol
         enum_variants: column.enum_variants.clone(),
         array_element: column.array_element.clone(),
         decimal_precision: column.decimal_precision,
+        ..Default::default()
     }
 }
 
@@ -502,43 +501,20 @@ mod tests {
     fn declared(name: &str, sql_type: &str, not_null: bool) -> DeclaredColumnContract {
         DeclaredColumnContract {
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             data_type: sql_type.to_string(),
             sql_type: Some(SqlTypeName::new(sql_type)),
             not_null,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         }
     }
 
     fn target(name: &str, sql_type: &str, not_null: bool) -> CreateColumnDef {
         CreateColumnDef {
             name: name.to_string(),
-            description: None,
             data_type: sql_type.to_string(),
             sql_type: SqlTypeName::new(sql_type),
             not_null,
-            default: None,
-            default_current_timestamp: false,
-            identity: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         }
     }
 

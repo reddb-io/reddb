@@ -98,9 +98,7 @@ fn smoke_row_crud() {
             ("name".into(), Value::text("Alice")),
             ("age".into(), Value::Integer(30)),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(out.is_ok(), "create_row should succeed: {:?}", out.err());
     let _id = out.unwrap().id;
@@ -121,10 +119,7 @@ fn smoke_vector_insert_and_search() {
             .create_vector(CreateVectorInput {
                 collection: "embeddings".into(),
                 dense: v,
-                content: None,
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .unwrap();
     }
@@ -154,10 +149,7 @@ fn smoke_graph_crud() {
             label: "host_a".into(),
             node_type: Some("Host".into()),
             properties: vec![("ip".into(), Value::text("192.168.1.1"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -167,10 +159,7 @@ fn smoke_graph_crud() {
             label: "host_b".into(),
             node_type: Some("Host".into()),
             properties: vec![("ip".into(), Value::text("10.0.0.1"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
@@ -199,15 +188,11 @@ fn smoke_query_select() {
                 ("ip".into(), Value::text("192.168.1.1")),
                 ("os".into(), Value::text("Linux")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .unwrap();
 
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM hosts".into(),
-    });
+    let result = query.execute_query("SELECT * FROM hosts");
     assert!(result.is_ok(), "SELECT should succeed: {:?}", result.err());
 }
 
@@ -306,18 +291,14 @@ fn smoke_document_crud() {
     let out = uc.create_document(CreateDocumentInput {
         collection: "profiles".into(),
         body: JsonValue::Object(body),
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(
         out.is_ok(),
         "create_document should succeed: {:?}",
         out.err()
     );
-    let result = rt.runtime().execute(ExecuteQueryInput {
-        query: "SELECT * FROM profiles".into(),
-    });
+    let result = rt.runtime().execute_query("SELECT * FROM profiles");
     assert!(
         result.is_ok(),
         "query documents should succeed: {:?}",
@@ -337,9 +318,7 @@ fn smoke_vector_hnsw_search() {
                 collection: "hnsw_test".into(),
                 dense: vec![angle.cos(), angle.sin(), 0.0],
                 content: Some(format!("vector_{}", i)),
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .unwrap();
     }

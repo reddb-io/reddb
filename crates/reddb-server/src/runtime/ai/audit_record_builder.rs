@@ -147,16 +147,12 @@ mod tests {
             cost_usd: 0.0012,
             answer,
             citations,
-            cache_hit: false,
             effective_mode: Mode::Strict,
             temperature: Some(0.0),
             seed: Some(42),
             validation_ok: true,
-            retry_count: 0,
             errors,
-            intent: None,
-            plan_summary: None,
-            executed_query: None,
+            ..Default::default()
         }
     }
 

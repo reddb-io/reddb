@@ -4,7 +4,6 @@ mod support;
 use std::thread::sleep;
 use std::time::Duration;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::catalog::CollectionModel;
 use reddb::storage::query::UnifiedRecord;
 use reddb::storage::queue::QueueMode;
@@ -22,18 +21,14 @@ fn rt() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .expect_err("query should fail")
-    .to_string()
+    rt.execute_query(sql)
+        .expect_err("query should fail")
+        .to_string()
 }
 
 fn text(record: &UnifiedRecord, column: &str) -> String {

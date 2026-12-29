@@ -55,22 +55,10 @@ impl StoreStep {
 }
 
 impl Step for StoreStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "StoreStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -85,18 +73,6 @@ impl Step for StoreStep {
 
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -155,25 +131,13 @@ impl AggregateStep {
 }
 
 impl Step for AggregateStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         if self.global {
             "AggregateGlobalStep"
         } else {
             "AggregateLocalStep"
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -195,18 +159,6 @@ impl Step for AggregateStep {
 
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -268,22 +220,10 @@ impl PropertyStep {
 }
 
 impl Step for PropertyStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "PropertyStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -300,18 +240,6 @@ impl Step for PropertyStep {
         if let Some(ref mut t) = self.value_traversal {
             t.reset();
         }
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -369,22 +297,10 @@ impl SackStep {
 }
 
 impl Step for SackStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "SackStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -421,18 +337,6 @@ impl Step for SackStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SideEffectStep for SackStep {
@@ -496,22 +400,10 @@ impl Default for ProfileStep {
 }
 
 impl Step for ProfileStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "ProfileStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -525,18 +417,6 @@ impl Step for ProfileStep {
 
     fn reset(&mut self) {
         *sideeffect_write(&self.metrics) = ProfileMetrics::default();
-    }
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 

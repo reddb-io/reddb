@@ -193,9 +193,7 @@ fn vector_autocommit_insert_history_survives_reopen() {
                 collection: "vvec_recovery".into(),
                 dense: vec![0.0, 1.0],
                 content: Some("native".into()),
-                metadata: Vec::new(),
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .expect("native vector");
         after = commit("after inserts");

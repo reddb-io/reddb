@@ -961,11 +961,8 @@ impl RedDBRuntime {
         };
         let mut bundle = SnapshotBundle {
             snapshot: capture_current_snapshot(),
-            auth: None,
-            auth_principal: None,
-            tenant: None,
-            anonymous: false,
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         match owner {
             Some(MaterializedViewOwner::User(owner, role)) => {

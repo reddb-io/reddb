@@ -259,10 +259,7 @@ fn ask_query_from_request(
     }
 
     Ok(reddb_rql::ast::AskQuery {
-        explain: false,
         question: request.question,
-        question_param: None,
-        thread: None,
         provider: request.provider,
         model: request.model,
         depth: request.depth.map(|v| v as usize),
@@ -274,9 +271,7 @@ fn ask_query_from_request(
         strict: request.strict.unwrap_or(true),
         stream,
         cache: reddb_rql::ast::AskCacheClause::Default,
-        plan_only: false,
-        steps: None,
-        budget_microusd: None,
+        ..Default::default()
     })
 }
 
@@ -2622,51 +2617,48 @@ impl RedDb for GrpcRuntime {
         let payload = parse_json_payload(&request.into_inner().payload_json)?;
         let input = crate::application::query_payload::parse_unified_search_input(&payload)
             .map_err(to_status)?;
-        let response = match input {
+        let (result, selection) = match input {
             crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
                 );
-                let result = self.runtime.search_hybrid_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                (
+                    self.runtime.search_hybrid_input(input).map_err(to_status)?,
+                    selection,
+                )
             }
             crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
                 );
-                let result = self
-                    .runtime
-                    .search_multimodal_input(input)
-                    .map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                (
+                    self.runtime
+                        .search_multimodal_input(input)
+                        .map_err(to_status)?,
+                    selection,
+                )
             }
             crate::application::query_payload::UnifiedSearchInput::Index(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
                 );
-                let result = self.runtime.search_index_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
+                (
+                    self.runtime.search_index_input(input).map_err(to_status)?,
+                    selection,
+                )
             }
         };
-        Ok(Response::new(json_payload_reply(response)))
+        Ok(Response::new(json_payload_reply(
+            crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
+                crate::presentation::query_json::scored_match_json(
+                    item,
+                    crate::presentation::entity_json::entity_json,
+                )
+            }),
+        )))
     }
 
     async fn text_search(
@@ -2680,7 +2672,6 @@ impl RedDb for GrpcRuntime {
             &input.entity_types,
             &input.capabilities,
         );
-
         let result = self.runtime.search_text_input(input).map_err(to_status)?;
         Ok(Response::new(json_payload_reply(
             crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
@@ -2703,7 +2694,6 @@ impl RedDb for GrpcRuntime {
             &input.entity_types,
             &input.capabilities,
         );
-
         let result = self
             .runtime
             .search_multimodal_input(input)
@@ -2722,54 +2712,7 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        let payload = parse_json_payload(&request.into_inner().payload_json)?;
-        let input = crate::application::query_payload::parse_unified_search_input(&payload)
-            .map_err(to_status)?;
-        let response = match input {
-            crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self.runtime.search_hybrid_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-            crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self
-                    .runtime
-                    .search_multimodal_input(input)
-                    .map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-            crate::application::query_payload::UnifiedSearchInput::Index(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                let result = self.runtime.search_index_input(input).map_err(to_status)?;
-                crate::presentation::query_json::dsl_query_result_json(&result, selection, |item| {
-                    crate::presentation::query_json::scored_match_json(
-                        item,
-                        crate::presentation::entity_json::entity_json,
-                    )
-                })
-            }
-        };
-        Ok(Response::new(json_payload_reply(response)))
+        self.search(request).await
     }
 
     async fn similar(
@@ -5298,13 +5241,8 @@ mod tests {
                 collection: collection.to_string(),
                 entity_id,
                 entity_kind: "queue_message".to_string(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id,
-                ownership_epoch: None,
+                ..Default::default()
             };
             primary.append_logical_record(lsn, record.encode_compact());
         };
@@ -6138,12 +6076,10 @@ mod tests {
         call: impl std::future::Future<Output = Result<Response<T>, Status>>,
     ) -> Result<T, tonic::Code> {
         let bundle = crate::runtime::execution_context::SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some((id.username.clone(), role)),
             tenant: id.tenant.clone(),
             auth_principal: Some(id),
+            ..Default::default()
         };
         let mut call = Box::pin(call);
         std::future::poll_fn(move |cx| {

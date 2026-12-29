@@ -134,53 +134,29 @@ pub trait SpillCodec: Sized {
     }
 }
 
-impl SpillCodec for u64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(u64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
+macro_rules! impl_fixed_spill_codec {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl SpillCodec for $ty {
+                fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
+                    w.write_all(&self.to_le_bytes())?;
+                    Ok(std::mem::size_of::<$ty>())
+                }
+                fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
+                    Ok(read_spill_header(r)?.map(<$ty>::from_le_bytes))
+                }
+                fn decode_with_budget<R: Read>(
+                    r: &mut R,
+                    _budget: &mut SpillDecodeBudget,
+                ) -> Result<Option<Self>, SpillError> {
+                    Self::decode(r)
+                }
+            }
+        )+
+    };
 }
 
-impl SpillCodec for i64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(i64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
-}
-
-impl SpillCodec for f64 {
-    fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
-        w.write_all(&self.to_le_bytes())?;
-        Ok(8)
-    }
-    fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        Ok(read_spill_header(r)?.map(f64::from_le_bytes))
-    }
-    fn decode_with_budget<R: Read>(
-        r: &mut R,
-        _budget: &mut SpillDecodeBudget,
-    ) -> Result<Option<Self>, SpillError> {
-        Self::decode(r)
-    }
-}
+impl_fixed_spill_codec!(u64, i64, f64);
 
 impl SpillCodec for String {
     fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {

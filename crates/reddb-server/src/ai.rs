@@ -2404,10 +2404,8 @@ pub(crate) mod tests {
             api_key: "sk-test".to_string(),
             model: "custom-model".to_string(),
             prompt: "say hi".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
             extra_headers: vec![("X-Custom-Tag".to_string(), "abc".to_string())],
+            ..Default::default()
         };
         let resp = openai_compat_chat(req).expect("ok");
 
@@ -2474,10 +2472,7 @@ pub(crate) mod tests {
             api_key: "bad".to_string(),
             model: "m".to_string(),
             prompt: "hi".to_string(),
-            temperature: None,
-            seed: None,
-            max_output_tokens: None,
-            extra_headers: vec![],
+            ..Default::default()
         };
         let err = openai_compat_chat(req).unwrap_err().to_string();
         assert!(err.contains("status 401"), "got: {err}");

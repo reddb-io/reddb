@@ -7,13 +7,9 @@ fn parse(json: &str) -> Policy {
 
 fn ctx_user() -> EvalContext {
     EvalContext {
-        principal_tenant: None,
-        current_tenant: None,
-        peer_ip: None,
-        mfa_present: false,
         now_ms: 1_700_000_000_000,
-        principal_is_admin_role: false,
         principal_is_platform_scoped: true,
+        ..Default::default()
     }
 }
 
@@ -157,11 +153,9 @@ fn ctx_matrix(tenant: Option<&str>) -> EvalContext {
     EvalContext {
         principal_tenant: tenant.map(|t| t.to_string()),
         current_tenant: tenant.map(|t| t.to_string()),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: 1_700_000_000_000,
-        principal_is_admin_role: false,
         principal_is_platform_scoped: tenant.is_none(),
+        ..Default::default()
     }
 }
 

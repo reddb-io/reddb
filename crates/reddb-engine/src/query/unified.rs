@@ -41,9 +41,8 @@ impl UnifiedResult {
     pub fn with_columns(columns: Vec<String>) -> Self {
         Self {
             columns,
-            records: Vec::new(),
             stats: QueryStats::default(),
-            pre_serialized_json: None,
+            ..Default::default()
         }
     }
 

@@ -49,27 +49,8 @@ impl<'a> Parser<'a> {
             };
             TableQuery {
                 table,
-                source: None,
                 alias,
-                select_items: Vec::new(),
-                columns: Vec::new(),
-                where_expr: None,
-                filter: None,
-                group_by_exprs: Vec::new(),
-                group_by: Vec::new(),
-                having_expr: None,
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                limit_param: None,
-                offset: None,
-                offset_param: None,
-                expand: None,
-                as_of: None,
-                sessionize: None,
-                distinct: false,
-                distinct_on: Vec::new(),
-                grouping_sets: Vec::new(),
+                ..Default::default()
             }
         };
         let asof = self.at_asof_join()?;

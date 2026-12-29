@@ -1839,18 +1839,15 @@ mod tests {
         let (runtime, _) = memory_fixture(128, 0, false);
         let request = SearchContextInput {
             query: "seed".into(),
-            field: None,
-            vector: None,
             collections: Some(vec!["links".into()]),
             limit: Some(2),
             graph_depth: Some(1),
             graph_max_edges: Some(1),
-            max_cross_refs: None,
             follow_cross_refs: Some(false),
             expand_graph: Some(true),
             global_scan: Some(true),
             reindex: Some(false),
-            min_score: None,
+            ..Default::default()
         };
         runtime.refresh_memory_accounting();
         let headroom =
@@ -2155,18 +2152,16 @@ mod tests {
         let result = runtime
             .search_context(SearchContextInput {
                 query: "seed".into(),
-                field: None,
-                vector: None,
                 collections: collections.map(names),
                 graph_depth: Some(3),
                 graph_max_edges: Some(max_edges),
-                max_cross_refs: None,
                 follow_cross_refs: Some(false),
                 expand_graph: Some(true),
                 global_scan: Some(true),
                 reindex: Some(false),
                 limit: Some(25),
                 min_score: Some(0.0),
+                ..Default::default()
             })
             .expect("context search");
         let (reached, direct): (Vec<_>, Vec<_>) = result
@@ -2559,12 +2554,9 @@ mod tests {
         runtime.set_auth_store(auth);
         let as_user = |user: &str| {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::from_parts(None, user)),
-                tenant: None,
-                peer: Default::default(),
+                ..Default::default()
             };
             with_snapshot_bundle(&bundle, || reached(&runtime, None, 20))
         };

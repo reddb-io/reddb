@@ -246,8 +246,7 @@ pub(super) fn build_returning_result(
     UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }
 }
 

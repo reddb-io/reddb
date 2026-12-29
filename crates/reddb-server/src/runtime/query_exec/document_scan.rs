@@ -4973,21 +4973,9 @@ mod tests {
             .declared_columns
             .push(reddb_engine::catalog::DeclaredColumnContract {
                 name: "email".to_string(),
-                description: None,
-                description_generated: false,
                 data_type: "TEXT".to_string(),
-                sql_type: None,
-                not_null: false,
-                default: None,
-                generated: None,
-                check: None,
                 masking: Some(reddb_types::catalog::ColumnMaskingFunction::Email),
-                compress: None,
-                unique: false,
-                primary_key: false,
-                enum_variants: Vec::new(),
-                array_element: None,
-                decimal_precision: None,
+                ..Default::default()
             });
         runtime
             .db()

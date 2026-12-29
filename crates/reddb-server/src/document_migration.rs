@@ -142,9 +142,7 @@ fn build_migrated_store(
             entities.create_document(CreateDocumentInput {
                 collection: collection.name.clone(),
                 body: body.clone(),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })?;
         }
         for field in &collection.legacy_fields {

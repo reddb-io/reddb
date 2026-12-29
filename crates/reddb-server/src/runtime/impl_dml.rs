@@ -333,27 +333,18 @@ impl RedDBRuntime {
             .collect();
         let update = UpdateQuery {
             table: insert.table.clone(),
-            source: None,
             target,
             compound_assignment_ops: vec![None; assignment_exprs.len()],
             assignment_exprs,
             assignments: literal_assignments,
-            where_expr: None,
             filter: Some(Filter::Compare {
                 field: FieldRef::column("", "rid"),
                 op: CompareOp::Eq,
                 value: Value::UnsignedInteger(conflict_id.raw()),
             }),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
             returning: insert.returning.clone(),
-            keyword_names: Vec::new(),
-            claim_limit: None,
-            claim_exact: false,
-            order_by: Vec::new(),
-            limit: None,
             suppress_events: insert.suppress_events,
+            ..Default::default()
         };
         self.execute_update(raw_query, &update)
     }
@@ -1207,23 +1198,14 @@ impl RedDBRuntime {
                                     };
                                     let update = UpdateQuery {
                                         table: query.table.clone(),
-                                        source: None,
                                         target: UpdateTarget::Rows,
                                         compound_assignment_ops: vec![None; assignment_exprs.len()],
                                         assignment_exprs,
                                         assignments: literal_assignments,
-                                        where_expr: None,
                                         filter: Some(filter),
-                                        ttl_ms: None,
-                                        expires_at_ms: None,
-                                        with_metadata: Vec::new(),
                                         returning: query.returning.clone(),
-                                        keyword_names: Vec::new(),
-                                        claim_limit: None,
-                                        claim_exact: false,
-                                        order_by: Vec::new(),
-                                        limit: None,
                                         suppress_events: query.suppress_events,
+                                        ..Default::default()
                                     };
                                     let updated = self.execute_update(raw_query, &update)?;
                                     if batch_upsert && updated.affected_rows != 0 {
@@ -1472,8 +1454,7 @@ impl RedDBRuntime {
                         collection: query.table.clone(),
                         fields,
                         metadata,
-                        node_links: Vec::new(),
-                        vector_links: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 if select_conflict.is_some() {
@@ -1716,9 +1697,7 @@ impl RedDBRuntime {
                                     node_type,
                                     properties,
                                     metadata,
-                                    embeddings: Vec::new(),
-                                    table_links: Vec::new(),
-                                    node_links: Vec::new(),
+                                    ..Default::default()
                                 },
                             });
                         }
@@ -2042,8 +2021,7 @@ impl RedDBRuntime {
                         dense,
                         content,
                         metadata,
-                        link_row: None,
-                        link_node: None,
+                        ..Default::default()
                     };
                     let snap = if query.returning.is_some() {
                         vector_values
@@ -2177,8 +2155,7 @@ impl RedDBRuntime {
                                 collection: query.table.clone(),
                                 body,
                                 metadata,
-                                node_links: Vec::new(),
-                                vector_links: Vec::new(),
+                                ..Default::default()
                             };
                             let output =
                                 self.create_document_inner(input, true, query.suppress_events)?;
@@ -2307,9 +2284,7 @@ impl RedDBRuntime {
                         collection: query.table.clone(),
                         dense,
                         content: Some(combined.clone()),
-                        metadata: Vec::new(),
-                        link_row: None,
-                        link_node: None,
+                        ..Default::default()
                     })?;
                 }
             }
@@ -7013,9 +6988,7 @@ mod tests {
                 CreateDocumentInput {
                     collection: "docs".into(),
                     body: crate::json::from_str(json).unwrap(),
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 },
                 true,
                 false,
@@ -7074,9 +7047,7 @@ mod tests {
                         rt.create_document(CreateDocumentInput {
                             collection: "docs".into(),
                             body: crate::json::from_str(&body).unwrap(),
-                            metadata: vec![],
-                            node_links: vec![],
-                            vector_links: vec![],
+                            ..Default::default()
                         })
                         .map(drop)
                     } else {

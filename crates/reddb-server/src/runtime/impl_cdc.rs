@@ -431,13 +431,9 @@ impl RedDBRuntime {
                     collection: collection.to_owned(),
                     entity_id: previous.raw(),
                     entity_kind: entity_kind.to_owned(),
-                    entity_bytes: None,
-                    metadata: None,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
                     range_id: record.range_id,
                     ownership_epoch: record.ownership_epoch,
+                    ..Default::default()
                 };
                 let term = record.term;
                 ChangeRecord::for_transaction(lsn, record.timestamp, vec![deletion, record])
@@ -632,19 +628,14 @@ impl RedDBRuntime {
             .iter()
             .map(|id| ChangeRecord {
                 term,
-                lsn: 0,
                 timestamp,
                 operation: crate::replication::cdc::ChangeOperation::Delete,
                 collection: collection.to_string(),
                 entity_id: id.raw(),
                 entity_kind: "entity".into(),
-                entity_bytes: None,
                 metadata: self.latest_metadata_for(collection, id.raw()),
-                publication: None,
                 old_key: old_keys.get(id).cloned(),
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             })
             .collect();
         for record in &mut records {

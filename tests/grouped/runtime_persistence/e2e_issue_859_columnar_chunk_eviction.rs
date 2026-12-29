@@ -30,10 +30,8 @@ fn columnar_chunk(hypertable: &str, start_ns: u64, max_ts_ns: u64) -> ChunkMeta 
 fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' TTL '1h'")
+        .expect("create ok");
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
@@ -45,9 +43,9 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
     );
     let now_ns = 3 * HOUR_NS;
     let r = q
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"),
-        })
+        .execute_query(&format!(
+            "SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', {now_ns}) AS n"
+        ))
         .expect("sweep ok");
     let n = r.result.records[0].get("n").expect("n");
     assert!(
@@ -64,18 +62,16 @@ fn columnar_chunk_evicts_via_sweep_expired_over_sql() {
 fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     rt.db()
         .hypertables()
         .restore_chunk(columnar_chunk("metrics", 0, 0));
 
     let r = q
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"),
-        })
+        .execute_query(&format!(
+            "SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('metrics', {HOUR_NS}) AS n"
+        ))
         .expect("drop ok");
     let n = r.result.records[0].get("n").expect("n");
     assert!(
@@ -89,10 +85,8 @@ fn columnar_chunk_drops_via_drop_chunks_before_over_sql() {
 fn columnar_chunk_is_pruned_outside_time_range_over_sql() {
     let rt = rt();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'".into(),
-    })
-    .expect("create ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+        .expect("create ok");
     let db = rt.db();
     let reg = db.hypertables();
     reg.restore_chunk(columnar_chunk("metrics", 0, 0));

@@ -327,9 +327,7 @@ fn a_view_takes_no_writes() {
             let row = || CreateRowInput {
                 collection: view.to_string(),
                 fields: vec![("id".to_string(), reddb_types::Value::Integer(4))],
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             };
             let one = runtime.create_row(row()).expect_err("one row");
             assert!(one.to_string().contains(&reason), "{one}");

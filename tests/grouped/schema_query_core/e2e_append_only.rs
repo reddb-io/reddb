@@ -25,9 +25,7 @@ fn append_only_table_accepts_inserts() {
     exec(&q, "INSERT INTO audit_log (id, msg) VALUES (1, 'hello')");
     exec(&q, "INSERT INTO audit_log (id, msg) VALUES (2, 'world')");
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM audit_log".into(),
-        })
+        .execute_query("SELECT id FROM audit_log")
         .expect("select should succeed");
     assert_eq!(result.result.records.len(), 2);
 }
@@ -43,9 +41,7 @@ fn append_only_table_rejects_update_with_clear_message() {
     assert!(err.contains("APPEND ONLY"), "error cites DDL: {err}");
     assert!(err.contains("UPDATE"), "error names the operation: {err}");
     let sel = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT v FROM events WHERE id = 1".into(),
-        })
+        .execute_query("SELECT v FROM events WHERE id = 1")
         .unwrap();
     let v = sel.result.records[0]
         .get("v")
@@ -64,11 +60,7 @@ fn append_only_table_rejects_delete_with_clear_message() {
     assert!(err.contains("ledger"));
     assert!(err.contains("APPEND ONLY"));
     assert!(err.contains("DELETE"));
-    let sel = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM ledger".into(),
-        })
-        .unwrap();
+    let sel = q.execute_query("SELECT id FROM ledger").unwrap();
     assert_eq!(sel.result.records.len(), 1);
 }
 
@@ -93,9 +85,7 @@ fn non_append_only_table_keeps_mutable_semantics() {
     exec(&q, "INSERT INTO users (id, name) VALUES (1, 'alice')");
     exec(&q, "UPDATE users SET name = 'bob' WHERE id = 1");
     let sel = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT name FROM users WHERE id = 1".into(),
-        })
+        .execute_query("SELECT name FROM users WHERE id = 1")
         .unwrap();
     let name = sel.result.records[0].get("name").unwrap().to_string();
     assert!(name.contains("bob"));
@@ -111,11 +101,7 @@ fn alter_table_set_append_only_flips_on() {
     exec(&q, "ALTER TABLE flips SET APPEND_ONLY = true");
     let err = exec_err(&q, "UPDATE flips SET v = 'c' WHERE id = 1");
     assert!(err.contains("APPEND ONLY"), "error should cite flag: {err}");
-    let sel = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT v FROM flips WHERE id = 1".into(),
-        })
-        .unwrap();
+    let sel = q.execute_query("SELECT v FROM flips WHERE id = 1").unwrap();
     let v = sel.result.records[0].get("v").unwrap().to_string();
     assert!(v.contains('b'), "v expected 'b', got {v}");
 }
@@ -130,9 +116,7 @@ fn alter_table_unset_append_only_re_enables_mutations() {
     exec(&q, "ALTER TABLE switch SET APPEND_ONLY = false");
     exec(&q, "UPDATE switch SET v = 'y' WHERE id = 1");
     let sel = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT v FROM switch WHERE id = 1".into(),
-        })
+        .execute_query("SELECT v FROM switch WHERE id = 1")
         .unwrap();
     let v = sel.result.records[0].get("v").unwrap().to_string();
     assert!(v.contains('y'), "v expected 'y', got {v}");
@@ -144,9 +128,7 @@ fn append_only_still_allows_select_and_insert_returning() {
     let q = &rt;
     exec(&q, "CREATE TABLE trace (id INT, span TEXT) APPEND ONLY");
     let result = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO trace (id, span) VALUES (1, 'root') RETURNING span".into(),
-        })
+        .execute_query("INSERT INTO trace (id, span) VALUES (1, 'root') RETURNING span")
         .expect("INSERT RETURNING on APPEND ONLY must succeed");
     assert_eq!(result.result.records.len(), 1);
 }

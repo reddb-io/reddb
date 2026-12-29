@@ -1,52 +1,8 @@
-use super::{curl, BackendError, RemoteBackend};
+use super::{base64_decode, curl, BackendError, RemoteBackend};
 use reddb_types::encoding::base64_encode;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
-    let input = input.trim_end_matches('=');
-    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-
-    let lookup = |c: u8| -> Result<u32, BackendError> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(BackendError::Internal(format!(
-                "invalid base64 character: {}",
-                c as char,
-            ))),
-        }
-    };
-
-    let bytes: Vec<u8> = input.bytes().collect();
-    let chunks = bytes.chunks(4);
-
-    for chunk in chunks {
-        let vals: Vec<u32> = chunk
-            .iter()
-            .map(|&b| lookup(b))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let n = vals
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &v)| acc | (v << (6 * (3 - i))));
-
-        buf.push((n >> 16) as u8);
-        if vals.len() > 2 {
-            buf.push((n >> 8) as u8);
-        }
-        if vals.len() > 3 {
-            buf.push(n as u8);
-        }
-    }
-
-    Ok(buf)
-}
 
 #[derive(Debug, Clone)]
 pub struct TursoConfig {

@@ -120,29 +120,14 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: CollectionModel::METRICS,
             name,
-            description: None,
-            columns: Vec::new(),
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms: raw_retention_ms,
             metrics_rollup_policies: downsample_policies,
-            context_index_fields: Vec::new(),
-            context_index_enabled: false,
-            timestamps: false,
-            partition_by: None,
             tenant_by,
             append_only: true,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }))
     }
 

@@ -606,9 +606,7 @@ impl EmbeddedRdbArtifact {
                 next_sequence: state.next_sequence,
                 previous_frame_crc: state.previous_frame_crc,
                 valid_bytes: state.valid_bytes,
-                payloads: Vec::new(),
-                incomplete_tail: false,
-                corrupt_tail_detected: false,
+                ..Default::default()
             };
             let open_clone = state.open.clone();
             let append_res = append_file(
@@ -677,9 +675,7 @@ impl EmbeddedRdbArtifact {
                         next_sequence: state.next_sequence,
                         previous_frame_crc: state.previous_frame_crc,
                         valid_bytes: state.valid_bytes,
-                        payloads: Vec::new(),
-                        incomplete_tail: false,
-                        corrupt_tail_detected: false,
+                        ..Default::default()
                     };
                     let open_clone = state.open.clone();
                     #[cfg(target_os = "linux")]
@@ -821,9 +817,7 @@ impl EmbeddedRdbArtifact {
                 next_sequence: tail.next_sequence,
                 previous_frame_crc: tail.previous_frame_crc,
                 valid_bytes: tail.valid_bytes,
-                payloads: Vec::new(),
-                incomplete_tail: false,
-                corrupt_tail_detected: false,
+                ..Default::default()
             },
             None => match wal_region_start_checked(&open)? {
                 Some(wal_start) => {

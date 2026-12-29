@@ -3276,9 +3276,7 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let input = crate::application::CreateRowInput {
         collection: request.collection,
         fields,
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let (created, post_lsn) = runtime
         .with_commit_lsn(|| crate::application::EntityUseCases::new(runtime).create_row(input));
@@ -3948,40 +3946,16 @@ mod tests {
             .unwrap_or_default()
             .as_millis();
         db.save_collection_contract(crate::physical::CollectionContract {
-            graph_contract: None,
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             declared_model: crate::catalog::CollectionModel::GRAPH,
             schema_mode: crate::catalog::SchemaMode::Dynamic,
             origin: crate::physical::ContractOrigin::Explicit,
             version: 1,
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
-            timestamps_enabled: false,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            append_only: false,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
-            retention_duration_ms: None,
-            retention_column: None,
-            analytical_storage: None,
 
-            ai_policy: None,
+            ..Default::default()
         })
         .expect("save graph contract");
     }

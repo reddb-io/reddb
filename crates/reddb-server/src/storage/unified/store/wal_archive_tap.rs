@@ -72,18 +72,12 @@ impl WalArchiveTap {
         Self {
             state: parking_lot::Mutex::new(TapState {
                 max_segment_bytes: max_segment_bytes.max(1),
-                wal_generation: 0,
-                wal_offset: 0,
-                wal_format_version: 0,
                 epoch,
                 next_lsn: next_lsn.max(1),
                 pending: PendingBatch::default(),
                 sealed: VecDeque::new(),
                 last_sealed_sha: prev_sha,
-                discontinuity: None,
-                in_flight: None,
-                captured_frames_total: 0,
-                captured_bytes_total: 0,
+                ..Default::default()
             }),
         }
     }

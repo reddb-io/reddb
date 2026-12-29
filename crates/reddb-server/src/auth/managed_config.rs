@@ -178,13 +178,10 @@ mod tests {
 
     fn registry_admin_ctx() -> EvalContext {
         EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         }
     }
 
@@ -340,13 +337,9 @@ mod tests {
                 )
                 .unwrap();
             let ctx = EvalContext {
-                principal_tenant: None,
-                current_tenant: None,
-                peer_ip: None,
-                mfa_present: false,
                 now_ms: 1_700_000_000_001,
-                principal_is_admin_role: false,
                 principal_is_platform_scoped: true,
+                ..Default::default()
             };
 
             let decision = ManagedConfigGate::new(&registry).check_red_config_write(
@@ -389,13 +382,10 @@ mod tests {
 
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_001,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
         assert!(
@@ -434,13 +424,10 @@ mod tests {
 
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_002,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         assert!(
@@ -482,13 +469,9 @@ mod tests {
 
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_003,
-            principal_is_admin_role: false,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
@@ -530,13 +513,10 @@ mod tests {
 
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_004,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
@@ -562,13 +542,10 @@ mod tests {
 
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_005,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision = gate.check_write(&store, &alice, &ctx, "red.config.backup.retention_days");
         match decision {

@@ -63,9 +63,7 @@ fn create_document_rejects_reserved_top_level_body_fields() {
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
             body: json!({"rtenant": "acme", "title": "runbook"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect_err("reserved document field should fail");
 
@@ -74,9 +72,7 @@ fn create_document_rejects_reserved_top_level_body_fields() {
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
             body: json!({"tenant": "acme", "kind": "runbook", "collection": "ops", "title": "ok"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect("unprefixed user fields should succeed in documents");
 }
@@ -107,9 +103,7 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
         .create_document(CreateDocumentInput {
             collection: "patch_reserved_docs".to_string(),
             body: json!({"title": "runbook"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect("document should be created");
 
@@ -181,21 +175,9 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
         .declared_columns
         .push(reddb::physical::DeclaredColumnContract {
             name: "rcollection".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "TEXT".to_string(),
             sql_type: Some(reddb_types::SqlTypeName::simple("TEXT")),
-            not_null: false,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
     let fixture_dir = tempfile::tempdir().expect("contract fixture");
     let fixture = fixture_dir.path().join("invalid.json");

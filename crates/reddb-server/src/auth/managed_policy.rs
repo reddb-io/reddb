@@ -157,13 +157,10 @@ mod tests {
 
     fn registry_admin_ctx() -> EvalContext {
         EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         }
     }
 
@@ -310,13 +307,10 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_001,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         for op in [
             PolicyOp::Put,
@@ -357,13 +351,10 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_002,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let d1 = gate.check_mutation(&store, &alice, &ctx, "p-baseline-readonly", PolicyOp::Put);
         assert!(matches!(d1, ManagedPolicyDecision::Allow { .. }), "{d1:?}");
@@ -405,13 +396,10 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_003,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         for op in [
             PolicyOp::Put,
@@ -460,13 +448,9 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_004,
-            principal_is_admin_role: false,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision =
             gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
@@ -513,13 +497,10 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_005,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision =
             gate.check_mutation(&store, &ops, &ctx, "p-baseline-readonly", PolicyOp::Put);
@@ -552,13 +533,10 @@ mod tests {
 
         let gate = ManagedPolicyGate::new(&reg);
         let ctx = EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_006,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         };
         let decision =
             gate.check_mutation(&store, &alice, &ctx, "p-tenant-isolation", PolicyOp::Attach);
@@ -684,11 +662,9 @@ mod tests {
         let ctx = EvalContext {
             principal_tenant: Some("acme".into()),
             current_tenant: Some("acme".into()),
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_100,
             principal_is_admin_role: true,
-            principal_is_platform_scoped: false,
+            ..Default::default()
         };
 
         for op in [

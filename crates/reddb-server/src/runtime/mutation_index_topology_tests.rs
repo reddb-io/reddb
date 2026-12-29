@@ -738,9 +738,7 @@ fn native_insert_keeps_indexed_reads_visible_during_publication() {
             runtime.create_row(CreateRowInput {
                 collection: COLLECTION.to_string(),
                 fields: vec![("record_key".to_string(), reddb_types::Value::Integer(2))],
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
         });
         published_receive
@@ -1023,9 +1021,7 @@ fn seed(runtime: &RedDBRuntime, model: &str) -> EntityId {
                 .create_document(CreateDocumentInput {
                     collection: COLLECTION.to_string(),
                     body: crate::json::json!({"record_key": 1}),
-                    metadata: Vec::new(),
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
+                    ..Default::default()
                 })
                 .expect("document")
                 .id
@@ -1038,12 +1034,8 @@ fn seed(runtime: &RedDBRuntime, model: &str) -> EntityId {
                 .create_node(CreateNodeInput {
                     collection: COLLECTION.to_string(),
                     label: "seed".to_string(),
-                    node_type: None,
                     properties: vec![("record_key".to_string(), reddb_types::Value::Integer(1))],
-                    metadata: Vec::new(),
-                    embeddings: Vec::new(),
-                    table_links: Vec::new(),
-                    node_links: Vec::new(),
+                    ..Default::default()
                 })
                 .expect("node")
                 .id

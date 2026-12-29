@@ -13,8 +13,9 @@ pub fn change_record_json_value_to_string(value: &ChangeRecordJsonValue) -> Stri
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ChangeOperation {
+    #[default]
     Insert,
     Update,
     Delete,
@@ -117,7 +118,7 @@ pub struct PublishedRelation {
     pub columns: Vec<(String, u32, bool)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChangeRecord {
     pub term: u64,
     pub lsn: u64,
@@ -183,15 +184,9 @@ impl ChangeRecord {
             timestamp,
             operation: ChangeOperation::Refresh,
             collection: collection.into(),
-            entity_id: 0,
             entity_kind: "refresh".to_string(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
             refresh_records: Some(records),
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
     }
 
@@ -883,11 +878,7 @@ mod tests {
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
             metadata: Some(serde_json::json!({"role": "admin"})),
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let decoded = ChangeRecord::decode(&record.encode()).expect("decode");
@@ -925,12 +916,7 @@ mod tests {
             entity_id: 8,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![9, 9]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
         .with_range_authority(7, 3);
 
@@ -1044,12 +1030,7 @@ mod tests {
             entity_id: 1,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
         .with_range_authority(range_id, epoch)
     }
@@ -1181,12 +1162,9 @@ mod tests {
                 entity_id: 1000 + i,
                 entity_kind: "row".to_string(),
                 entity_bytes: Some(vec![b'x'; 96]),
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(4),
                 ownership_epoch: Some(1),
+                ..Default::default()
             };
             if i < 50 {
                 batch_a.push(rec);
@@ -1244,13 +1222,7 @@ mod tests {
             collection: "jobs".into(),
             entity_id: 9,
             entity_kind: "queue_message".into(),
-            entity_bytes: None,
-            metadata: None,
-            old_key: None,
-            publication: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         let lacks_row = |record: &ChangeRecord| {
             let found = ChangeRecord::lacks_row(&record.encode_compact());

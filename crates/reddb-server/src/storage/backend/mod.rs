@@ -13,6 +13,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(feature = "backend-d1", feature = "backend-turso"))]
+pub(super) fn base64_decode(input: &str) -> Result<Vec<u8>, BackendError> {
+    let trimmed = input.trim_end_matches('=');
+    let padded = match trimmed.len() % 4 {
+        0 => std::borrow::Cow::Borrowed(trimmed),
+        1 => return Err(BackendError::Internal("invalid base64 length".into())),
+        rem => std::borrow::Cow::Owned(format!("{trimmed}{}", "=".repeat(4 - rem))),
+    };
+    reddb_types::encoding::base64::Base64::Standard
+        .decode(padded.as_bytes())
+        .ok_or_else(|| BackendError::Internal("invalid base64 input".into()))
+}
+
 #[derive(Debug)]
 pub enum BackendError {
     Transport(String),

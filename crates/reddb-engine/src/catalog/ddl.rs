@@ -15,39 +15,17 @@ pub fn collection_contract_from_create_table(
     if query.timestamps {
         declared_columns.push(super::DeclaredColumnContract {
             name: "created_at".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "BIGINT".to_string(),
             sql_type: Some(reddb_types::SqlTypeName::simple("BIGINT")),
             not_null: true,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
         declared_columns.push(super::DeclaredColumnContract {
             name: "updated_at".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "BIGINT".to_string(),
             sql_type: Some(reddb_types::SqlTypeName::simple("BIGINT")),
             not_null: true,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
     }
     Ok(super::CollectionContract {

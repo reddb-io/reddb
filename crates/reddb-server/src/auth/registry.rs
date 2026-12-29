@@ -499,13 +499,10 @@ mod tests {
 
     fn ctx() -> EvalContext {
         EvalContext {
-            principal_tenant: None,
-            current_tenant: None,
-            peer_ip: None,
-            mfa_present: false,
             now_ms: 1_700_000_000_000,
             principal_is_admin_role: true,
             principal_is_platform_scoped: true,
+            ..Default::default()
         }
     }
 

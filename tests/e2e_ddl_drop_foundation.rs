@@ -2,7 +2,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reddb::application::ExecuteQueryInput;
 use reddb::auth::{AuthConfig, AuthStore};
 use reddb::catalog::{CollectionModel, SchemaMode};
 use reddb::physical::{CollectionContract, ContractOrigin};
@@ -68,16 +67,12 @@ fn text_field(row: &UnifiedRecord, field: &str) -> String {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    match rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    }) {
+    match rt.execute_query(sql) {
         Ok(_) => panic!("expected error for {sql}"),
         Err(err) => err.to_string(),
     }
@@ -90,39 +85,13 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
         .unwrap_or_else(|err| panic!("create {name}: {err}"));
     rt.db()
         .save_collection_contract(CollectionContract {
-            graph_contract: None,
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             declared_model: model,
             schema_mode: SchemaMode::Dynamic,
             origin: ContractOrigin::Explicit,
             version: 1,
-            created_at_unix_ms: 0,
-            updated_at_unix_ms: 0,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: reddb::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
-            timestamps_enabled: false,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            analytics_config: Vec::new(),
-            append_only: false,
-            subscriptions: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
-            retention_duration_ms: None,
-            retention_column: None,
-            analytical_storage: None,
-            ai_policy: None,
+            ..Default::default()
         })
         .unwrap_or_else(|err| panic!("contract {name}: {err}"));
 }

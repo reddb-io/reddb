@@ -201,9 +201,7 @@ fn local_provider_conformance_all_surfaces_offline() {
     })
     .expect("seed vector insert");
     let search = q
-        .execute(ExecuteQueryInput {
-            query: "VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 5".to_string(),
-        })
+        .execute_query("VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 5")
         .expect("VECTOR SEARCH via local provider");
     assert!(
         !search.result.records.is_empty(),
@@ -219,9 +217,7 @@ fn local_provider_conformance_all_surfaces_offline() {
     })
     .expect("auto-embed insert");
     let auto = ae_q
-        .execute(ExecuteQueryInput {
-            query: "VECTOR SEARCH autodocs SIMILAR TO [1.0, 0.0] LIMIT 5".to_string(),
-        })
+        .execute_query("VECTOR SEARCH autodocs SIMILAR TO [1.0, 0.0] LIMIT 5")
         .expect("auto-embed vector search");
     assert_eq!(
         auto.result.records.len(),

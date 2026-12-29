@@ -3991,12 +3991,9 @@ mod collection_boundary_tests {
         runtime.set_auth_store(store);
 
         let reader = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(principal),
-            tenant: None,
+            ..Default::default()
         };
         with_snapshot_bundle(&reader, || {
             assert!(runtime.scan_collection("red.config", None, 10).is_err());
@@ -4046,12 +4043,10 @@ mod collection_boundary_tests {
         runtime.set_auth_store(Arc::clone(&store));
 
         let writer = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("alice".to_string(), Role::Write)),
             auth_principal: Some(crate::auth::UserId::scoped("acme", "alice")),
             tenant: Some("acme".to_string()),
+            ..Default::default()
         };
         with_snapshot_bundle(&writer, || {
             assert!(runtime.scan_collection("secret_rows", None, 10).is_err());
@@ -4065,12 +4060,9 @@ mod collection_boundary_tests {
         });
 
         let reader = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("reader".to_string(), Role::Read)),
             auth_principal: Some(crate::auth::UserId::platform("reader")),
-            tenant: None,
+            ..Default::default()
         };
         with_snapshot_bundle(&reader, || {
             let error = runtime
@@ -4177,12 +4169,10 @@ mod b155_tests {
         statement: &str,
     ) -> Result<String, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))
@@ -4505,12 +4495,9 @@ mod b155_tests {
         }
         let calls = |user: &str, key: &str| -> Vec<Result<(), String>> {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                peer: Default::default(),
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::platform(user)),
-                tenant: None,
+                ..Default::default()
             };
             let value = || Value::text("second".to_string());
             with_snapshot_bundle(&bundle, || {
@@ -4571,12 +4558,9 @@ mod b155_tests {
         .expect_err("keeper: config");
         assert!(error.contains("action=`update`"), "{error}");
         let keeper = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some(("keeper".to_string(), Role::Write)),
             auth_principal: Some(UserId::platform("keeper")),
-            tenant: None,
+            ..Default::default()
         };
         let error = with_snapshot_bundle(&keeper, || {
             KvAtomicOps::new(&runtime).invalidate_tags("b339_kv", &["t".to_string()])
@@ -4666,12 +4650,10 @@ mod b163_tests {
         call: impl FnOnce() -> RedDBResult<T>,
     ) -> Result<T, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            peer: Default::default(),
-            snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, call).map_err(|error| error.to_string())
     }
@@ -4897,12 +4879,11 @@ mod b186_tests {
         statement: &str,
     ) -> Result<String, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))
@@ -5200,12 +5181,10 @@ mod b186_tests {
         let (runtime, _auth) = seed();
         for user in ["no_policy", "full"] {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::platform(user)),
-                tenant: None,
                 peer: crate::runtime::execution_context::RequestPeer::Unknown,
+                ..Default::default()
             };
             for statement in [
                 "SELECT 1 AS one",
@@ -5250,12 +5229,11 @@ mod b187_tests {
             Role::Write
         };
         let bundle = SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))
@@ -5612,12 +5590,10 @@ mod b192_tests {
 
     fn bundle(user: &str, role: Role) -> SnapshotBundle {
         SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::platform(user)),
-            tenant: None,
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         }
     }
 
@@ -5928,9 +5904,7 @@ mod b192_tests {
                     EntityUseCases::new(&runtime).create_row(CreateRowInput {
                         collection: name.clone(),
                         fields: vec![("name".into(), reddb_types::Value::text("forged"))],
-                        metadata: Vec::new(),
-                        node_links: Vec::new(),
-                        vector_links: Vec::new(),
+                        ..Default::default()
                     })
                 })
                 .expect_err(&name);
@@ -6032,12 +6006,11 @@ mod b196_tests {
 
     fn bundle((user, tenant, role): User) -> SnapshotBundle {
         SnapshotBundle {
-            anonymous: false,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
+            ..Default::default()
         }
     }
 
@@ -6377,12 +6350,10 @@ mod b189_tests {
 
     fn bundle(user: &str) -> SnapshotBundle {
         SnapshotBundle {
-            anonymous: false,
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            snapshot: None,
             auth: Some((user.to_string(), Role::Write)),
             auth_principal: Some(UserId::platform(user)),
-            tenant: None,
+            ..Default::default()
         }
     }
 
@@ -6497,12 +6468,11 @@ mod b204_tests {
         statement: &str,
     ) -> Result<String, String> {
         let bundle = SnapshotBundle {
-            anonymous: false,
             peer: crate::runtime::execution_context::RequestPeer::Unknown,
-            snapshot: None,
             auth: Some((user.to_string(), role)),
             auth_principal: Some(UserId::from_parts(tenant, user)),
             tenant: tenant.map(str::to_string),
+            ..Default::default()
         };
         with_snapshot_bundle(&bundle, || runtime.execute_query(statement))
             .map(|result| format!("{:?}", result.result))

@@ -273,9 +273,7 @@ impl RedDBRuntime {
             self.create_document(CreateDocumentInput {
                 collection: collection.to_string(),
                 body: value,
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .map_err(|e| EphemeralError::Import {
                 path: display.to_string(),

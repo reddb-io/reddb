@@ -391,12 +391,48 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
+    pub(super) fn is_non_ident_token(token: &Token) -> bool {
+        matches!(
+            token,
+            Token::Eof
+                | Token::LParen
+                | Token::RParen
+                | Token::LBracket
+                | Token::RBracket
+                | Token::Comma
+                | Token::Dot
+                | Token::Eq
+                | Token::Lt
+                | Token::Gt
+                | Token::Le
+                | Token::Ge
+                | Token::Arrow
+                | Token::ArrowText
+                | Token::JsonContains
+                | Token::ArrowLeft
+                | Token::Dash
+                | Token::Colon
+                | Token::DoubleColon
+                | Token::Tilde
+                | Token::Semi
+                | Token::Star
+                | Token::Plus
+                | Token::Slash
+        )
+    }
+
     pub fn expect_ident_or_keyword(&mut self) -> Result<String, ParseError> {
         if matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_)) {
             return self.expect_ident();
         }
+        if Self::is_non_ident_token(&self.current.token) {
+            return Err(ParseError::expected(
+                vec!["identifier or type name"],
+                &self.current.token,
+                self.position(),
+            ));
+        }
         let name = match &self.current.token {
-            Token::Ident(name) | Token::QuotedIdent(name) => name.clone(),
             Token::Count => "count".to_string(),
             Token::Sum => "sum".to_string(),
             Token::Avg => "avg".to_string(),
@@ -414,54 +450,8 @@ impl<'a> Parser<'a> {
             Token::By => "BY".to_string(),
             other => other.to_string(),
         };
-        match &self.current.token {
-            Token::Ident(_) | Token::QuotedIdent(_) => {
-                self.advance()?;
-                Ok(name)
-            }
-            Token::Contains
-            | Token::Left
-            | Token::Right
-            | Token::First
-            | Token::Last
-            | Token::In
-            | Token::By => {
-                self.advance()?;
-                Ok(name)
-            }
-            Token::Eof
-            | Token::LParen
-            | Token::RParen
-            | Token::LBracket
-            | Token::RBracket
-            | Token::Comma
-            | Token::Dot
-            | Token::Eq
-            | Token::Lt
-            | Token::Gt
-            | Token::Le
-            | Token::Ge
-            | Token::Arrow
-            | Token::ArrowText
-            | Token::JsonContains
-            | Token::ArrowLeft
-            | Token::Dash
-            | Token::Colon
-            | Token::DoubleColon
-            | Token::Tilde
-            | Token::Semi
-            | Token::Star
-            | Token::Plus
-            | Token::Slash => Err(ParseError::expected(
-                vec!["identifier or type name"],
-                &self.current.token,
-                self.position(),
-            )),
-            _ => {
-                self.advance()?;
-                Ok(name)
-            }
-        }
+        self.advance()?;
+        Ok(name)
     }
 
     pub fn consume(&mut self, expected: &Token) -> Result<bool, ParseError> {

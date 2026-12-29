@@ -143,9 +143,7 @@ fn fill_both_ways(runtime: &RedDBRuntime) {
                 ("name".to_string(), Value::text(name)),
                 ("id".to_string(), Value::BigInt(id)),
             ],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         };
         let batch = crate::application::CreateRowsBatchInput {
             collection: "by_name".to_string(),

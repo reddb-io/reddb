@@ -2,7 +2,6 @@
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
@@ -958,34 +957,22 @@ fn collection_contract_enforces_insert_and_mutation_paths_through_application_ap
     let rt = runtime();
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY".into(),
-    })
-    .unwrap();
+    q.execute_query("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY")
+        .unwrap();
     let inserted = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO audit_log (id, body) VALUES (1, 'created')".into(),
-        })
+        .execute_query("INSERT INTO audit_log (id, body) VALUES (1, 'created')")
         .unwrap();
     assert_eq!(inserted.affected_rows, 1);
 
-    let update = q.execute(ExecuteQueryInput {
-        query: "UPDATE audit_log SET body = 'mutated' WHERE id = 1".into(),
-    });
+    let update = q.execute_query("UPDATE audit_log SET body = 'mutated' WHERE id = 1");
     let update_err = update.expect_err("APPEND ONLY should reject UPDATE");
     assert!(update_err.to_string().contains("APPEND ONLY"));
 
-    let delete = q.execute(ExecuteQueryInput {
-        query: "DELETE FROM audit_log WHERE id = 1".into(),
-    });
+    let delete = q.execute_query("DELETE FROM audit_log WHERE id = 1");
     let delete_err = delete.expect_err("APPEND ONLY should reject DELETE");
     assert!(delete_err.to_string().contains("APPEND ONLY"));
 
-    let surviving = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM audit_log".into(),
-        })
-        .unwrap();
+    let surviving = q.execute_query("SELECT id FROM audit_log").unwrap();
     assert_eq!(surviving.result.records.len(), 1);
 }
 

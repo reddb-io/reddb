@@ -607,16 +607,11 @@ mod tests {
         executor.add_vector("hosts", 3, vec![0.99, 0.0], Some(3));
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 3,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Rerank { weight: 0.0 })
@@ -645,16 +640,11 @@ mod tests {
         executor.add_vector("hosts", 4, vec![0.9, 0.0], Some(4));
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 10,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Intersection)
@@ -687,16 +677,11 @@ mod tests {
         }
 
         let query = VectorQuery {
-            mode: Default::default(),
-            alias: None,
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
             k: 4,
-            filter: None,
             metric: Some(DistanceMetric::L2),
-            include_vectors: false,
-            include_metadata: false,
-            threshold: None,
+            ..Default::default()
         };
         let result = executor
             .execute_with_fusion(&[1, 2, 3, 4], &query, &FusionStrategy::RRF { k: 60 })

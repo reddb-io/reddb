@@ -105,12 +105,8 @@ fn evidence_export_filters_metadata_hashes_and_records_control_events() {
     let cross_scope = rt
         .export_evidence(EvidenceExportRequest {
             filter: EvidenceExportFilter {
-                start_ts: None,
-                end_ts: None,
-                actor_user_id: None,
                 scope: Some("other".to_string()),
-                resource: None,
-                evidence_type: None,
+                ..Default::default()
             },
         })
         .expect_err("tenant-scoped export must not cross scopes");

@@ -5,17 +5,15 @@ use reddb_types::Value;
 fn setup_events() -> RedDBRuntime {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)".into(),
-    })
-    .expect("create events table");
+    q.execute_query("CREATE TABLE events (id INTEGER, user_id TEXT, ts BIGINT)")
+        .expect("create events table");
     rt
 }
 
 fn insert(rt: &RedDBRuntime, id: i64, user: &str, ts: i64) {
-    rt.execute(ExecuteQueryInput {
-        query: format!("INSERT INTO events (id, user_id, ts) VALUES ({id}, '{user}', {ts})"),
-    })
+    rt.execute_query(&format!(
+        "INSERT INTO events (id, user_id, ts) VALUES ({id}, '{user}', {ts})"
+    ))
     .expect("insert event");
 }
 

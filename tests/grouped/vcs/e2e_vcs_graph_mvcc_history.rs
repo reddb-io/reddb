@@ -707,10 +707,7 @@ fn graph_native_node_and_edge_history_survives_reopen() {
                     label: label.into(),
                     node_type: Some("person".into()),
                     properties: vec![("score".into(), Value::Integer(score))],
-                    metadata: vec![],
-                    embeddings: vec![],
-                    table_links: vec![],
-                    node_links: vec![],
+                    ..Default::default()
                 })
                 .unwrap()
                 .id

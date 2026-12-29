@@ -169,23 +169,16 @@ fn runtime_with_tables() -> (tempfile::TempDir, RedDBRuntime) {
 
 fn caller(name: &str, role: Role) -> SnapshotBundle {
     SnapshotBundle {
-        anonymous: false,
-        peer: Default::default(),
-        snapshot: None,
         auth: Some((name.to_string(), role)),
         auth_principal: Some(UserId::platform(name)),
-        tenant: None,
+        ..Default::default()
     }
 }
 
 fn no_caller(tenant: Option<&str>) -> SnapshotBundle {
     SnapshotBundle {
-        anonymous: false,
-        peer: Default::default(),
-        snapshot: None,
-        auth: None,
-        auth_principal: None,
         tenant: tenant.map(str::to_string),
+        ..Default::default()
     }
 }
 
@@ -549,9 +542,7 @@ fn a_denied_column_is_denied_on_every_road() {
         runtime.create_row(crate::application::CreateRowInput {
             collection: "defaulted".to_string(),
             fields: vec![("id".to_string(), Value::Integer(1))],
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
     })
     .expect("the denied column has a default");
@@ -574,9 +565,7 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
             ("id".to_string(), Value::Integer(id)),
             ("n".to_string(), Value::Integer(2)),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     let answers = |id: i64| {
         with_snapshot_bundle(&user, || {

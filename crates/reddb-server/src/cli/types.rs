@@ -268,8 +268,7 @@ mod tests {
 
         let domain_only = CommandPath {
             domain: "health".into(),
-            resource: None,
-            verb: None,
+            ..Default::default()
         };
         assert_eq!(domain_only.canonical(), "health");
     }
@@ -292,8 +291,7 @@ mod tests {
 
         let minimal = CommandPath {
             domain: "health".into(),
-            resource: None,
-            verb: None,
+            ..Default::default()
         };
         assert!(!minimal.is_complete());
     }

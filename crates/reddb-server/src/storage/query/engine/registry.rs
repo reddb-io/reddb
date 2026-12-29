@@ -272,11 +272,8 @@ impl QueryEngine for InMemoryEngine {
     fn capabilities(&self) -> EngineCapabilities {
         EngineCapabilities {
             graph_patterns: true,
-            aggregation: false,
             subqueries: true,
-            property_paths: false,
-            updates: false,
-            transactions: false,
+            ..Default::default()
         }
     }
 }

@@ -24,6 +24,23 @@ pub(crate) enum AccountCaller {
 
 pub(crate) type AccountRefusal = (u16, String);
 
+fn resolve_admin_tenant(
+    auth_store: &AuthStore,
+    caller: &AccountCaller,
+    tenant: Option<String>,
+    non_admin_message: &str,
+) -> Result<Option<String>, AccountRefusal> {
+    match caller {
+        AccountCaller::Request(Some(c)) if c.is_platform_admin() => Ok(tenant),
+        AccountCaller::Request(Some(c)) if c.role.can_admin() => Ok(c.id.tenant.clone()),
+        AccountCaller::Request(Some(_)) => Err((403, non_admin_message.to_string())),
+        AccountCaller::Request(None) if auth_store.is_enabled() => {
+            Err((401, "authentication required".to_string()))
+        }
+        AccountCaller::Request(None) | AccountCaller::Operator => Ok(tenant),
+    }
+}
+
 pub(crate) fn create_user_for(
     auth_store: &AuthStore,
     caller: &AccountCaller,
@@ -32,17 +49,12 @@ pub(crate) fn create_user_for(
     password: &str,
     role: Role,
 ) -> Result<User, AccountRefusal> {
-    let tenant = match caller {
-        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
-        AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
-        AccountCaller::Request(Some(_)) => {
-            return Err((403, "admin role required to create users".to_string()));
-        }
-        AccountCaller::Request(None) if auth_store.is_enabled() => {
-            return Err((401, "authentication required".to_string()));
-        }
-        AccountCaller::Request(None) | AccountCaller::Operator => tenant,
-    };
+    let tenant = resolve_admin_tenant(
+        auth_store,
+        caller,
+        tenant,
+        "admin role required to create users",
+    )?;
     let target = UserId::from_parts(tenant.as_deref(), username);
     if let AccountCaller::Request(Some(c)) = caller {
         auth_store
@@ -66,17 +78,7 @@ pub(crate) fn delete_user_for(
     tenant: Option<String>,
     username: &str,
 ) -> Result<UserId, AccountRefusal> {
-    let tenant = match caller {
-        AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
-        AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
-        AccountCaller::Request(Some(_)) => {
-            return Err((403, "admin role required".to_string()));
-        }
-        AccountCaller::Request(None) if auth_store.is_enabled() => {
-            return Err((401, "authentication required".to_string()));
-        }
-        AccountCaller::Request(None) | AccountCaller::Operator => tenant,
-    };
+    let tenant = resolve_admin_tenant(auth_store, caller, tenant, "admin role required")?;
     let target = UserId::from_parts(tenant.as_deref(), username);
     if let AccountCaller::Request(Some(c)) = caller {
         auth_store
@@ -1222,11 +1224,10 @@ impl RedDBServer {
             let ctx = EvalContext {
                 principal_tenant: principal.tenant.clone(),
                 current_tenant: current_tenant.clone(),
-                peer_ip: None,
-                mfa_present: false,
                 now_ms,
                 principal_is_admin_role,
                 principal_is_platform_scoped: principal.tenant.is_none(),
+                ..Default::default()
             };
 
             let allowed =
@@ -1238,9 +1239,8 @@ impl RedDBServer {
                 &resource,
                 SimCtx {
                     current_tenant,
-                    peer_ip: None,
-                    mfa_present: false,
                     now_ms: Some(now_ms),
+                    ..Default::default()
                 },
             );
             let reason = match (&sim.decision, allowed) {

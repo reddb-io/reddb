@@ -4949,11 +4949,9 @@ impl LiveClusterCoordinator {
                     entity_kind,
                     entity_bytes: Some(bytes),
                     metadata,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
                     range_id: Some(range.range_id),
                     ownership_epoch: Some(range.ownership_epoch),
+                    ..Default::default()
                 });
                 true
             },
@@ -9526,11 +9524,9 @@ impl LiveClusterCoordinator {
                     entity_kind,
                     entity_bytes,
                     metadata,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
                     range_id: Some(range_id.value()),
                     ownership_epoch: Some(epoch.value()),
+                    ..Default::default()
                 };
                 records.push(record);
             }
@@ -13583,11 +13579,9 @@ impl LiveClusterCoordinator {
                     entity_kind: event.entity_kind,
                     entity_bytes,
                     metadata,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
                     range_id: Some(rinfo.range_id.value()),
                     ownership_epoch: Some(rinfo.epoch.value()),
+                    ..Default::default()
                 });
             }
 
@@ -22637,6 +22631,291 @@ fn extract_bloom_entity_value(
 mod tests {
     use super::*;
 
+    fn test_cluster_rt(threads: usize) -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .enable_all()
+            .build()
+            .expect("build cluster tokio runtime")
+    }
+
+    fn wait_coords_lsn(
+        coords: &[Arc<LiveClusterCoordinator>],
+        coll: &str,
+        range_id: u64,
+        min_lsn: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if coords
+                .iter()
+                .all(|c| c.local_range_applied_lsn(coll, range_id) >= min_lsn)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let lsns: Vec<u64> = coords
+            .iter()
+            .map(|c| c.local_range_applied_lsn(coll, range_id))
+            .collect();
+        panic!("timeout waiting for {coll}/r{range_id} LSN >= {min_lsn}, got {lsns:?}");
+    }
+
+    fn wait_mirrors_for_ranges(coords: &[Arc<LiveClusterCoordinator>], coll: &str, n_ranges: u64) {
+        for rid in 1..=n_ranges {
+            let max_lsn = coords
+                .iter()
+                .map(|c| c.local_range_applied_lsn(coll, rid))
+                .max()
+                .unwrap_or(0);
+            wait_coords_lsn(coords, coll, rid, max_lsn);
+        }
+    }
+
+    struct TestGrpcCluster {
+        rts: Vec<RedDBRuntime>,
+        coords: Vec<Arc<LiveClusterCoordinator>>,
+        sups: Vec<Arc<SupervisorNode>>,
+        servers: Vec<tokio::task::JoinHandle<()>>,
+        node_ids: Vec<String>,
+        addrs: Vec<String>,
+        urls: Vec<String>,
+    }
+
+    impl TestGrpcCluster {
+        fn start(
+            cluster_name: &str,
+            node_ids: &[&str],
+            profile: crate::replication::FailoverProfile,
+            failover_unreachable_ms: Option<u64>,
+            disable_cache: bool,
+            attach_coord: bool,
+            open_rt: impl FnMut(usize) -> RedDBRuntime,
+        ) -> Self {
+            Self::start_with_cfg(
+                cluster_name,
+                node_ids,
+                profile,
+                disable_cache,
+                attach_coord,
+                open_rt,
+                |cfg| {
+                    if let Some(ms) = failover_unreachable_ms {
+                        cfg.failover_unreachable_ms = ms;
+                    }
+                },
+            )
+        }
+
+        fn start_with_cfg(
+            cluster_name: &str,
+            node_ids: &[&str],
+            profile: crate::replication::FailoverProfile,
+            disable_cache: bool,
+            attach_coord: bool,
+            mut open_rt: impl FnMut(usize) -> RedDBRuntime,
+            mut customize_cfg: impl FnMut(&mut ClusterConfig),
+        ) -> Self {
+            use crate::auth::{AuthConfig, AuthStore};
+            use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+            use crate::replication::supervisor::{
+                SupervisorConfig, SupervisorMode, SupervisorPeer,
+            };
+
+            let n = node_ids.len();
+            let listeners: Vec<std::net::TcpListener> = (0..n)
+                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+                .collect();
+            let addrs: Vec<String> = listeners
+                .iter()
+                .map(|l| l.local_addr().expect("addr").to_string())
+                .collect();
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let sup_peers: Vec<SupervisorPeer> = (0..n)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+            let cluster_peers: Vec<ClusterPeerInfo> = (0..n)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+
+            let mut rts = Vec::with_capacity(n);
+            let mut coords = Vec::with_capacity(n);
+            let mut sups = Vec::with_capacity(n);
+            let mut servers = Vec::with_capacity(n);
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let rt = open_rt(i);
+                if disable_cache {
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable result cache");
+                }
+                let sup = SupervisorNode::new_data(
+                    rt.clone(),
+                    SupervisorConfig::from_failover_profile(
+                        node_ids[i],
+                        &urls[i],
+                        sup_peers.clone(),
+                        profile,
+                    )
+                    .with_mode(SupervisorMode::ShardedCluster),
+                );
+                let mut cfg = ClusterConfig::new(
+                    cluster_name,
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    cluster_peers.clone(),
+                );
+                customize_cfg(&mut cfg);
+                let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach runtime");
+                if attach_coord {
+                    rt.attach_cluster_coordinator(Arc::clone(&coord));
+                }
+                let server = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                servers.push(tokio::spawn(async move {
+                    let _ = server.serve_on(listener).await;
+                }));
+                rts.push(rt);
+                coords.push(coord);
+                sups.push(sup);
+            }
+            Self {
+                rts,
+                coords,
+                sups,
+                servers,
+                node_ids: node_ids.iter().map(|s| (*s).to_string()).collect(),
+                addrs,
+                urls,
+            }
+        }
+
+        fn start_3n_persistent(
+            cluster_name: &str,
+            paths: &[std::path::PathBuf],
+            paged: bool,
+        ) -> Self {
+            Self::start(
+                cluster_name,
+                &["n1", "n2", "n3"],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+                None,
+                true,
+                true,
+                |i| {
+                    let mut opts = crate::api::RedDBOptions::persistent(&paths[i]);
+                    if paged {
+                        opts = opts.with_bounded_disk_residency(true);
+                    }
+                    RedDBRuntime::with_options(opts).expect("open persistent rt")
+                },
+            )
+        }
+
+        fn build_hash_ranges(
+            &self,
+            coll: &str,
+            n_ranges: u16,
+            rf: usize,
+        ) -> Vec<WireRangeOwnership> {
+            let n = self.node_ids.len();
+            let coll_id = CollectionId::new(coll).unwrap();
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+            (0..usize::from(n_ranges))
+                .map(|idx| {
+                    let lo = if idx == 0 {
+                        RangeBound::Min
+                    } else {
+                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
+                    };
+                    let hi = if idx + 1 == usize::from(n_ranges) {
+                        RangeBound::Max
+                    } else {
+                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
+                    };
+                    let owner = idx % n;
+                    let mirrors: Vec<NodeIdentity> = (1..rf)
+                        .map(|off| node_identity_for_id(&self.node_ids[(owner + off) % n]))
+                        .collect();
+                    let range = RangeOwnership::establish(
+                        coll_id.clone(),
+                        RangeId::new((idx + 1) as u64),
+                        ShardKeyMode::Hash,
+                        RangeBounds::new(lo, hi).expect("bounds"),
+                        node_identity_for_id(&self.node_ids[owner]),
+                        mirrors,
+                        PlacementMetadata::with_replication_factor(rf as u8),
+                    );
+                    WireRangeOwnership::from_range(&range)
+                })
+                .collect()
+        }
+
+        fn establish_collection(
+            &self,
+            coll: &str,
+            shard_col: &str,
+            create_sql: Option<&str>,
+            n_ranges: u16,
+            rf: usize,
+            record_ddl: bool,
+        ) {
+            if let Some(sql) = create_sql {
+                for rt in &self.rts {
+                    let _guard = LocalExecGuard::enter();
+                    rt.execute_query(sql).expect("create collection");
+                }
+            }
+            let ev = ClusterCatalogEvent::EstablishCollection {
+                collection: coll.into(),
+                shard_column: shard_col.into(),
+                shard_key_mode: "hash".into(),
+                ranges: self.build_hash_ranges(coll, n_ranges, rf),
+                time_bucket_ns: None,
+            };
+            for c in &self.coords {
+                c.apply_catalog_event(ev.clone());
+                if record_ddl {
+                    if let Some(sql) = create_sql {
+                        c.known_ddl_sqls
+                            .write()
+                            .insert(coll.into(), (sql.into(), shard_col.into()));
+                    }
+                }
+            }
+        }
+
+        async fn shutdown(self, checkpoint: bool) {
+            for i in 0..self.rts.len() {
+                self.coords[i].clear_mirror_shippers();
+                self.sups[i].stop();
+                self.servers[i].abort();
+                self.rts[i].detach_cluster_coordinator();
+            }
+            for s in self.servers {
+                let _ = s.await;
+            }
+            for rt in &self.rts {
+                rt.graceful_shutdown(checkpoint).expect("graceful shutdown");
+            }
+        }
+    }
+
     #[test]
     fn columns_of_every_server_are_in_the_answer() {
         let merge = |first: &[&str], second: &[&str]| {
@@ -26021,12 +26300,9 @@ mod tests {
                 entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
                     &entity, fmt,
                 )),
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
                 range_id: Some(range_id),
                 ownership_epoch: Some(epoch),
+                ..Default::default()
             }
         };
 
@@ -26505,12 +26781,9 @@ mod tests {
             entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
                 &entity, fmt,
             )),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(range_id),
             ownership_epoch: Some(epoch),
+            ..Default::default()
         }
     }
 
@@ -26979,106 +27252,30 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b45_three_node_cluster_replicates_kv_incr_decr_cas_and_replaces_prior_rows() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
-        use crate::replication::FailoverProfile;
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().unwrap().to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let node_ids = ["n1", "n2", "n3"];
-
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut servers = Vec::new();
-
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
-            let rt = RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(db_path)
+        let cluster = TestGrpcCluster::start_with_cfg(
+            "b45-cluster",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            false,
+            false,
+            |i| {
+                RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(
+                        dir.path().join(format!("{}.rdb", node_ids[i])),
+                    )
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .expect("cluster preset"),
-            )
-            .expect("persistent runtime");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let mut cfg = ClusterConfig::new(
-                "b45-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            cfg.default_commit_policy = CommitPolicy::AckN(2);
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            servers.push(task);
-        }
-        let coll = CollectionId::new("counters").unwrap();
-        let range = RangeOwnership::establish(
-            coll,
-            RangeId::new(1),
-            ShardKeyMode::Hash,
-            RangeBounds::full(),
-            node_identity_for_id("n1"),
-            [node_identity_for_id("n2"), node_identity_for_id("n3")],
-            PlacementMetadata::with_replication_factor(3),
+                )
+                .expect("persistent runtime")
+            },
+            |cfg| cfg.default_commit_policy = CommitPolicy::AckN(2),
         );
-        let event = ClusterCatalogEvent::EstablishCollection {
-            collection: "counters".into(),
-            shard_column: "key".into(),
-            shard_key_mode: "hash".into(),
-            ranges: vec![WireRangeOwnership::from_range(&range)],
-            time_bucket_ns: None,
-        };
-        for coord in &coords {
-            coord.apply_catalog_event(event.clone());
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE KV counters").expect("create kv");
-        }
+        cluster.establish_collection("counters", "key", Some("CREATE KV counters"), 1, 3, false);
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let servers = cluster.servers;
         let exec = |node_idx: usize, sql: &'static str| {
             let coord = Arc::clone(&coords[node_idx]);
             tokio::task::spawn_blocking(move || {
@@ -27281,140 +27478,37 @@ mod tests {
             "non-durability SET CONFIG must remain strictly LocalOnly"
         );
 
-        let mut listeners = Vec::new();
-        let mut addrs = Vec::new();
-        let mut urls = Vec::new();
-        for _ in 0..3 {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-            let a = l.local_addr().expect("addr").to_string();
-            urls.push(format!("http://{a}"));
-            addrs.push(a);
-            listeners.push(l);
-        }
-
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut servers = Vec::new();
-
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
-            let rt = RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(db_path)
+        let cluster = TestGrpcCluster::start_with_cfg(
+            "b54-cluster",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            false,
+            false,
+            |i| {
+                RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(
+                        dir.path().join(format!("{}.rdb", node_ids[i])),
+                    )
                     .with_durability_mode(DurabilityMode::WalDurableGrouped)
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .expect("cluster preset"),
-            )
-            .expect("persistent runtime");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let mut cfg = ClusterConfig::new(
-                "b54-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            cfg.default_commit_policy = CommitPolicy::Quorum;
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            servers.push(task);
-        }
-        let make_ranges = |name: &str| {
-            let coll = CollectionId::new(name).unwrap();
-            let slots = [
-                (
-                    RangeBound::Min,
-                    RangeBound::Key(5461u16.to_be_bytes().to_vec()),
-                ),
-                (
-                    RangeBound::Key(5461u16.to_be_bytes().to_vec()),
-                    RangeBound::Key(10922u16.to_be_bytes().to_vec()),
-                ),
-                (
-                    RangeBound::Key(10922u16.to_be_bytes().to_vec()),
-                    RangeBound::Max,
-                ),
-            ];
-            let owners = [
-                ("n1", ["n2", "n3"]),
-                ("n2", ["n3", "n1"]),
-                ("n3", ["n1", "n2"]),
-            ];
-            (0..3)
-                .map(|idx| {
-                    let bounds = RangeBounds::new(slots[idx].0.clone(), slots[idx].1.clone())
-                        .expect("range bounds");
-                    let range = RangeOwnership::establish(
-                        coll.clone(),
-                        RangeId::new((idx + 1) as u64),
-                        ShardKeyMode::Hash,
-                        bounds,
-                        node_identity_for_id(owners[idx].0),
-                        [
-                            node_identity_for_id(owners[idx].1[0]),
-                            node_identity_for_id(owners[idx].1[1]),
-                        ],
-                        PlacementMetadata::with_replication_factor(3),
-                    );
-                    WireRangeOwnership::from_range(&range)
-                })
-                .collect::<Vec<_>>()
-        };
-
-        for (name, shard_col) in [("fastkv", "key"), ("fasttbl", "id")] {
-            let event = ClusterCatalogEvent::EstablishCollection {
-                collection: name.into(),
-                shard_column: shard_col.into(),
-                shard_key_mode: "hash".into(),
-                ranges: make_ranges(name),
-                time_bucket_ns: None,
-            };
-            for coord in &coords {
-                coord.apply_catalog_event(event.clone());
-            }
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE KV fastkv").expect("create fastkv");
-            rt.execute_query(
-                "CREATE TABLE fasttbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
-            )
-            .expect("create fasttbl");
-        }
+                )
+                .expect("persistent runtime")
+            },
+            |cfg| cfg.default_commit_policy = CommitPolicy::Quorum,
+        );
+        cluster.establish_collection("fastkv", "key", Some("CREATE KV fastkv"), 3, 3, false);
+        cluster.establish_collection(
+            "fasttbl",
+            "id",
+            Some("CREATE TABLE fasttbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')"),
+            3,
+            3,
+            false,
+        );
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let servers = cluster.servers;
 
         let exec = |node_idx: usize, sql: String| {
             let coord = Arc::clone(&coords[node_idx]);
@@ -27529,105 +27623,31 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b45b_execute_local_range_write_skips_vanished_cross_range_insert_and_fails_closed() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
-        use crate::replication::FailoverProfile;
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().unwrap().to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let node_ids = ["n1", "n2", "n3"];
-
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
-            let rt = RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(db_path)
+        let cluster = TestGrpcCluster::start_with_cfg(
+            "b45b-unit-cluster",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            false,
+            false,
+            |i| {
+                RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(
+                        dir.path().join(format!("{}.rdb", node_ids[i])),
+                    )
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .expect("cluster preset"),
-            )
-            .expect("persistent runtime");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let mut cfg = ClusterConfig::new(
-                "b45b-unit-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            cfg.default_commit_policy = CommitPolicy::Quorum;
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            servers.push(task);
-        }
-        let coll = CollectionId::new("kv_vanish").unwrap();
-        let range = RangeOwnership::establish(
-            coll.clone(),
-            RangeId::new(1),
-            ShardKeyMode::Hash,
-            RangeBounds::full(),
-            node_identity_for_id("n1"),
-            [node_identity_for_id("n2"), node_identity_for_id("n3")],
-            PlacementMetadata::with_replication_factor(3),
+                )
+                .expect("persistent runtime")
+            },
+            |cfg| cfg.default_commit_policy = CommitPolicy::Quorum,
         );
-        let event = ClusterCatalogEvent::EstablishCollection {
-            collection: "kv_vanish".into(),
-            shard_column: "key".into(),
-            shard_key_mode: "hash".into(),
-            ranges: vec![WireRangeOwnership::from_range(&range)],
-            time_bucket_ns: None,
-        };
-        for coord in &coords {
-            coord.apply_catalog_event(event.clone());
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE KV kv_vanish").expect("create kv");
-        }
+        let coll = CollectionId::new("kv_vanish").unwrap();
+        cluster.establish_collection("kv_vanish", "key", Some("CREATE KV kv_vanish"), 1, 3, false);
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let servers = cluster.servers;
         let coord0 = Arc::clone(&coords[0]);
         let rt0 = runtimes[0].clone();
         let coll_clone = coll.clone();
@@ -27697,127 +27717,30 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
     async fn b45b_multi_range_concurrent_kv_incr_and_ttl_never_poison_mirrors() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
-        use crate::replication::FailoverProfile;
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().unwrap().to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let node_ids = ["n1", "n2", "n3"];
-
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
-            let rt = RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(db_path)
+        let cluster = TestGrpcCluster::start_with_cfg(
+            "b45b-multi-range-cluster",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            false,
+            false,
+            |i| {
+                RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(
+                        dir.path().join(format!("{}.rdb", node_ids[i])),
+                    )
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .expect("cluster preset"),
-            )
-            .expect("persistent runtime");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let mut cfg = ClusterConfig::new(
-                "b45b-multi-range-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            cfg.default_commit_policy = CommitPolicy::Quorum;
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            servers.push(task);
-        }
-        let coll = CollectionId::new("bench_kv").unwrap();
-        let n_ranges: u16 = 6;
-        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-        let mut ranges = Vec::new();
-        for idx in 0..n_ranges {
-            let lo = if idx == 0 {
-                RangeBound::Min
-            } else {
-                RangeBound::Key((idx * stride).to_be_bytes().to_vec())
-            };
-            let hi = if idx + 1 == n_ranges {
-                RangeBound::Max
-            } else {
-                RangeBound::Key(((idx + 1) * stride).to_be_bytes().to_vec())
-            };
-            let owner_idx = (idx as usize) % 3;
-            let r1 = (owner_idx + 1) % 3;
-            let r2 = (owner_idx + 2) % 3;
-            let range = RangeOwnership::establish(
-                coll.clone(),
-                RangeId::new(u64::from(idx) + 1),
-                ShardKeyMode::Hash,
-                RangeBounds::new(lo, hi).expect("valid range bounds"),
-                node_identity_for_id(node_ids[owner_idx]),
-                [
-                    node_identity_for_id(node_ids[r1]),
-                    node_identity_for_id(node_ids[r2]),
-                ],
-                PlacementMetadata::with_replication_factor(3),
-            );
-            ranges.push(WireRangeOwnership::from_range(&range));
-        }
-        let event = ClusterCatalogEvent::EstablishCollection {
-            collection: "bench_kv".into(),
-            shard_column: "key".into(),
-            shard_key_mode: "hash".into(),
-            ranges,
-            time_bucket_ns: None,
-        };
-        for coord in &coords {
-            coord.apply_catalog_event(event.clone());
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE KV bench_kv").expect("create kv");
-        }
+                )
+                .expect("persistent runtime")
+            },
+            |cfg| cfg.default_commit_policy = CommitPolicy::Quorum,
+        );
+        cluster.establish_collection("bench_kv", "key", Some("CREATE KV bench_kv"), 6, 3, false);
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let servers = cluster.servers;
         {
             let coord0 = Arc::clone(&coords[0]);
             tokio::task::spawn_blocking(move || {
@@ -28208,105 +28131,32 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn b66_remote_forward_path_still_coalesces_waves_under_burst_contention() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let listeners: Vec<std::net::TcpListener> = (0..2)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("local_addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-
-        let node_ids = ["n1", "n2"];
-        let all_sup_peers: Vec<SupervisorPeer> = (0..2)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..2)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let opts = crate::api::RedDBOptions::persistent(dir.path().join(format!("n{i}.rdb")));
-            let rt = RedDBRuntime::with_options(opts).expect("open rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let cfg = ClusterConfig::new(
-                "b66-fwd-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            servers.push(task);
-        }
-        let coll = CollectionId::new("b66_fwd").unwrap();
-        let range = RangeOwnership::establish(
-            coll,
-            RangeId::new(1),
-            ShardKeyMode::Hash,
-            RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
-            node_identity_for_id("n1"),
-            [node_identity_for_id("n2")],
-            PlacementMetadata::with_replication_factor(2),
+        let cluster = TestGrpcCluster::start(
+            "b66-fwd-cluster",
+            &["n1", "n2"],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            None,
+            true,
+            true,
+            |i| {
+                RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    dir.path().join(format!("n{i}.rdb")),
+                ))
+                .expect("open rt")
+            },
         );
-        let event = ClusterCatalogEvent::EstablishCollection {
-            collection: "b66_fwd".into(),
-            shard_column: "id".into(),
-            shard_key_mode: "hash".into(),
-            ranges: vec![WireRangeOwnership::from_range(&range)],
-            time_bucket_ns: None,
-        };
-        for coord in &coords {
-            coord.apply_catalog_event(event.clone());
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE TABLE b66_fwd (id INT PRIMARY KEY, v INT)")
-                .expect("create table");
-        }
+        cluster.establish_collection(
+            "b66_fwd",
+            "id",
+            Some("CREATE TABLE b66_fwd (id INT PRIMARY KEY, v INT)"),
+            1,
+            2,
+            false,
+        );
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let servers = cluster.servers;
         {
             let _guard = LocalExecGuard::enter();
             runtimes[0]
@@ -28779,116 +28629,16 @@ mod tests {
             ranges: vec![WireRangeOwnership::from_range(&solo_range)],
             time_bucket_ns: None,
         });
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+        let paths3: Vec<std::path::PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("c3-n{i}.rdb")))
             .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("local_addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-        let node_ids = ["n1", "n2", "n3"];
-        let sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut coords3 = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                dir.path().join(format!("c3-n{i}.rdb")),
-            ))
-            .expect("open node rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    node_ids[i],
-                    &urls[i],
-                    sup_peers.clone(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
-            let coord = LiveClusterCoordinator::new(
-                ClusterConfig::new(
-                    "b69-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                ),
-                Arc::clone(&sup),
-            );
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach rt");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-            seed_table(&rt);
-
-            let server = RedDBGrpcServer::with_options(
-                rt,
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(sup);
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            coords3.push(coord);
-            servers.push(task);
+        let cluster = TestGrpcCluster::start_3n_persistent("b69-3n", &paths3, false);
+        for rt in &cluster.rts {
+            seed_table(rt);
         }
-
-        let mut ranges3 = Vec::new();
-        for idx in 0..n_ranges {
-            let lo = if idx == 0 {
-                RangeBound::Min
-            } else {
-                RangeBound::Key((idx * stride).to_be_bytes().to_vec())
-            };
-            let hi = if idx + 1 == n_ranges {
-                RangeBound::Max
-            } else {
-                RangeBound::Key(((idx + 1) * stride).to_be_bytes().to_vec())
-            };
-            let owner_idx = idx as usize;
-            let r1 = (owner_idx + 1) % 3;
-            let r2 = (owner_idx + 2) % 3;
-            let range = RangeOwnership::establish(
-                coll.clone(),
-                RangeId::new(u64::from(idx) + 1),
-                ShardKeyMode::Hash,
-                RangeBounds::new(lo, hi).expect("bounds"),
-                node_identity_for_id(node_ids[owner_idx]),
-                [
-                    node_identity_for_id(node_ids[r1]),
-                    node_identity_for_id(node_ids[r2]),
-                ],
-                PlacementMetadata::with_replication_factor(3),
-            );
-            ranges3.push(WireRangeOwnership::from_range(&range));
-        }
-        let establish3 = ClusterCatalogEvent::EstablishCollection {
-            collection: "orders".into(),
-            shard_column: "id".into(),
-            shard_key_mode: "hash".into(),
-            ranges: ranges3,
-            time_bucket_ns: None,
-        };
-        for coord in &coords3 {
-            coord.apply_catalog_event(establish3.clone());
-        }
+        cluster.establish_collection("orders", "id", None, n_ranges, 3, false);
+        let coords3 = cluster.coords.clone();
+        let servers = cluster.servers;
 
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
             let sql_owned = sql.to_string();
@@ -29129,12 +28879,9 @@ mod tests {
                         })
                         .collect(),
                 ),
-                metadata: None,
-                old_key: None,
-                publication: None,
-                refresh_records: None,
                 range_id: Some(24),
                 ownership_epoch: Some(5),
+                ..Default::default()
             })
             .collect();
         let frags: Vec<Arc<Vec<u8>>> = records
@@ -29477,143 +29224,40 @@ mod tests {
     async fn b63_live_three_node_rf3_replication_converges_with_zstd_reuse_and_dead_peer_isolation()
     {
         use crate::api::DurabilityMode;
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::SupervisorMode;
-        use crate::replication::{FailoverProfile, SupervisorConfig, SupervisorPeer};
-        use std::net::TcpListener;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let node_ids = ["n1", "n2", "n3"];
-
-        let mut listeners = Vec::new();
-        let mut addrs = Vec::new();
-        let mut urls = Vec::new();
-        for _ in 0..3 {
-            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-            let a = l.local_addr().expect("addr").to_string();
-            urls.push(format!("http://{a}"));
-            addrs.push(a);
-            listeners.push(l);
-        }
-
-        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-
-        let mut runtimes = Vec::new();
-        let mut coords = Vec::new();
-        let mut sups = Vec::new();
-        let mut servers = Vec::new();
-
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
-            let rt = RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(db_path)
+        let cluster = TestGrpcCluster::start_with_cfg(
+            "b63-cluster",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            false,
+            false,
+            |i| {
+                RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(
+                        dir.path().join(format!("{}.rdb", node_ids[i])),
+                    )
                     .with_durability_mode(DurabilityMode::WalDurableGrouped)
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .expect("cluster preset"),
-            )
-            .expect("persistent runtime");
-            let sup_cfg = SupervisorConfig::from_failover_profile(
-                node_ids[i],
-                &urls[i],
-                all_sup_peers.clone(),
-                FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
-            let mut cfg = ClusterConfig::new(
-                "b63-cluster",
-                node_ids[i],
-                &urls[i],
-                "",
-                "",
-                all_cluster_peers.clone(),
-            );
-            cfg.default_commit_policy = CommitPolicy::Quorum;
-            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach runtime");
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(Arc::clone(&sup));
-            let task = tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            });
-            runtimes.push(rt);
-            coords.push(coord);
-            sups.push(sup);
-            servers.push(task);
-        }
-        let coll = CollectionId::new("b63_items").expect("collection id");
-        let slots = [
-            (
-                RangeBound::Min,
-                RangeBound::Key(5461u16.to_be_bytes().to_vec()),
-            ),
-            (
-                RangeBound::Key(5461u16.to_be_bytes().to_vec()),
-                RangeBound::Key(10922u16.to_be_bytes().to_vec()),
-            ),
-            (
-                RangeBound::Key(10922u16.to_be_bytes().to_vec()),
-                RangeBound::Max,
-            ),
-        ];
-        let owners = [
-            ("n1", ["n2", "n3"]),
-            ("n2", ["n3", "n1"]),
-            ("n3", ["n1", "n2"]),
-        ];
-        let ranges: Vec<WireRangeOwnership> = (0..3)
-            .map(|idx| {
-                let bounds = RangeBounds::new(slots[idx].0.clone(), slots[idx].1.clone())
-                    .expect("range bounds");
-                let range = RangeOwnership::establish(
-                    coll.clone(),
-                    RangeId::new((idx + 1) as u64),
-                    ShardKeyMode::Hash,
-                    bounds,
-                    node_identity_for_id(owners[idx].0),
-                    [
-                        node_identity_for_id(owners[idx].1[0]),
-                        node_identity_for_id(owners[idx].1[1]),
-                    ],
-                    PlacementMetadata::with_replication_factor(3),
-                );
-                WireRangeOwnership::from_range(&range)
-            })
-            .collect();
-        let event = ClusterCatalogEvent::EstablishCollection {
-            collection: "b63_items".into(),
-            shard_column: "id".into(),
-            shard_key_mode: "hash".into(),
-            ranges,
-            time_bucket_ns: None,
-        };
-        for coord in &coords {
-            coord.apply_catalog_event(event.clone());
-        }
-        for rt in &runtimes {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE TABLE b63_items (id INT PRIMARY KEY, body TEXT)")
-                .expect("create b63_items");
-        }
+                )
+                .expect("persistent runtime")
+            },
+            |cfg| cfg.default_commit_policy = CommitPolicy::Quorum,
+        );
+        cluster.establish_collection(
+            "b63_items",
+            "id",
+            Some("CREATE TABLE b63_items (id INT PRIMARY KEY, body TEXT)"),
+            3,
+            3,
+            false,
+        );
+        let runtimes = cluster.rts;
+        let coords = cluster.coords;
+        let sups = cluster.sups;
+        let servers = cluster.servers;
 
         let leader_idx = 0usize;
         let leader_coord = Arc::clone(&coords[leader_idx]);
@@ -30088,134 +29732,29 @@ mod tests {
         ))
         .expect("open standalone");
         seed_tables(&standalone);
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let node_ids = ["n1", "n2", "n3"];
-        let sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut coords3 = Vec::new();
-        let mut sups3 = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                dir.path().join(format!("c3-n{i}.rdb")),
-            ))
-            .expect("open node rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    node_ids[i],
-                    &urls[i],
-                    sup_peers.clone(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
-            let coord = LiveClusterCoordinator::new(
-                ClusterConfig::new(
-                    "b70-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                )
-                .with_failover_unreachable_ms(60_000),
-                Arc::clone(&sup),
-            );
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-            seed_tables(&rt);
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(Arc::clone(&sup));
-            servers.push(tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            }));
-            coords3.push(coord);
-            sups3.push(sup);
-        }
-
-        let make_rf3_ranges = |name: &str| {
-            let coll = CollectionId::new(name).unwrap();
-            let bounds_list = [
-                (
-                    RangeBound::Min,
-                    RangeBound::Key(stride.to_be_bytes().to_vec()),
-                ),
-                (
-                    RangeBound::Key(stride.to_be_bytes().to_vec()),
-                    RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
-                ),
-                (
-                    RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
-                    RangeBound::Max,
-                ),
-            ];
-            let owners = [
-                ("n1", ["n2", "n3"]),
-                ("n2", ["n3", "n1"]),
-                ("n3", ["n1", "n2"]),
-            ];
-            (0..3)
-                .map(|idx| {
-                    let bounds =
-                        RangeBounds::new(bounds_list[idx].0.clone(), bounds_list[idx].1.clone())
-                            .expect("bounds");
-                    let range = RangeOwnership::establish(
-                        coll.clone(),
-                        RangeId::new((idx + 1) as u64),
-                        ShardKeyMode::Hash,
-                        bounds,
-                        node_identity_for_id(owners[idx].0),
-                        [
-                            node_identity_for_id(owners[idx].1[0]),
-                            node_identity_for_id(owners[idx].1[1]),
-                        ],
-                        PlacementMetadata::with_replication_factor(3),
-                    );
-                    WireRangeOwnership::from_range(&range)
-                })
-                .collect::<Vec<_>>()
-        };
-
+        let cluster = TestGrpcCluster::start(
+            "b70-3n",
+            &node_ids,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+            Some(60_000),
+            true,
+            true,
+            |i| {
+                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                    dir.path().join(format!("c3-n{i}.rdb")),
+                ))
+                .expect("open node rt");
+                seed_tables(&rt);
+                rt
+            },
+        );
         for (table, shard_col) in [("orders_by_tenant", "tenant_id"), ("orders_by_id", "id")] {
-            let ev = ClusterCatalogEvent::EstablishCollection {
-                collection: table.into(),
-                shard_column: shard_col.into(),
-                shard_key_mode: "hash".into(),
-                ranges: make_rf3_ranges(table),
-                time_bucket_ns: None,
-            };
-            for c in &coords3 {
-                c.apply_catalog_event(ev.clone());
-            }
+            cluster.establish_collection(table, shard_col, None, 3, 3, false);
         }
+        let coords3 = cluster.coords.clone();
+        let sups3 = cluster.sups.clone();
+        let servers = cluster.servers;
 
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str, local_only: bool| {
             let s = sql.to_string();
@@ -30514,127 +30053,17 @@ mod tests {
         .expect("open standalone");
         seed_table(&standalone);
 
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
+        let paths3: Vec<std::path::PathBuf> = (0..3)
+            .map(|i| dir.path().join(format!("c3-n{i}.rdb")))
             .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-        let node_ids = ["n1", "n2", "n3"];
-        let sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut coords = Vec::new();
-        let mut sups = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                dir.path().join(format!("c3-n{i}.rdb")),
-            ))
-            .expect("open node rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    node_ids[i],
-                    &urls[i],
-                    sup_peers.clone(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
-            let coord = LiveClusterCoordinator::new(
-                ClusterConfig::new(
-                    "b69b-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                ),
-                Arc::clone(&sup),
-            );
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-            seed_table(&rt);
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(Arc::clone(&sup));
-            servers.push(tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            }));
-            coords.push(coord);
-            sups.push(sup);
+        let cluster = TestGrpcCluster::start_3n_persistent("b69b-3n", &paths3, false);
+        for rt in &cluster.rts {
+            seed_table(rt);
         }
-        let coll = CollectionId::new("orders").unwrap();
-        let bounds_list = [
-            (
-                RangeBound::Min,
-                RangeBound::Key(stride.to_be_bytes().to_vec()),
-            ),
-            (
-                RangeBound::Key(stride.to_be_bytes().to_vec()),
-                RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
-            ),
-            (
-                RangeBound::Key((stride * 2).to_be_bytes().to_vec()),
-                RangeBound::Max,
-            ),
-        ];
-        let owners = [
-            ("n1", ["n2", "n3"]),
-            ("n2", ["n3", "n1"]),
-            ("n3", ["n1", "n2"]),
-        ];
-        let ranges: Vec<WireRangeOwnership> = (0..3)
-            .map(|idx| {
-                let bounds =
-                    RangeBounds::new(bounds_list[idx].0.clone(), bounds_list[idx].1.clone())
-                        .expect("bounds");
-                let range = RangeOwnership::establish(
-                    coll.clone(),
-                    RangeId::new((idx + 1) as u64),
-                    ShardKeyMode::Hash,
-                    bounds,
-                    node_identity_for_id(owners[idx].0),
-                    [
-                        node_identity_for_id(owners[idx].1[0]),
-                        node_identity_for_id(owners[idx].1[1]),
-                    ],
-                    PlacementMetadata::with_replication_factor(3),
-                );
-                WireRangeOwnership::from_range(&range)
-            })
-            .collect();
-        let ev = ClusterCatalogEvent::EstablishCollection {
-            collection: "orders".into(),
-            shard_column: "id".into(),
-            shard_key_mode: "hash".into(),
-            ranges,
-            time_bucket_ns: None,
-        };
-        for c in &coords {
-            c.apply_catalog_event(ev.clone());
-        }
+        cluster.establish_collection("orders", "id", None, 3, 3, false);
+        let coords = cluster.coords.clone();
+        let sups = cluster.sups.clone();
+        let servers = cluster.servers;
 
         let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
             let q = sql.to_string();
@@ -30874,12 +30303,6 @@ mod tests {
 
     #[test]
     fn b82_live_3n_rf3_secondary_key_update_delete_document_and_table_parity_and_reopen() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{
             ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
         };
@@ -30889,149 +30312,25 @@ mod tests {
             .map(|i| dir.path().join(format!("b82-n{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build cluster tokio runtime");
+        let cluster_rt = test_cluster_rt(6);
 
         cluster_rt.block_on(async {
         let n_ranges: u16 = 6;
-        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-        let node_ids = ["n1", "n2", "n3"];
-        let sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut rts = Vec::new();
-        let mut coords = Vec::new();
-        let mut sups = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_paths[i]))
-                .expect("open node rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    node_ids[i],
-                    &urls[i],
-                    sup_peers.clone(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
-            let coord = LiveClusterCoordinator::new(
-                ClusterConfig::new(
-                    "b82-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                ),
-                Arc::clone(&sup),
-            );
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(Arc::clone(&sup));
-            servers.push(tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            }));
-            rts.push(rt);
-            coords.push(coord);
-            sups.push(sup);
-        }
-        for rt in &rts {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE COLLECTION bench_docs KIND document")
-                .expect("create bench_docs");
-            rt.execute_query("CREATE COLLECTION dist_docs KIND document")
-                .expect("create dist_docs");
-            rt.execute_query(
+        let cluster = TestGrpcCluster::start_3n_persistent("b82-3n", &db_paths, false);
+        for (coll, shard_col, sql) in [
+            ("bench_docs", DOCUMENT_SHARD_COLUMN, "CREATE COLLECTION bench_docs KIND document"),
+            ("dist_docs", DOCUMENT_SHARD_COLUMN, "CREATE COLLECTION dist_docs KIND document"),
+            (
+                "orders",
+                "id",
                 "CREATE TABLE orders (id INT PRIMARY KEY, tenant INT, score INT, nonce TEXT)",
-            )
-            .expect("create orders");
-        }
-        let make_rf3_ranges = |name: &str| {
-            let coll = CollectionId::new(name).unwrap();
-            (0..usize::from(n_ranges))
-                .map(|idx| {
-                    let lo = if idx == 0 {
-                        RangeBound::Min
-                    } else {
-                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                    };
-                    let hi = if idx + 1 == usize::from(n_ranges) {
-                        RangeBound::Max
-                    } else {
-                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                    };
-                    let owner_idx = idx % 3;
-                    let m1 = (owner_idx + 1) % 3;
-                    let m2 = (owner_idx + 2) % 3;
-                    let range = RangeOwnership::establish(
-                        coll.clone(),
-                        RangeId::new((idx + 1) as u64),
-                        ShardKeyMode::Hash,
-                        RangeBounds::new(lo, hi).expect("bounds"),
-                        node_identity_for_id(node_ids[owner_idx]),
-                        [
-                            node_identity_for_id(node_ids[m1]),
-                            node_identity_for_id(node_ids[m2]),
-                        ],
-                        PlacementMetadata::with_replication_factor(3),
-                    );
-                    WireRangeOwnership::from_range(&range)
-                })
-                .collect::<Vec<_>>()
-        };
-        for (coll, shard_col) in [
-            ("bench_docs", DOCUMENT_SHARD_COLUMN),
-            ("dist_docs", DOCUMENT_SHARD_COLUMN),
-            ("orders", "id"),
+            ),
         ] {
-            let ev = ClusterCatalogEvent::EstablishCollection {
-                collection: coll.into(),
-                shard_column: shard_col.into(),
-                shard_key_mode: "hash".into(),
-                ranges: make_rf3_ranges(coll),
-                time_bucket_ns: None,
-            };
-            for c in &coords {
-                c.apply_catalog_event(ev.clone());
-            }
+            cluster.establish_collection(coll, shard_col, Some(sql), n_ranges, 3, false);
         }
 
-        let rts_bg = rts.clone();
-        let coords_bg = coords.clone();
+        let rts_bg = cluster.rts.clone();
+        let coords_bg = cluster.coords.clone();
         tokio::task::spawn_blocking(move || {
             let regs: Vec<PreparedRegistry> = (0..3).map(|_| PreparedRegistry::new()).collect();
             let exec_sql = |node: usize, sql: &str| {
@@ -31279,21 +30578,7 @@ mod tests {
         })
         .await
         .expect("join b82 workload");
-        for i in 0..3 {
-            coords[i].clear_mirror_shippers();
-            sups[i].stop();
-            servers[i].abort();
-            rts[i].detach_cluster_coordinator();
-        }
-        for s in servers {
-            let _ = s.await;
-        }
-        for rt in &rts {
-            rt.graceful_shutdown(true).expect("graceful shutdown");
-        }
-        drop(coords);
-        drop(sups);
-        drop(rts);
+        cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
 
@@ -31427,155 +30712,28 @@ mod tests {
 
     #[test]
     fn b81a_live_3n_create_drop_index_propagates_maintains_reopens_and_errors_on_peer_failure() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
-        use crate::runtime::query_request::{
-            ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
-        };
+        use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_paths: Vec<PathBuf> = (0..3)
             .map(|i| dir.path().join(format!("b81a-n{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build cluster tokio runtime");
+        let cluster_rt = test_cluster_rt(6);
 
         cluster_rt.block_on(async {
-        let n_ranges: u16 = 3;
-        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+        let cluster = TestGrpcCluster::start_3n_persistent("b81a-3n", &db_paths, false);
+        cluster.establish_collection(
+            "bench_docs",
+            DOCUMENT_SHARD_COLUMN,
+            Some("CREATE COLLECTION bench_docs KIND document"),
+            3,
+            3,
+            true,
+        );
 
-        let listeners: Vec<std::net::TcpListener> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-            .collect();
-        let addrs: Vec<String> = listeners
-            .iter()
-            .map(|l| l.local_addr().expect("addr").to_string())
-            .collect();
-        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-        let node_ids = ["n1", "n2", "n3"];
-        let sup_peers: Vec<SupervisorPeer> = (0..3)
-            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-            .collect();
-        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-            .collect();
-
-        let mut rts = Vec::new();
-        let mut coords = Vec::new();
-        let mut sups = Vec::new();
-        let mut servers = Vec::new();
-        for (i, listener) in listeners.into_iter().enumerate() {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_paths[i]))
-                .expect("open node rt");
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
-            let sup = SupervisorNode::new_data(
-                rt.clone(),
-                SupervisorConfig::from_failover_profile(
-                    node_ids[i],
-                    &urls[i],
-                    sup_peers.clone(),
-                    FailoverProfile::AGGRESSIVE,
-                )
-                .with_mode(SupervisorMode::ShardedCluster),
-            );
-            let coord = LiveClusterCoordinator::new(
-                ClusterConfig::new(
-                    "b81a-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                ),
-                Arc::clone(&sup),
-            );
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .expect("attach");
-            rt.attach_cluster_coordinator(Arc::clone(&coord));
-            let server = RedDBGrpcServer::with_options(
-                rt.clone(),
-                GrpcServerOptions {
-                    bind_addr: addrs[i].clone(),
-                    tls: None,
-                },
-                Arc::new(AuthStore::new(AuthConfig {
-                    require_auth: false,
-                    ..AuthConfig::default()
-                })),
-            )
-            .with_supervisor(Arc::clone(&sup));
-            servers.push(tokio::spawn(async move {
-                let _ = server.serve_on(listener).await;
-            }));
-            rts.push(rt);
-            coords.push(coord);
-            sups.push(sup);
-        }
-        for rt in &rts {
-            let _guard = LocalExecGuard::enter();
-            rt.execute_query("CREATE COLLECTION bench_docs KIND document")
-                .expect("create bench_docs");
-        }
-        let coll = CollectionId::new("bench_docs").unwrap();
-        let ranges: Vec<WireRangeOwnership> = (0..3)
-            .map(|idx| {
-                let lo = if idx == 0 {
-                    RangeBound::Min
-                } else {
-                    RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                };
-                let hi = if idx == 2 {
-                    RangeBound::Max
-                } else {
-                    RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                };
-                let m1 = (idx + 1) % 3;
-                let m2 = (idx + 2) % 3;
-                let range = RangeOwnership::establish(
-                    coll.clone(),
-                    RangeId::new((idx + 1) as u64),
-                    ShardKeyMode::Hash,
-                    RangeBounds::new(lo, hi).expect("bounds"),
-                    node_identity_for_id(node_ids[idx]),
-                    [
-                        node_identity_for_id(node_ids[m1]),
-                        node_identity_for_id(node_ids[m2]),
-                    ],
-                    PlacementMetadata::with_replication_factor(3),
-                );
-                WireRangeOwnership::from_range(&range)
-            })
-            .collect();
-        let ev = ClusterCatalogEvent::EstablishCollection {
-            collection: "bench_docs".into(),
-            shard_column: DOCUMENT_SHARD_COLUMN.into(),
-            shard_key_mode: "hash".into(),
-            ranges,
-            time_bucket_ns: None,
-        };
-        for c in &coords {
-            c.apply_catalog_event(ev.clone());
-            c.known_ddl_sqls.write().insert(
-                "bench_docs".into(),
-                (
-                    "CREATE COLLECTION bench_docs KIND document".into(),
-                    DOCUMENT_SHARD_COLUMN.into(),
-                ),
-            );
-        }
-
-        let rts_bg = rts.clone();
-        let coords_bg = coords.clone();
+        let rts_bg = cluster.rts.clone();
+        let coords_bg = cluster.coords.clone();
         tokio::task::spawn_blocking(move || {
             let reg = PreparedRegistry::new();
             let exec = |node: usize, sql: &str| {
@@ -31615,21 +30773,7 @@ mod tests {
                 r#"INSERT INTO bench_docs DOCUMENT VALUES ({"id":"d2","doc_id":202,"score":42})"#,
             )
             .expect("insert post-index d2");
-            for rid in 1..=3u64 {
-                let max_lsn = coords_bg
-                    .iter()
-                    .map(|c| c.local_range_applied_lsn("bench_docs", rid))
-                    .max()
-                    .unwrap_or(0);
-                let deadline = Instant::now() + Duration::from_secs(6);
-                while Instant::now() < deadline
-                    && coords_bg
-                        .iter()
-                        .any(|c| c.local_range_applied_lsn("bench_docs", rid) < max_lsn)
-                {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-            }
+            wait_mirrors_for_ranges(&coords_bg, "bench_docs", 3);
             for n in 0..3 {
                 let sel = exec(n, "SELECT doc_id, score FROM bench_docs WHERE doc_id = 202")
                     .expect("indexed select 202");
@@ -31663,10 +30807,10 @@ mod tests {
         let closed_sock = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed");
         let closed_addr = format!("http://{}", closed_sock.local_addr().expect("addr"));
         drop(closed_sock);
-        if let Some(peer) = coords[0].peers.write().get_mut("n3") {
+        if let Some(peer) = cluster.coords[0].peers.write().get_mut("n3") {
             peer.grpc_addr = closed_addr;
         }
-        let rt0_err = rts[0].clone();
+        let rt0_err = cluster.rts[0].clone();
         let peer_fail_res = tokio::task::spawn_blocking(move || {
             let reg = PreparedRegistry::new();
             QueryRequestExecutor::new(&rt0_err, &reg).execute(QueryRequest::sql(
@@ -31680,21 +30824,7 @@ mod tests {
             peer_fail_res.is_err(),
             "CREATE INDEX must return an explicit error when a peer is unreachable, got: {peer_fail_res:?}"
         );
-        for i in 0..3 {
-            coords[i].clear_mirror_shippers();
-            sups[i].stop();
-            servers[i].abort();
-            rts[i].detach_cluster_coordinator();
-        }
-        for s in servers {
-            let _ = s.await;
-        }
-        for rt in &rts {
-            rt.graceful_shutdown(true).expect("graceful shutdown");
-        }
-        drop(coords);
-        drop(sups);
-        drop(rts);
+        cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         for (i, path) in db_paths.iter().enumerate() {
@@ -31928,12 +31058,6 @@ mod tests {
 
     #[test]
     fn b81b_live_3n_rf3_balanced_and_missing_id_doc_lookup_parity_and_reopen() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{
             ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
         };
@@ -31943,143 +31067,23 @@ mod tests {
             .map(|i| dir.path().join(format!("b81b_node_{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open persistent rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b81b-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-            for (coll, shard_col) in [
-                ("dist_docs", DOCUMENT_SHARD_COLUMN),
-                ("bench_docs", DOCUMENT_SHARD_COLUMN),
-            ] {
+            let cluster = TestGrpcCluster::start_3n_persistent("b81b-3n", &db_paths, false);
+            for coll in ["dist_docs", "bench_docs"] {
                 let create_sql = format!("CREATE COLLECTION {coll} KIND document");
-                for rt in &rts {
-                    let _guard = LocalExecGuard::enter();
-                    rt.execute_query(&create_sql).expect("create collection");
-                }
-                let coll_id = CollectionId::new(coll).unwrap();
-                let ranges: Vec<WireRangeOwnership> = (0..3)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 2 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let m1 = (idx + 1) % 3;
-                        let m2 = (idx + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[idx]),
-                            [
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect();
-                let ev = ClusterCatalogEvent::EstablishCollection {
-                    collection: coll.into(),
-                    shard_column: shard_col.into(),
-                    shard_key_mode: "hash".into(),
-                    ranges,
-                    time_bucket_ns: None,
-                };
-                for c in &coords {
-                    c.apply_catalog_event(ev.clone());
-                    c.known_ddl_sqls
-                        .write()
-                        .insert(coll.into(), (create_sql.clone(), shard_col.into()));
-                }
+                cluster.establish_collection(
+                    coll,
+                    DOCUMENT_SHARD_COLUMN,
+                    Some(&create_sql),
+                    3,
+                    3,
+                    true,
+                );
             }
 
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
@@ -32090,23 +31094,7 @@ mod tests {
                     QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(sql, params))
                 };
-                let wait_mirrors = |coll: &str| {
-                    for rid in 1..=3u64 {
-                        let max_lsn = coords_bg
-                            .iter()
-                            .map(|c| c.local_range_applied_lsn(coll, rid))
-                            .max()
-                            .unwrap_or(0);
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while Instant::now() < deadline
-                            && coords_bg
-                                .iter()
-                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
-                        {
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                    }
-                };
+                let wait_mirrors = |coll: &str| wait_mirrors_for_ranges(&coords_bg, coll, 3);
                 exec(
                     0,
                     "CREATE INDEX idx_dist_doc ON dist_docs (doc_id) USING HASH",
@@ -32251,21 +31239,7 @@ mod tests {
             })
             .await
             .expect("join b81b cluster phase");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         for (i, path) in db_paths.iter().enumerate() {
@@ -32310,12 +31284,6 @@ mod tests {
 
     #[test]
     fn b85_live_3n_rf3_explicit_txn_writes_fail_closed_without_mirror_leaks_and_reopen() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -32323,87 +31291,9 @@ mod tests {
             .map(|i| dir.path().join(format!("b85_node_{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open persistent rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b85-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
+            let cluster = TestGrpcCluster::start_3n_persistent("b85-3n", &db_paths, false);
 
             let collections: [(&str, &str, &str); 5] = [
                 ("bench_kv", "CREATE KV bench_kv", "key"),
@@ -32421,80 +31311,18 @@ mod tests {
                 ("events_work", "CREATE QUEUE events_work", "name"),
             ];
             for (coll, create_sql, shard_col) in collections {
-                for rt in &rts {
-                    let _guard = LocalExecGuard::enter();
-                    rt.execute_query(create_sql).expect("create collection");
-                }
-                let coll_id = CollectionId::new(coll).unwrap();
-                let ranges: Vec<WireRangeOwnership> = (0..3)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 2 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let m1 = (idx + 1) % 3;
-                        let m2 = (idx + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[idx]),
-                            [
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect();
-                let ev = ClusterCatalogEvent::EstablishCollection {
-                    collection: coll.into(),
-                    shard_column: shard_col.into(),
-                    shard_key_mode: "hash".into(),
-                    ranges,
-                    time_bucket_ns: None,
-                };
-                for c in &coords {
-                    c.apply_catalog_event(ev.clone());
-                    c.known_ddl_sqls
-                        .write()
-                        .insert(coll.into(), (create_sql.into(), shard_col.into()));
-                }
+                cluster.establish_collection(coll, shard_col, Some(create_sql), 3, 3, true);
             }
 
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
                     QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(sql, vec![]))
                 };
-                let wait_mirrors = |coll: &str| {
-                    for rid in 1..=3u64 {
-                        let max_lsn = coords_bg
-                            .iter()
-                            .map(|c| c.local_range_applied_lsn(coll, rid))
-                            .max()
-                            .unwrap_or(0);
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while Instant::now() < deadline
-                            && coords_bg
-                                .iter()
-                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
-                        {
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                    }
-                };
+                let wait_mirrors = |coll: &str| wait_mirrors_for_ranges(&coords_bg, coll, 3);
                 exec(0, "KV PUT bench_kv.overwrite_1 = 'old'").expect("seed overwrite");
                 exec(0, "KV PUT bench_kv.delete_1 = 'old'").expect("seed delete");
                 exec(0, "KV INCR bench_kv.incr_1 BY 10").expect("seed incr");
@@ -32598,21 +31426,7 @@ mod tests {
             })
             .await
             .expect("join b85 cluster phase");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         let expected_kv = vec![
@@ -32694,12 +31508,6 @@ mod tests {
 
     #[test]
     fn b86_live_3n_rf3_fanout_ack_holes_volatile_durable_groups_seek_and_reopen() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -32726,136 +31534,13 @@ mod tests {
         ];
 
         let mut durable_hole_owner_idx = 0usize;
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
             let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open persistent rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b86-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-
+            let cluster = TestGrpcCluster::start_3n_persistent("b86-3n", &db_paths, false);
             for (qname, create_sql) in queues {
-                for rt in &rts {
-                    let _guard = LocalExecGuard::enter();
-                    rt.execute_query(create_sql).expect("create queue");
-                }
-                let coll_id = CollectionId::new(qname).unwrap();
-                let ranges: Vec<WireRangeOwnership> = (0..3)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 2 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let m1 = (idx + 1) % 3;
-                        let m2 = (idx + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[idx]),
-                            [
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect();
-                let ev = ClusterCatalogEvent::EstablishCollection {
-                    collection: qname.into(),
-                    shard_column: "name".into(),
-                    shard_key_mode: "hash".into(),
-                    ranges,
-                    time_bucket_ns: None,
-                };
-                for c in &coords {
-                    c.apply_catalog_event(ev.clone());
-                    c.known_ddl_sqls
-                        .write()
-                        .insert(qname.into(), (create_sql.into(), "name".into()));
-                }
+                cluster.establish_collection(qname, "name", Some(create_sql), 3, 3, true);
             }
 
             let owner_of = move |qname: &str| -> usize {
@@ -32870,31 +31555,15 @@ mod tests {
             };
             durable_hole_owner_idx = owner_of("q_hole_durable");
 
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
                     QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(sql, vec![]))
                 };
-                let wait_mirrors = |coll: &str| {
-                    for rid in 1..=3u64 {
-                        let max_lsn = coords_bg
-                            .iter()
-                            .map(|c| c.local_range_applied_lsn(coll, rid))
-                            .max()
-                            .unwrap_or(0);
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while Instant::now() < deadline
-                            && coords_bg
-                                .iter()
-                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
-                        {
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                    }
-                };
+                let wait_mirrors = |coll: &str| wait_mirrors_for_ranges(&coords_bg, coll, 3);
                 let seed_queue = |qname: &str, ingress: usize| {
                     exec(ingress, &format!("QUEUE GROUP CREATE {qname} grp")).expect("create grp");
                     exec(ingress, &format!("QUEUE GROUP CREATE {qname} untouched"))
@@ -33063,7 +31732,7 @@ mod tests {
             drop(closed1);
             drop(closed2);
             {
-                let mut peers = coords[o1].peers.write();
+                let mut peers = cluster.coords[o1].peers.write();
                 if let Some(p) = peers.get_mut(node_ids[(o1 + 1) % 3]) {
                     p.grpc_addr = caddr1;
                 }
@@ -33071,7 +31740,7 @@ mod tests {
                     p.grpc_addr = caddr2;
                 }
             }
-            let rt_qfail = rts[o1].clone();
+            let rt_qfail = cluster.rts[o1].clone();
             let qfail_err = tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 QueryRequestExecutor::new(&rt_qfail, &reg).execute(QueryRequest::sql(
@@ -33082,7 +31751,7 @@ mod tests {
             .await
             .expect("join quorum fail check");
             let _ = qfail_err;
-            let rt_qfail2 = rts[o1].clone();
+            let rt_qfail2 = cluster.rts[o1].clone();
             let ack_fail_err = tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let r = QueryRequestExecutor::new(&rt_qfail2, &reg)
@@ -33108,21 +31777,7 @@ mod tests {
                 ack_fail_err.is_err(),
                 "Fanout QUEUE ACK must fail closed when quorum mirrors are unreachable, got: {ack_fail_err:?}"
             );
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         let read_payloads =
@@ -33533,10 +32188,6 @@ mod tests {
 
     #[test]
     fn b94_live_3n_rf3_config_delete_replicates_tombstone_across_all_ingress_and_reopen() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -33549,139 +32200,13 @@ mod tests {
             ("tier", "gold", 2usize, 1usize),
         ];
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(4);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+            let cluster = TestGrpcCluster::start_3n_persistent("b94-3n", &db_paths, false);
+            cluster.establish_collection("items", "key", Some("CREATE CONFIG items"), 3, 3, true);
 
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open persistent rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b94-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-
-            let create_sql = "CREATE CONFIG items";
-            for rt in &rts {
-                let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_sql).expect("create config");
-            }
-            let coll_id = CollectionId::new("items").unwrap();
-            let ranges: Vec<WireRangeOwnership> = (0..3)
-                .map(|idx| {
-                    let lo = if idx == 0 {
-                        RangeBound::Min
-                    } else {
-                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                    };
-                    let hi = if idx == 2 {
-                        RangeBound::Max
-                    } else {
-                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                    };
-                    let m1 = (idx + 1) % 3;
-                    let m2 = (idx + 2) % 3;
-                    let range = RangeOwnership::establish(
-                        coll_id.clone(),
-                        RangeId::new((idx + 1) as u64),
-                        ShardKeyMode::Hash,
-                        RangeBounds::new(lo, hi).expect("bounds"),
-                        node_identity_for_id(node_ids[idx]),
-                        [
-                            node_identity_for_id(node_ids[m1]),
-                            node_identity_for_id(node_ids[m2]),
-                        ],
-                        PlacementMetadata::with_replication_factor(3),
-                    );
-                    WireRangeOwnership::from_range(&range)
-                })
-                .collect();
-            let ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "items".into(),
-                shard_column: "key".into(),
-                shard_key_mode: "hash".into(),
-                ranges,
-                time_bucket_ns: None,
-            };
-            for c in &coords {
-                c.apply_catalog_event(ev.clone());
-                c.known_ddl_sqls
-                    .write()
-                    .insert("items".into(), (create_sql.into(), "key".into()));
-            }
-
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
@@ -33689,23 +32214,7 @@ mod tests {
                         .execute(QueryRequest::sql(sql, vec![]))
                         .unwrap_or_else(|e| panic!("node-{node} `{sql}` failed: {e}"))
                 };
-                let wait_mirrors = || {
-                    for rid in 1..=3u64 {
-                        let max_lsn = coords_bg
-                            .iter()
-                            .map(|c| c.local_range_applied_lsn("items", rid))
-                            .max()
-                            .unwrap_or(0);
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while Instant::now() < deadline
-                            && coords_bg
-                                .iter()
-                                .any(|c| c.local_range_applied_lsn("items", rid) < max_lsn)
-                        {
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                    }
-                };
+                let wait_mirrors = || wait_mirrors_for_ranges(&coords_bg, "items", 3);
 
                 for (key, val, put_via, del_via) in cases {
                     exec(put_via, &format!("PUT CONFIG items {key} = '{val}'"));
@@ -33744,21 +32253,7 @@ mod tests {
             })
             .await
             .expect("join b94 ops");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
         for (i, path) in db_paths.iter().enumerate() {
@@ -33843,142 +32338,23 @@ mod tests {
                 .execute_query("CREATE COLLECTION empty_docs KIND document")
                 .expect("standalone empty coll");
 
-            let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(6)
-                .enable_all()
-                .build()
-                .expect("build scoped cluster runtime");
+            let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
-                let n_ranges: u16 = 3;
-                let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-                let listeners: Vec<std::net::TcpListener> = (0..3)
-                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                    .collect();
-                let addrs: Vec<String> = listeners
-                    .iter()
-                    .map(|l| l.local_addr().expect("addr").to_string())
-                    .collect();
-                let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-                let node_ids = ["n1", "n2", "n3"];
-                let sup_peers: Vec<SupervisorPeer> = (0..3)
-                    .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                    .collect();
-                let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                    .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                    .collect();
-
-                let mut rts = Vec::new();
-                let mut coords = Vec::new();
-                let mut sups = Vec::new();
-                let mut servers = Vec::new();
-
-                for (i, listener) in listeners.into_iter().enumerate() {
-                    let opts = crate::api::RedDBOptions::persistent(&db_paths[i])
-                        .with_bounded_disk_residency(paged);
-                    let rt = RedDBRuntime::with_options(opts).expect("open rt");
-                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                        .expect("disable cache");
-                    let sup = SupervisorNode::new_data(
-                        rt.clone(),
-                        SupervisorConfig::from_failover_profile(
-                            node_ids[i],
-                            &urls[i],
-                            sup_peers.clone(),
-                            FailoverProfile::AGGRESSIVE,
-                        )
-                        .with_mode(SupervisorMode::ShardedCluster),
-                    );
-                    let coord = LiveClusterCoordinator::new(
-                        ClusterConfig::new(
-                            "b81c-3n",
-                            node_ids[i],
-                            &urls[i],
-                            "",
-                            "",
-                            cluster_peers.clone(),
-                        ),
-                        Arc::clone(&sup),
-                    );
-                    coord
-                        .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                        .expect("attach");
-                    rt.attach_cluster_coordinator(Arc::clone(&coord));
-                    let srv = RedDBGrpcServer::with_options(
-                        rt.clone(),
-                        GrpcServerOptions {
-                            bind_addr: addrs[i].clone(),
-                            tls: None,
-                        },
-                        Arc::new(AuthStore::new(AuthConfig {
-                            require_auth: false,
-                            ..AuthConfig::default()
-                        })),
-                    )
-                    .with_supervisor(Arc::clone(&sup));
-                    servers.push(tokio::spawn(async move {
-                        let _ = srv.serve_on(listener).await;
-                    }));
-                    rts.push(rt);
-                    coords.push(coord);
-                    sups.push(sup);
-                }
-
+                let cluster = TestGrpcCluster::start_3n_persistent("b81c-3n", &db_paths, paged);
                 for coll in ["docs", "empty_docs"] {
                     let create_sql = format!("CREATE COLLECTION {coll} KIND document");
-                    for rt in &rts {
-                        let _guard = LocalExecGuard::enter();
-                        rt.execute_query(&create_sql).expect("create collection");
-                    }
-                    let coll_id = CollectionId::new(coll).unwrap();
-                    let ranges: Vec<WireRangeOwnership> = (0..3)
-                        .map(|idx| {
-                            let lo = if idx == 0 {
-                                RangeBound::Min
-                            } else {
-                                RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                            };
-                            let hi = if idx == 2 {
-                                RangeBound::Max
-                            } else {
-                                RangeBound::Key(
-                                    (stride * (idx as u16 + 1)).to_be_bytes().to_vec(),
-                                )
-                            };
-                            let m1 = (idx + 1) % 3;
-                            let m2 = (idx + 2) % 3;
-                            let range = RangeOwnership::establish(
-                                coll_id.clone(),
-                                RangeId::new((idx + 1) as u64),
-                                ShardKeyMode::Hash,
-                                RangeBounds::new(lo, hi).expect("bounds"),
-                                node_identity_for_id(node_ids[idx]),
-                                vec![
-                                    node_identity_for_id(node_ids[m1]),
-                                    node_identity_for_id(node_ids[m2]),
-                                ],
-                                PlacementMetadata::with_replication_factor(3),
-                            );
-                            WireRangeOwnership::from_range(&range)
-                        })
-                        .collect();
-                    let ev = ClusterCatalogEvent::EstablishCollection {
-                        collection: coll.into(),
-                        shard_column: DOCUMENT_SHARD_COLUMN.into(),
-                        shard_key_mode: "hash".into(),
-                        ranges,
-                        time_bucket_ns: None,
-                    };
-                    for c in &coords {
-                        c.apply_catalog_event(ev.clone());
-                        c.known_ddl_sqls.write().insert(
-                            coll.into(),
-                            (create_sql.clone(), DOCUMENT_SHARD_COLUMN.into()),
-                        );
-                    }
+                    cluster.establish_collection(
+                        coll,
+                        DOCUMENT_SHARD_COLUMN,
+                        Some(&create_sql),
+                        3,
+                        3,
+                        true,
+                    );
                 }
 
-                let rts_bg = rts.clone();
-                let coords_bg = coords.clone();
+                let rts_bg = cluster.rts.clone();
+                let coords_bg = cluster.coords.clone();
                 let st_bg = standalone.clone();
                 tokio::task::spawn_blocking(move || {
                     let reg = PreparedRegistry::new();
@@ -34097,21 +32473,7 @@ mod tests {
                 })
                 .await
                 .expect("join b81c");
-                for i in 0..3 {
-                    coords[i].clear_mirror_shippers();
-                    sups[i].stop();
-                    servers[i].abort();
-                    rts[i].detach_cluster_coordinator();
-                }
-                for s in servers {
-                    let _ = s.await;
-                }
-                for rt in &rts {
-                    rt.graceful_shutdown(true).expect("graceful shutdown");
-                }
-                drop(coords);
-                drop(sups);
-                drop(rts);
+                cluster.shutdown(true).await;
             });
             cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -34157,142 +32519,23 @@ mod tests {
                 .execute_query("CREATE COLLECTION mvcc_docs KIND document")
                 .expect("standalone mvcc");
 
-            let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(6)
-                .enable_all()
-                .build()
-                .expect("build scoped cluster runtime");
+            let cluster_rt = test_cluster_rt(6);
             cluster_rt.block_on(async {
-                let n_ranges: u16 = 3;
-                let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-                let listeners: Vec<std::net::TcpListener> = (0..3)
-                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                    .collect();
-                let addrs: Vec<String> = listeners
-                    .iter()
-                    .map(|l| l.local_addr().expect("addr").to_string())
-                    .collect();
-                let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-                let node_ids = ["n1", "n2", "n3"];
-                let sup_peers: Vec<SupervisorPeer> = (0..3)
-                    .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                    .collect();
-                let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                    .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                    .collect();
-
-                let mut rts = Vec::new();
-                let mut coords = Vec::new();
-                let mut sups = Vec::new();
-                let mut servers = Vec::new();
-
-                for (i, listener) in listeners.into_iter().enumerate() {
-                    let opts = crate::api::RedDBOptions::persistent(&db_paths[i])
-                        .with_bounded_disk_residency(paged);
-                    let rt = RedDBRuntime::with_options(opts).expect("open rt");
-                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                        .expect("disable cache");
-                    let sup = SupervisorNode::new_data(
-                        rt.clone(),
-                        SupervisorConfig::from_failover_profile(
-                            node_ids[i],
-                            &urls[i],
-                            sup_peers.clone(),
-                            FailoverProfile::AGGRESSIVE,
-                        )
-                        .with_mode(SupervisorMode::ShardedCluster),
-                    );
-                    let coord = LiveClusterCoordinator::new(
-                        ClusterConfig::new(
-                            "b81c-anon",
-                            node_ids[i],
-                            &urls[i],
-                            "",
-                            "",
-                            cluster_peers.clone(),
-                        ),
-                        Arc::clone(&sup),
-                    );
-                    coord
-                        .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                        .expect("attach");
-                    rt.attach_cluster_coordinator(Arc::clone(&coord));
-                    let srv = RedDBGrpcServer::with_options(
-                        rt.clone(),
-                        GrpcServerOptions {
-                            bind_addr: addrs[i].clone(),
-                            tls: None,
-                        },
-                        Arc::new(AuthStore::new(AuthConfig {
-                            require_auth: false,
-                            ..AuthConfig::default()
-                        })),
-                    )
-                    .with_supervisor(Arc::clone(&sup));
-                    servers.push(tokio::spawn(async move {
-                        let _ = srv.serve_on(listener).await;
-                    }));
-                    rts.push(rt);
-                    coords.push(coord);
-                    sups.push(sup);
-                }
-
+                let cluster = TestGrpcCluster::start_3n_persistent("b81c-anon", &db_paths, paged);
                 for coll in ["anon_docs", "mvcc_docs"] {
                     let create_sql = format!("CREATE COLLECTION {coll} KIND document");
-                    for rt in &rts {
-                        let _guard = LocalExecGuard::enter();
-                        rt.execute_query(&create_sql).expect("create collection");
-                    }
-                    let coll_id = CollectionId::new(coll).unwrap();
-                    let ranges: Vec<WireRangeOwnership> = (0..3)
-                        .map(|idx| {
-                            let lo = if idx == 0 {
-                                RangeBound::Min
-                            } else {
-                                RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                            };
-                            let hi = if idx == 2 {
-                                RangeBound::Max
-                            } else {
-                                RangeBound::Key(
-                                    (stride * (idx as u16 + 1)).to_be_bytes().to_vec(),
-                                )
-                            };
-                            let m1 = (idx + 1) % 3;
-                            let m2 = (idx + 2) % 3;
-                            let range = RangeOwnership::establish(
-                                coll_id.clone(),
-                                RangeId::new((idx + 1) as u64),
-                                ShardKeyMode::Hash,
-                                RangeBounds::new(lo, hi).expect("bounds"),
-                                node_identity_for_id(node_ids[idx]),
-                                vec![
-                                    node_identity_for_id(node_ids[m1]),
-                                    node_identity_for_id(node_ids[m2]),
-                                ],
-                                PlacementMetadata::with_replication_factor(3),
-                            );
-                            WireRangeOwnership::from_range(&range)
-                        })
-                        .collect();
-                    let ev = ClusterCatalogEvent::EstablishCollection {
-                        collection: coll.into(),
-                        shard_column: DOCUMENT_SHARD_COLUMN.into(),
-                        shard_key_mode: "hash".into(),
-                        ranges,
-                        time_bucket_ns: None,
-                    };
-                    for c in &coords {
-                        c.apply_catalog_event(ev.clone());
-                        c.known_ddl_sqls.write().insert(
-                            coll.into(),
-                            (create_sql.clone(), DOCUMENT_SHARD_COLUMN.into()),
-                        );
-                    }
+                    cluster.establish_collection(
+                        coll,
+                        DOCUMENT_SHARD_COLUMN,
+                        Some(&create_sql),
+                        3,
+                        3,
+                        true,
+                    );
                 }
 
-                let rts_bg = rts.clone();
-                let coords_bg = coords.clone();
+                let rts_bg = cluster.rts.clone();
+                let coords_bg = cluster.coords.clone();
                 let st_bg = standalone.clone();
                 tokio::task::spawn_blocking(move || {
                     let reg = PreparedRegistry::new();
@@ -34405,21 +32648,7 @@ mod tests {
                 })
                 .await
                 .expect("join b81c anon/mvcc");
-                for i in 0..3 {
-                    coords[i].clear_mirror_shippers();
-                    sups[i].stop();
-                    servers[i].abort();
-                    rts[i].detach_cluster_coordinator();
-                }
-                for s in servers {
-                    let _ = s.await;
-                }
-                for rt in &rts {
-                    rt.graceful_shutdown(true).expect("graceful shutdown");
-                }
-                drop(coords);
-                drop(sups);
-                drop(rts);
+                cluster.shutdown(true).await;
             });
             cluster_rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -34574,12 +32803,6 @@ mod tests {
 
     #[test]
     fn b84d_live_3n_shadow_bloom_zero_false_negatives_mutations_and_uncertain_drills() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -34587,140 +32810,21 @@ mod tests {
             .map(|i| dir.path().join(format!("b84d_node_{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b84d-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-
+            let stride = PRODUCTION_HASH_SLOT_COUNT / 3;
+            let cluster = TestGrpcCluster::start_3n_persistent("b84d-3n", &db_paths, false);
             let create_sql = "CREATE TABLE items (id INT PRIMARY KEY, tag TEXT, grp INT)";
-            for rt in &rts {
+            cluster.establish_collection("items", "id", Some(create_sql), 3, 3, true);
+            for rt in &cluster.rts {
                 let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_sql).expect("create table");
                 rt.execute_query("CREATE INDEX idx_items_tag ON items (tag) USING HASH")
                     .expect("create index");
             }
             let coll_id = CollectionId::new("items").unwrap();
-            let ranges: Vec<WireRangeOwnership> = (0..3)
-                .map(|idx| {
-                    let lo = if idx == 0 {
-                        RangeBound::Min
-                    } else {
-                        RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                    };
-                    let hi = if idx == 2 {
-                        RangeBound::Max
-                    } else {
-                        RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                    };
-                    let m1 = (idx + 1) % 3;
-                    let m2 = (idx + 2) % 3;
-                    let range = RangeOwnership::establish(
-                        coll_id.clone(),
-                        RangeId::new((idx + 1) as u64),
-                        ShardKeyMode::Hash,
-                        RangeBounds::new(lo, hi).expect("bounds"),
-                        node_identity_for_id(node_ids[idx]),
-                        vec![
-                            node_identity_for_id(node_ids[m1]),
-                            node_identity_for_id(node_ids[m2]),
-                        ],
-                        PlacementMetadata::with_replication_factor(3),
-                    );
-                    WireRangeOwnership::from_range(&range)
-                })
-                .collect();
-            let ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "items".into(),
-                shard_column: "id".into(),
-                shard_key_mode: "hash".into(),
-                ranges,
-                time_bucket_ns: None,
-            };
-            for c in &coords {
-                c.apply_catalog_event(ev.clone());
-                c.known_ddl_sqls
-                    .write()
-                    .insert("items".into(), (create_sql.into(), "id".into()));
-            }
 
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
@@ -34864,21 +32968,7 @@ mod tests {
             })
             .await
             .expect("join b84d");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
@@ -36529,180 +34619,50 @@ mod tests {
             Vec<Arc<LiveClusterCoordinator>>,
         ) -> tokio::task::JoinHandle<()>,
     ) {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
-
         let node_ids = ["n0", "n1", "n2"];
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("tokio rt");
+        let cluster_rt = test_cluster_rt(4);
 
         cluster_rt.block_on(async {
-            let mut listeners = Vec::new();
-            let mut addrs = Vec::new();
-            let mut urls = Vec::new();
-            for _ in 0..3 {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                let addr = listener.local_addr().expect("addr").to_string();
-                urls.push(format!("http://{addr}"));
-                addrs.push(addr);
-                listeners.push(listener);
-            }
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
+            let cluster = TestGrpcCluster::start(
+                "b104b-3n",
+                &node_ids,
+                crate::replication::FailoverProfile::CONSERVATIVE,
+                Some(60_000),
+                true,
+                true,
+                |i| {
+                    match data_dir {
+                        Some(dir) => {
+                            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                                dir.join(format!("{}.rdb", node_ids[i])),
+                            ))
+                        }
+                        None => RedDBRuntime::in_memory(),
+                    }
+                    .expect("open scatter runtime")
+                },
+            );
+            cluster.establish_collection(
+                "bench_docs",
+                DOCUMENT_SHARD_COLUMN,
+                Some("CREATE DOCUMENT bench_docs"),
+                6,
+                3,
+                true,
+            );
+            cluster.establish_collection(
+                "bench_tbl",
+                "id",
+                Some("CREATE TABLE bench_tbl (id INT PRIMARY KEY, grp TEXT, score INT)"),
+                6,
+                3,
+                true,
+            );
 
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = match data_dir {
-                    Some(dir) => RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                        dir.join(format!("{}.rdb", node_ids[i])),
-                    )),
-                    None => RedDBRuntime::in_memory(),
-                }
-                .expect("open scatter runtime");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::CONSERVATIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let mut cfg = ClusterConfig::new(
-                    "b104b-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                );
-                cfg.failover_unreachable_ms = 60_000;
-                let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-
-            let create_doc_sql = "CREATE DOCUMENT bench_docs";
-            let create_tbl_sql = "CREATE TABLE bench_tbl (id INT PRIMARY KEY, grp TEXT, score INT)";
-            for rt in &rts {
-                let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_doc_sql).expect("create doc");
-                rt.execute_query(create_tbl_sql).expect("create tbl");
-            }
-            let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
-                let coll_id = CollectionId::new(coll_name).unwrap();
-                let stride = PRODUCTION_HASH_SLOT_COUNT / 6;
-                (0..6usize)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 5 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let owner = idx % 3;
-                        let m1 = (owner + 1) % 3;
-                        let m2 = (owner + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[owner]),
-                            vec![
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect()
-            };
-            let doc_ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "bench_docs".into(),
-                shard_column: DOCUMENT_SHARD_COLUMN.into(),
-                shard_key_mode: "hash".into(),
-                ranges: build_6_ranges("bench_docs"),
-                time_bucket_ns: None,
-            };
-            let tbl_ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "bench_tbl".into(),
-                shard_column: "id".into(),
-                shard_key_mode: "hash".into(),
-                ranges: build_6_ranges("bench_tbl"),
-                time_bucket_ns: None,
-            };
-            for c in &coords {
-                c.apply_catalog_event(doc_ev.clone());
-                c.apply_catalog_event(tbl_ev.clone());
-                let mut ddl = c.known_ddl_sqls.write();
-                ddl.insert(
-                    "bench_docs".into(),
-                    (create_doc_sql.into(), DOCUMENT_SHARD_COLUMN.into()),
-                );
-                ddl.insert("bench_tbl".into(), (create_tbl_sql.into(), "id".into()));
-            }
-
-            run(rts.clone(), coords.clone())
+            run(cluster.rts.clone(), cluster.coords.clone())
                 .await
                 .expect("scatter test");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
@@ -36924,10 +34884,6 @@ mod tests {
 
     #[test]
     fn b113_prometheus_metrics_exposes_cluster_routing_and_direct_doc_agg() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
         use crate::server::RedDBServer;
         use reddb_types::Value;
@@ -36958,151 +34914,40 @@ mod tests {
             .map(|i| dir.path().join(format!("b113_n{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("tokio rt");
+        let cluster_rt = test_cluster_rt(4);
 
         cluster_rt.block_on(async {
-            let mut listeners = Vec::new();
-            let mut addrs = Vec::new();
-            for _ in 0..3 {
-                let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                addrs.push(l.local_addr().unwrap().to_string());
-                listeners.push(l);
-            }
-            let node_ids = ["b113-n1", "b113-n2", "b113-n3"];
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt =
+            let cluster = TestGrpcCluster::start(
+                "b113-3n",
+                &["b113-n1", "b113-n2", "b113-n3"],
+                crate::replication::FailoverProfile::CONSERVATIVE,
+                Some(60_000),
+                true,
+                true,
+                |i| {
                     RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_paths[i]))
-                        .expect("open rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::CONSERVATIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let mut cfg = ClusterConfig::new(
-                    "b113-3n",
-                    node_ids[i],
-                    &urls[i],
-                    "",
-                    "",
-                    cluster_peers.clone(),
-                );
-                cfg.failover_unreachable_ms = 60_000;
-                let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
+                        .expect("open rt")
+                },
+            );
+            cluster.establish_collection(
+                "b113_tbl",
+                "id",
+                Some("CREATE TABLE b113_tbl (id INT PRIMARY KEY, score INT)"),
+                6,
+                3,
+                true,
+            );
+            cluster.establish_collection(
+                "b113_docs",
+                DOCUMENT_SHARD_COLUMN,
+                Some("CREATE DOCUMENT b113_docs"),
+                6,
+                3,
+                true,
+            );
 
-            let create_doc_sql = "CREATE DOCUMENT b113_docs";
-            let create_tbl_sql = "CREATE TABLE b113_tbl (id INT PRIMARY KEY, score INT)";
-            for rt in &rts {
-                let _guard = LocalExecGuard::enter();
-                rt.execute_query(create_doc_sql).expect("create doc");
-                rt.execute_query(create_tbl_sql).expect("create tbl");
-            }
-            let build_6_ranges = |coll_name: &str| -> Vec<WireRangeOwnership> {
-                let coll_id = CollectionId::new(coll_name).unwrap();
-                let stride = PRODUCTION_HASH_SLOT_COUNT / 6;
-                (0..6usize)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 5 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let owner = idx % 3;
-                        let m1 = (owner + 1) % 3;
-                        let m2 = (owner + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[owner]),
-                            [
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect()
-            };
-            let tbl_ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "b113_tbl".into(),
-                shard_column: "id".into(),
-                shard_key_mode: "hash".into(),
-                ranges: build_6_ranges("b113_tbl"),
-                time_bucket_ns: None,
-            };
-            let doc_ev = ClusterCatalogEvent::EstablishCollection {
-                collection: "b113_docs".into(),
-                shard_column: DOCUMENT_SHARD_COLUMN.into(),
-                shard_key_mode: "hash".into(),
-                ranges: build_6_ranges("b113_docs"),
-                time_bucket_ns: None,
-            };
-            for coord in &coords {
-                coord.apply_catalog_event(tbl_ev.clone());
-                coord.apply_catalog_event(doc_ev.clone());
-                let mut ddl = coord.known_ddl_sqls.write();
-                ddl.insert("b113_tbl".into(), (create_tbl_sql.into(), "id".into()));
-                ddl.insert(
-                    "b113_docs".into(),
-                    (create_doc_sql.into(), DOCUMENT_SHARD_COLUMN.into()),
-                );
-            }
-
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let mut n0_owned_ids = Vec::new();
@@ -37232,33 +35077,13 @@ mod tests {
             })
             .await
             .expect("join b113");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }
 
     #[test]
     fn b109b_cluster_3n_repeatable_read_and_serializable_fail_closed_without_downgrade() {
-        use crate::auth::{AuthConfig, AuthStore};
-        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
-        use crate::replication::supervisor::{
-            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
-        };
-        use crate::replication::FailoverProfile;
         use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -37266,89 +35091,10 @@ mod tests {
             .map(|i| dir.path().join(format!("b109b_node_{i}.rdb")))
             .collect();
 
-        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(6)
-            .enable_all()
-            .build()
-            .expect("build scoped cluster runtime");
+        let cluster_rt = test_cluster_rt(6);
         cluster_rt.block_on(async {
-            let n_ranges: u16 = 3;
-            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
-
-            let listeners: Vec<std::net::TcpListener> = (0..3)
-                .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind"))
-                .collect();
-            let addrs: Vec<String> = listeners
-                .iter()
-                .map(|l| l.local_addr().expect("addr").to_string())
-                .collect();
-            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
-            let node_ids = ["n1", "n2", "n3"];
-            let sup_peers: Vec<SupervisorPeer> = (0..3)
-                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
-                .collect();
-            let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
-                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
-                .collect();
-
-            let mut rts = Vec::new();
-            let mut coords = Vec::new();
-            let mut sups = Vec::new();
-            let mut servers = Vec::new();
-
-            for (i, listener) in listeners.into_iter().enumerate() {
-                let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
-                    &db_paths[i],
-                ))
-                .expect("open persistent rt");
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .expect("disable result cache");
-                let sup = SupervisorNode::new_data(
-                    rt.clone(),
-                    SupervisorConfig::from_failover_profile(
-                        node_ids[i],
-                        &urls[i],
-                        sup_peers.clone(),
-                        FailoverProfile::AGGRESSIVE,
-                    )
-                    .with_mode(SupervisorMode::ShardedCluster),
-                );
-                let coord = LiveClusterCoordinator::new(
-                    ClusterConfig::new(
-                        "b109b-3n",
-                        node_ids[i],
-                        &urls[i],
-                        "",
-                        "",
-                        cluster_peers.clone(),
-                    ),
-                    Arc::clone(&sup),
-                );
-                coord
-                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach");
-                rt.attach_cluster_coordinator(Arc::clone(&coord));
-                let srv = RedDBGrpcServer::with_options(
-                    rt.clone(),
-                    GrpcServerOptions {
-                        bind_addr: addrs[i].clone(),
-                        tls: None,
-                    },
-                    Arc::new(AuthStore::new(AuthConfig {
-                        require_auth: false,
-                        ..AuthConfig::default()
-                    })),
-                )
-                .with_supervisor(Arc::clone(&sup));
-                servers.push(tokio::spawn(async move {
-                    let _ = srv.serve_on(listener).await;
-                }));
-                rts.push(rt);
-                coords.push(coord);
-                sups.push(sup);
-            }
-
-            let collections: [(&str, &str, &str); 2] = [
+            let cluster = TestGrpcCluster::start_3n_persistent("b109b-3n", &db_paths, false);
+            for (coll, create_sql, shard_col) in [
                 (
                     "b109b_orders",
                     "CREATE TABLE b109b_orders (id INT PRIMARY KEY, grp INT, score INT)",
@@ -37359,82 +35105,19 @@ mod tests {
                     "CREATE COLLECTION b109b_docs KIND document",
                     DOCUMENT_SHARD_COLUMN,
                 ),
-            ];
-            for (coll, create_sql, shard_col) in collections {
-                for rt in &rts {
-                    let _guard = LocalExecGuard::enter();
-                    rt.execute_query(create_sql).expect("create collection");
-                }
-                let coll_id = CollectionId::new(coll).unwrap();
-                let ranges: Vec<WireRangeOwnership> = (0..3)
-                    .map(|idx| {
-                        let lo = if idx == 0 {
-                            RangeBound::Min
-                        } else {
-                            RangeBound::Key((stride * idx as u16).to_be_bytes().to_vec())
-                        };
-                        let hi = if idx == 2 {
-                            RangeBound::Max
-                        } else {
-                            RangeBound::Key((stride * (idx as u16 + 1)).to_be_bytes().to_vec())
-                        };
-                        let m1 = (idx + 1) % 3;
-                        let m2 = (idx + 2) % 3;
-                        let range = RangeOwnership::establish(
-                            coll_id.clone(),
-                            RangeId::new((idx + 1) as u64),
-                            ShardKeyMode::Hash,
-                            RangeBounds::new(lo, hi).expect("bounds"),
-                            node_identity_for_id(node_ids[idx]),
-                            [
-                                node_identity_for_id(node_ids[m1]),
-                                node_identity_for_id(node_ids[m2]),
-                            ],
-                            PlacementMetadata::with_replication_factor(3),
-                        );
-                        WireRangeOwnership::from_range(&range)
-                    })
-                    .collect();
-                let ev = ClusterCatalogEvent::EstablishCollection {
-                    collection: coll.into(),
-                    shard_column: shard_col.into(),
-                    shard_key_mode: "hash".into(),
-                    ranges,
-                    time_bucket_ns: None,
-                };
-                for c in &coords {
-                    c.apply_catalog_event(ev.clone());
-                    c.known_ddl_sqls
-                        .write()
-                        .insert(coll.into(), (create_sql.into(), shard_col.into()));
-                }
+            ] {
+                cluster.establish_collection(coll, shard_col, Some(create_sql), 3, 3, true);
             }
 
-            let rts_bg = rts.clone();
-            let coords_bg = coords.clone();
+            let rts_bg = cluster.rts.clone();
+            let coords_bg = cluster.coords.clone();
             tokio::task::spawn_blocking(move || {
                 let reg = PreparedRegistry::new();
                 let exec = |node: usize, sql: &str| {
                     QueryRequestExecutor::new(&rts_bg[node], &reg)
                         .execute(QueryRequest::sql(sql, vec![]))
                 };
-                let wait_mirrors = |coll: &str| {
-                    for rid in 1..=3u64 {
-                        let max_lsn = coords_bg
-                            .iter()
-                            .map(|c| c.local_range_applied_lsn(coll, rid))
-                            .max()
-                            .unwrap_or(0);
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while Instant::now() < deadline
-                            && coords_bg
-                                .iter()
-                                .any(|c| c.local_range_applied_lsn(coll, rid) < max_lsn)
-                        {
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                    }
-                };
+                let wait_mirrors = |coll: &str| wait_mirrors_for_ranges(&coords_bg, coll, 3);
                 for id in 1i64..=12 {
                     exec(
                         (id as usize) % 3,
@@ -37543,21 +35226,7 @@ mod tests {
             })
             .await
             .expect("join b109b");
-            for i in 0..3 {
-                coords[i].clear_mirror_shippers();
-                sups[i].stop();
-                servers[i].abort();
-                rts[i].detach_cluster_coordinator();
-            }
-            for s in servers {
-                let _ = s.await;
-            }
-            for rt in &rts {
-                rt.graceful_shutdown(true).expect("graceful shutdown");
-            }
-            drop(coords);
-            drop(sups);
-            drop(rts);
+            cluster.shutdown(true).await;
         });
         cluster_rt.shutdown_timeout(Duration::from_secs(2));
     }

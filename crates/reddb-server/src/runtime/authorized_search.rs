@@ -242,18 +242,7 @@ mod tests {
             &frame,
             SearchContextInput {
                 query: "x".into(),
-                field: None,
-                vector: None,
-                collections: None,
-                graph_depth: None,
-                graph_max_edges: None,
-                max_cross_refs: None,
-                follow_cross_refs: None,
-                expand_graph: None,
-                global_scan: None,
-                reindex: None,
-                limit: None,
-                min_score: None,
+                ..Default::default()
             },
         )
         .expect_err("refuses without scope");
@@ -324,8 +313,6 @@ mod tests {
                 edges: Vec::new(),
             },
             vectors: entities.clone(),
-            documents: Vec::new(),
-            key_values: Vec::new(),
             connections: vec![ContextConnection {
                 from_id: rows.first().map(|(id, _)| *id).unwrap_or(0),
                 to_id: rows.last().map(|(id, _)| *id).unwrap_or(0),
@@ -333,6 +320,7 @@ mod tests {
                 weight: 1.0,
             }],
             summary: empty_summary(),
+            ..Default::default()
         }
     }
 
@@ -395,18 +383,8 @@ mod tests {
             &frame,
             SearchContextInput {
                 query: "x".into(),
-                field: None,
-                vector: None,
                 collections: Some(vec!["b_orders".into(), "b_customers".into()]),
-                graph_depth: None,
-                graph_max_edges: None,
-                max_cross_refs: None,
-                follow_cross_refs: None,
-                expand_graph: None,
-                global_scan: None,
-                reindex: None,
-                limit: None,
-                min_score: None,
+                ..Default::default()
             },
         )
         .expect_err("all-out-of-scope SEARCH CONTEXT must refuse");
@@ -614,9 +592,7 @@ mod frame_regression_tests {
             auth: Some(("bob".into(), Role::Admin)),
             auth_principal: Some(crate::auth::UserId::platform("bob")),
             tenant: Some("other".into()),
-            snapshot: None,
-            anonymous: false,
-            peer: Default::default(),
+            ..Default::default()
         };
         with_snapshot_bundle(&outer, || {
             let caller = rt.ai_scope();

@@ -66,40 +66,6 @@ enum TextRule {
 
 fn text_rule(target: DataType) -> TextRule {
     match target {
-        DataType::Integer
-        | DataType::UnsignedInteger
-        | DataType::BigInt
-        | DataType::Float
-        | DataType::Decimal
-        | DataType::DecimalText
-        | DataType::Money
-        | DataType::Date
-        | DataType::Time
-        | DataType::Timestamp
-        | DataType::TimestampMs
-        | DataType::Duration
-        | DataType::Temperature
-        | DataType::Cron
-        | DataType::Semver
-        | DataType::Phone
-        | DataType::Port
-        | DataType::Ipv4
-        | DataType::Ipv6
-        | DataType::IpAddr
-        | DataType::Cidr
-        | DataType::Subnet
-        | DataType::Latitude
-        | DataType::Longitude
-        | DataType::Boolean
-        | DataType::Uuid
-        | DataType::Blob
-        | DataType::Color
-        | DataType::ColorAlpha
-        | DataType::PageRef
-        | DataType::Vector
-        | DataType::Json
-        | DataType::Array
-        | DataType::Password => TextRule::Value,
         DataType::Email
         | DataType::Url
         | DataType::MacAddr
@@ -122,6 +88,7 @@ fn text_rule(target: DataType) -> TextRule {
         DataType::Unknown | DataType::Nullable | DataType::TextZstd | DataType::BlobZstd => {
             TextRule::NoColumn
         }
+        _ => TextRule::Value,
     }
 }
 

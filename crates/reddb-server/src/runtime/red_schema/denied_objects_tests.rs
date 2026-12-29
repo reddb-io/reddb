@@ -92,12 +92,11 @@ fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
 
 fn act<T>((name, tenant, role): User, work: impl FnOnce() -> T) -> T {
     let bundle = SnapshotBundle {
-        anonymous: false,
-        snapshot: None,
         auth: Some((name.to_string(), role)),
         auth_principal: Some(UserId::from_parts(tenant, name)),
         tenant: tenant.map(str::to_string),
         peer: crate::runtime::execution_context::RequestPeer::Unknown,
+        ..Default::default()
     };
     with_snapshot_bundle(&bundle, work)
 }

@@ -2187,16 +2187,7 @@ mod tests {
                     span: Span::synthetic(),
                 },
             ]],
-            values: Vec::new(),
-            source: None,
-            on_conflict: None,
-            returning: None,
-            keyword_names: Vec::new(),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
-            auto_embed: None,
-            suppress_events: false,
+            ..Default::default()
         };
         let rows = effective_insert_rows(&insert).unwrap();
         assert!(matches!(
@@ -2236,16 +2227,12 @@ mod tests {
 
         let delete = DeleteQuery {
             table: "users".to_string(),
-            source: None,
             where_expr: Some(Expr::IsNull {
                 operand: Box::new(col("deleted_at")),
                 negated: false,
                 span: Span::synthetic(),
             }),
-            filter: None,
-            returning: None,
-            keyword_names: Vec::new(),
-            suppress_events: false,
+            ..Default::default()
         };
         assert!(matches!(
             effective_delete_filter(&delete),
@@ -2535,17 +2522,8 @@ mod tests {
             table: "users".to_string(),
             entity_type: crate::ast::InsertEntityType::Row,
             columns: vec!["id".to_string()],
-            value_exprs: Vec::new(),
             values: vec![vec![Value::Integer(1)]],
-            source: None,
-            on_conflict: None,
-            returning: None,
-            keyword_names: Vec::new(),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
-            auto_embed: None,
-            suppress_events: false,
+            ..Default::default()
         };
         assert_eq!(
             effective_insert_rows(&legacy_insert).unwrap(),

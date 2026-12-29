@@ -46,15 +46,13 @@ impl<'a> Parser<'a> {
         self.finish_vector_parameters()?;
         let vector = VectorQuery {
             mode,
-            alias: None,
             collection,
             query_vector,
             k: 10,
             filter,
             metric,
-            include_vectors: false,
             include_metadata: true,
-            threshold: None,
+            ..Default::default()
         };
         self.expect(Token::Fusion)?;
         let fusion = self.parse_fusion_strategy()?;

@@ -693,27 +693,8 @@ fn tiny_query_plan() -> QueryPlan {
     fn table() -> QueryExpr {
         QueryExpr::Table(TableQuery {
             table: "t".to_string(),
-            source: None,
-            alias: None,
-            select_items: Vec::new(),
             columns: vec![Projection::All],
-            where_expr: None,
-            filter: None,
-            group_by_exprs: Vec::new(),
-            group_by: Vec::new(),
-            having_expr: None,
-            having: None,
-            order_by: vec![],
-            limit: None,
-            limit_param: None,
-            offset: None,
-            offset_param: None,
-            expand: None,
-            as_of: None,
-            sessionize: None,
-            distinct: false,
-            distinct_on: Vec::new(),
-            grouping_sets: Vec::new(),
+            ..Default::default()
         })
     }
     QueryPlan::new(table(), table(), PlanCost::default())

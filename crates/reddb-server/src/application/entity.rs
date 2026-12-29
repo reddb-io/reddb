@@ -134,7 +134,7 @@ pub fn row_damage_vector(
 
 pub use reddb_engine::catalog::enforcement::{RowUpdateColumnRule, RowUpdateContractPlan};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateRowInput {
     pub collection: String,
     pub fields: Vec<(String, Value)>,
@@ -170,7 +170,7 @@ pub struct CreateNodeGraphLinkInput {
     pub weight: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateNodeInput {
     pub collection: String,
     pub label: String,
@@ -193,7 +193,7 @@ pub struct CreateEdgeInput {
     pub metadata: Vec<(String, MetadataValue)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateVectorInput {
     pub collection: String,
     pub dense: Vec<f32>,
@@ -203,7 +203,7 @@ pub struct CreateVectorInput {
     pub link_node: Option<NodeRef>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateDocumentInput {
     pub collection: String,
     pub body: JsonValue,

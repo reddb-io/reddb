@@ -52,8 +52,7 @@ fn result(records: Vec<UnifiedRecord>, columns: Vec<String>) -> UnifiedResult {
     UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }
 }
 

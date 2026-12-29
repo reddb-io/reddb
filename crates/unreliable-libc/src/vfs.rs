@@ -207,12 +207,9 @@ impl SimVfs {
     pub fn new(seed: u64, cfg: SimFaultConfig) -> Self {
         Self {
             state: Arc::new(Mutex::new(SimState {
-                files: HashMap::new(),
                 rng: SplitMix64::new(seed ^ 0x5346_5F46_4C54_5354),
                 cfg,
-                syscalls: 0,
-                crashed: false,
-                fault_log: Vec::new(),
+                ..Default::default()
             })),
         }
     }

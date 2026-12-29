@@ -1091,8 +1091,7 @@ mod tests {
                 },
             )],
             bootstrapped: true,
-            master_secret: None,
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         }
     }
 
@@ -1379,11 +1378,8 @@ mod tests {
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
-            users: vec![],
-            api_keys: vec![],
             bootstrapped: true,
-            master_secret: None,
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         vault.save(&pager, &state).unwrap();
         let wrong = KeyPair::generate();
@@ -1514,11 +1510,9 @@ mod tests {
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
-            users: vec![],
-            api_keys: vec![],
             bootstrapped: true,
             master_secret: Some(kp.master_secret.clone()),
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         vault.save(&pager, &state).unwrap();
         let vault2 = Vault::with_certificate(&pager, &kp.certificate_hex()).unwrap();
@@ -1538,11 +1532,9 @@ mod tests {
         let kp = KeyPair::generate();
         let vault = Vault::with_certificate_bytes(&pager, &kp.certificate).unwrap();
         let state = VaultState {
-            users: vec![],
-            api_keys: vec![],
             bootstrapped: true,
             master_secret: Some(kp.master_secret.clone()),
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         vault.save(&pager, &state).unwrap();
         let kp2 = KeyPair::generate();
@@ -1557,11 +1549,9 @@ mod tests {
     fn test_vault_state_master_secret_serialization() {
         let secret = vec![0xAA; 32];
         let state = VaultState {
-            users: vec![],
-            api_keys: vec![],
             bootstrapped: true,
             master_secret: Some(secret.clone()),
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let serialized = state.serialize();
         let text = std::str::from_utf8(&serialized).unwrap();
@@ -1604,10 +1594,8 @@ mod tests {
                 updated_at: now,
                 enabled: true,
             }],
-            api_keys: vec![],
             bootstrapped: true,
-            master_secret: None,
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
 
         let bytes = state.serialize();
@@ -1688,10 +1676,8 @@ mod tests {
                 updated_at: now,
                 enabled: true,
             }],
-            api_keys: vec![],
             bootstrapped: true,
-            master_secret: None,
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let bytes = state.serialize();
         let text = std::str::from_utf8(&bytes).unwrap();
@@ -1757,8 +1743,7 @@ mod tests {
                 ),
             ],
             bootstrapped: true,
-            master_secret: None,
-            kv: std::collections::HashMap::new(),
+            ..Default::default()
         };
         let bytes = state.serialize();
         let restored = VaultState::deserialize(&bytes).unwrap();

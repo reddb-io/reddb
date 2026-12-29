@@ -16,9 +16,7 @@ fn create_one_via_port(rt: &RedDBRuntime, id: u32, age: u32, city: &str) {
             ("age".into(), Value::Integer(age as i64)),
             ("city".into(), Value::text(city.to_string())),
         ],
-        metadata: Vec::new(),
-        node_links: Vec::new(),
-        vector_links: Vec::new(),
+        ..Default::default()
     };
     rt.create_rows_batch(CreateRowsBatchInput {
         collection,

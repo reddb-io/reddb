@@ -360,9 +360,7 @@ fn mvcc_typed_single_and_batch_share_unique_admission() {
                                 ("id".into(), Value::Integer(key + worker as i64 * 100)),
                                 ("email".into(), Value::text(format!("shared-{key}"))),
                             ],
-                            metadata: Vec::new(),
-                            node_links: Vec::new(),
-                            vector_links: Vec::new(),
+                            ..Default::default()
                         };
                         barrier.wait();
                         if worker == 0 {

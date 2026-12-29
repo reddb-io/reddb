@@ -45,9 +45,7 @@ pub(crate) fn parse_client_row_input(
             Ok(CreateRowInput {
                 collection,
                 fields: row_values(row)?,
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
         }
         _ => parse_create_row_input(collection, payload),

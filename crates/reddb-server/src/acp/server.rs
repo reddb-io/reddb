@@ -901,24 +901,11 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
 
 fn ask_query(question: String, thread: String) -> reddb_rql::ast::AskQuery {
     reddb_rql::ast::AskQuery {
-        explain: false,
         question,
-        question_param: None,
         thread: Some(thread),
-        provider: None,
-        model: None,
-        depth: None,
-        limit: None,
-        min_score: None,
-        collection: None,
-        temperature: None,
-        seed: None,
         strict: true,
-        stream: false,
         cache: reddb_rql::ast::AskCacheClause::Default,
-        plan_only: false,
-        steps: None,
-        budget_microusd: None,
+        ..Default::default()
     }
 }
 

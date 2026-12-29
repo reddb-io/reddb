@@ -34,18 +34,11 @@ fn ask_corpus_scoped_to_current_tenant() {
     let result = rt
         .search_context_input(SearchContextInput {
             query: "revenue".to_string(),
-            field: None,
-            vector: None,
-            collections: None,
             limit: Some(10),
-            graph_depth: None,
-            graph_max_edges: None,
-            max_cross_refs: None,
-            follow_cross_refs: None,
-            expand_graph: None,
             global_scan: Some(true),
             reindex: Some(false),
             min_score: Some(0.0),
+            ..Default::default()
         })
         .expect("search_context acme/revenue");
     assert!(
@@ -56,18 +49,11 @@ fn ask_corpus_scoped_to_current_tenant() {
     let result = rt
         .search_context_input(SearchContextInput {
             query: "launch".to_string(),
-            field: None,
-            vector: None,
-            collections: None,
             limit: Some(10),
-            graph_depth: None,
-            graph_max_edges: None,
-            max_cross_refs: None,
-            follow_cross_refs: None,
-            expand_graph: None,
             global_scan: Some(true),
             reindex: Some(false),
             min_score: Some(0.0),
+            ..Default::default()
         })
         .expect("search_context acme/launch");
     assert!(
@@ -78,18 +64,11 @@ fn ask_corpus_scoped_to_current_tenant() {
     let result = rt
         .search_context_input(SearchContextInput {
             query: "launch".to_string(),
-            field: None,
-            vector: None,
-            collections: None,
             limit: Some(10),
-            graph_depth: None,
-            graph_max_edges: None,
-            max_cross_refs: None,
-            follow_cross_refs: None,
-            expand_graph: None,
             global_scan: Some(true),
             reindex: Some(false),
             min_score: Some(0.0),
+            ..Default::default()
         })
         .expect("search_context globex/launch");
     assert!(
@@ -100,18 +79,11 @@ fn ask_corpus_scoped_to_current_tenant() {
     let result = rt
         .search_context_input(SearchContextInput {
             query: "revenue".to_string(),
-            field: None,
-            vector: None,
-            collections: None,
             limit: Some(10),
-            graph_depth: None,
-            graph_max_edges: None,
-            max_cross_refs: None,
-            follow_cross_refs: None,
-            expand_graph: None,
             global_scan: Some(true),
             reindex: Some(false),
             min_score: Some(0.0),
+            ..Default::default()
         })
         .expect("search_context globex/revenue");
     assert!(

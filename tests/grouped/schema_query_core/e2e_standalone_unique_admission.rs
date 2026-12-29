@@ -846,9 +846,7 @@ fn unique_index_rejects_a_patch_by_id_onto_an_existing_key() {
                             ("id".into(), reddb_types::Value::Integer(key)),
                             ("body".into(), reddb_types::Value::text("row")),
                         ],
-                        metadata: vec![],
-                        node_links: vec![],
-                        vector_links: vec![],
+                        ..Default::default()
                     })
                     .expect("create row")
                     .id,

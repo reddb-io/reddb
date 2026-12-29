@@ -345,15 +345,11 @@ fn physical_declared_column_contract_round_trips() {
         }),
         not_null: true,
         default: Some("0".to_string()),
-        generated: None,
-        check: None,
-        masking: None,
         compress: Some(3),
-        unique: false,
-        primary_key: false,
         enum_variants: vec!["pending".to_string(), "paid".to_string()],
         array_element: Some("TEXT".to_string()),
         decimal_precision: Some(12),
+        ..Default::default()
     };
 
     let json = encode_physical_declared_column_contract_json(&column).unwrap();
@@ -367,10 +363,8 @@ fn physical_declared_column_contract_round_trips() {
 #[test]
 fn physical_collection_contract_round_trips() {
     let contract = PhysicalCollectionContract {
-        graph_contract: None,
         name: "orders".to_string(),
         description: Some("Customer orders".to_string()),
-        description_generated: false,
         declared_model: "table".to_string(),
         declared_profile: Some("ledger".to_string()),
         schema_mode: "strict".to_string(),
@@ -406,9 +400,7 @@ fn physical_collection_contract_round_trips() {
         }],
         table_def_hex: Some("00ff".to_string()),
         timestamps_enabled: true,
-        context_index_enabled: false,
         metrics_raw_retention_ms: Some(60_000),
-        pg_publications: Vec::new(),
         metrics_rollup_policies: vec!["1m".to_string()],
         metrics_tenant_identity: Some("tenant_id".to_string()),
         metrics_namespace: Some("default".to_string()),
@@ -433,13 +425,12 @@ fn physical_collection_contract_round_trips() {
         session_key: Some("session_id".to_string()),
         session_gap_ms: Some(10_000),
         retention_duration_ms: Some(86_400_000),
-        retention_column: None,
         analytical_storage: Some(PhysicalAnalyticalStorageConfig {
             columnar: true,
             time_key: "ts".to_string(),
             order_by_key: Some("id".to_string()),
         }),
-        ai_policy: None,
+        ..Default::default()
     };
 
     let json = encode_physical_collection_contract_json(&contract).unwrap();
@@ -461,39 +452,13 @@ fn physical_collection_contract_round_trips() {
 #[test]
 fn physical_collection_contract_with_ai_policy_round_trips() {
     let contract = PhysicalCollectionContract {
-        graph_contract: None,
         name: "posts".to_string(),
-        description: None,
-        description_generated: false,
         declared_model: "table".to_string(),
-        declared_profile: None,
         schema_mode: "strict".to_string(),
         origin: "explicit".to_string(),
         version: 1,
         created_at_unix_ms: 1,
         updated_at_unix_ms: 2,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
-        vector_index_strategy: None,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def_hex: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
         ai_policy: Some(PhysicalAiPolicy {
             embed: Some(PhysicalAiEmbedPolicy {
                 fields: vec!["title".to_string(), "body".to_string()],
@@ -516,6 +481,7 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
                 model: "gpt-4o".to_string(),
             }),
         }),
+        ..Default::default()
     };
 
     let json = encode_physical_collection_contract_json(&contract).expect("encode ai policy");

@@ -442,62 +442,32 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 CreateTableColumnInput {
                     name: "id".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
                     primary_key: true,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "username".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
                     unique: true,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "status".into(),
                     data_type: "TEXT".into(),
                     not_null: true,
                     default: Some("active".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "tier".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
                     default: Some("basic".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "score".into(),
                     data_type: "FLOAT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
             ],
             if_not_exists: false,
@@ -519,9 +489,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("status".into(), Value::text("active")),
                 ("score".into(), Value::Float(91.5)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row alice should succeed");
     entity
@@ -534,9 +502,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("tier".into(), Value::text("enterprise")),
                 ("score".into(), Value::Float(72.0)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row bob should succeed");
     entity
@@ -549,9 +515,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("tier".into(), Value::text("pro")),
                 ("score".into(), Value::Float(88.25)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row carol should succeed");
 
@@ -563,9 +527,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 "slug": "guide",
                 "title": "Guide"
             }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api document guide should succeed");
     entity
@@ -576,9 +538,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 "slug": "runbook",
                 "title": "Runbook"
             }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api document runbook should succeed");
 
@@ -613,10 +573,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "gateway".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("gateway"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node gateway should succeed");
     let app = entity
@@ -625,10 +582,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "app".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("application"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node app should succeed");
     let db = entity
@@ -637,10 +591,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "db".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("database"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node db should succeed");
 
@@ -683,9 +634,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![1.0, 0.0],
             content: Some("gateway guide".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector gateway should succeed");
     entity
@@ -693,9 +642,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![0.0, 1.0],
             content: Some("database manual".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector database should succeed");
     entity
@@ -703,9 +650,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![0.5, 0.5],
             content: Some("shared note".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector shared should succeed");
 
@@ -1382,9 +1327,7 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
 
 fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
+        .execute_query(sql)
         .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 

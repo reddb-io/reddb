@@ -16,12 +16,7 @@ impl RedDBRuntime {
         }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
-            description: None,
-            kind: String::new(),
-            if_not_exists: false,
-            vector_dimension: None,
-            vector_metric: None,
-            allowed_signers: Vec::new(),
+            ..Default::default()
         }))?;
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         if crate::runtime::is_system_schema_name(name) {

@@ -222,48 +222,11 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::RefreshMaterializedView(cmd) => cache_scope_insert(scopes, &cmd.name),
         QueryExpr::CreatePolicy(cmd) => cache_scope_insert(scopes, &cmd.table),
         QueryExpr::DropPolicy(cmd) => cache_scope_insert(scopes, &cmd.table),
-        QueryExpr::CreateServer(_) | QueryExpr::DropServer(_) => {}
         QueryExpr::CreateForeignTable(cmd) => cache_scope_insert(scopes, &cmd.name),
         QueryExpr::DropForeignTable(cmd) => cache_scope_insert(scopes, &cmd.name),
         QueryExpr::Graph(_) | QueryExpr::GraphCommand(_) => {
             scopes.insert(ANY_COLLECTION.to_string());
         }
-        QueryExpr::ProbabilisticCommand(_)
-        | QueryExpr::SetConfig { .. }
-        | QueryExpr::ShowConfig { .. }
-        | QueryExpr::SetSecret { .. }
-        | QueryExpr::DeleteSecret { .. }
-        | QueryExpr::ShowSecrets { .. }
-        | QueryExpr::SetKv { .. }
-        | QueryExpr::DeleteKv { .. }
-        | QueryExpr::SetTenant(_)
-        | QueryExpr::ShowTenant
-        | QueryExpr::TransactionControl(_)
-        | QueryExpr::CreateSchema(_)
-        | QueryExpr::DropSchema(_)
-        | QueryExpr::CreateSequence(_)
-        | QueryExpr::DropSequence(_)
-        | QueryExpr::Grant(_)
-        | QueryExpr::Revoke(_)
-        | QueryExpr::AlterUser(_)
-        | QueryExpr::CreateUser(_)
-        | QueryExpr::CreateIamPolicy { .. }
-        | QueryExpr::DropIamPolicy { .. }
-        | QueryExpr::AttachPolicy { .. }
-        | QueryExpr::DetachPolicy { .. }
-        | QueryExpr::ShowPolicies { .. }
-        | QueryExpr::ShowEffectivePermissions { .. }
-        | QueryExpr::RankOf(_)
-        | QueryExpr::ApproxRankOf(_)
-        | QueryExpr::RankRange(_)
-        | QueryExpr::SimulatePolicy { .. }
-        | QueryExpr::LintPolicy { .. }
-        | QueryExpr::MigratePolicyMode { .. }
-        | QueryExpr::CreateMigration(_)
-        | QueryExpr::ApplyMigration(_)
-        | QueryExpr::RollbackMigration(_)
-        | QueryExpr::ExplainMigration(_)
-        | QueryExpr::EventsBackfillStatus { .. } => {}
         QueryExpr::KvCommand(cmd) => {
             use reddb_rql::ast::KvCommand;
             match cmd {

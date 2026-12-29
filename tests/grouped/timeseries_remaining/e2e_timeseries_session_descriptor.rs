@@ -11,10 +11,8 @@ fn session_clause_persists_across_restart() {
     let rt = {
         let rt = path.open_runtime();
         let q = &rt;
-        q.execute(ExecuteQueryInput {
-            query: "CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m".into(),
-        })
-        .expect("create timeseries with session clause");
+        q.execute_query("CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m")
+            .expect("create timeseries with session clause");
 
         let snapshot = rt.db().catalog_model_snapshot();
         let descriptor = snapshot
@@ -66,10 +64,8 @@ fn session_clause_persists_across_restart() {
 fn timeseries_without_clause_keeps_session_fields_null() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TIMESERIES bare RETENTION 1 d".into(),
-    })
-    .expect("create plain timeseries");
+    q.execute_query("CREATE TIMESERIES bare RETENTION 1 d")
+        .expect("create plain timeseries");
     let snapshot = rt.db().catalog_model_snapshot();
     let descriptor = snapshot
         .collections

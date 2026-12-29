@@ -2465,9 +2465,7 @@ mod b109a_document_mvcc_tests {
             rt.create_document(CreateDocumentInput {
                 collection: "b109_docs".to_string(),
                 body: crate::json!({"doc_id": api_id, "score": 9996}),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .expect("direct create_document")
         };

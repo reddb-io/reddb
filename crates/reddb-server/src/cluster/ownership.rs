@@ -2479,18 +2479,12 @@ mod tests {
         let record = ChangeRecord {
             term: 1,
             lsn: 1,
-            timestamp: 0,
             operation: ChangeOperation::Insert,
             collection: orders.as_str().to_string(),
             entity_id: 1,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         }
         .with_range_authority(7, OwnershipEpoch::initial().value());
         let fence = RangeAuthority {

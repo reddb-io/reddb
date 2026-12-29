@@ -723,19 +723,13 @@ impl RedDBRuntime {
             .for_bookkeeping();
         let mut record = ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation: ChangeOperation::Delete,
             collection: collection.to_string(),
             entity_id: id.raw(),
             entity_kind: "entity".into(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
             old_key: Some(key),
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut record);
         let rows = self.rows_of(&record);
@@ -761,19 +755,12 @@ impl RedDBRuntime {
         }
         let mut record = ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation: ChangeOperation::Delete,
             collection: collection.to_string(),
             entity_id: old_id.raw(),
             entity_kind: "kv".into(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut record);
         let rows = self.rows_of(&record);
@@ -877,13 +864,7 @@ impl RedDBRuntime {
                     collection: collection.to_string(),
                     entity_id: id.raw(),
                     entity_kind: "kv".into(),
-                    entity_bytes: None,
-                    metadata: None,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
-                    range_id: None,
-                    ownership_epoch: None,
+                    ..Default::default()
                 };
                 self.capture_publication(&mut record);
                 records.push(record);
@@ -980,13 +961,7 @@ impl RedDBRuntime {
                 collection: collection.to_string(),
                 entity_id: id.raw(),
                 entity_kind: "kv".into(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             };
             self.capture_publication(&mut record);
 
@@ -1077,13 +1052,7 @@ impl RedDBRuntime {
                     collection: collection.clone(),
                     entity_id: id.raw(),
                     entity_kind: "entity".into(),
-                    entity_bytes: None,
-                    metadata: None,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
-                    range_id: None,
-                    ownership_epoch: None,
+                    ..Default::default()
                 });
             }
         }
@@ -1126,12 +1095,7 @@ impl RedDBRuntime {
             entity_id: entity_id.raw(),
             entity_kind: entity_kind.to_string(),
             entity_bytes,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut record);
         self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
@@ -1167,11 +1131,7 @@ impl RedDBRuntime {
             entity_kind: entity_kind.to_string(),
             entity_bytes: Some(entity_bytes),
             metadata,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut insert_record);
         let record = if let Some(previous) = replaced_id {
@@ -1183,13 +1143,7 @@ impl RedDBRuntime {
                 collection: collection.to_string(),
                 entity_id: previous.raw(),
                 entity_kind: entity_kind.to_string(),
-                entity_bytes: None,
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             };
             let mut envelope = ChangeRecord::for_refresh(
                 cdc_lsn,
@@ -1397,19 +1351,11 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
         let mut pub_probe = ChangeRecord {
             term,
-            lsn: 0,
             timestamp: now_ms,
             operation: ChangeOperation::Insert,
             collection: collection.to_string(),
-            entity_id: 0,
             entity_kind: entity_kind.to_string(),
-            entity_bytes: None,
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         self.capture_publication(&mut pub_probe);
         let shared_publication = pub_probe.publication;
@@ -1438,12 +1384,8 @@ impl RedDBRuntime {
                 entity_id: eid.raw(),
                 entity_kind: entity_kind.to_string(),
                 entity_bytes: Some(bytes),
-                metadata: None,
                 publication: shared_publication.clone(),
-                old_key: None,
-                refresh_records: None,
-                range_id: None,
-                ownership_epoch: None,
+                ..Default::default()
             };
             let durable = DurableLogicalRecord::from_record(&record);
             total_encoded_bytes = total_encoded_bytes.saturating_add(durable.bytes.len());
@@ -2285,19 +2227,12 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         let record = ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation: ChangeOperation::CreateIndex,
             collection: spec.table,
             entity_kind: "index".into(),
-            entity_id: 0,
-            entity_bytes: None,
             metadata: Some(metadata),
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         if record.encode().len() > MAX_PENDING_BYTES {
             return Err(RedDBError::InvalidOperation(
@@ -2365,19 +2300,13 @@ impl RedDBRuntime {
         };
         let record = ChangeRecord {
             term: self.current_replication_term(),
-            lsn: 0,
             timestamp: crate::utils::now_unix_millis(),
             operation,
             collection: contract.name.clone(),
             entity_kind: entity_kind.into(),
-            entity_id: 0,
             entity_bytes: Some(crate::physical::serialize_collection_contracts(&[contract])),
             metadata,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         if record.encode().len() > MAX_PENDING_BYTES {
             return Err(RedDBError::InvalidOperation(format!(
@@ -3709,12 +3638,7 @@ mod receipt_tests {
             entity_id: 99,
             entity_kind: "table_row".into(),
             entity_bytes: Some(vec![1, 2, 3, 4, 255]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         let original = DurableLogicalRecord::from_record(&rec);
         assert!(

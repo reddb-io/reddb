@@ -121,44 +121,7 @@ fn write_text(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
             }
             out.write_char(']')
         }
-        Value::Null
-        | Value::Integer(_)
-        | Value::UnsignedInteger(_)
-        | Value::Float(_)
-        | Value::Boolean(_)
-        | Value::Timestamp(_)
-        | Value::Duration(_)
-        | Value::IpAddr(_)
-        | Value::MacAddr(_)
-        | Value::Json(_)
-        | Value::VectorRef(..)
-        | Value::RowRef(..)
-        | Value::Color(_)
-        | Value::Phone(_)
-        | Value::Semver(_)
-        | Value::Cidr(..)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::EnumValue(_)
-        | Value::TimestampMs(_)
-        | Value::Ipv4(_)
-        | Value::Ipv6(_)
-        | Value::Subnet(..)
-        | Value::Port(_)
-        | Value::Latitude(_)
-        | Value::Longitude(_)
-        | Value::GeoPoint(..)
-        | Value::Country2(_)
-        | Value::Country3(_)
-        | Value::Lang2(_)
-        | Value::Lang5(_)
-        | Value::Currency(_)
-        | Value::Money(_)
-        | Value::ColorAlpha(_)
-        | Value::BigInt(_)
-        | Value::KeyRef(_)
-        | Value::DocRef(..)
-        | Value::PageRef(_) => match value.to_json() {
+        _ => match value.to_json() {
             reddb_types::json::Value::String(text) => out.write_str(&text),
             json => out.write_str(&json.to_string_compact()),
         },

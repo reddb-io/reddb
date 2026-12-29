@@ -46,11 +46,10 @@ impl RedDBServer {
         let ctx = EvalContext {
             principal_tenant: tenant.clone(),
             current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
             now_ms,
             principal_is_admin_role: role == Role::Admin,
             principal_is_platform_scoped: principal.tenant.is_none(),
+            ..Default::default()
         };
 
         let allowed = |resource: &ResourceRef| {

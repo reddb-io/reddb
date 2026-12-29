@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,
     LocalEmbeddingBackend, LocalEmbeddingRequest,
@@ -53,18 +52,14 @@ fn rt() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .err()
-    .unwrap_or_else(|| panic!("query should fail: {sql}"))
+    rt.execute_query(sql)
+        .err()
+        .unwrap_or_else(|| panic!("query should fail: {sql}"))
 }
 
 fn text(record: &UnifiedRecord, column: &str) -> String {

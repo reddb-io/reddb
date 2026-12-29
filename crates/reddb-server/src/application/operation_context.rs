@@ -207,10 +207,9 @@ mod tests {
             request_id: Some("request-transport".to_string()),
             principal: Some("acme/alice".to_string()),
             tenant: Some("acme".to_string()),
-            write_consent: None,
             connection_id: Some(42),
             xid: Some(7),
-            log: None,
+            ..Default::default()
         });
 
         assert_eq!(ctx.request_id, "request-transport");

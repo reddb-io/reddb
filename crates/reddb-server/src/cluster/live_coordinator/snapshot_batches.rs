@@ -215,12 +215,9 @@ mod tests {
             entity_id: lsn,
             entity_kind: "row".into(),
             entity_bytes: Some(vec![17; bytes]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(42),
             ownership_epoch: Some(9),
+            ..Default::default()
         }
     }
 

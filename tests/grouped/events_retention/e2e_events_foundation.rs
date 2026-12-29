@@ -1,4 +1,3 @@
-use reddb::application::ExecuteQueryInput;
 use reddb::catalog::{CollectionModel, SubscriptionOperation};
 use reddb::runtime::mvcc::{clear_current_tenant, set_current_tenant};
 use reddb::RedDBRuntime;
@@ -9,16 +8,12 @@ fn rt() -> RedDBRuntime {
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    rt.execute_query(sql)
+        .unwrap_or_else(|err| panic!("{sql}: {err}"))
 }
 
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    match rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    }) {
+    match rt.execute_query(sql) {
         Ok(_) => panic!("expected error for {sql}"),
         Err(err) => err.to_string(),
     }
@@ -552,9 +547,7 @@ fn drop_subscription_stops_events_to_that_queue() {
     assert_eq!(e2["op"], "insert");
     exec(&rt, "QUEUE GROUP CREATE e3_q1 evt_readers");
     let result = &rt
-        .execute(ExecuteQueryInput {
-            query: "QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1".to_string(),
-        })
+        .execute_query("QUEUE READ e3_q1 GROUP evt_readers CONSUMER c1 COUNT 1")
         .unwrap_or_else(|err| panic!("{err}"));
     assert!(
         result.result.records.is_empty(),

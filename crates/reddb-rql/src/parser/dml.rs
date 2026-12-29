@@ -752,19 +752,10 @@ impl<'a> Parser<'a> {
             target: UpdateTarget::Rows,
             compound_assignment_ops: vec![None; assignment_exprs.len()],
             assignment_exprs,
-            assignments: Vec::new(),
             where_expr,
             filter: Some(filter),
-            ttl_ms: None,
-            expires_at_ms: None,
-            with_metadata: Vec::new(),
-            returning: None,
             keyword_names,
-            claim_limit: None,
-            claim_exact: false,
-            order_by: Vec::new(),
-            limit: None,
-            suppress_events: false,
+            ..Default::default()
         })
     }
 

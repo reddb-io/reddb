@@ -62,23 +62,7 @@ impl Default for VertexSourceStep {
 }
 
 impl Step for VertexSourceStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "VertexSourceStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("VertexSourceStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -89,18 +73,6 @@ impl Step for VertexSourceStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SourceStep for VertexSourceStep {
@@ -169,23 +141,7 @@ impl Default for EdgeSourceStep {
 }
 
 impl Step for EdgeSourceStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "EdgeSourceStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("EdgeSourceStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -196,18 +152,6 @@ impl Step for EdgeSourceStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SourceStep for EdgeSourceStep {
@@ -249,23 +193,7 @@ impl InjectStep {
 }
 
 impl Step for InjectStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn name(&self) -> &str {
-        "InjectStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
-    }
+    super::step_common_methods!("InjectStep");
 
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
@@ -280,18 +208,6 @@ impl Step for InjectStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl SourceStep for InjectStep {

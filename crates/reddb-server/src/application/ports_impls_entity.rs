@@ -2215,9 +2215,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
             .map(|values| CreateRowInput {
                 collection: collection.clone(),
                 fields: column_names.iter().cloned().zip(values).collect(),
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .collect();
         return runtime.create_rows_batch_prevalidated_with_outputs(CreateRowsBatchInput {
@@ -2509,9 +2507,7 @@ impl RuntimeEntityPort for RedDBRuntime {
                 CreateRowInput {
                     collection: collection.clone(),
                     fields,
-                    metadata: Vec::new(),
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
+                    ..Default::default()
                 }
             })
             .collect();

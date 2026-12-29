@@ -546,12 +546,7 @@ mod tests {
             entity_id: 42,
             entity_kind: "row".to_string(),
             entity_bytes: Some(vec![1, 2, 3]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let meta =
@@ -582,12 +577,7 @@ mod tests {
             entity_id: 1,
             entity_kind: "row".to_string(),
             entity_bytes: Some(b"x".to_vec()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
         let meta =
             archive_change_records(&backend, &prefix, &[(record.lsn, record.encode())], None)
@@ -694,12 +684,7 @@ mod tests {
             entity_id: lsn,
             entity_kind: "row".to_string(),
             entity_bytes: Some(format!("payload-{lsn}").into_bytes()),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
-            range_id: None,
-            ownership_epoch: None,
+            ..Default::default()
         };
 
         let r1 = mk(10);

@@ -29,13 +29,9 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
         collection: "authority_items".to_string(),
         entity_id: 1,
         entity_kind: "row".to_string(),
-        entity_bytes: None,
-        metadata: None,
-        publication: None,
-        old_key: None,
-        refresh_records: None,
         range_id: Some(authority.range_id),
         ownership_epoch: Some(authority.min_ownership_epoch),
+        ..Default::default()
     };
 
     let err = applier

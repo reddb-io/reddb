@@ -101,9 +101,7 @@ impl VertexStep {
 }
 
 impl Step for VertexStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         match (self.direction, self.return_edges) {
@@ -113,16 +111,6 @@ impl Step for VertexStep {
             (Direction::Out, true) => "OutEStep",
             (Direction::In, true) => "InEStep",
             (Direction::Both, true) => "BothEStep",
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -136,18 +124,6 @@ impl Step for VertexStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FlatMapStep for VertexStep {
@@ -200,25 +176,13 @@ impl EdgeStep {
 }
 
 impl Step for EdgeStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         match self.direction {
             Direction::Out => "OutEStep",
             Direction::In => "InEStep",
             Direction::Both => "BothEStep",
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -232,18 +196,6 @@ impl Step for EdgeStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FlatMapStep for EdgeStep {
@@ -294,25 +246,13 @@ impl EdgeVertexStep {
 }
 
 impl Step for EdgeVertexStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         match self.direction {
             Direction::Out => "OutVStep",
             Direction::In => "InVStep",
             Direction::Both => "BothVStep",
-        }
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
         }
     }
 
@@ -347,18 +287,6 @@ impl Step for EdgeVertexStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FlatMapStep for EdgeVertexStep {
@@ -402,22 +330,10 @@ impl Default for PropertiesStep {
 }
 
 impl Step for PropertiesStep {
-    fn id(&self) -> &str {
-        &self.id
-    }
+    super::step_common_methods!();
 
     fn name(&self) -> &str {
         "PropertiesStep"
-    }
-
-    fn labels(&self) -> &[String] {
-        &self.labels
-    }
-
-    fn add_label(&mut self, label: String) {
-        if !self.labels.contains(&label) {
-            self.labels.push(label);
-        }
     }
 
     fn requirements(&self) -> &[TraverserRequirement] {
@@ -430,18 +346,6 @@ impl Step for PropertiesStep {
     }
 
     fn reset(&mut self) {}
-
-    fn clone_step(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 impl FlatMapStep for PropertiesStep {

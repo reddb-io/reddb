@@ -3,7 +3,6 @@ mod support;
 
 use support::{checkpoint_and_reopen, PersistentDbPath};
 
-use reddb::application::ExecuteQueryInput;
 use reddb::storage::timeseries::ChunkMeta;
 
 const DAY_NS: u64 = 86_400_000_000_000;
@@ -33,10 +32,8 @@ fn hypertable_chunk_metadata_survives_restart() {
         / DAY_NS
         * DAY_NS;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'".into(),
-    })
-    .expect("create hypertable ok");
+    q.execute_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'")
+        .expect("create hypertable ok");
     {
         let db = rt.db();
         let reg = db.hypertables();
@@ -119,10 +116,8 @@ fn non_hypertable_database_persists_no_hypertables() {
     let path = PersistentDbPath::new("no_hypertable_persist");
     let rt = path.open_runtime();
     let q = &rt;
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE plain (id INTEGER, name TEXT)".into(),
-    })
-    .expect("create table ok");
+    q.execute_query("CREATE TABLE plain (id INTEGER, name TEXT)")
+        .expect("create table ok");
 
     let rt = checkpoint_and_reopen(&path, rt);
     assert!(
