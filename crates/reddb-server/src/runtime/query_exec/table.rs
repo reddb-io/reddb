@@ -2880,6 +2880,112 @@ fn execute_runtime_canonical_table_query_inner(
     // Two paths below ask for it; a statement looks it up at most once.
     let equality_index = std::cell::OnceCell::new();
 
+    // ── UNIQUE / PRIMARY-KEY HASH FAST PATH ──
+    // A `PRIMARY KEY` registers a unique HASH index (`__pk_idx_*`), not a B-tree.
+    // Check unique hash-only equality (or 1-element `IN`) BEFORE broad paged
+    // B-tree lookups so `WHERE thread_id = $1 AND turn_item_id = $2` resolves
+    // in O(1) instead of pulling thousands of rows from `thread_id`.
+    if let (false, false, Some(idx_store), Some(ref filter), false) = (
+        requires_mvcc_index_fallback,
+        requires_runtime_projection,
+        index_store,
+        &effective_filter,
+        uses_document_projection,
+    ) {
+        if idx_store.has_unique_index(&query.table) {
+            if let Some((col, value_bytes, value, idx)) =
+                super::helpers::find_unique_hash_only_equality_index(
+                    filter,
+                    &query.table,
+                    idx_store,
+                )
+            {
+                cluster_scatter_read_record_hash_probe(&query.table);
+                let generation = idx_store.indexed_mutation_generation_for(&query.table);
+                let entity_ids = idx_store
+                    .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
+                    .map_err(|err| {
+                        RedDBError::Internal(format!("unique hash index lookup failed: {err}"))
+                    })?;
+                if entity_ids.is_empty()
+                    && super::helpers::hash_column_literal_matches_declared_type(
+                        db,
+                        &query.table,
+                        col,
+                        value,
+                    )
+                    && !idx_store.indexed_mutation_active_for(&query.table)
+                    && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                {
+                    cluster_scatter_read_mark_enforced(&query.table);
+                    return Ok(Vec::new());
+                }
+                if !entity_ids.is_empty() {
+                    if query.limit == Some(0) {
+                        cluster_scatter_read_mark_enforced(&query.table);
+                        return Ok(Vec::new());
+                    }
+                    let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                        .unwrap_or(usize::MAX);
+                    let table_name = query.table.as_str();
+                    let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                    let schema_arc = db
+                        .store()
+                        .get_collection(table_name)
+                        .and_then(|m| m.column_schema());
+                    let compiled_filter = match schema_arc.as_ref() {
+                        Some(schema) => {
+                            super::filter_compiled::CompiledEntityFilter::compile_with_schema(
+                                filter,
+                                table_name,
+                                table_alias,
+                                schema.as_ref(),
+                            )
+                        }
+                        None => super::filter_compiled::CompiledEntityFilter::compile(
+                            filter,
+                            table_name,
+                            table_alias,
+                        ),
+                    };
+                    let mut explicit_cols = extract_select_column_names(&effective_projections);
+                    let has_added_order_by_columns =
+                        append_order_by_columns(&mut explicit_cols, query);
+                    let Some(records) = indexed_table_records(
+                        db,
+                        &query.table,
+                        &entity_ids,
+                        &explicit_cols,
+                        limit,
+                        |entity| {
+                            optional_compiled_entity_filter_matches(
+                                db,
+                                Some(&compiled_filter),
+                                entity,
+                                Some(filter),
+                                table_name,
+                                table_alias,
+                            )
+                        },
+                    )?
+                    else {
+                        return execute_runtime_canonical_table_query_inner(db, query, None);
+                    };
+                    return finish_ordered_index_records(
+                        db,
+                        query,
+                        &effective_projections,
+                        false,
+                        records,
+                        table_name,
+                        table_alias,
+                        has_added_order_by_columns,
+                    );
+                }
+            }
+        }
+    }
+
     // ── INDEX-ASSISTED PATH: sorted (BTREE) index for BETWEEN / >/>= ──
     //
     // Piggy-backs on `try_sorted_index_lookup`, which already knows how
@@ -2931,12 +3037,22 @@ fn execute_runtime_canonical_table_query_inner(
         };
         let prefix_range = like_prefix_candidates(db, &query.table, filter);
         let lookup_filter = prefix_range.as_ref().unwrap_or(filter);
-        let (paged_result, paged_order_satisfied) = idx_store.paged_btree_lookup_with_rows(
+        let defer_btree_to_hash = super::helpers::hash_only_conjunct_beats_paged_btree(
+            db,
             &query.table,
-            lookup_filter,
-            key_order,
-            Some(&mut validated),
-        )?;
+            idx_store,
+            filter,
+        );
+        let (paged_result, paged_order_satisfied) = if defer_btree_to_hash {
+            (None, false)
+        } else {
+            idx_store.paged_btree_lookup_with_rows(
+                &query.table,
+                lookup_filter,
+                key_order,
+                Some(&mut validated),
+            )?
+        };
         let (mut sorted_res, mut lookup_limit) = match paged_result {
             Some(ids) => (Some(ids), None),
             None => (
@@ -2957,11 +3073,18 @@ fn execute_runtime_canonical_table_query_inner(
             } => idx_store
                 .find_hash_index_for_column(&query.table, column)
                 .is_some(),
-            _ => equality_index
-                .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
-                .is_some(),
+            _ => {
+                equality_index
+                    .get_or_init(|| find_equality_index(filter, &query.table, idx_store))
+                    .is_some()
+                    || super::helpers::has_hash_in_conjunct(filter, &query.table, idx_store)
+            }
         };
-        if sorted_res.is_none() && needs_every_row(query) && !has_equality_index() {
+        if !defer_btree_to_hash
+            && sorted_res.is_none()
+            && needs_every_row(query)
+            && !has_equality_index()
+        {
             sorted_res = idx_store.paged_btree_wide_lookup(&query.table, lookup_filter)?;
             lookup_limit = None;
         }
@@ -3206,17 +3329,17 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
-    // ── MULTI-INDEX AND PATH: intersect multiple resident hash indexes ────────
-    // `WHERE a = 1 AND b = 2 [AND range_col op val]` with hash indexes on a, b
-    // and optional sorted index on range_col:
-    // - Look up each equality index → admitted `HashCandidates`
-    // - Intersect adaptively (`IndexStore::intersect_candidates`, `selection/README.md` §3):
-    //   empty short-circuit, verified-sorted binary search (`small <= big / 64`),
-    //   stack-only 64-bucket unordered bitset (`small <= 64`, chain `<= 4`), or
-    //   admitted 64-bit `RoaringTreemap` fallback for comparable large lists
-    // - Optionally narrow further via sorted range scan filtered by the intersection set
-    // - Fetch only the surviving rows; re-apply full compiled filter for residual predicates
-    // Only fires when ≥2 indexed equality columns exist in the filter.
+    // ── MULTI-INDEX AND PATH: selectivity-ranked resident & paged hash AND ────
+    // Handles `WHERE a = 1 AND b = 2`, `WHERE run_id IN (...) AND thread_id = $1
+    // AND type = 'user_message'`, and optional sorted range narrowing on BOTH
+    // resident AND disk-paged hash indexes:
+    // - Extract ALL `Eq` and `In` conjuncts across the entire `AND` tree
+    // - Rank by uniqueness, cheap bounded posting count, and `ANALYZE` MCV/NDV
+    // - Probe tightest candidates first under shared memory budget admission;
+    //   skip secondary paged probes that would read vastly more rows than the
+    //   already-narrowed candidate set
+    // - Intersect adaptively (`IndexStore::intersect_candidates`, `selection/README.md` §3)
+    // - Fetch only surviving rows; re-apply full compiled filter for residual predicates
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3224,167 +3347,231 @@ fn execute_runtime_canonical_table_query_inner(
         &effective_filter,
         uses_document_projection,
     ) {
-        let mut eq_candidates: Vec<(String, Vec<u8>, reddb_types::Value)> = Vec::new();
-        extract_all_eq_candidates(filter, &mut eq_candidates);
-        // Avoid allocating candidate metadata for predicates without resident
-        // postings. Each lookup below rechecks the backing after this hint.
-        // One equality has nothing to intersect with.
-        if eq_candidates.len() >= 2 {
-            eq_candidates.retain(|(column, _, _)| {
-                idx_store
-                    .find_hash_index_for_column(&query.table, column)
-                    .is_some_and(|index| {
-                        !idx_store
-                            .hash
-                            .is_paged(&query.table, &index.hash_lookup_name())
-                    })
-            });
-        }
+        if matches!(filter, Filter::And(..)) {
+            let mut raw_conjuncts = Vec::new();
+            extract_all_eq_candidates(filter, &mut raw_conjuncts);
+            let keys_max_paged = db
+                .store()
+                .get_collection(&query.table)
+                .map_or(0, |manager| manager.count() / 32)
+                .max(128);
+            let keys_max_resident = keys_max_paged.max(1024);
+            let ranked = super::helpers::rank_hash_conjuncts(
+                db,
+                &query.table,
+                idx_store,
+                raw_conjuncts,
+                keys_max_paged,
+                keys_max_resident,
+            );
 
-        if eq_candidates.len() >= 2 {
-            let metadata_bytes = eq_candidates
-                .len()
-                .checked_mul(std::mem::size_of::<
-                    crate::storage::unified::hash_index::HashCandidates,
-                >())
-                .ok_or_else(|| {
-                    RedDBError::Internal("index bitmap metadata size overflow".into())
-                })?;
-            let _candidate_metadata = idx_store.candidate_workspace(metadata_bytes)?;
-            let mut candidate_lists = Vec::new();
-            candidate_lists
-                .try_reserve_exact(eq_candidates.len())
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            for (col, val_bytes, _val) in &eq_candidates {
-                if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, col) {
-                    if let Some(ids) = idx_store
-                        .hash
-                        .lookup_union_owned(
-                            &query.table,
-                            &idx.hash_lookup_name(),
-                            std::iter::once(val_bytes.as_slice()),
-                        )
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?
-                    {
-                        candidate_lists.push(ids);
+            if ranked.len() >= 2 {
+                let metadata_bytes = ranked
+                    .len()
+                    .checked_mul(std::mem::size_of::<
+                        crate::storage::unified::hash_index::HashCandidates,
+                    >())
+                    .ok_or_else(|| {
+                        RedDBError::Internal("index bitmap metadata size overflow".into())
+                    })?;
+                let _candidate_metadata = idx_store.candidate_workspace(metadata_bytes)?;
+                let mut candidate_lists = Vec::new();
+                candidate_lists
+                    .try_reserve_exact(ranked.len())
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+
+                let generation = idx_store.indexed_mutation_generation_for(&query.table);
+                let mut min_len = usize::MAX;
+                let mut all_miss_authoritative = true;
+
+                for candidate in &ranked {
+                    if !candidate_lists.is_empty() {
+                        if candidate.is_paged {
+                            // A paged hash lookup verifies postings against the primary
+                            // table. Once we already hold a tight candidate set, probing
+                            // a broader paged index would read more rows than filtering
+                            // our existing candidates directly.
+                            if min_len <= 16
+                                || candidate.probe_lower_bound > min_len
+                                || candidate
+                                    .exact_count
+                                    .is_some_and(|m| m > min_len.saturating_mul(2))
+                                || candidate
+                                    .estimated_rows
+                                    .is_some_and(|est| est > (min_len as f64) * 4.0)
+                            {
+                                continue;
+                            }
+                        } else if min_len <= 1
+                            || candidate
+                                .exact_count
+                                .is_some_and(|m| m > min_len.saturating_mul(64).max(4096))
+                        {
+                            continue;
+                        }
                     }
-                }
-            }
 
-            // Only use multi-index AND when we have ≥2 resident lists (otherwise single-index path below)
-            if candidate_lists.len() >= 2 {
-                cluster_scatter_read_record_hash_probe(&query.table);
-                let intersected = idx_store.intersect_candidates(candidate_lists)?;
-                drop(_candidate_metadata);
-                if intersected.is_empty() {
-                    cluster_scatter_read_mark_enforced(&query.table);
-                    return Ok(Vec::new());
-                }
-
-                let table_name = query.table.as_str();
-                let table_alias = query.alias.as_deref().unwrap_or(table_name);
-                let schema_arc = db
-                    .store()
-                    .get_collection(table_name)
-                    .and_then(|m| m.column_schema());
-                // Always re-apply the full filter — residual predicates (range, OR, etc.)
-                // not captured by the eq-intersection path must still be checked.
-                let compiled_filter = match schema_arc.as_ref() {
-                    Some(schema) => {
-                        super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                            filter,
-                            table_name,
-                            table_alias,
-                            schema.as_ref(),
-                        )
-                    }
-                    None => super::filter_compiled::CompiledEntityFilter::compile(
-                        filter,
-                        table_name,
-                        table_alias,
-                    ),
-                };
-
-                let limit = if query.order_by.is_empty() && query.offset.is_none() {
-                    query.limit.map(|l| l as usize).unwrap_or(usize::MAX)
-                } else {
-                    usize::MAX
-                };
-                let mut explicit_cols = extract_select_column_names(&effective_projections);
-                let has_added_order_by_columns = append_order_by_columns(&mut explicit_cols, query);
-                // Optional: narrow via sorted range index filtered by the eq-intersection set.
-                // Handles `WHERE city='NYC' AND status='active' AND age > 30` fully in-index.
-                // Uses find_range_predicate_with_sorted_index (not extract_cross_index_predicates)
-                // because the eq predicates are already handled by the intersection above.
-                let read = |ids: &[EntityId]| {
-                    indexed_table_records(db, &query.table, ids, &explicit_cols, limit, |entity| {
-                        compiled_entity_filter_matches(
-                            db,
-                            &compiled_filter,
-                            entity,
-                            filter,
-                            table_name,
-                            table_alias,
-                        )
-                    })
-                };
-                let mut records = None;
-                let range = find_range_predicate_with_sorted_index(filter, table_name, idx_store);
-                let candidates = if let Some(range_filter) = range {
-                    let filter_set =
-                        idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
-                    drop(intersected);
-                    // Sorted-range scan filtered by the eq-intersection set
-                    let mut answered = false;
-                    if let Some(ids) = try_sorted_index_filtered_by_set(
-                        range_filter,
-                        table_name,
+                    let ids = super::helpers::lookup_hash_conjunct(
+                        &query.table,
+                        &candidate.index,
+                        candidate.is_paged,
+                        &candidate.conjunct,
                         idx_store,
-                        &filter_set,
-                        limit,
-                    )? {
-                        records = read(&ids)?;
-                        answered = !records.as_ref().is_some_and(|rows| {
-                            lookup_stopped_too_early(ids.len(), limit, rows.len())
-                        });
+                    )?;
+                    let miss_authoritative = super::helpers::hash_conjunct_miss_answers_filter(
+                        db,
+                        &query.table,
+                        &candidate.conjunct,
+                    );
+                    if ids.is_empty() {
+                        if miss_authoritative
+                            && !idx_store.indexed_mutation_active_for(&query.table)
+                            && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                        {
+                            cluster_scatter_read_record_hash_probe(&query.table);
+                            cluster_scatter_read_mark_enforced(&query.table);
+                            return Ok(Vec::new());
+                        }
+                        continue;
                     }
-                    if answered {
-                        None
-                    } else {
-                        // Sorted range not applicable, or it stopped too early:
-                        // the equality conditions name every row that can match.
-                        let mut candidates = idx_store
-                            .collect_candidates(filter_set.iter().copied().map(EntityId::new))?;
-                        candidates
-                            .as_mut_slice()
-                            .sort_unstable_by_key(|id| id.raw());
-                        Some(candidates)
-                    }
-                } else {
-                    // Already deduplicated and sorted ascending by EntityId for sequential access
-                    Some(intersected)
-                };
-                if let Some(ids) = candidates {
-                    records = read(&ids)?;
+                    all_miss_authoritative &= miss_authoritative;
+                    min_len = min_len.min(ids.len());
+                    candidate_lists.push(ids);
                 }
-                let Some(records) = records else {
-                    return execute_runtime_canonical_table_query_inner(db, query, None);
-                };
-                return finish_ordered_index_records(
-                    db,
-                    query,
-                    &effective_projections,
-                    false,
-                    records,
-                    table_name,
-                    table_alias,
-                    has_added_order_by_columns,
-                );
+
+                if !candidate_lists.is_empty() {
+                    cluster_scatter_read_record_hash_probe(&query.table);
+                    let intersected = idx_store.intersect_candidates(candidate_lists)?;
+                    drop(_candidate_metadata);
+                    if intersected.is_empty() {
+                        if all_miss_authoritative
+                            && !idx_store.indexed_mutation_active_for(&query.table)
+                            && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                        {
+                            cluster_scatter_read_mark_enforced(&query.table);
+                            return Ok(Vec::new());
+                        }
+                    } else {
+                        if query.limit == Some(0) {
+                            cluster_scatter_read_mark_enforced(&query.table);
+                            return Ok(Vec::new());
+                        }
+                        let table_name = query.table.as_str();
+                        let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                        let schema_arc = db
+                            .store()
+                            .get_collection(table_name)
+                            .and_then(|m| m.column_schema());
+                        // Always re-apply the full filter — residual predicates (range, OR, etc.)
+                        // not captured by the eq-intersection path must still be checked.
+                        let compiled_filter = match schema_arc.as_ref() {
+                            Some(schema) => {
+                                super::filter_compiled::CompiledEntityFilter::compile_with_schema(
+                                    filter,
+                                    table_name,
+                                    table_alias,
+                                    schema.as_ref(),
+                                )
+                            }
+                            None => super::filter_compiled::CompiledEntityFilter::compile(
+                                filter,
+                                table_name,
+                                table_alias,
+                            ),
+                        };
+
+                        let limit = if query.order_by.is_empty() && query.offset.is_none() {
+                            query.limit.map(|l| l as usize).unwrap_or(usize::MAX)
+                        } else {
+                            usize::MAX
+                        };
+                        let mut explicit_cols = extract_select_column_names(&effective_projections);
+                        let has_added_order_by_columns =
+                            append_order_by_columns(&mut explicit_cols, query);
+                        // Optional: narrow via sorted range index filtered by the eq-intersection set.
+                        // Handles `WHERE city='NYC' AND status='active' AND age > 30` fully in-index.
+                        // Uses find_range_predicate_with_sorted_index (not extract_cross_index_predicates)
+                        // because the eq predicates are already handled by the intersection above.
+                        let read = |ids: &[EntityId]| {
+                            indexed_table_records(
+                                db,
+                                &query.table,
+                                ids,
+                                &explicit_cols,
+                                limit,
+                                |entity| {
+                                    compiled_entity_filter_matches(
+                                        db,
+                                        &compiled_filter,
+                                        entity,
+                                        filter,
+                                        table_name,
+                                        table_alias,
+                                    )
+                                },
+                            )
+                        };
+                        let mut records = None;
+                        let range =
+                            find_range_predicate_with_sorted_index(filter, table_name, idx_store);
+                        let candidates = if let Some(range_filter) = range {
+                            let filter_set =
+                                idx_store.candidate_set(intersected.iter().map(|id| id.raw()))?;
+                            drop(intersected);
+                            // Sorted-range scan filtered by the eq-intersection set
+                            let mut answered = false;
+                            if let Some(ids) = try_sorted_index_filtered_by_set(
+                                range_filter,
+                                table_name,
+                                idx_store,
+                                &filter_set,
+                                limit,
+                            )? {
+                                records = read(&ids)?;
+                                answered = !records.as_ref().is_some_and(|rows| {
+                                    lookup_stopped_too_early(ids.len(), limit, rows.len())
+                                });
+                            }
+                            if answered {
+                                None
+                            } else {
+                                // Sorted range not applicable, or it stopped too early:
+                                // the equality conditions name every row that can match.
+                                let mut candidates = idx_store.collect_candidates(
+                                    filter_set.iter().copied().map(EntityId::new),
+                                )?;
+                                candidates
+                                    .as_mut_slice()
+                                    .sort_unstable_by_key(|id| id.raw());
+                                Some(candidates)
+                            }
+                        } else {
+                            // Already deduplicated and sorted ascending by EntityId for sequential access
+                            Some(intersected)
+                        };
+                        if let Some(ids) = candidates {
+                            records = read(&ids)?;
+                        }
+                        let Some(records) = records else {
+                            return execute_runtime_canonical_table_query_inner(db, query, None);
+                        };
+                        return finish_ordered_index_records(
+                            db,
+                            query,
+                            &effective_projections,
+                            false,
+                            records,
+                            table_name,
+                            table_alias,
+                            has_added_order_by_columns,
+                        );
+                    }
+                }
             }
         }
     }
 
-    // ── INDEX-ASSISTED PATH: use hash index for O(1) equality lookups ──
+    // ── INDEX-ASSISTED PATH: use hash index for O(1) equality or IN lookups ──
     if let (false, false, Some(idx_store), Some(ref filter), false) = (
         requires_mvcc_index_fallback,
         requires_runtime_projection,
@@ -3493,10 +3680,8 @@ fn execute_runtime_canonical_table_query_inner(
                     );
                 }
             }
-        } else if let Filter::In {
-            field: FieldRef::TableColumn { column, .. },
-            values,
-        } = filter
+        } else if let Some((column, values, idx)) =
+            super::helpers::find_hash_in_conjunct(filter, &query.table, idx_store)
         {
             // A key costs what a walk of the table takes for about eight rows,
             // and more when its pages are cold.
@@ -3506,135 +3691,123 @@ fn execute_runtime_canonical_table_query_inner(
                 .map_or(0, |manager| manager.count() / 32)
                 .max(128);
             if !values.is_empty() && values.len() <= keys_max.max(1024) {
-                if let Some(idx) = idx_store.find_hash_index_for_column(&query.table, column) {
-                    if values
-                        .iter()
-                        .all(|value| super::helpers::hash_lookup_key(value).is_some())
-                    {
-                        let generation = idx_store.indexed_mutation_generation_for(&query.table);
-                        let lookup_name = idx.hash_lookup_name();
-                        let resident_ids = idx_store
-                            .hash
-                            .lookup_union_owned(
+                let generation = idx_store.indexed_mutation_generation_for(&query.table);
+                let lookup_name = idx.hash_lookup_name();
+                let resident_ids = idx_store
+                    .hash
+                    .lookup_union_owned(
+                        &query.table,
+                        lookup_name.as_ref(),
+                        values.iter().map(|value| {
+                            super::helpers::hash_lookup_key(value)
+                                .expect("invariant: validated IN hash keys")
+                        }),
+                    )
+                    .map_err(|err| {
+                        RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
+                    })?;
+                let entity_ids_opt: Option<crate::storage::unified::hash_index::HashCandidates> =
+                    match resident_ids {
+                        Some(ids) => Some(ids),
+                        None if values.len() <= keys_max => {
+                            Some(super::helpers::hash_in_lookup_by_key(
                                 &query.table,
                                 lookup_name.as_ref(),
-                                values.iter().map(|value| {
-                                    super::helpers::hash_lookup_key(value)
-                                        .expect("invariant: validated IN hash keys")
-                                }),
-                            )
-                            .map_err(|err| {
-                                RedDBError::Internal(format!("hash IN index lookup failed: {err}"))
-                            })?;
-                        let entity_ids_opt: Option<
-                            crate::storage::unified::hash_index::HashCandidates,
-                        > = match resident_ids {
-                            Some(ids) => Some(ids),
-                            None if values.len() <= keys_max => {
-                                Some(super::helpers::hash_in_lookup_by_key(
-                                    &query.table,
-                                    lookup_name.as_ref(),
-                                    values,
-                                    idx_store,
-                                )?)
-                            }
-                            None => None,
-                        };
-                        if let Some(mut entity_ids) = entity_ids_opt {
-                            if entity_ids.len() > 1 {
-                                let slice = entity_ids.as_mut_slice();
-                                slice.sort_unstable_by_key(|id| id.raw());
-                                let mut unique = 1usize;
-                                for i in 1..slice.len() {
-                                    if slice[i] != slice[unique - 1] {
-                                        slice[unique] = slice[i];
-                                        unique += 1;
-                                    }
-                                }
-                                entity_ids.truncate(unique);
-                            }
-                            if entity_ids.is_empty()
-                                && super::helpers::hash_in_miss_answers_filter(
-                                    db,
-                                    &query.table,
-                                    filter,
-                                )
-                                && !idx_store.indexed_mutation_active_for(&query.table)
-                                && generation
-                                    == idx_store.indexed_mutation_generation_for(&query.table)
-                            {
-                                cluster_scatter_read_record_hash_probe(&query.table);
-                                cluster_scatter_read_mark_enforced(&query.table);
-                                return Ok(Vec::new());
-                            }
-                            if !entity_ids.is_empty() {
-                                cluster_scatter_read_record_hash_probe(&query.table);
-                                if query.limit == Some(0) {
-                                    cluster_scatter_read_mark_enforced(&query.table);
-                                    return Ok(Vec::new());
-                                }
-                                let limit =
-                                    reddb_engine::query::runtime::table_plan::table_scan_cap(query)
-                                        .unwrap_or(usize::MAX);
-                                let table_name = query.table.as_str();
-                                let table_alias = query.alias.as_deref().unwrap_or(table_name);
-                                let schema_arc = db
-                                    .store()
-                                    .get_collection(table_name)
-                                    .and_then(|m| m.column_schema());
-                                let compiled_filter = effective_filter.as_ref().map(|f| {
-                                    match schema_arc.as_ref() {
-                                        Some(schema) => super::filter_compiled::CompiledEntityFilter::compile_with_schema(
-                                            f,
-                                            table_name,
-                                            table_alias,
-                                            schema.as_ref(),
-                                        ),
-                                        None => super::filter_compiled::CompiledEntityFilter::compile(
-                                            f,
-                                            table_name,
-                                            table_alias,
-                                        ),
-                                    }
-                                });
-                                let mut explicit_cols =
-                                    extract_select_column_names(&effective_projections);
-                                let has_added_order_by_columns =
-                                    append_order_by_columns(&mut explicit_cols, query);
-                                let Some(records) = indexed_table_records(
-                                    db,
-                                    &query.table,
-                                    &entity_ids,
-                                    &explicit_cols,
-                                    limit,
-                                    |entity| {
-                                        optional_compiled_entity_filter_matches(
-                                            db,
-                                            compiled_filter.as_ref(),
-                                            entity,
-                                            effective_filter.as_ref(),
-                                            table_name,
-                                            table_alias,
-                                        )
-                                    },
-                                )?
-                                else {
-                                    return execute_runtime_canonical_table_query_inner(
-                                        db, query, None,
-                                    );
-                                };
-                                return finish_ordered_index_records(
-                                    db,
-                                    query,
-                                    &effective_projections,
-                                    false,
-                                    records,
-                                    table_name,
-                                    table_alias,
-                                    has_added_order_by_columns,
-                                );
+                                values,
+                                idx_store,
+                            )?)
+                        }
+                        None => None,
+                    };
+                if let Some(mut entity_ids) = entity_ids_opt {
+                    if entity_ids.len() > 1 {
+                        let slice = entity_ids.as_mut_slice();
+                        slice.sort_unstable_by_key(|id| id.raw());
+                        let mut unique = 1usize;
+                        for i in 1..slice.len() {
+                            if slice[i] != slice[unique - 1] {
+                                slice[unique] = slice[i];
+                                unique += 1;
                             }
                         }
+                        entity_ids.truncate(unique);
+                    }
+                    if entity_ids.is_empty()
+                        && super::helpers::hash_column_in_values_match_declared_type(
+                            db,
+                            &query.table,
+                            column,
+                            values,
+                        )
+                        && !idx_store.indexed_mutation_active_for(&query.table)
+                        && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                    {
+                        cluster_scatter_read_record_hash_probe(&query.table);
+                        cluster_scatter_read_mark_enforced(&query.table);
+                        return Ok(Vec::new());
+                    }
+                    if !entity_ids.is_empty() {
+                        cluster_scatter_read_record_hash_probe(&query.table);
+                        if query.limit == Some(0) {
+                            cluster_scatter_read_mark_enforced(&query.table);
+                            return Ok(Vec::new());
+                        }
+                        let limit = reddb_engine::query::runtime::table_plan::table_scan_cap(query)
+                            .unwrap_or(usize::MAX);
+                        let table_name = query.table.as_str();
+                        let table_alias = query.alias.as_deref().unwrap_or(table_name);
+                        let schema_arc = db
+                            .store()
+                            .get_collection(table_name)
+                            .and_then(|m| m.column_schema());
+                        let compiled_filter = effective_filter.as_ref().map(|f| {
+                            match schema_arc.as_ref() {
+                                Some(schema) => super::filter_compiled::CompiledEntityFilter::compile_with_schema(
+                                    f,
+                                    table_name,
+                                    table_alias,
+                                    schema.as_ref(),
+                                ),
+                                None => super::filter_compiled::CompiledEntityFilter::compile(
+                                    f,
+                                    table_name,
+                                    table_alias,
+                                ),
+                            }
+                        });
+                        let mut explicit_cols = extract_select_column_names(&effective_projections);
+                        let has_added_order_by_columns =
+                            append_order_by_columns(&mut explicit_cols, query);
+                        let Some(records) = indexed_table_records(
+                            db,
+                            &query.table,
+                            &entity_ids,
+                            &explicit_cols,
+                            limit,
+                            |entity| {
+                                optional_compiled_entity_filter_matches(
+                                    db,
+                                    compiled_filter.as_ref(),
+                                    entity,
+                                    effective_filter.as_ref(),
+                                    table_name,
+                                    table_alias,
+                                )
+                            },
+                        )?
+                        else {
+                            return execute_runtime_canonical_table_query_inner(db, query, None);
+                        };
+                        return finish_ordered_index_records(
+                            db,
+                            query,
+                            &effective_projections,
+                            false,
+                            records,
+                            table_name,
+                            table_alias,
+                            has_added_order_by_columns,
+                        );
                     }
                 }
             }

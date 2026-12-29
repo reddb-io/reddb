@@ -31,7 +31,7 @@ use std::sync::Arc;
 use super::cost::{ColumnStats, TableStats};
 use super::histogram::{Histogram, MostCommonValues};
 use super::stats_catalog::{load_table_stats, PersistedTableStats};
-use crate::storage::index::{IndexRegistry, IndexScope, IndexStats};
+use crate::storage::index::{IndexKind, IndexRegistry, IndexScope, IndexStats};
 use crate::storage::UnifiedStore;
 
 /// Read-only interface the planner uses to look up storage statistics.
@@ -214,9 +214,11 @@ impl StatsProvider for StaticProvider {
 /// when the planner asks for that table, and keeps them as long as it lives, so
 /// one statement sees one state. Other tables cost nothing.
 ///
-/// It knows no indexes: see [`RegistryProvider`].
+/// Serves persisted `ANALYZE` column NDV/row counts via [`StatsProvider::index_stats`]
+/// and enriches them with live index metadata when attached to a runtime.
 pub struct CatalogStatsProvider {
     store: Arc<UnifiedStore>,
+    runtime: Option<crate::runtime::WeakRuntime>,
     tables: parking_lot::Mutex<HashMap<String, Arc<PersistedTableStats>>>,
 }
 
@@ -224,6 +226,7 @@ impl CatalogStatsProvider {
     pub fn from_db(db: &crate::storage::RedDB) -> Self {
         Self {
             store: db.store(),
+            runtime: db.runtime.get().cloned(),
             tables: Default::default(),
         }
     }
@@ -243,7 +246,95 @@ impl StatsProvider for CatalogStatsProvider {
         self.table(table).table.clone()
     }
 
-    fn index_stats(&self, _table: &str, _column: &str) -> Option<IndexStats> {
+    fn index_stats(&self, table: &str, column: &str) -> Option<IndexStats> {
+        let persisted = self.table(table);
+        let table_stats = persisted.table.as_ref();
+        let col_stats = table_stats.and_then(|stats| {
+            stats
+                .columns
+                .iter()
+                .find(|candidate| candidate.name == column)
+        });
+
+        let runtime_index = self.runtime.as_ref().and_then(|weak| {
+            let runtime = weak.upgrade()?;
+            let idx_store = runtime.index_store_ref();
+            let indices = idx_store.list_indices(table);
+            let registered = indices
+                .iter()
+                .filter(|idx| idx.columns.first().is_some_and(|first| first == column))
+                .min_by(|left, right| {
+                    (!left.unique, left.columns.len(), left.name.as_str()).cmp(&(
+                        !right.unique,
+                        right.columns.len(),
+                        right.name.as_str(),
+                    ))
+                })
+                .cloned()?;
+            let resident_hash = idx_store
+                .hash
+                .index_stats(table, registered.hash_lookup_name().as_ref());
+            Some((registered, resident_hash))
+        });
+
+        let kind = runtime_index
+            .as_ref()
+            .map_or(IndexKind::Unknown, |(idx, _)| match idx.method {
+                crate::runtime::index_store::IndexMethodKind::Hash => IndexKind::Hash,
+                crate::runtime::index_store::IndexMethodKind::BTree
+                | crate::runtime::index_store::IndexMethodKind::H3 { .. }
+                | crate::runtime::index_store::IndexMethodKind::Cron => IndexKind::BTree,
+                crate::runtime::index_store::IndexMethodKind::Bitmap => IndexKind::Bitmap,
+            });
+
+        let row_count = table_stats.map(|stats| stats.row_count).unwrap_or(0);
+
+        if let Some(col) = col_stats {
+            if col.distinct_count > 0 {
+                let entries =
+                    usize::try_from(row_count.saturating_sub(col.null_count)).unwrap_or(usize::MAX);
+                let distinct_keys = usize::try_from(col.distinct_count).unwrap_or(usize::MAX);
+                let approx_bytes = runtime_index
+                    .as_ref()
+                    .and_then(|(_, stats)| stats.as_ref().map(|s| s.memory_bytes))
+                    .unwrap_or(0);
+                return Some(IndexStats {
+                    entries,
+                    distinct_keys,
+                    approx_bytes,
+                    kind,
+                    has_bloom: false,
+                    index_correlation: 0.0,
+                });
+            }
+        }
+
+        if let Some((registered, resident_hash)) = runtime_index {
+            if let Some(stats) = resident_hash {
+                if stats.distinct_keys > 0 {
+                    return Some(IndexStats {
+                        entries: stats.total_entries,
+                        distinct_keys: stats.distinct_keys,
+                        approx_bytes: stats.memory_bytes,
+                        kind,
+                        has_bloom: false,
+                        index_correlation: 0.0,
+                    });
+                }
+            }
+            if registered.unique && row_count > 0 {
+                let rows = usize::try_from(row_count).unwrap_or(usize::MAX);
+                return Some(IndexStats {
+                    entries: rows,
+                    distinct_keys: rows,
+                    approx_bytes: 0,
+                    kind,
+                    has_bloom: false,
+                    index_correlation: 0.0,
+                });
+            }
+        }
+
         None
     }
 
@@ -307,7 +398,6 @@ impl StatsProvider for RegistryProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::index::IndexKind;
 
     fn sample_stats(rows: u64) -> TableStats {
         TableStats {
@@ -502,5 +592,62 @@ mod tests {
 
         // Neither → None.
         assert_eq!(NullProvider.distinct_values("t", "name"), None);
+    }
+
+    #[test]
+    fn catalog_stats_provider_reads_persisted_analyze_index_stats() {
+        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("invariant: in-memory runtime initializes");
+        runtime
+            .execute_query(
+                "CREATE TABLE events (id INTEGER PRIMARY KEY, aggregate_kind TEXT, stream_id INTEGER)",
+            )
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_events_kind ON events (aggregate_kind) USING BTREE")
+            .expect("create kind index");
+        runtime
+            .execute_query("CREATE INDEX idx_events_stream ON events (stream_id) USING HASH")
+            .expect("create stream index");
+        let rows = (0..200i64)
+            .map(|id| {
+                let kind = if id % 2 == 0 { "thread" } else { "run" };
+                format!("({id}, '{kind}', {})", id / 4)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO events (id, aggregate_kind, stream_id) VALUES {rows}"
+            ))
+            .expect("insert rows");
+
+        runtime
+            .execute_query("ANALYZE events")
+            .expect("analyze events");
+
+        let db = runtime.db();
+        let provider = CatalogStatsProvider::from_db(db.as_ref());
+        let kind_stats = provider
+            .index_stats("events", "aggregate_kind")
+            .expect("aggregate_kind stats after ANALYZE");
+        assert_eq!(kind_stats.entries, 200);
+        assert_eq!(kind_stats.distinct_keys, 2);
+        assert_eq!(kind_stats.kind, IndexKind::BTree);
+        assert!((kind_stats.point_selectivity() - 0.5).abs() < 1e-6);
+
+        let stream_stats = provider
+            .index_stats("events", "stream_id")
+            .expect("stream_id stats after ANALYZE");
+        assert_eq!(stream_stats.entries, 200);
+        assert_eq!(stream_stats.distinct_keys, 50);
+        assert_eq!(stream_stats.kind, IndexKind::Hash);
+        assert!(stream_stats.point_selectivity() < kind_stats.point_selectivity());
+
+        let pk_stats = provider
+            .index_stats("events", "id")
+            .expect("pk stats after ANALYZE");
+        assert_eq!(pk_stats.distinct_keys, 200);
+        assert_eq!(pk_stats.kind, IndexKind::Hash);
     }
 }
