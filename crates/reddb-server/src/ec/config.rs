@@ -106,8 +106,13 @@ impl EcFieldConfig {
     }
 }
 
+struct RegisteredField {
+    config: EcFieldConfig,
+    direct: bool,
+}
+
 pub struct EcRegistry {
-    fields: RwLock<HashMap<(String, String), EcFieldConfig>>,
+    fields: RwLock<HashMap<(String, String), RegisteredField>>,
 }
 
 impl EcRegistry {
@@ -122,7 +127,13 @@ impl EcRegistry {
         self.fields
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, config);
+            .insert(
+                key,
+                RegisteredField {
+                    config,
+                    direct: true,
+                },
+            );
     }
 
     pub fn get(&self, collection: &str, field: &str) -> Option<EcFieldConfig> {
@@ -130,7 +141,7 @@ impl EcRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(collection.to_string(), field.to_string()))
-            .cloned()
+            .map(|field| field.config.clone())
     }
 
     pub fn is_ec_field(&self, collection: &str, field: &str) -> bool {
@@ -145,7 +156,7 @@ impl EcRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .map(|field| field.config.clone())
             .collect()
     }
 
@@ -154,8 +165,8 @@ impl EcRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|c| c.mode == EcMode::Async)
-            .cloned()
+            .filter(|field| field.config.mode == EcMode::Async)
+            .map(|field| field.config.clone())
             .collect()
     }
 
@@ -169,10 +180,29 @@ impl EcRegistry {
         &self,
         store: &crate::storage::unified::store::UnifiedStore,
     ) -> Result<(), crate::storage::StoreError> {
+        self.replace_settings(Self::read_settings(store)?);
+        Ok(())
+    }
+
+    pub(crate) fn replace_settings(&self, settings: Vec<EcFieldConfig>) {
+        let mut fields = self.fields.write().unwrap_or_else(|err| err.into_inner());
+        fields.retain(|_, field| field.direct);
+        for config in settings {
+            let key = (config.collection.clone(), config.field.clone());
+            fields.entry(key).or_insert(RegisteredField {
+                config,
+                direct: false,
+            });
+        }
+    }
+
+    pub(crate) fn read_settings(
+        store: &crate::storage::unified::store::UnifiedStore,
+    ) -> Result<Vec<EcFieldConfig>, crate::storage::StoreError> {
         use reddb_types::Value;
 
         let Some(manager) = store.get_collection("red.config") else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let mut settings = HashMap::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
@@ -197,7 +227,7 @@ impl EcRegistry {
             true
         })?;
 
-        let mut fields = self.fields.write().unwrap_or_else(|err| err.into_inner());
+        let mut fields = Vec::new();
         for (key, (_, value)) in &settings {
             let (Some(collection), Some(names)) = (key.strip_suffix(".fields"), value.as_text())
             else {
@@ -228,9 +258,9 @@ impl EcRegistry {
                 if let Some(seconds) = interval.filter(|n| *n > 0) {
                     config.consolidation_interval_secs = seconds;
                 }
-                fields.insert((collection.to_owned(), field.to_owned()), config);
+                fields.push(config);
             }
         }
-        Ok(())
+        Ok(fields)
     }
 }

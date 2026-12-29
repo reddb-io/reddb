@@ -319,48 +319,82 @@ mod tests {
         assert_eq!(balance(&runtime, id), 100.0);
     }
 
-    /// Amounts were marked as applied before the row was checked, so they were
-    /// lost when a checkpoint had moved the row to disk.
     #[test]
-    fn b359_amounts_stay_pending_when_the_row_is_on_disk() {
+    fn b359_cold_amounts_survive_a_failed_publication_and_apply_once() {
         let directory = tempfile::tempdir().expect("fixture");
         let options = RedDBOptions::persistent(directory.path().join("counters.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
+            .with_background_work(false)
             .with_bounded_disk_residency(true);
         let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
         let runtime = open();
         let id = wallet(&runtime, Value::Float(10.0));
         runtime
-            .ec_add("wallets", "balance", id, 5.0, None)
+            .ec_add("wallets", "balance", id, 7.0, None)
             .expect("add");
-        let check = |runtime: &RedDBRuntime| {
-            assert!(
-                ids(runtime, "wallets").is_empty(),
-                "the row must be on disk"
-            );
-            for _ in 0..2 {
-                let result = runtime
-                    .ec_consolidate("wallets", "balance", None)
-                    .expect("consolidate");
-                assert_eq!((result.transactions_applied, result.errors), (0, 1));
-                assert!(result.error.is_some());
-                let status = runtime.ec_status("wallets", "balance", id);
-                assert_eq!(status.consolidated, 10.0);
-                assert_eq!(
-                    (status.pending_transactions, status.pending_value),
-                    (1, 5.0)
-                );
-            }
-            assert_eq!(
-                handle_ec_consolidate(runtime, "wallets", "balance").status,
-                400
-            );
-            let refused = runtime.ec_add("wallets", "balance", id, 1.0, None);
-            assert!(refused.is_err());
-        };
         runtime.checkpoint().expect("checkpoint");
-        check(&runtime);
         drop(runtime);
-        check(&open());
+
+        let runtime = open();
+        assert!(
+            ids(&runtime, "wallets").is_empty(),
+            "the row must be on disk"
+        );
+        let store = runtime.db().store();
+        store
+            .test_fail_deferred_wal_append
+            .store(true, std::sync::atomic::Ordering::Release);
+        let failed = runtime
+            .ec_consolidate("wallets", "balance", None)
+            .expect("consolidate");
+        assert_eq!((failed.transactions_applied, failed.errors), (0, 1));
+        assert!(failed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("injected row publication failure")));
+        let before = runtime.ec_status("wallets", "balance", id);
+        assert_eq!(
+            (
+                before.consolidated,
+                before.pending_value,
+                before.pending_transactions
+            ),
+            (10.0, 7.0, 1)
+        );
+        drop(store);
+        runtime.checkpoint().expect("checkpoint after rollback");
+        drop(runtime);
+
+        let runtime = open();
+        assert!(ids(&runtime, "wallets").is_empty());
+        assert_eq!(
+            handle_ec_consolidate(&runtime, "wallets", "balance").status,
+            200
+        );
+        assert_eq!(balance(&runtime, id), 17.0);
+        drop(runtime);
+        for _ in 0..2 {
+            let runtime = open();
+            let result = runtime
+                .ec_consolidate("wallets", "balance", Some(id))
+                .expect("retry");
+            assert_eq!((result.transactions_applied, result.errors), (0, 0));
+            let status = runtime.ec_status("wallets", "balance", id);
+            assert_eq!(
+                (status.consolidated, status.pending_transactions),
+                (17.0, 0)
+            );
+            let row = runtime
+                .db()
+                .store()
+                .try_get("wallets", crate::storage::EntityId::new(id), usize::MAX)
+                .expect("read wallet")
+                .expect("wallet");
+            assert_eq!(
+                row.data.as_row().expect("row").get_field("name"),
+                Some(&Value::text("Alice"))
+            );
+            runtime.checkpoint().expect("checkpoint applied amount");
+        }
     }
 }

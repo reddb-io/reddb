@@ -5,6 +5,17 @@ use crate::ec::consolidation::{self, ConsolidationResult, EcStatus};
 use crate::ec::transactions::{self, EcOperation};
 
 impl RedDB {
+    fn counter_runtime(&self) -> Result<Option<crate::RedDBRuntime>, Box<dyn std::error::Error>> {
+        self.runtime
+            .get()
+            .map(|owner| {
+                owner
+                    .upgrade()
+                    .ok_or_else(|| "counter runtime stopped".into())
+            })
+            .transpose()
+    }
+
     /// Add a value to a field via eventual consistency.
     /// In Sync mode, consolidates immediately. In Async mode, queues for background consolidation.
     pub fn ec_add(
@@ -47,6 +58,16 @@ impl RedDB {
         value: f64,
         operation: EcOperation,
     ) -> Result<EntityId, Box<dyn std::error::Error>> {
+        if let Some(runtime) = self.counter_runtime()? {
+            return Ok(EntityId::new(runtime.ec_mutate(
+                collection,
+                field,
+                target_id.raw(),
+                value,
+                operation,
+                None,
+            )?));
+        }
         let config = self.ec_config_or_default(collection, field);
         let tx_collection = config.tx_collection_name();
         consolidation::counter_row(&self.store, &config, target_id.raw())?;
@@ -81,6 +102,9 @@ impl RedDB {
         field: &str,
         target_id: Option<u64>,
     ) -> Result<ConsolidationResult, Box<dyn std::error::Error>> {
+        if let Some(runtime) = self.counter_runtime()? {
+            return Ok(runtime.ec_consolidate(collection, field, target_id)?);
+        }
         let config = self.ec_config_or_default(collection, field);
         consolidation::consolidate(&self.store, &config, target_id)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
@@ -89,33 +113,33 @@ impl RedDB {
     /// Consolidate ALL registered EC fields. Useful before flush().
     /// An error means that some amounts are still pending.
     pub fn ec_consolidate_all(&self) -> Result<u64, Box<dyn std::error::Error>> {
-        let configs = self.ec_registry.all_configs();
-        let mut total = 0u64;
-        let mut failed = None;
-        for config in configs {
-            match consolidation::consolidate(&self.store, &config, None) {
-                Ok(result) => {
-                    total += result.transactions_applied;
-                    failed = failed.or(result.error);
-                }
-                Err(error) => failed = failed.or(Some(error)),
-            }
+        if let Some(runtime) = self.counter_runtime()? {
+            return Ok(runtime.ec_consolidate_all()?);
         }
-        match failed {
-            Some(error) => Err(error.into()),
-            None => Ok(total),
-        }
+        Ok(consolidation::consolidate_all_with(
+            self.ec_registry.all_configs(),
+            |config| consolidation::consolidate(&self.store, config, None),
+        )?)
     }
 
     /// Get the consolidation status for a specific entity's field.
     pub fn ec_status(&self, collection: &str, field: &str, target_id: u64) -> EcStatus {
+        if let Some(runtime) = self.runtime.get().and_then(|owner| owner.upgrade()) {
+            return runtime.ec_status(collection, field, target_id);
+        }
         let config = self.ec_config_or_default(collection, field);
         consolidation::get_ec_status(&self.store, &config, target_id)
     }
 
     /// Register a field for eventual consistency.
     pub fn ec_register(&self, config: EcFieldConfig) {
-        self.ec_registry.register(config);
+        if let Some(owner) = self.runtime.get() {
+            if let Some(runtime) = owner.upgrade() {
+                runtime.ec_register_field(config);
+            }
+        } else {
+            self.ec_registry.register(config);
+        }
     }
 
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {

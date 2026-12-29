@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use super::config::{EcFieldConfig, EcReducer};
 use super::transactions::{
-    mark_transactions_applied, query_pending_transactions, EcOperation, EcTransaction,
+    query_pending_transactions, transaction_updates, EcOperation, EcTransaction,
 };
 use crate::storage::unified::entity::{EntityData, EntityId, UnifiedEntity};
-use crate::storage::unified::store::UnifiedStore;
+use crate::storage::unified::store::{RowPublication, UnifiedStore};
 use reddb_engine::query::records::runtime_row_entity_type;
 use reddb_types::Value;
 
@@ -18,15 +18,44 @@ pub struct ConsolidationResult {
     pub error: Option<String>,
 }
 
-/// Two consolidations at the same time would apply an amount twice or lose it.
-static CONSOLIDATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-
 pub fn consolidate(
     store: &UnifiedStore,
     config: &EcFieldConfig,
     target_id: Option<u64>,
 ) -> Result<ConsolidationResult, String> {
-    let _one_at_a_time = CONSOLIDATION.lock();
+    consolidate_with(store, config, target_id, |rows| {
+        store.publish_rows(rows).map_err(|e| e.to_string())
+    })
+}
+
+pub(crate) fn consolidate_all_with(
+    configs: Vec<EcFieldConfig>,
+    mut consolidate: impl FnMut(&EcFieldConfig) -> Result<ConsolidationResult, String>,
+) -> Result<u64, String> {
+    let mut total = 0;
+    let mut failed = None;
+    for config in configs {
+        match consolidate(&config) {
+            Ok(result) => {
+                total += result.transactions_applied;
+                failed = failed.or(result.error);
+            }
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    failed.map_or(Ok(total), Err)
+}
+
+pub(crate) fn consolidate_with(
+    store: &UnifiedStore,
+    config: &EcFieldConfig,
+    target_id: Option<u64>,
+    mut publish: impl FnMut(RowPublication) -> Result<(), String>,
+) -> Result<ConsolidationResult, String> {
+    if UnifiedStore::deferred_store_wal_capture_active() || store.is_read_only() {
+        return Err("counter consolidation requires a writable, independent publication".into());
+    }
+    let _publication = store.vault_publication_lock.lock();
     let tx_collection = config.tx_collection_name();
     let pending = query_pending_transactions(store, &tx_collection, target_id)?;
 
@@ -43,25 +72,24 @@ pub fn consolidate(
     let mut result = ConsolidationResult::default();
 
     for (tid, transactions) in groups {
-        let ids: Vec<EntityId> = transactions.iter().map(|(eid, _)| *eid).collect();
-        let outcome = counter_row(store, config, tid).and_then(|_| {
-            // Mark applied FIRST — if crash occurs after this but before write,
-            // transactions won't be re-processed (no double-counting).
-            mark_transactions_applied(store, &tx_collection, &ids, true)
-                .and_then(|()| consolidate_record(store, config, tid, &transactions))
-                .inspect_err(|_| {
-                    // The row didn't change, so its amounts have to stay pending.
-                    let _ = mark_transactions_applied(store, &tx_collection, &ids, false);
-                })
-        });
+        let outcome = read_counter_row(store, config, tid, true)
+            .and_then(|entity| consolidate_record(store, config, entity, &transactions))
+            .and_then(&mut publish);
         match outcome {
-            Ok(applied_count) => {
+            Ok(()) => {
                 result.records_consolidated += 1;
-                result.transactions_applied += applied_count;
+                result.transactions_applied += transactions.len() as u64;
             }
             Err(error) => {
                 result.errors += 1;
-                result.error.get_or_insert(error);
+                result.error.get_or_insert_with(|| {
+                    format!(
+                        "counter {}.{} for row {tid} ({} pending). {error}",
+                        config.collection,
+                        config.field,
+                        transactions.len(),
+                    )
+                });
             }
         }
     }
@@ -69,24 +97,33 @@ pub fn consolidate(
     Ok(result)
 }
 
-/// The row a counter can change: a table row in memory that keeps its fields by
-/// name and has a number, or nothing, in the field.
-///
-/// In every other row the new value would be lost without an error (B-359).
-/// Rows created with SQL or over HTTP are among them, until B-360.
 pub(crate) fn counter_row(
     store: &UnifiedStore,
     config: &EcFieldConfig,
     target_id: u64,
 ) -> Result<UnifiedEntity, String> {
+    read_counter_row(store, config, target_id, false)
+}
+
+fn read_counter_row(
+    store: &UnifiedStore,
+    config: &EcFieldConfig,
+    target_id: u64,
+    pending: bool,
+) -> Result<UnifiedEntity, String> {
     let (collection, field) = (&config.collection, &config.field);
     let entity = store
-        .get_collection(collection)
-        .and_then(|manager| manager.get(EntityId::new(target_id)))
+        .try_get(collection, EntityId::new(target_id), usize::MAX)
+        .map_err(|e| format!("can't read row {target_id} in '{collection}': {e}"))?
         .filter(|entity| {
             let live = entity.xmax == 0;
             live && entity.data.as_row().is_some_and(|row| {
-                row.named.is_some()
+                let compact = pending
+                    && row
+                        .schema
+                        .as_ref()
+                        .is_some_and(|schema| schema.len() == row.columns.len());
+                (row.named.is_some() || compact)
                     && runtime_row_entity_type(row) == "table"
                     && matches!(
                         row.get_field(field),
@@ -110,20 +147,16 @@ pub(crate) fn counter_row(
 fn consolidate_record(
     store: &UnifiedStore,
     config: &EcFieldConfig,
-    target_id: u64,
+    entity: UnifiedEntity,
     transactions: &[(EntityId, EcTransaction)],
-) -> Result<u64, String> {
-    if transactions.is_empty() {
-        return Ok(0);
-    }
-
+) -> Result<RowPublication, String> {
     // Find the last SET operation (if any)
     let last_set_idx = transactions
         .iter()
         .rposition(|(_, tx)| tx.operation == EcOperation::Set);
 
     // Determine base value
-    let current_value = read_field_value(store, &config.collection, target_id, &config.field);
+    let current_value = field_value(&entity, &config.field);
     let base_value = if let Some(idx) = last_set_idx {
         transactions[idx].1.value
     } else {
@@ -158,22 +191,47 @@ fn consolidate_record(
         }
     }
 
-    // Write the consolidated value back to the target entity
-    write_field_value(store, config, target_id, new_value)?;
-
-    Ok(transactions.len() as u64)
+    let ids: Vec<_> = transactions.iter().map(|(id, _)| *id).collect();
+    let mut rows = transaction_updates(store, &config.tx_collection_name(), &ids, true, true)?;
+    set_counter_value(&mut rows, store, config, entity, new_value)?;
+    Ok(rows)
 }
 
-fn read_field_value(
+pub(crate) fn set_counter_value(
+    rows: &mut RowPublication,
     store: &UnifiedStore,
-    collection: &str,
-    entity_id: u64,
-    field: &str,
-) -> Option<f64> {
-    let manager = store.get_collection(collection)?;
-    let entity = manager
-        .try_get(EntityId::new(entity_id), usize::MAX)
-        .ok()??;
+    config: &EcFieldConfig,
+    mut entity: UnifiedEntity,
+    new_value: f64,
+) -> Result<(), String> {
+    let target_id = entity.id.raw();
+    let metadata = store
+        .try_get_metadata(&config.collection, entity.id, usize::MAX)
+        .map_err(|e| e.to_string())?;
+    let EntityData::Row(row) = &mut entity.data else {
+        return Err(format!("counter target {target_id} is not a row"));
+    };
+    if let Some(named) = &mut row.named {
+        named.insert(config.field.clone(), Value::Float(new_value));
+    } else {
+        let schema = row
+            .schema
+            .as_mut()
+            .ok_or_else(|| format!("missing schema for counter target {target_id}"))?;
+        if let Some(index) = schema.iter().position(|name| name == &config.field) {
+            row.columns[index] = Value::Float(new_value);
+        } else {
+            std::sync::Arc::make_mut(schema).push(config.field.clone());
+            row.columns.push(Value::Float(new_value));
+        }
+    }
+    entity.field_bloom = reddb_engine::storage::entity::compute_entity_field_bloom(&entity.data);
+    rows.replacements
+        .push((config.collection.clone(), entity, metadata));
+    Ok(())
+}
+
+fn field_value(entity: &UnifiedEntity, field: &str) -> Option<f64> {
     let row = entity.data.as_row()?;
     let value = row.get_field(field)?;
     match value {
@@ -182,30 +240,6 @@ fn read_field_value(
         Value::UnsignedInteger(n) => Some(*n as f64),
         _ => None,
     }
-}
-
-fn write_field_value(
-    store: &UnifiedStore,
-    config: &EcFieldConfig,
-    entity_id: u64,
-    value: f64,
-) -> Result<(), String> {
-    let mut entity = counter_row(store, config, entity_id)?;
-    let manager = store
-        .get_collection(&config.collection)
-        .ok_or_else(|| format!("collection '{}' not found", config.collection))?;
-
-    if let EntityData::Row(ref mut row) = entity.data {
-        if let Some(ref mut named) = row.named {
-            named.insert(config.field.clone(), Value::Float(value));
-        }
-    }
-
-    manager
-        .update(entity)
-        .map_err(|e| format!("update failed: {:?}", e))?;
-
-    Ok(())
 }
 
 /// A status has no place for an error, so an unreadable log only shows here.
@@ -221,7 +255,12 @@ pub(crate) fn pending_for_status(
 }
 
 pub fn get_ec_status(store: &UnifiedStore, config: &EcFieldConfig, target_id: u64) -> EcStatus {
-    let consolidated = read_field_value(store, &config.collection, target_id, &config.field)
+    let _publication = store.vault_publication_lock.lock();
+    let consolidated = store
+        .try_get(&config.collection, EntityId::new(target_id), usize::MAX)
+        .ok()
+        .flatten()
+        .and_then(|entity| field_value(&entity, &config.field))
         .unwrap_or(config.initial_value);
 
     let tx_collection = config.tx_collection_name();

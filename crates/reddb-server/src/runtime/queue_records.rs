@@ -56,17 +56,30 @@ impl QueueRecords {
 
 /// The records of one command as one transaction, if that is not too large.
 pub(super) fn join(records: Vec<ChangeRecord>) -> Vec<ChangeRecord> {
-    if records.len() < 2 || records.len() > MAX_PENDING_RECORDS {
+    if records.len() < 2 {
         return records;
     }
     // The encoded transaction is at most twice as large as its records.
-    let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
-    let bytes: usize = records.iter().map(|record| record.encode().len()).sum();
-    if bytes > limit.min(MAX_PENDING_BYTES) {
+    if !fits_transaction(&records) {
         return records;
     }
     let (term, timestamp) = (records[0].term, records[0].timestamp);
     vec![ChangeRecord::for_transaction(0, timestamp, records).with_term(term)]
+}
+
+pub(super) fn transaction_byte_limit() -> usize {
+    let limit = crate::transport::grpc_max_message_bytes().saturating_sub(64 * 1024) / 4;
+    limit.min(MAX_PENDING_BYTES)
+}
+
+fn fits_transaction(records: &[ChangeRecord]) -> bool {
+    records.len() <= MAX_PENDING_RECORDS
+        && records
+            .iter()
+            .try_fold(transaction_byte_limit(), |remaining, record| {
+                remaining.checked_sub(record.encode().len())
+            })
+            .is_some()
 }
 
 impl Drop for QueueRecords {

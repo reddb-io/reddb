@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::config::EcRegistry;
+use super::config::{EcFieldConfig, EcRegistry};
 use super::consolidation;
 use crate::storage::unified::store::UnifiedStore;
 
@@ -20,6 +20,21 @@ impl EcWorker {
     }
 
     pub fn start(&self, registry: Arc<EcRegistry>, store: Arc<UnifiedStore>) {
+        self.start_when(
+            registry,
+            || true,
+            move |config| consolidation::consolidate(&store, config, None),
+        );
+    }
+
+    pub(crate) fn start_when(
+        &self,
+        registry: Arc<EcRegistry>,
+        can_write: impl Fn() -> bool + Send + 'static,
+        consolidate: impl Fn(&EcFieldConfig) -> Result<consolidation::ConsolidationResult, String>
+            + Send
+            + 'static,
+    ) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -48,8 +63,11 @@ impl EcWorker {
                         break;
                     }
 
-                    for config in &configs {
-                        let error = match consolidation::consolidate(&store, config, None) {
+                    for config in registry.async_configs() {
+                        if !running.load(Ordering::SeqCst) || !can_write() {
+                            break;
+                        }
+                        let error = match consolidate(&config) {
                             Ok(result) => result.error,
                             Err(error) => Some(error),
                         };
@@ -70,12 +88,30 @@ impl EcWorker {
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(handle) = self.handle.lock().take() {
-            handle.thread().unpark();
-            let _ = handle.join();
+            if handle.thread().id() != std::thread::current().id() {
+                handle.thread().unpark();
+                let _ = handle.join();
+            }
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_for_test(&self) {
+        self.handle
+            .lock()
+            .as_ref()
+            .expect("worker")
+            .thread()
+            .unpark();
+    }
+}
+
+impl Drop for EcWorker {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

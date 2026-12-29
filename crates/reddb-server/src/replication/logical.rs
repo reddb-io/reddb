@@ -14,7 +14,7 @@ use crate::runtime::continuous_materialized_view as materialized_view;
 use crate::runtime::keyword_columns;
 use crate::storage::timeseries::hypertable::RowTime;
 use crate::storage::unified::store::RangeCursor;
-use crate::storage::unified::DeferredStoreWalActions;
+use crate::storage::unified::{DeferredStoreWalActions, Metadata};
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
 
@@ -25,6 +25,114 @@ pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VER
 
 pub(crate) type ReplicaProgressPublisher<'a> =
     dyn FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a;
+
+#[derive(Default)]
+struct ReplayUndo {
+    replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
+    indexes: Vec<(String, Vec<UnifiedEntity>, Vec<UnifiedEntity>)>,
+    track_insertions: bool,
+}
+
+impl ReplayUndo {
+    fn publish<T>(&self, publish: impl FnOnce() -> T) -> T {
+        if self.replacements.is_empty() {
+            publish()
+        } else {
+            UnifiedStore::without_deferred_fsyncs(publish)
+        }
+    }
+
+    fn remember(
+        &mut self,
+        store: &UnifiedStore,
+        collection: &str,
+        row: &UnifiedEntity,
+    ) -> RedDBResult<()> {
+        let metadata = store.try_get_metadata(collection, row.id, usize::MAX)?;
+        self.replacements
+            .push((collection.to_owned(), row.clone(), metadata));
+        Ok(())
+    }
+
+    fn restore(self, db: &RedDB, runtime: Option<&crate::RedDBRuntime>) -> RedDBResult<()> {
+        let store = db.store();
+        let mut failure = None;
+        for (collection, row, metadata) in self.replacements.into_iter().rev() {
+            let before = StoreWalAction::upsert_entity(
+                &collection,
+                &row,
+                metadata.as_ref(),
+                store.format_version(),
+            );
+            match store.rollback_staged_keyed_row(&collection, row.id, Some(&before)) {
+                Ok(()) => db.refresh_turbo_vector(&collection, &row),
+                Err(error) => {
+                    if let Some(runtime) = runtime {
+                        let indexes = runtime.index_store_ref();
+                        for index in indexes.list_indices(&collection) {
+                            indexes.drop_index(&index.name, &collection);
+                        }
+                    }
+                    failure.get_or_insert(RedDBError::from(error));
+                }
+            }
+        }
+        if let Some(runtime) = runtime {
+            let indexes = runtime.index_store_ref();
+            for (collection, previous, current) in self.indexes.into_iter().rev() {
+                let restored = current
+                    .iter()
+                    .try_for_each(|row| {
+                        indexes.index_entity_delete(
+                            &collection,
+                            row.id,
+                            &crate::runtime::index_fields_snapshot(row),
+                        )
+                    })
+                    .and_then(|()| {
+                        previous.iter().try_for_each(|row| {
+                            indexes.index_entity_insert(
+                                &collection,
+                                row.id,
+                                &crate::runtime::index_fields_snapshot(row),
+                            )
+                        })
+                    });
+                if let Err(error) = restored {
+                    for index in indexes.list_indices(&collection) {
+                        indexes.drop_index(&index.name, &collection);
+                    }
+                    failure.get_or_insert(RedDBError::Internal(error));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn remove_insertions(
+        store: &UnifiedStore,
+        collections: &[&str],
+        inserted: Vec<(String, Vec<EntityId>)>,
+    ) -> RedDBResult<()> {
+        let mut failure = None;
+        for (collection, ids) in inserted {
+            if collections.binary_search(&collection.as_str()).is_err() {
+                continue;
+            }
+            for id in ids {
+                if let Err(error) = store.rollback_staged_keyed_row(&collection, id, None) {
+                    failure.get_or_insert(RedDBError::from(error));
+                }
+            }
+            if let Some(manager) = store.get_collection(&collection) {
+                if let Err(error) = manager.force_seal() {
+                    failure.get_or_insert_with(|| RedDBError::Internal(error.to_string()));
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
 
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct CatalogCreateOptions {
@@ -1208,12 +1316,16 @@ impl LogicalChangeApplier {
             let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
             let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
             let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
+            let mut has_transaction = false;
+            let mut has_plain_insert = false;
             for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
                 if let Some(members) = tx_members {
+                    has_transaction = true;
                     for member in members {
                         collections.push(member.collection.as_str());
                     }
                 } else {
+                    has_plain_insert |= rec.operation == ChangeOperation::Insert;
                     collections.push(rec.collection.as_str());
                 }
             }
@@ -1240,6 +1352,12 @@ impl LogicalChangeApplier {
                 .collect();
             let snapshot_manager = store.snapshot_manager.get();
             let mut tx_xids: Vec<u64> = Vec::new();
+            let mut undo = ReplayUndo {
+                track_insertions: has_plain_insert
+                    && (has_transaction || publish_progress.is_some()),
+                ..Default::default()
+            };
+            let mut prior_cursor = None;
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             if let Some(rt) = &runtime {
                 for &coll in &collections {
@@ -1266,6 +1384,7 @@ impl LogicalChangeApplier {
                                 tx_xid,
                                 None,
                                 Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                                Some(&mut undo),
                             )
                             .map_err(|source| {
                                 LogicalApplyError::Apply {
@@ -1286,6 +1405,7 @@ impl LogicalChangeApplier {
                             None,
                             None,
                             Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                            Some(&mut undo),
                         )
                         .map_err(|source| LogicalApplyError::Apply {
                             lsn: rec.lsn,
@@ -1294,6 +1414,15 @@ impl LogicalChangeApplier {
                     }
                 }
                 if let Some(range_id) = position {
+                    if !undo.replacements.is_empty() {
+                        let previous = store.range_cursor(&last_rec.collection, range_id).map_err(
+                            |error| LogicalApplyError::Apply {
+                                lsn: last_rec.lsn,
+                                source: error.into(),
+                            },
+                        )?;
+                        prior_cursor = Some((range_id, previous));
+                    }
                     let cursor = last_rec.ownership_epoch.map(|epoch| RangeCursor {
                         epoch,
                         term: last_rec.term,
@@ -1309,49 +1438,33 @@ impl LogicalChangeApplier {
                 }
                 Ok(())
             })();
-            let wal_actions = capture.finish();
-            if let Err(err) = apply_res {
-                if let Some(manager) = snapshot_manager {
-                    for xid in tx_xids {
-                        manager.rollback(xid);
+            let mut wal_actions = capture.finish();
+            let inserted = if undo.track_insertions {
+                wal_actions.take_inserted()
+            } else {
+                Vec::new()
+            };
+            let commit_under_lock = publish_progress.is_some() || !undo.replacements.is_empty();
+            let published = apply_res.and_then(|()| {
+                let result = undo.publish(|| {
+                    if let Some(publish) = publish_progress {
+                        return publish(wal_actions).map(|()| None);
                     }
-                }
-                if let Some(rt) = &runtime {
-                    for &coll in &collections {
-                        rt.invalidate_result_cache_for_table(coll);
+                    if commit_under_lock {
+                        store
+                            .append_deferred_store_wal_actions(wal_actions)
+                            .map(|()| None)
+                    } else {
+                        store.enqueue_deferred_store_wal_actions(wal_actions)
                     }
-                }
-                return Err(err);
-            }
-            if let Some(publish_progress) = publish_progress {
-                if let Err(source) = publish_progress(wal_actions) {
-                    if let Some(manager) = snapshot_manager {
-                        for xid in tx_xids {
-                            manager.rollback(xid);
-                        }
-                    }
-                    return Err(LogicalApplyError::Apply {
-                        lsn: last_rec.lsn,
-                        source,
-                    });
-                }
-                if let Some(manager) = snapshot_manager {
-                    for xid in tx_xids {
-                        manager.commit(xid);
-                    }
-                }
-                drop(_storage_publication);
-                drop(_topology);
-                drop(_publication);
-                if let Some(rt) = &runtime {
-                    for &coll in &collections {
-                        rt.invalidate_result_cache_for_table(coll);
-                    }
-                }
-                self.publish_applied(last_rec, last_hash);
-                return Ok((to_apply.len(), None));
-            }
-            let pending_wal = match store.enqueue_deferred_store_wal_actions(wal_actions) {
+                    .map_err(|error| RedDBError::Internal(error.to_string()))
+                });
+                result.map_err(|source| LogicalApplyError::Apply {
+                    lsn: last_rec.lsn,
+                    source,
+                })
+            });
+            let pending_wal = match published {
                 Ok(pending) => pending,
                 Err(error) => {
                     if let Some(manager) = snapshot_manager {
@@ -1359,15 +1472,39 @@ impl LogicalChangeApplier {
                             manager.rollback(xid);
                         }
                     }
-                    return Err(LogicalApplyError::Apply {
-                        lsn: last_rec.lsn,
-                        source: RedDBError::Internal(error.to_string()),
-                    });
+                    let restored = undo.restore(db, runtime.as_ref());
+                    let removed = ReplayUndo::remove_insertions(&store, &collections, inserted);
+                    if let Some(rt) = &runtime {
+                        for &coll in &collections {
+                            rt.invalidate_result_cache_for_table(coll);
+                        }
+                    }
+                    if let Some((range_id, cursor)) = prior_cursor {
+                        let _discard =
+                            crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                        store
+                            .stage_range_cursor(&last_rec.collection, range_id, cursor)
+                            .map_err(|error| LogicalApplyError::Apply {
+                                lsn: last_rec.lsn,
+                                source: error.into(),
+                            })?;
+                    }
+                    restored
+                        .and(removed)
+                        .map_err(|source| LogicalApplyError::Apply {
+                            lsn: last_rec.lsn,
+                            source,
+                        })?;
+                    return Err(error);
                 }
             };
             if let Some(manager) = snapshot_manager {
                 for &xid in &tx_xids {
-                    manager.note_logged(xid);
+                    if commit_under_lock {
+                        manager.commit(xid);
+                    } else {
+                        manager.note_logged(xid);
+                    }
                 }
             }
             // Release `vault_publication_lock` and index topology guards before
@@ -1391,11 +1528,11 @@ impl LogicalChangeApplier {
                 }
             }
             #[cfg(test)]
-            if let Some(rt) = &runtime {
+            if let Some(rt) = runtime.as_ref().filter(|_| !commit_under_lock) {
                 rt.index_store_ref()
                     .mutation_test_hook("", crate::runtime::MutationTestPhase::LoggedBeforeCommit);
             }
-            if let Some(manager) = snapshot_manager {
+            if let Some(manager) = snapshot_manager.filter(|_| !commit_under_lock) {
                 for xid in tx_xids {
                     manager.commit(xid);
                 }
@@ -1444,7 +1581,15 @@ impl LogicalChangeApplier {
     ) -> Result<(), LogicalApplyError> {
         let result = if let Some(publish_progress) = publish_progress {
             assert_eq!(record.operation, ChangeOperation::Insert);
-            Self::apply_member(db, record, &self.metrics, None, Some(publish_progress))
+            Self::apply_member_inner(
+                db,
+                record,
+                &self.metrics,
+                None,
+                Some(publish_progress),
+                None,
+                None,
+            )
         } else {
             Self::apply_record_with_metrics(db, record, mode, &self.metrics)
         };
@@ -1486,17 +1631,7 @@ impl LogicalChangeApplier {
                 "replicated catalog creation requires a transaction envelope".into(),
             ));
         }
-        Self::apply_member(db, record, metrics, None, None)
-    }
-
-    fn apply_member(
-        db: &RedDB,
-        record: &ChangeRecord,
-        metrics: &ReplicaApplyMetrics,
-        transaction_xid: Option<u64>,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-    ) -> RedDBResult<()> {
-        Self::apply_member_inner(db, record, metrics, transaction_xid, publish_progress, None)
+        Self::apply_member_inner(db, record, metrics, None, None, None, None)
     }
 
     fn apply_member_inner(
@@ -1510,6 +1645,7 @@ impl LogicalChangeApplier {
             bool,
             &mut crate::runtime::TimeseriesBatchInterner,
         )>,
+        mut undo: Option<&mut ReplayUndo>,
     ) -> RedDBResult<()> {
         if db.options().read_only {
             return Err(RedDBError::InvalidOperation(
@@ -1639,7 +1775,7 @@ impl LogicalChangeApplier {
                 .get_collection(&record.collection)
                 .map(|manager| manager.query_all(|_| true))
                 .unwrap_or_default(),
-            _ if publish_progress.is_some() => store
+            _ if publish_progress.is_some() || undo.is_some() => store
                 .try_get(
                     &record.collection,
                     EntityId::new(record.entity_id),
@@ -1653,6 +1789,17 @@ impl LogicalChangeApplier {
                 .into_iter()
                 .collect(),
         };
+        if transaction_xid.is_none() {
+            let track_insert = undo.as_ref().is_some_and(|undo| undo.track_insertions);
+            if (previous.is_empty() && !track_insert)
+                || !matches!(
+                    record.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update
+                )
+            {
+                undo = None;
+            }
+        }
         // A local transaction that is still open may have marked a version. The
         // mark of this change replaces it: `COMMIT` of that transaction then
         // finds that somebody came before it, and is refused.
@@ -1711,12 +1858,14 @@ impl LogicalChangeApplier {
                     .map_err(|err| RedDBError::Internal(err.to_string()))?
                     .filter(|head| {
                         one_version
-                            && head.id != entity.id
+                            && (head.id != entity.id || head.id == entity.logical_id())
                             && !is_aborted(head.xmin)
                             && !is_open(head.xmin)
                     });
                 if let Some(head) = head {
-                    previous.push(head);
+                    if head.id != entity.id {
+                        previous.push(head);
+                    }
                 } else {
                     // Scan both resident segments AND the paged disk base so MVCC
                     // updates after a checkpoint/restart still supersede the prior
@@ -1929,6 +2078,7 @@ impl LogicalChangeApplier {
                     }
                 }
 
+                let replaced = previous.iter().find(|old| old.id == entity.id);
                 // Issue #813 — MVCC table-row supersession on the replica.
                 //
                 // Reuse `previous` (populated under `vault_publication_lock`
@@ -1951,6 +2101,12 @@ impl LogicalChangeApplier {
                             .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
                         let mut changed = Vec::with_capacity(stale.len());
                         for mut version in stale {
+                            if let Some(undo) = undo.as_deref_mut().filter(|undo| {
+                                replaced.is_some()
+                                    || (undo.track_insertions && transaction_xid.is_none())
+                            }) {
+                                undo.remember(&store, &record.collection, &version)?;
+                            }
                             note_contested(&version);
                             version.set_xmax(superseding_xid);
                             manager
@@ -1969,8 +2125,10 @@ impl LogicalChangeApplier {
                     &record.collection,
                     [&entity],
                 );
-                let exists = previous.iter().any(|old| old.id == entity.id);
-                if exists {
+                if let Some(replaced) = replaced {
+                    if let Some(undo) = undo.as_deref_mut() {
+                        undo.remember(&store, &record.collection, replaced)?;
+                    }
                     let manager = store
                         .get_collection(&record.collection)
                         .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
@@ -2073,6 +2231,13 @@ impl LogicalChangeApplier {
                             entity.id,
                             &crate::runtime::index_fields_snapshot(entity),
                         )?;
+                    }
+                    if let Some(undo) = undo {
+                        previous.retain(|old| {
+                            !is_aborted(old.xmin) && (old.xmax == 0 || is_aborted(old.xmax))
+                        });
+                        undo.indexes
+                            .push((record.collection.clone(), previous, current));
                     }
                     Ok(())
                 })()
@@ -2272,10 +2437,11 @@ impl LogicalChangeApplier {
         let _storage = store.vault_publication_lock.lock();
         let manager = store.snapshot_manager.get();
         let xid = manager.map(|manager| manager.begin());
+        let mut undo = ReplayUndo::default();
         let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
         let applied = (|| -> RedDBResult<()> {
             for member in &members {
-                Self::apply_member(db, member, metrics, xid, None)?;
+                Self::apply_member_inner(db, member, metrics, xid, None, None, Some(&mut undo))?;
                 #[cfg(test)]
                 if std::ptr::eq(member, &members[0]) {
                     let barrier = metrics
@@ -2289,8 +2455,8 @@ impl LogicalChangeApplier {
                     }
                 }
             }
-            store
-                .append_deferred_store_wal_actions(capture.finish())
+            let actions = capture.finish();
+            undo.publish(|| store.append_deferred_store_wal_actions(actions))
                 .map_err(|error| RedDBError::Internal(error.to_string()))
         })();
         match applied {
@@ -2304,13 +2470,13 @@ impl LogicalChangeApplier {
                 if let (Some(manager), Some(xid)) = (manager, xid) {
                     manager.rollback(xid);
                 }
-                if let Some(indexes) = indexes {
-                    for member in &members {
-                        for index in indexes.list_indices(&member.collection) {
-                            indexes.drop_index(&index.name, &member.collection);
-                        }
+                let restored = undo.restore(db, runtime.as_ref());
+                if let Some(runtime) = &runtime {
+                    for collection in collections {
+                        runtime.invalidate_result_cache_for_table(collection);
                     }
                 }
+                restored?;
                 Err(error)
             }
         }
@@ -2711,6 +2877,502 @@ mod tests {
         assert_eq!(live(&db), expected);
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
+    }
+
+    #[test]
+    fn failed_same_id_replay_restores_the_secondary_index() {
+        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
+        receiver
+            .execute_query("CREATE TABLE users (balance INT)")
+            .expect("table");
+        receiver
+            .execute_query("CREATE INDEX by_balance ON users (balance) USING BTREE")
+            .expect("index");
+        let db = receiver.db();
+        let change = |lsn, operation, value| {
+            let mut row = table_row_entity(1);
+            row.data = EntityData::Row(RowData::with_names(
+                vec![Value::Integer(value)],
+                vec!["balance".to_owned()],
+            ));
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                operation,
+                "users",
+                "row",
+                &row,
+                db.store().format_version(),
+                None,
+            )
+        };
+        let check = |expected: [usize; 2]| {
+            assert!(receiver
+                .index_store_ref()
+                .list_indices("users")
+                .iter()
+                .any(|index| index.name == "by_balance"));
+            let counts = [10, 17].map(|value| {
+                receiver
+                    .execute_query(&format!(
+                        "SELECT balance FROM users WHERE balance = {value}"
+                    ))
+                    .expect("indexed read")
+                    .result
+                    .records
+                    .len()
+            });
+            assert_eq!(counts, expected);
+        };
+        LogicalChangeApplier::new(0)
+            .apply(
+                &db,
+                &change(1, ChangeOperation::Insert, 10),
+                ApplyMode::Replica,
+            )
+            .expect("original row");
+        check([1, 0]);
+        let tx =
+            ChangeRecord::for_transaction(2, 102, vec![change(2, ChangeOperation::Update, 17)]);
+        db.store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        LogicalChangeApplier::new(1)
+            .apply(&db, &tx, ApplyMode::Replica)
+            .expect_err("refuse publication");
+        check([1, 0]);
+        LogicalChangeApplier::new(1)
+            .apply(&db, &tx, ApplyMode::Replica)
+            .expect("retry");
+        check([0, 1]);
+    }
+
+    #[test]
+    fn failed_same_id_counter_replay_restores_rows_and_progress_after_restart() {
+        use crate::ec::{config::EcFieldConfig, consolidation};
+        use crate::replication::ReplicationConfig;
+        use crate::{RedDBOptions, RedDBRuntime};
+
+        for (batch, progress) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().expect("directory");
+            let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+                .with_background_work(false)
+                .with_replica_loop_enabled(false)
+                .with_auto_checkpoint(0);
+            let config = EcFieldConfig::new("wallets", "balance");
+            let log = config.tx_collection_name();
+            let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            let id = seed
+                .db()
+                .row("wallets", vec![("balance", Value::Float(10.0))])
+                .save()
+                .expect("wallet");
+            let tx = seed
+                .ec_add("wallets", "balance", id.raw(), 7.0, None)
+                .expect("add");
+            let store = seed.db().store();
+            store
+                .set_metadata(
+                    "wallets",
+                    id,
+                    metadata_from_json(&crate::json!({"source":"before"})).expect("metadata"),
+                )
+                .expect("old metadata");
+            let mut members = Vec::new();
+            let prepared =
+                consolidation::consolidate_with(&store, &config, Some(id.raw()), |rows| {
+                    for (collection, row, _) in rows.replacements {
+                        members.push(change_record_from_entity(
+                            2,
+                            102,
+                            ChangeOperation::Update,
+                            collection,
+                            "row",
+                            &row,
+                            store.format_version(),
+                            Some(crate::json!({"source":"after"})),
+                        ));
+                    }
+                    Ok(())
+                })
+                .expect("prepare changes");
+            assert_eq!(prepared.errors, 0);
+            assert_eq!(members.len(), 2);
+            let first = ChangeRecord::for_transaction(2, 102, members.clone());
+            let second = ChangeRecord::for_transaction(3, 103, members);
+            let wave = [first, second];
+            seed.checkpoint().expect("save pending amount");
+            drop(store);
+            drop(seed);
+
+            let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+            let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
+            let check = |receiver: &RedDBRuntime, applied: bool| {
+                let status = receiver.ec_status("wallets", "balance", id.raw());
+                assert_eq!(
+                    (status.consolidated, status.pending_transactions),
+                    if applied { (17.0, 0) } else { (10.0, 1) }
+                );
+                let store = receiver.db().store();
+                let (marker, metadata) = store
+                    .try_get_with_metadata(&log, EntityId::new(tx), usize::MAX)
+                    .expect("read amount")
+                    .expect("amount");
+                assert_eq!(
+                    marker.data.as_row().expect("row").get_field("applied"),
+                    Some(&Value::Boolean(applied))
+                );
+                assert_eq!(metadata.is_some(), applied);
+                let metadata = store
+                    .try_get_metadata("wallets", id, usize::MAX)
+                    .expect("read metadata")
+                    .expect("wallet metadata");
+                let source = if applied { "after" } else { "before" };
+                assert_eq!(
+                    crate::application::entity::metadata_to_json(&metadata),
+                    crate::json!({"source": source})
+                );
+            };
+            let replay = |receiver: &RedDBRuntime, applier: &LogicalChangeApplier| {
+                let db = receiver.db();
+                if !batch {
+                    return applier.apply(&db, &wave[0], ApplyMode::Replica).map(|_| ());
+                }
+                let mut publish = |actions| {
+                    db.store()
+                        .publish_replica_control_with_wal(
+                            &[],
+                            &crate::json!({"last_applied_lsn": 3}),
+                            actions,
+                        )
+                        .map_err(RedDBError::from)
+                };
+                let publish = progress.then_some(&mut publish as &mut ReplicaProgressPublisher<'_>);
+                applier
+                    .apply_replica_batch_with_progress(&db, &wave, None, publish)
+                    .map(|_| ())
+            };
+
+            let receiver = open();
+            check(&receiver, false);
+            let prior = receiver.current_durable_logical_lsn();
+            let applier = LogicalChangeApplier::new(1);
+            receiver
+                .db()
+                .store()
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            replay(&receiver, &applier).expect_err("refuse publication");
+            assert!(!receiver
+                .db()
+                .store()
+                .test_fail_deferred_wal_append
+                .load(Ordering::Acquire));
+            assert_eq!(applier.last_applied_lsn(), 1);
+            assert_eq!(receiver.current_durable_logical_lsn(), prior);
+            check(&receiver, false);
+            receiver.checkpoint().expect("save after failed replay");
+            drop(receiver);
+            let receiver = open();
+            check(&receiver, false);
+            assert_eq!(receiver.current_durable_logical_lsn(), prior);
+            for _ in 0..2 {
+                let applier = LogicalChangeApplier::new(1);
+                replay(&receiver, &applier).expect("retry with a fresh applier");
+                assert_eq!(applier.last_applied_lsn(), if batch { 3 } else { 2 });
+                check(&receiver, true);
+            }
+            drop(receiver);
+            let receiver = open();
+            check(&receiver, true);
+            if progress {
+                assert_eq!(receiver.current_durable_logical_lsn(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
+        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
+        let db = receiver.db();
+        let store = db.store();
+        let change = |id, logical_id| {
+            let mut row = table_row_entity(id);
+            row.set_logical_id(EntityId::new(logical_id));
+            let op = if id == logical_id {
+                ChangeOperation::Insert
+            } else {
+                ChangeOperation::Update
+            };
+            change_record_from_entity(
+                id,
+                100 + id,
+                op,
+                "users",
+                "row",
+                &row,
+                store.format_version(),
+                None,
+            )
+        };
+        let applier = LogicalChangeApplier::new(0);
+        applier
+            .apply(&db, &change(1, 1), ApplyMode::Replica)
+            .expect("original");
+        let wave = [
+            change(2, 2),
+            change(3, 1),
+            ChangeRecord::for_transaction(4, 104, vec![change(4, 4)]),
+        ];
+        let mut refused = false;
+        let mut publish = |_: DeferredStoreWalActions| {
+            refused = true;
+            Err(RedDBError::Internal("refused progress".into()))
+        };
+        applier
+            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+            .expect_err("refuse publication");
+        assert!(refused);
+        assert_eq!(applier.last_applied_lsn(), 1);
+        let original = store
+            .try_get("users", EntityId::new(1), usize::MAX)
+            .expect("read")
+            .expect("original");
+        assert_eq!(original.xmax, 0);
+        for id in 2..=4 {
+            assert!(store
+                .try_get("users", EntityId::new(id), usize::MAX)
+                .expect("read")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn failed_mixed_counter_replay_removes_new_marker_before_restart_and_retry() {
+        check_counter_replay_after_refused_progress(2);
+    }
+
+    #[test]
+    fn failed_plain_counter_replay_removes_new_marker_before_restart_and_retry() {
+        check_counter_replay_after_refused_progress(1);
+    }
+
+    fn check_counter_replay_after_refused_progress(batch_len: usize) {
+        use crate::ec::transactions::{set_applied, transaction_row, EcOperation};
+        use crate::ec::{config::EcFieldConfig, consolidation};
+        use crate::replication::ReplicationConfig;
+        use crate::storage::unified::store::RowPublication;
+        use crate::{RedDBOptions, RedDBRuntime};
+
+        let dir = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+            .with_background_work(false)
+            .with_replica_loop_enabled(false)
+            .with_auto_checkpoint(0);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        let id = seed
+            .db()
+            .row("wallets", vec![("balance", Value::Float(10.0))])
+            .save()
+            .expect("wallet");
+        let store = seed.db().store();
+        let config = EcFieldConfig::new("wallets", "balance");
+        let log = config.tx_collection_name();
+        let marker = transaction_row(
+            &store,
+            &log,
+            id.raw(),
+            "balance",
+            7.0,
+            EcOperation::Add,
+            None,
+        );
+        let wallet = store
+            .try_get("wallets", id, usize::MAX)
+            .expect("read wallet")
+            .expect("wallet");
+        let mut applied = marker.clone();
+        set_applied(&mut applied, true, true).expect("mark applied");
+        let mut rows = RowPublication {
+            replacements: vec![(log.clone(), applied, None)],
+            ..Default::default()
+        };
+        consolidation::set_counter_value(&mut rows, &store, &config, wallet, 17.0)
+            .expect("prepare consolidation");
+        let change = |lsn, op, collection: &str, row: &UnifiedEntity| {
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                op,
+                collection,
+                "row",
+                row,
+                store.format_version(),
+                None,
+            )
+        };
+        let members = rows
+            .replacements
+            .iter()
+            .map(|(collection, row, _)| change(3, ChangeOperation::Update, collection, row))
+            .collect();
+        let wave = [
+            change(2, ChangeOperation::Insert, &log, &marker),
+            ChangeRecord::for_transaction(3, 103, members),
+        ];
+        let batch = &wave[..batch_len];
+        seed.checkpoint().expect("save wallet");
+        drop(store);
+        drop(seed);
+
+        let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+        let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
+        let check = |receiver: &RedDBRuntime, balance: f64, pending: u64, applied: Option<bool>| {
+            let status = receiver.ec_status("wallets", "balance", id.raw());
+            assert_eq!(status.consolidated, balance);
+            assert_eq!(status.pending_transactions, pending);
+            let row = receiver
+                .db()
+                .store()
+                .try_get(&log, marker.id, usize::MAX)
+                .expect("read marker");
+            if let Some(applied) = applied {
+                assert_eq!(
+                    row.expect("marker")
+                        .data
+                        .as_row()
+                        .expect("row")
+                        .get_field("applied"),
+                    Some(&Value::Boolean(applied))
+                );
+            } else {
+                assert!(row.is_none());
+            }
+        };
+        let replay =
+            |receiver: &RedDBRuntime, applier: &LogicalChangeApplier, records: &[ChangeRecord]| {
+                let db = receiver.db();
+                let last_lsn = records.last().expect("nonempty batch").lsn;
+                let mut publish = |actions| {
+                    db.store()
+                        .publish_replica_control_with_wal(
+                            &[],
+                            &crate::json!({"last_applied_lsn": last_lsn}),
+                            actions,
+                        )
+                        .map_err(RedDBError::from)
+                };
+                applier.apply_replica_batch_with_progress(&db, records, None, Some(&mut publish))
+            };
+
+        let receiver = open();
+        check(&receiver, 10.0, 0, None);
+        let prior = receiver.current_durable_logical_lsn();
+        for _ in 0..2 {
+            let applier = LogicalChangeApplier::new(1);
+            let store = receiver.db().store();
+            store
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            replay(&receiver, &applier, batch).expect_err("refuse progress publication");
+            assert!(!store.test_fail_deferred_wal_append.load(Ordering::Acquire));
+            assert_eq!(applier.last_applied_lsn(), 1);
+            assert_eq!(receiver.current_durable_logical_lsn(), prior);
+            check(&receiver, 10.0, 0, None);
+        }
+        receiver
+            .checkpoint()
+            .expect("save after refused publication");
+        drop(receiver);
+        let receiver = open();
+        assert_eq!(receiver.current_durable_logical_lsn(), prior);
+        check(&receiver, 10.0, 0, None);
+        let applier = LogicalChangeApplier::new(1);
+        assert_eq!(
+            replay(&receiver, &applier, batch).expect("retry"),
+            batch_len
+        );
+        if batch_len == 1 {
+            assert_eq!(applier.last_applied_lsn(), 2);
+            check(&receiver, 10.0, 1, Some(false));
+            assert_eq!(
+                replay(&receiver, &applier, &wave[1..]).expect("consolidate"),
+                1
+            );
+        }
+        assert_eq!(applier.last_applied_lsn(), 3);
+        check(&receiver, 17.0, 0, Some(true));
+        drop(receiver);
+        let receiver = open();
+        assert_eq!(receiver.current_durable_logical_lsn(), 3);
+        check(&receiver, 17.0, 0, Some(true));
+    }
+
+    #[test]
+    fn replay_of_existing_counter_markers_walks_versions_once_per_collection() {
+        use crate::ec::{config::EcFieldConfig, consolidation};
+        use crate::storage::unified::store::ROW_VERSION_WALKS;
+        use crate::{RedDBOptions, RedDBRuntime};
+
+        let dir = tempfile::tempdir().expect("directory");
+        let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+            .with_background_work(false)
+            .with_auto_checkpoint(0);
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        let id = seed
+            .db()
+            .row("wallets", vec![("balance", Value::Float(10.0))])
+            .save()
+            .expect("wallet");
+        let add = || {
+            for _ in 0..100 {
+                seed.ec_add("wallets", "balance", id.raw(), 1.0, None)
+                    .expect("add");
+            }
+        };
+        add();
+        let history = seed
+            .ec_consolidate("wallets", "balance", Some(id.raw()))
+            .expect("history");
+        assert_eq!(history.transactions_applied, 100);
+        add();
+        let config = EcFieldConfig::new("wallets", "balance");
+        let store = seed.db().store();
+        let mut members = Vec::new();
+        consolidation::consolidate_with(&store, &config, Some(id.raw()), |rows| {
+            for (collection, row, _) in rows.replacements {
+                members.push(change_record_from_entity(
+                    1,
+                    101,
+                    ChangeOperation::Update,
+                    collection,
+                    "row",
+                    &row,
+                    store.format_version(),
+                    None,
+                ));
+            }
+            Ok(())
+        })
+        .expect("prepare consolidation");
+        assert_eq!(members.len(), 101);
+        let tx = ChangeRecord::for_transaction(1, 101, members);
+        seed.checkpoint().expect("save history and pending markers");
+        drop(store);
+        drop(seed);
+
+        let receiver = RedDBRuntime::with_options(options).expect("receiver");
+        ROW_VERSION_WALKS.with(|walks| walks.set(0));
+        LogicalChangeApplier::new(0)
+            .apply(&receiver.db(), &tx, ApplyMode::Replica)
+            .expect("apply consolidation");
+        let walks = ROW_VERSION_WALKS.with(|walks| walks.get());
+        assert!(walks <= 2, "{walks} walks for two collections");
+        let status = receiver.ec_status("wallets", "balance", id.raw());
+        assert_eq!(
+            (status.consolidated, status.pending_transactions),
+            (210.0, 0)
+        );
     }
 
     #[test]
