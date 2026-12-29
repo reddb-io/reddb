@@ -32,6 +32,7 @@ pub mod stateless_router;
 pub mod strict_durability;
 pub mod supervisor;
 pub mod topology;
+pub mod voter_reconfig;
 
 pub use archive_recovery::{
     recover_archive_replica, ArchiveRecoveryError, ArchiveRecoveryMode, ArchiveRecoveryOutcome,
