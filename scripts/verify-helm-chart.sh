@@ -119,6 +119,12 @@ for mode in cluster primary-replica serverless; do
   assert_template_fails 'existingClaim requires mode=standalone' \
     -f "${CHART}/ci/${mode}-values.yaml" --set primary.persistence.existingClaim=restored
 done
+for override in storage.profile=cluster storage.preset=primary-replica-dev \
+    'config.extraArgs[0]=--topology=server-less' \
+    'config.extraEnv[0].name=REDDB_STORAGE_PROFILE,config.extraEnv[0].value=Clus_ter'; do
+  assert_template_fails 'existingClaim requires standalone storage' "${VAULT[@]}" \
+    --set primary.persistence.existingClaim=restored --set "$override"
+done
 for conflict in enabled=false storageClass=fast size=8Gi 'accessModes[0]=ReadWriteMany' annotations.owner=test; do
   assert_template_fails 'existingClaim requires' "${VAULT[@]}" \
     --set primary.persistence.existingClaim=restored --set "primary.persistence.${conflict}"

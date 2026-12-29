@@ -357,6 +357,13 @@ Validate the deployment mode and fail-closed security contracts.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if $persistence.existingClaim -}}
+{{- range $mode := $storageModes -}}
+{{- if not (has (include "reddb.normalizeStorageMode" $mode) (list "" "standalone" "embedded")) -}}
+{{- fail "primary.persistence.existingClaim requires standalone storage. Check storage.preset, storage.profile, config.extraEnv and config.extraArgs" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if and (has "serverless" $storageModes) (has "cluster" $storageModes) -}}
 {{- fail "cluster and serverless cannot be combined. Check mode, storage.preset, storage.profile, config.extraEnv and config.extraArgs" -}}
 {{- end -}}

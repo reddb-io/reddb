@@ -65,6 +65,10 @@ kubectl get secret reddb-auth -o jsonpath='{.data.password}' | base64 -d
 
 ## Use an existing claim for a standalone writer
 
+Use chart **0.5.1 or newer**. Check the chart version with
+`helm show chart ./charts/reddb` before restoring data. The older release
+in Quick Start ignores this setting and can provision an empty volume.
+
 Set `primary.persistence.existingClaim` to the name of a PersistentVolumeClaim
 in the release namespace. The writer mounts it at `/data`. The chart leaves
 creation, resizing and deletion of the claim to its owner.
@@ -83,6 +87,9 @@ default behavior of creating a claim from the StatefulSet template.
 
 Before mounting a restored volume, stop the previous writer, verify the
 database path (default `/data/data.rdb`) and supply the original vault key.
+Keep the original admin credentials and reference their matching Secret via
+`auth.existingSecret`. An initialized database skips bootstrap, so a generated
+password for a fresh release will not reset the stored password.
 Only one writer may use the claim. Helm cannot verify its contents or ownership.
 Switching between a claim template and a named claim changes an immutable
 StatefulSet field. Plan a migration with a verified backup and a new
