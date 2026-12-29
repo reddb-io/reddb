@@ -2401,6 +2401,9 @@ impl RedDBRuntime {
         let cache_settings = self.ask_answer_cache_settings();
         let cache_mode = ask_cache_mode(&ask.cache)?;
         let source_dependencies = ask_source_dependencies(&ask_context);
+        // The provider only needs the rendered prompt, source bytes and cache keys.
+        drop(ask_context);
+        drop(sources_flat_json);
         let cache_caller = super::statement_frame::answer_cache_caller();
 
         let live_streaming = stream_emit.is_some();
@@ -3152,15 +3155,16 @@ impl RedDBRuntime {
         spend: &Spend,
     ) -> RedDBResult<RuntimeQueryResult> {
         crate::runtime::ask_progress::tool(crate::runtime::agent_tools::FINAL_QUERY_TOOL);
-        let executed = self.execute_planner_candidate(scope, candidate_rql, candidate_params)?;
-        let (mut sources_flat_json, mut source_urns, source_payloads) =
-            planner_sources_from_result(&executed.result);
-        let mut sources_flat_bytes =
-            crate::json::to_vec(&sources_flat_json).unwrap_or_else(|_| b"[]".to_vec());
+        let rows = self
+            .execute_planner_candidate(scope, candidate_rql, candidate_params)?
+            .result
+            .records;
+        let (mut sources_flat_json, mut source_urns, sources_bytes) =
+            planner_sources_from_rows(rows, settings.max_sources_bytes as usize)?;
         let sources_count = source_urns.len();
 
         let synthesis_prompt =
-            build_planner_synthesis_prompt(question, candidate_rql, &source_payloads);
+            build_planner_synthesis_prompt(question, candidate_rql, &sources_flat_json);
         let sources_fingerprint = format!("{}\n{}", candidate_rql, source_urns.join(","));
 
         // Cost guard (pre-call) â€” unchanged machinery.
@@ -3170,7 +3174,7 @@ impl RedDBRuntime {
         let planned_cost_usd = estimate_ask_cost_usd(prompt_tokens, settings.max_completion_tokens);
         let usage = crate::runtime::ai::cost_guard::Usage {
             prompt_tokens,
-            sources_bytes: saturating_u32(sources_flat_bytes.len()),
+            sources_bytes: saturating_u32(sources_bytes),
             estimated_cost_usd: planned_cost_usd,
             ..Default::default()
         };
@@ -3198,7 +3202,7 @@ impl RedDBRuntime {
                 synth_model,
                 &synthesis_prompt,
                 sources_count,
-                sources_flat_bytes.len(),
+                sources_bytes,
                 requested_mode,
                 &sources_fingerprint,
                 ask,
@@ -3229,6 +3233,8 @@ impl RedDBRuntime {
             )
         })?;
 
+        drop(synthesis_prompt);
+        drop(sources_fingerprint);
         let review = ask_review::Review {
             runtime: self,
             spend,
@@ -3246,10 +3252,9 @@ impl RedDBRuntime {
             &mut sources_flat_json,
             &mut source_urns,
         )?;
-        if source_urns.len() != sources_count {
-            sources_flat_bytes = crate::json::to_vec(&sources_flat_json)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        }
+        let sources_flat_bytes = crate::json::to_vec(&sources_flat_json)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        drop(sources_flat_json);
         let sources_count = source_urns.len();
         let citations_json =
             citations_to_json(&synthesized.citation_result.citations, &source_urns);
@@ -6148,23 +6153,31 @@ fn planner_observation_summary_json(output: &str) -> crate::json::Value {
     crate::json::Value::Object(summary)
 }
 
-/// Turn the auto-executed result rows into `sources_flat` (JSON array),
-/// their parallel URNs (aligned by index for citation resolution), and
-/// per-row payload strings for the synthesis prompt.
-fn planner_sources_from_result(
-    result: &UnifiedResult,
-) -> (crate::json::Value, Vec<String>, Vec<String>) {
-    let mut arr: Vec<crate::json::Value> = Vec::with_capacity(result.records.len());
-    let mut urns: Vec<String> = Vec::with_capacity(result.records.len());
-    let mut payloads: Vec<String> = Vec::with_capacity(result.records.len());
-    for (idx, rec) in result.records.iter().enumerate() {
+/// Consume the SQL rows before inference. Count compact JSON bytes as we go
+/// so an oversized answer never builds a full second result or a prompt.
+fn planner_sources_from_rows(
+    rows: impl IntoIterator<Item = UnifiedRecord>,
+    max_bytes: usize,
+) -> RedDBResult<(crate::json::Value, Vec<String>, usize)> {
+    let mut arr = Vec::new();
+    let mut urns = Vec::new();
+    let mut bytes = 2usize; // Array brackets.
+    let check_size = |size: usize| {
+        if size > max_bytes {
+            return Err(cost_guard_rejection_to_error(
+                crate::runtime::ai::cost_guard::LimitKind::SourcesBytes,
+                format!("sources payload exceeds max_sources_bytes={max_bytes}"),
+            ));
+        }
+        Ok(())
+    };
+    check_size(bytes)?;
+    for (idx, rec) in rows.into_iter().enumerate() {
         let mut payload_obj: crate::json::Map<String, crate::json::Value> = Default::default();
         for (key, value) in rec.iter_fields() {
             payload_obj.insert(key.to_string(), planner_value_to_json(value));
         }
         let payload_json = crate::json::Value::Object(payload_obj);
-        let payload_str =
-            crate::json::to_string(&payload_json).unwrap_or_else(|_| "{}".to_string());
         let urn = format!("urn:reddb:ask-row:{}", idx + 1);
 
         let mut obj: crate::json::Map<String, crate::json::Value> = Default::default();
@@ -6174,16 +6187,25 @@ fn planner_sources_from_result(
         );
         obj.insert("urn".to_string(), crate::json::Value::String(urn.clone()));
         obj.insert("payload".to_string(), payload_json);
-        arr.push(crate::json::Value::Object(obj));
+        let source = crate::json::Value::Object(obj);
+        bytes = bytes
+            .saturating_add(usize::from(idx != 0))
+            .saturating_add(source.to_string_compact().len());
+        check_size(bytes)?;
+        arr.push(source);
         urns.push(urn);
-        payloads.push(payload_str);
     }
-    (crate::json::Value::Array(arr), urns, payloads)
+    Ok((crate::json::Value::Array(arr), urns, bytes))
 }
 
 /// Assemble the synthesis prompt over the executed rows: numbered sources
 /// the model must cite with `[^N]`, plus the executed query for context.
-fn build_planner_synthesis_prompt(question: &str, executed_query: &str, rows: &[String]) -> String {
+fn build_planner_synthesis_prompt(
+    question: &str,
+    executed_query: &str,
+    sources: &crate::json::Value,
+) -> String {
+    let rows = sources.as_array().expect("planner sources are an array");
     let mut prompt = String::new();
     prompt.push_str(ASK_SYNTHESIS_SYSTEM_PROMPT.trim());
     prompt.push_str("\n\n");
@@ -6193,8 +6215,10 @@ fn build_planner_synthesis_prompt(question: &str, executed_query: &str, rows: &[
     if rows.is_empty() {
         prompt.push_str("(no rows returned)\n");
     } else {
-        for (idx, row) in rows.iter().enumerate() {
-            prompt.push_str(&format!("[^{}] {}\n", idx + 1, row));
+        for (idx, source) in rows.iter().enumerate() {
+            prompt.push_str(&format!("[^{}] ", idx + 1));
+            prompt.push_str(&source["payload"].to_string_compact());
+            prompt.push('\n');
         }
     }
     prompt.push_str("\nQuestion: ");
@@ -6890,6 +6914,35 @@ mod planner_scope_tests {
         runtime
             .execute_query("SELECT * FROM protected")
             .expect("rejected mutation did not drop the table");
+    }
+
+    #[test]
+    fn planner_sources_consume_only_rows_within_the_byte_budget() {
+        let row = || {
+            let mut record = UnifiedRecord::new();
+            record.set("name", Value::text("café \"x\"\n".to_string()));
+            record
+        };
+        let (json, urns, bytes) = planner_sources_from_rows([row(), row()], usize::MAX).unwrap();
+        assert_eq!(bytes, crate::json::to_vec(&json).unwrap().len());
+        assert_eq!(urns, ["urn:reddb:ask-row:1", "urn:reddb:ask-row:2"]);
+        let payload = &json.as_array().unwrap()[1]["payload"];
+        assert_eq!(payload["name"].as_str(), Some("café \"x\"\n"));
+        let prompt = build_planner_synthesis_prompt("which?", "SELECT name FROM t", &json);
+        assert!(prompt.contains(&format!("[^2] {}\n", payload.to_string_compact())));
+        assert!(planner_sources_from_rows([row(), row()], bytes).is_ok());
+        let mut seen = 0;
+        let rows = (0..1000).map(|_| {
+            seen += 1;
+            row()
+        });
+        let err = planner_sources_from_rows(rows, bytes - 1).unwrap_err();
+        assert!(
+            matches!(err, RedDBError::QuotaExceeded(ref message) if message.contains("max_sources_bytes"))
+        );
+        assert_eq!(seen, 2, "stop conversion at the first oversized source");
+        assert!(planner_sources_from_rows([], 1).is_err());
+        assert_eq!(planner_sources_from_rows([], 2).unwrap().2, 2);
     }
 
     #[test]

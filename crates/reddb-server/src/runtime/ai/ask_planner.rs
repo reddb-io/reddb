@@ -552,7 +552,7 @@ fn route_query_candidate(
         CandidateDisposition::ReadOnly if phase == QueryPhase::Explore => {
             Ok(PlanRouting::UseTool {
                 call: PlannerToolCall::Query {
-                    rql: candidate.rql,
+                    rql: super::ask_rql_planner::bound_exploratory_select(candidate.rql, params)?,
                     params: params.to_vec(),
                     purpose: purpose.to_string(),
                     phase,
@@ -1944,6 +1944,50 @@ mod tests {
             &[PlanStep::Catalog, PlanStep::FindField, PlanStep::Query]
         );
         assert!(budget.charge(PlanStep::DescribeCollection).is_err());
+    }
+
+    #[test]
+    fn exploratory_select_caps_only_the_outer_output_and_preserves_final_sql() {
+        let probe = |sql: &str, params: &[crate::json::Value]| {
+            let route = route_query_candidate(sql, params, "sample", QueryPhase::Explore)?;
+            let PlanRouting::UseTool {
+                call: PlannerToolCall::Query { rql, .. },
+            } = route
+            else {
+                panic!("expected a probe");
+            };
+            Ok::<_, RedDBError>(rql)
+        };
+        let sql = "SELECT id FROM travelers WHERE name = 'café LIMIT 30' ORDER BY id";
+        assert_eq!(probe(sql, &[]).unwrap(), format!("{sql}\nLIMIT 20"));
+        assert_eq!(
+            probe(&format!("{sql} LIMIT 4096 OFFSET 2"), &[]).unwrap(),
+            format!("{sql} LIMIT 20 OFFSET 2")
+        );
+        assert_eq!(
+            probe(&format!("{sql} FETCH FIRST 99 ROWS ONLY"), &[]).unwrap(),
+            format!("{sql} FETCH FIRST 20 ROWS ONLY")
+        );
+        assert_eq!(
+            probe(&format!("{sql} LIMIT ALL"), &[]).unwrap(),
+            format!("{sql} LIMIT 20")
+        );
+        for limit in [0, 1, 10, 20] {
+            let limited = format!("{sql} LIMIT {limit}");
+            assert_eq!(probe(&limited, &[]).unwrap(), limited);
+        }
+        let nested = "SELECT COUNT(*) FROM (SELECT id FROM travelers LIMIT 100) AS sample";
+        assert_eq!(probe(nested, &[]).unwrap(), format!("{nested}\nLIMIT 20"));
+        let bound = "SELECT id FROM travelers WHERE id > $1 LIMIT $1";
+        assert_eq!(probe(bound, &[crate::json!(10)]).unwrap(), bound);
+        assert!(probe(bound, &[crate::json!(21)]).is_err());
+        let final_sql = format!("{sql} LIMIT 30");
+        let PlanRouting::Execute { candidate, .. } =
+            route_query_candidate(&final_sql, &[], "answer", QueryPhase::Final).unwrap()
+        else {
+            panic!("expected final query");
+        };
+        assert_eq!(candidate.rql, final_sql);
     }
 
     #[test]
