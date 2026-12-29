@@ -1003,11 +1003,44 @@ curl -X POST http://127.0.0.1:5000/ai/prompt \
 ### ASK
 
 `POST /ai/ask` is a convenience endpoint that sends a natural-language question
-to a provider and returns the canonical non-streaming ASK envelope. New clients
+to a provider and returns the canonical ASK envelope as JSON by default. New clients
 should consume `sources_flat`, `citations`, and `validation`; `[^N]` markers in
 `answer` map to `sources_flat[N-1].urn`. The grounding contract is defined in
 [ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), from
 [#392](https://github.com/reddb-io/reddb/issues/392).
+
+The HTTP handler deadline still bounds admission. Once an ASK turn starts,
+it may take longer than 30 seconds. Individual provider timeouts, planner
+limits, concurrency limits and spending guards still apply.
+
+For live progress send `Accept: text/event-stream` to `POST /ai/ask` or
+`POST /v1/ai/ask`. Use `POST /ai/ask/stream` when controls are required.
+This route always streams and an older server will reject the route instead
+of silently ignoring the spending limit. Never replay a failed controlled
+request on the older endpoint.
+
+```bash
+curl -N http://127.0.0.1:5000/ai/ask/stream \
+  -H 'content-type: application/json' \
+  -d '{"question":"Which collections hold the most rows?","thread":"new","effort":"medium","budget_usd":"0.05"}'
+```
+
+- `effort` accepts `low`, `medium`, `high`, `xhigh` or `xxhigh` and requires
+  the planner. The same step limits as SQL ASK apply.
+- `budget_usd` is a non-negative decimal **string** in USD per turn with up
+  to six fractional digits. The server reserves estimated model costs before
+  sending requests. A limit of `"0"` prevents new paid calls. The result
+  includes `budget_usd` and `budget_used_usd` when a budget was set.
+- Omit both controls for server defaults. Controls cannot be combined with
+  field or collection filters. Send the previous `continuation` as `thread`
+  on the next turn and set the desired budget again.
+- SSE `stage` and `tool` events carry plain names. Progress is best effort.
+  A terminal `result` carries the complete JSON envelope. A terminal `error`
+  carries JSON describing the failure. Check the terminal event even on HTTP
+  200. An early EOF is incomplete. Errors before streaming use HTTP status
+  codes and JSON. Closing the stream stops further provider dispatches
+  once the server observes the disconnect. In-flight calls can still incur cost.
+
 
 ```bash
 curl -X POST http://127.0.0.1:5000/ai/ask \

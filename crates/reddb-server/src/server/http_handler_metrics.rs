@@ -157,6 +157,7 @@ impl TransportHistogram {
 struct Inner {
     rejected: [[AtomicU64; REJECT_REASONS]; 2],
     responses: [[AtomicU64; 6]; 2],
+    ask_stream_errors: [AtomicU64; 2],
     duration: [TransportHistogram; 2],
     queue_wait: [TransportHistogram; 2],
 }
@@ -176,6 +177,7 @@ impl HttpHandlerMetrics {
         Self {
             inner: Arc::new(Inner {
                 rejected: [zeroed_reject_row(), zeroed_reject_row()],
+                ask_stream_errors: std::array::from_fn(|_| AtomicU64::new(0)),
                 responses: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
                 duration: [TransportHistogram::new(), TransportHistogram::new()],
                 queue_wait: [TransportHistogram::new(), TransportHistogram::new()],
@@ -185,6 +187,10 @@ impl HttpHandlerMetrics {
 
     pub fn record_reject(&self, transport: HttpTransport, reason: HttpRejectReason) {
         self.inner.rejected[transport.index()][reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_ask_stream_error(&self, transport: HttpTransport) {
+        self.inner.ask_stream_errors[transport.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_edge_response(&self, transport: HttpTransport, status: u16) {
@@ -248,6 +254,16 @@ impl HttpHandlerMetrics {
         limiter: &HttpConnectionLimiter,
         execution: Option<&ExecutionAdmission>,
     ) {
+        let _ = writeln!(body, "# HELP reddb_http_ask_stream_errors_total ASK turns that failed after HTTP streaming started.");
+        let _ = writeln!(body, "# TYPE reddb_http_ask_stream_errors_total counter");
+        for transport in [HttpTransport::Http, HttpTransport::Https] {
+            let _ = writeln!(
+                body,
+                "reddb_http_ask_stream_errors_total{{transport=\"{}\"}} {}",
+                transport.label(),
+                self.inner.ask_stream_errors[transport.index()].load(Ordering::Relaxed)
+            );
+        }
         let cap = limiter.cap();
         let current = limiter.current();
 

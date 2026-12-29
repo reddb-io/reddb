@@ -185,6 +185,7 @@ pub struct AiTransport {
     #[cfg(not(target_os = "wasi"))]
     agent: ureq::Agent,
     config: AiTransportConfig,
+    cancellation: Option<crate::runtime::query_budget::QueryCancellationHandle>,
 }
 
 impl AiTransport {
@@ -203,11 +204,17 @@ impl AiTransport {
             #[cfg(not(target_os = "wasi"))]
             agent,
             config,
+            cancellation: None,
         }
     }
 
     pub fn from_runtime(runtime: &RedDBRuntime) -> Self {
         Self::new(AiTransportConfig::from_runtime(runtime))
+    }
+
+    pub(crate) fn for_ask(mut self) -> Self {
+        self.cancellation = Some(crate::runtime::query_budget::QueryCancellationHandle::capture());
+        self
     }
 
     pub fn config(&self) -> &AiTransportConfig {
@@ -342,6 +349,7 @@ impl AiTransport {
         &self,
         request: AiHttpRequest,
     ) -> Result<AiHttpResponse, TransportAttemptError> {
+        check_dispatch(self.cancellation.as_ref())?;
         browser::send(request, self.config.timeout)
     }
 
@@ -351,12 +359,16 @@ impl AiTransport {
         request: AiHttpRequest,
     ) -> Result<AiHttpResponse, TransportAttemptError> {
         let agent = self.agent.clone();
-        tokio::task::spawn_blocking(move || send_blocking(agent, request))
-            .await
-            .map_err(|err| TransportAttemptError {
-                retryable: false,
-                message: format!("request worker failed: {err}"),
-            })?
+        let cancellation = self.cancellation.clone();
+        tokio::task::spawn_blocking(move || {
+            check_dispatch(cancellation.as_ref())?;
+            send_blocking(agent, request)
+        })
+        .await
+        .map_err(|err| TransportAttemptError {
+            retryable: false,
+            message: format!("request worker failed: {err}"),
+        })?
     }
 }
 
@@ -364,6 +376,20 @@ impl AiTransport {
 struct TransportAttemptError {
     retryable: bool,
     message: String,
+}
+
+fn check_dispatch(
+    cancellation: Option<&crate::runtime::query_budget::QueryCancellationHandle>,
+) -> Result<(), TransportAttemptError> {
+    if let Some(cancellation) = cancellation {
+        cancellation
+            .check()
+            .map_err(|error| TransportAttemptError {
+                retryable: false,
+                message: error.to_string(),
+            })?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -471,4 +497,53 @@ fn is_retryable_io_error(err: &io::Error) -> bool {
 
 fn millis_u64(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[tokio::test]
+async fn ask_embedding_retry_checks_cancellation_before_dispatch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+    let cancellation = crate::runtime::query_budget::RequestCancellation::new();
+    let transport = {
+        let _scope = cancellation.install();
+        let mut config = AiTransportConfig::default();
+        config.retry.max_attempts = 2;
+        config.retry.base_delay = Duration::from_millis(5);
+        config.timeout = Duration::from_secs(2);
+        AiTransport::new(config).for_ask()
+    };
+    let provider = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n{}") {
+            let mut buf = [0; 1024];
+            let count = socket.read(&mut buf).await.unwrap();
+            assert_ne!(count, 0);
+            request.extend_from_slice(&buf[..count]);
+        }
+        cancellation.cancel();
+        socket
+            .write_all(
+                b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        listener.into_std().unwrap()
+    });
+    let error = transport
+        .request(AiHttpRequest::post_json("stub", url, "{}".into()))
+        .await
+        .unwrap_err();
+    let listener = tokio::time::timeout(Duration::from_secs(3), provider)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(error.message.contains("query_cancelled"), "{error}");
+    assert_eq!(error.attempt_count, 2);
 }

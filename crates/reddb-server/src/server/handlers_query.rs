@@ -4146,6 +4146,106 @@ mod tests {
     }
 
     #[test]
+    fn http_ask_progress_precedes_result_and_budget_blocks_provider() {
+        use std::io::{BufRead, BufReader, Read};
+        let _guard = ASK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (release, gate) = std::sync::mpsc::channel();
+        let stub = SequenceOpenAiStub::with_second_call_gate(
+            vec![
+                r#"{"intent":"factual","query":null,"tool":{"name":"reddb_catalog","arguments":{}},"rationale":"inspect"}"#,
+                r#"{"intent":"how_to","answer":"Read the catalog.","suggestion":[{"rql":"SHOW COLLECTIONS","rationale":"size"}],"rationale":"guide"}"#,
+            ],
+            Some(gate),
+        );
+        let _api_base =
+            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
+        let _key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
+        let server = make_server().with_handler_timeout(Duration::from_millis(150));
+        configure_ask_stub_runtime(&server);
+        server
+            .runtime
+            .execute_query("SET CONFIG ai.ask.planner = true")
+            .unwrap();
+        let post = |path: &str, body: &str, pause: bool| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::scope(|scope| {
+                let edge = scope.spawn(|| server.serve_one_on(listener));
+                let mut response = ureq::post(format!("http://{addr}{path}"))
+                    .config()
+                    .timeout_global(Some(Duration::from_secs(15)))
+                    .build()
+                    .header("connection", "close")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .send(body)
+                    .unwrap();
+                assert_eq!(response.headers()["content-type"], "text/event-stream");
+                let mut reader = BufReader::new(response.body_mut().as_reader());
+                let mut events = String::new();
+                if pause {
+                    while !events.contains("data: reddb_catalog") {
+                        assert_ne!(reader.read_line(&mut events).unwrap(), 0, "{events}");
+                    }
+                    assert!(!events.contains("event: result"));
+                    thread::sleep(Duration::from_millis(250));
+                    release.send(()).unwrap();
+                }
+                reader.read_to_string(&mut events).unwrap();
+                edge.join().unwrap().unwrap();
+                events
+            })
+        };
+        let events = post(
+            "/ai/ask/stream",
+            r#"{"question":"Which collections hold the most rows?","thread":"new","provider":"openai","effort":"xxhigh","budget_usd":"1.000001"}"#,
+            true,
+        );
+        assert!(events.contains("event: stage\ndata: planning"), "{events}");
+        assert!(
+            events.contains("event: tool\ndata: reddb_catalog"),
+            "{events}"
+        );
+        let answer = events
+            .split_once("event: result\ndata: ")
+            .expect("final answer")
+            .1;
+        let result = crate::json::from_str::<crate::json::Value>(answer.trim()).unwrap();
+        assert!(result
+            .get("continuation")
+            .and_then(|v| v.as_str())
+            .is_some());
+        assert_eq!(
+            result.get("budget_usd").and_then(|v| v.as_f64()),
+            Some(1.000001)
+        );
+        assert!(
+            result
+                .get("budget_used_usd")
+                .and_then(|v| v.as_f64())
+                .unwrap()
+                > 0.0
+        );
+        let before = stub.request_count();
+        let events = post(
+            "/v1/ai/ask",
+            r#"{"question":"another","thread":"new","provider":"openai","budget_usd":"0"}"#,
+            false,
+        );
+        assert!(events.contains("event: error"), "{events}");
+        assert!(!events.contains("event: result"));
+        assert_eq!(stub.request_count(), before);
+        let mut metrics = String::new();
+        server
+            .http_metrics()
+            .render(&mut metrics, server.http_limiter());
+        assert!(metrics.contains(r#"reddb_http_ask_stream_errors_total{transport="http"} 1"#));
+        let requests = server.http_request_metrics().snapshot();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].1, 2, "{requests:?}");
+    }
+
+    #[test]
     fn http_query_ask_how_to_returns_statements_and_runs_none() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
         let stub = SequenceOpenAiStub::start(vec![
@@ -4634,6 +4734,13 @@ mod tests {
 
     impl SequenceOpenAiStub {
         fn start(outputs: Vec<&'static str>) -> Self {
+            Self::with_second_call_gate(outputs, None)
+        }
+
+        fn with_second_call_gate(
+            outputs: Vec<&'static str>,
+            gate: Option<std::sync::mpsc::Receiver<()>>,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
             listener
                 .set_nonblocking(true)
@@ -4649,6 +4756,12 @@ mod tests {
                         Ok((mut stream, _)) => {
                             read_stub_request(&mut stream);
                             let index = server_requests.fetch_add(1, Ordering::Relaxed);
+                            if index == 1 {
+                                if let Some(gate) = &gate {
+                                    gate.recv_timeout(Duration::from_secs(10))
+                                        .expect("client saw tool event");
+                                }
+                            }
                             let output = outputs
                                 .get(index)
                                 .or_else(|| outputs.last())
