@@ -734,7 +734,6 @@ pub(super) fn parse_fast_literal_batch_insert(sql: &str) -> Option<FastLiteralBa
     if col_count == 0 {
         return None;
     }
-
     skip_ws(&mut pos);
     if !consume_kw(&mut pos, b"VALUES") {
         return None;
@@ -1138,7 +1137,6 @@ fn classify_fast_doc_field(
     } else {
         None
     };
-
     if let Some(path) = dotted_path {
         let segments =
             reddb_engine::query::runtime::field_resolution::parse_runtime_document_path(&path);
@@ -1181,7 +1179,6 @@ fn classify_fast_doc_field(
         | "rtenant" => return None,
         _ => {}
     }
-
     let fallback = match column.as_str() {
         "id" => FastDocFallback::LogicalId,
         "created_at" => FastDocFallback::CreatedAt,
@@ -1250,7 +1247,6 @@ fn borrow_fast_doc_body<'a>(
             false
         }
     };
-
     if let Some(named) = &row.named {
         if named.is_empty() || named.len() > 2 || !named.iter().all(|(k, v)| inspect(k.as_str(), v))
         {
@@ -1279,7 +1275,6 @@ fn borrow_fast_doc_body<'a>(
         FastDocBody::Body(body)
     }
 }
-
 #[inline]
 fn fast_doc_fallback_value(
     fallback: FastDocFallback,
@@ -1394,7 +1389,6 @@ fn resolve_fast_doc_nested_borrowed(
         }
     }
 }
-
 #[inline]
 fn borrowed_doc_value_eq(
     borrowed: reddb_types::document_body_codec::BorrowedDocValue<'_>,

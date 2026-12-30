@@ -53,11 +53,9 @@ impl DistGroupExpr {
             },
         }
     }
-
     pub fn matches_group_expr(&self, other: &Self) -> bool {
         self.contract_key() == other.contract_key()
     }
-
     pub fn default_output_name(&self) -> &str {
         match self {
             Self::Column(name) => name.as_str(),
@@ -149,7 +147,6 @@ fn eval_time_bucket_group_expr(
             timestamp_ns,
         )));
     }
-
     let mut first_invalid: Option<(&str, reddb_types::DataType)> = None;
     for candidate in DEFAULT_TIME_BUCKET_COLUMNS {
         let Some(value) = lookup_row_ci(row, candidate) else {
@@ -168,7 +165,6 @@ fn eval_time_bucket_group_expr(
             first_invalid = Some((candidate, value.data_type()));
         }
     }
-
     if let Some((column, data_type)) = first_invalid {
         return Err(RedDBError::Query(format!(
             "TIME_BUCKET: invalid timestamp value of type {data_type:?} in column `{column}`"
@@ -201,7 +197,6 @@ impl OrdGroupValueV2 {
             other => Self::Text(format!("{other:?}")),
         }
     }
-
     pub fn to_value(&self) -> Value {
         match self {
             Self::Null => Value::Null,
@@ -212,7 +207,6 @@ impl OrdGroupValueV2 {
             Self::Text(text) => Value::text(text.clone()),
         }
     }
-
     pub fn type_tag(&self) -> u8 {
         match self {
             Self::Null => 0,
@@ -269,22 +263,18 @@ impl HistogramPartialSlot {
             histogram: None,
         })
     }
-
     pub fn new_merge() -> Self {
         Self {
             expected_bounds: None,
             histogram: None,
         }
     }
-
     pub fn expected_bounds(&self) -> Option<&[f64]> {
         self.expected_bounds.as_deref()
     }
-
     pub fn histogram(&self) -> Option<&ExplicitBucketHistogram> {
         self.histogram.as_ref()
     }
-
     pub fn observe_value(&mut self, value: &Value) -> RedDBResult<()> {
         if matches!(value, Value::Null) {
             return Ok(());
@@ -315,14 +305,12 @@ impl HistogramPartialSlot {
         self.histogram = Some(hist);
         Ok(())
     }
-
     pub fn merge_value(&mut self, value: &Value) -> RedDBResult<()> {
         let Some(incoming) = Self::decode_wire_value(value)? else {
             return Ok(());
         };
         self.merge_histogram(&incoming)
     }
-
     pub fn merge_histogram(&mut self, incoming: &ExplicitBucketHistogram) -> RedDBResult<()> {
         if let Some(expected) = self.expected_bounds.as_deref() {
             check_bounds_compatible(expected, incoming.bounds())?;
@@ -337,7 +325,6 @@ impl HistogramPartialSlot {
             }
         }
     }
-
     pub fn merge_slot(&mut self, other: &Self) -> RedDBResult<()> {
         match (
             self.expected_bounds.as_deref(),
@@ -357,14 +344,12 @@ impl HistogramPartialSlot {
         }
         Ok(())
     }
-
     pub fn encode_wire_value(&self) -> Value {
         match &self.histogram {
             Some(hist) => Value::text(base64_encode(&hist.encode_binary())),
             None => Value::Null,
         }
     }
-
     pub fn decode_wire_value(val: &Value) -> RedDBResult<Option<ExplicitBucketHistogram>> {
         if matches!(val, Value::Null) {
             return Ok(None);
@@ -374,7 +359,6 @@ impl HistogramPartialSlot {
             .map_err(|err| RedDBError::Query(format!("HISTOGRAM_MERGE: {err}")))?;
         Ok(Some(histogram))
     }
-
     pub fn decode_wire_value_with_bounds(
         val: &Value,
         expected_bounds: &[f64],
@@ -385,7 +369,6 @@ impl HistogramPartialSlot {
         check_bounds_compatible(expected_bounds, histogram.bounds())?;
         Ok(Some(histogram))
     }
-
     pub fn finalize_value(&self) -> Value {
         match &self.histogram {
             Some(hist) => Value::Blob(hist.encode_binary()),
@@ -421,13 +404,11 @@ pub fn apply_post_agg_scalar(scalar: &PostAggScalar, histogram_value: Value) -> 
             )));
         }
     }
-
     let function_name = match scalar {
         PostAggScalar::HistogramQuantile(_) => "HISTOGRAM_QUANTILE",
         PostAggScalar::HistogramMean => "HISTOGRAM_MEAN",
         PostAggScalar::HistogramCount => "HISTOGRAM_COUNT",
     };
-
     let bytes = match histogram_value {
         Value::Null => return Ok(Value::Null),
         Value::Blob(bytes) => bytes,
@@ -438,10 +419,8 @@ pub fn apply_post_agg_scalar(scalar: &PostAggScalar, histogram_value: Value) -> 
             )));
         }
     };
-
     let histogram = ExplicitBucketHistogram::decode_binary(&bytes)
         .map_err(|err| RedDBError::Query(format!("{function_name}: {err}")))?;
-
     match scalar {
         PostAggScalar::HistogramQuantile(quantile) => histogram
             .quantile(*quantile)
@@ -474,7 +453,6 @@ pub fn parse_histogram_bounds_from_args(args: &[Expr]) -> RedDBResult<(String, A
         .ok_or_else(|| {
             RedDBError::Query("HISTOGRAM_STATE requires a valid column reference".to_string())
         })?;
-
     let bound_args = &args[1..];
     if bound_args.is_empty() {
         return Err(RedDBError::Query(
@@ -487,7 +465,6 @@ pub fn parse_histogram_bounds_from_args(args: &[Expr]) -> RedDBResult<(String, A
             bound_args.len()
         )));
     }
-
     let mut raw_bounds = Vec::with_capacity(bound_args.len());
     for (index, arg) in bound_args.iter().enumerate() {
         let bound = static_expr_numeric_f64(arg, 0).ok_or_else(|| {
@@ -497,7 +474,6 @@ pub fn parse_histogram_bounds_from_args(args: &[Expr]) -> RedDBResult<(String, A
         })?;
         raw_bounds.push(bound);
     }
-
     let validated = ExplicitBucketHistogram::new(raw_bounds)
         .map_err(|err| RedDBError::Query(format!("HISTOGRAM_STATE: {err}")))?;
     Ok((column, Arc::from(validated.bounds())))
@@ -635,10 +611,8 @@ fn check_bounds_compatible(expected: &[f64], actual: &[f64]) -> RedDBResult<()> 
 mod tests {
     use super::*;
     use reddb_rql::ast::Span;
-
     const FIVE_MIN_NS: u64 = 300_000_000_000;
     const BASE_TS_NS: u64 = 1_700_000_000_000_000_000;
-
     fn make_time_bucket_expr(duration: Value, ts_col: Option<&str>) -> Expr {
         let mut args = vec![Expr::lit(duration)];
         if let Some(col) = ts_col {
@@ -650,7 +624,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn make_telemetry_row(index: u32) -> BTreeMap<String, Value> {
         let bucket_offset = u64::from(index % 6);
         let intra_bucket_ns = match index % 5 {
@@ -674,14 +647,12 @@ mod tests {
         } else {
             Value::text(format!("user-{}", index % 197))
         };
-
         let mut row = BTreeMap::new();
         row.insert("ts".to_string(), Value::UnsignedInteger(ts_ns));
         row.insert("latency_ms".to_string(), latency);
         row.insert("user_id".to_string(), user_id);
         row
     }
-
     fn assert_value_bit_exact(lhs: &Value, rhs: &Value, context: &str) {
         match (lhs, rhs) {
             (Value::Float(a), Value::Float(b)) => {
@@ -690,9 +661,7 @@ mod tests {
             _ => assert_eq!(lhs, rhs, "{context}"),
         }
     }
-
     type TelemetryGroupMap = BTreeMap<OrdGroupValueV2, (HistogramPartialSlot, Option<HyperLogLog>)>;
-
     fn aggregate_rows_locally(
         rows: &[BTreeMap<String, Value>],
         group_expr: &DistGroupExpr,
@@ -724,7 +693,6 @@ mod tests {
         }
         groups
     }
-
     #[test]
     fn differential_parity_four_regions_1000_rows_time_bucket_histogram_and_hll() {
         let group_ast = make_time_bucket_expr(Value::text("5m"), Some("ts"));
@@ -739,12 +707,9 @@ mod tests {
         let (latency_col, bounds) =
             parse_histogram_bounds_from_args(&hist_args).expect("valid histogram bounds parse");
         assert_eq!(latency_col, "latency_ms");
-
         let all_rows: Vec<BTreeMap<String, Value>> =
             (0u32..1_000u32).map(make_telemetry_row).collect();
         let single_groups = aggregate_rows_locally(&all_rows, &group_expr, &latency_col, &bounds);
-
-        // Four uneven simulated regional ranges -> wire encode -> coordinator merge.
         let region_slices: [&[BTreeMap<String, Value>]; 4] = [
             &all_rows[0..173],
             &all_rows[173..511],
@@ -760,7 +725,6 @@ mod tests {
                 let wire_hll = local_hll.as_ref().map_or(Value::Null, |hll| {
                     Value::text(base64_encode(hll.as_bytes()))
                 });
-
                 let (coord_hist, coord_hll) = merged_groups.entry(wire_key).or_insert_with(|| {
                     (
                         HistogramPartialSlot::new_state(Arc::clone(&bounds))
@@ -774,10 +738,8 @@ mod tests {
                 try_merge_hll_slot(coord_hll, &wire_hll).expect("coordinator HLL merge succeeds");
             }
         }
-
         assert_eq!(merged_groups.len(), 6);
         assert_eq!(merged_groups.len(), single_groups.len());
-
         let scalars = [
             PostAggScalar::HistogramQuantile(0.5),
             PostAggScalar::HistogramQuantile(0.95),
@@ -792,14 +754,12 @@ mod tests {
                 matches!(dist_key.to_value(), Value::UnsignedInteger(_)),
                 "round-tripped time_bucket key must stay UnsignedInteger"
             );
-
             let single_blob = single_hist.finalize_value();
             let dist_blob = dist_hist.finalize_value();
             assert_eq!(
                 dist_blob, single_blob,
                 "RHB1 binary bytes must match bit-for-bit"
             );
-
             for scalar in &scalars {
                 let expected = apply_post_agg_scalar(scalar, single_blob.clone())
                     .expect("single-node scalar ok");
@@ -807,7 +767,6 @@ mod tests {
                     .expect("distributed scalar ok");
                 assert_value_bit_exact(&actual, &expected, &scalar.contract_tag());
             }
-
             assert_eq!(dist_hll, single_hll, "HLL registers must match exactly");
             let single_count = single_hll.as_ref().map_or(0, HyperLogLog::count);
             let dist_count = dist_hll.as_ref().map_or(0, HyperLogLog::count);
@@ -815,14 +774,12 @@ mod tests {
             assert!(dist_count > 0);
         }
     }
-
     #[test]
     fn dist_group_expr_parses_evaluates_and_builds_injective_contract_keys() {
         let col_expr = parse_dist_group_expr(&Expr::col(FieldRef::column("m", "Region")))
             .expect("column parses");
         assert_eq!(col_expr, DistGroupExpr::Column("Region".to_string()));
         assert_eq!(col_expr.contract_key(), "col:6:region");
-
         let tb_default = parse_dist_group_expr(&make_time_bucket_expr(Value::text("5m"), None))
             .expect("1-arg time_bucket parses");
         let tb_explicit =
@@ -831,17 +788,12 @@ mod tests {
         let tb_explicit_alt =
             parse_dist_group_expr(&make_time_bucket_expr(Value::text("5m"), Some("ts")))
                 .expect("equivalent duration parses");
-
         assert_eq!(tb_default.contract_key(), "tb:300000000000:default");
         assert_eq!(tb_explicit.contract_key(), "tb:300000000000:col:2:ts");
         assert!(tb_explicit.matches_group_expr(&tb_explicit_alt));
         assert_ne!(tb_default.contract_key(), tb_explicit.contract_key());
-
-        // Column literally named like a time-bucket tag cannot collide with TimeBucket.
         let tricky_col = DistGroupExpr::Column("tb:300000000000:default".to_string());
         assert_ne!(tricky_col.contract_key(), tb_default.contract_key());
-
-        // Invalid time_bucket expressions return None.
         assert!(
             parse_dist_group_expr(&make_time_bucket_expr(Value::text("not-a-dur"), None)).is_none()
         );
@@ -860,8 +812,6 @@ mod tests {
             span: Span::synthetic(),
         })
         .is_none());
-
-        // Evaluate 1-arg fallback and 2-arg explicit timestamp + error on invalid type.
         let mut row = BTreeMap::new();
         row.insert("region".to_string(), Value::text("us-east-1"));
         row.insert(
@@ -869,7 +819,6 @@ mod tests {
             Value::UnsignedInteger(FIVE_MIN_NS * 10 + 42),
         );
         row.insert("ts".to_string(), Value::TimestampMs(600_005));
-
         assert_eq!(
             eval_dist_group_expr(&col_expr, &row).expect("ci column lookup"),
             Value::text("us-east-1")
@@ -882,18 +831,15 @@ mod tests {
             eval_dist_group_expr(&tb_explicit, &row).expect("TimestampMs bucket"),
             Value::UnsignedInteger(600_000_000_000)
         );
-
         let mut bad_row = BTreeMap::new();
         bad_row.insert("ts".to_string(), Value::text("not-a-timestamp"));
         assert!(eval_dist_group_expr(&tb_explicit, &bad_row).is_err());
-
         let empty_row = BTreeMap::new();
         assert_eq!(
             eval_dist_group_expr(&tb_default, &empty_row).expect("missing ts -> Null"),
             Value::Null
         );
     }
-
     #[test]
     fn ord_group_value_v2_preserves_unsigned_integer_parity_and_ordering() {
         let high_u64 = u64::try_from(i64::MAX).expect("i64::MAX fits u64") + 1;
@@ -902,14 +848,12 @@ mod tests {
             assert_eq!(key, OrdGroupValueV2::Uint(sample));
             assert_eq!(key.to_value(), Value::UnsignedInteger(sample));
         }
-
         let signed = OrdGroupValueV2::from_value(Value::Integer(42));
         let unsigned = OrdGroupValueV2::from_value(Value::UnsignedInteger(42));
         assert_ne!(signed, unsigned);
         assert!(signed < unsigned);
         assert_eq!(signed.to_value(), Value::Integer(42));
         assert_eq!(unsigned.to_value(), Value::UnsignedInteger(42));
-
         let ordered = [
             OrdGroupValueV2::from_value(Value::Null),
             OrdGroupValueV2::from_value(Value::Boolean(false)),
@@ -927,41 +871,29 @@ mod tests {
             assert!(pair[0] < pair[1], "expected {:?} < {:?}", pair[0], pair[1]);
         }
     }
-
     #[test]
     fn histogram_partial_slot_rejects_incompatible_bounds_and_corrupt_rhb1() {
         let bounds_a: Arc<[f64]> = Arc::from([10.0, 50.0, 200.0].as_slice());
         let bounds_b: Arc<[f64]> = Arc::from([10.0, 60.0, 200.0].as_slice());
-
         let mut slot_a = HistogramPartialSlot::new_state(Arc::clone(&bounds_a)).expect("slot_a");
         slot_a.observe_value(&Value::Float(25.0)).expect("obs a");
-
         let mut slot_b = HistogramPartialSlot::new_state(Arc::clone(&bounds_b)).expect("slot_b");
         slot_b.observe_value(&Value::Float(25.0)).expect("obs b");
-
-        // Mismatched bounds rejected on merge_slot, merge_value, and decode_wire_value_with_bounds.
         let snapshot_a = slot_a.clone();
         assert!(slot_a.merge_slot(&slot_b).is_err());
         assert_eq!(slot_a, snapshot_a);
-
         let wire_b = slot_b.encode_wire_value();
         assert!(slot_a.merge_value(&wire_b).is_err());
         assert_eq!(slot_a, snapshot_a);
         assert!(HistogramPartialSlot::decode_wire_value_with_bounds(&wire_b, &bounds_a).is_err());
-
-        // Even an initially empty state slot rejects mismatched-bounds wire payloads.
         let mut empty_a = HistogramPartialSlot::new_state(Arc::clone(&bounds_a)).expect("empty_a");
         assert!(empty_a.merge_value(&wire_b).is_err());
         assert!(empty_a.histogram().is_none());
-
-        // HISTOGRAM_MERGE slot fails closed on incompatible incoming blobs.
         let mut merge_slot = HistogramPartialSlot::new_merge();
         merge_slot
             .merge_value(&slot_a.finalize_value())
             .expect("first blob sets schema");
         assert!(merge_slot.merge_value(&slot_b.finalize_value()).is_err());
-
-        // Corrupt RHB1 payloads and invalid wire encodings fail closed.
         for bad_val in [
             Value::Blob(b"RHB1_CORRUPT".to_vec()),
             Value::Blob(b"NOPE_MAGIC_BYTES".to_vec()),
@@ -979,13 +911,9 @@ mod tests {
                 "expected merge error for {bad_val:?}"
             );
         }
-
-        // Non-finite and non-numeric observations fail closed.
         assert!(slot_a.observe_value(&Value::Float(f64::NAN)).is_err());
         assert!(slot_a.observe_value(&Value::Float(f64::INFINITY)).is_err());
         assert!(slot_a.observe_value(&Value::text("invalid")).is_err());
-
-        // PostAggScalar fails closed on invalid quantiles and non-blob inputs, returns Null on Null.
         assert_eq!(
             apply_post_agg_scalar(&PostAggScalar::HistogramMean, Value::Null).expect("null mean"),
             Value::Null
@@ -1015,7 +943,6 @@ mod tests {
             apply_post_agg_scalar(&PostAggScalar::HistogramCount, Value::text("not-blob")).is_err()
         );
     }
-
     #[test]
     fn parse_histogram_bounds_from_args_validates_and_tags_ieee754_bits() {
         let neg_ten = Expr::UnaryOp {
@@ -1034,7 +961,6 @@ mod tests {
         assert_eq!(col, "latency_ms");
         assert_eq!(bounds.as_ref(), &[-10.0, 0.0, 50.5]);
         assert_eq!(bounds[1].to_bits(), 0.0f64.to_bits());
-
         assert_eq!(
             bounds_contract_tag(&[-10.0, -0.0, 50.5]),
             bounds_contract_tag(&[-10.0, 0.0, 50.5])
@@ -1043,8 +969,6 @@ mod tests {
             bounds_contract_tag(&[10.0, 50.0]),
             bounds_contract_tag(&[10.0, f64::from_bits(50.0f64.to_bits() + 1)])
         );
-
-        // Fail closed on empty, missing bounds, unsorted, duplicate, non-finite, or > max bounds.
         assert!(parse_histogram_bounds_from_args(&[]).is_err());
         assert!(parse_histogram_bounds_from_args(&[Expr::lit(Value::Integer(1))]).is_err());
         assert!(parse_histogram_bounds_from_args(&[Expr::col(FieldRef::column("", "x"))]).is_err());
@@ -1065,7 +989,6 @@ mod tests {
             Expr::lit(Value::Float(f64::NAN)),
         ])
         .is_err());
-
         let mut too_many = Vec::with_capacity(HISTOGRAM_BUCKETS_MAX + 2);
         too_many.push(Expr::col(FieldRef::column("", "x")));
         for i in 1..=(HISTOGRAM_BUCKETS_MAX + 1) {
@@ -1074,7 +997,6 @@ mod tests {
         }
         assert!(parse_histogram_bounds_from_args(&too_many).is_err());
     }
-
     #[test]
     fn hll_merge_fails_closed_on_precision_mismatch_and_corrupt_blobs() {
         let mut hll_p14_a = HyperLogLog::with_precision(14).expect("p14 valid");
@@ -1085,23 +1007,18 @@ mod tests {
         for i in 50u32..150u32 {
             hll_p14_b.add(format!("a-{i}").as_bytes());
         }
-
         let mut slot: Option<HyperLogLog> = None;
         try_merge_hll_slot(&mut slot, &Value::Null).expect("null is a no-op");
         assert!(slot.is_none());
-
         try_merge_hll_slot(&mut slot, &Value::Blob(hll_p14_a.as_bytes().to_vec()))
             .expect("raw blob merge ok");
         try_merge_hll_slot(&mut slot, &Value::text(base64_encode(hll_p14_b.as_bytes())))
             .expect("base64 blob merge ok");
-
         let mut expected = hll_p14_a.clone();
         expected
             .try_merge(&hll_p14_b)
             .expect("compatible direct merge");
         assert_eq!(slot.as_ref(), Some(&expected));
-
-        // Precision mismatch must fail closed without mutating the destination slot.
         let mut hll_p12 = HyperLogLog::with_precision(12).expect("p12 valid");
         hll_p12.add(b"other-precision");
         let before_mismatch = slot.clone();
@@ -1109,8 +1026,6 @@ mod tests {
         assert_eq!(slot, before_mismatch);
         assert!(try_merge_hll_slot(&mut slot, &Value::Blob(hll_p12.as_bytes().to_vec())).is_err());
         assert_eq!(slot, before_mismatch);
-
-        // Corrupt blobs, invalid base64, and wrong types fail closed.
         for bad_val in [
             Value::Blob(Vec::new()),
             Value::Blob(vec![0u8; 8]),

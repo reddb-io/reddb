@@ -1,8 +1,3 @@
-//! Multi-server HTTP + disk persistence E2E tests for ADR 0089 Step 9:
-//! redundant gateway quorum replication, gateway kill/failover cloud drain,
-//! `RDED` digest-only tombstone dedup/conflict after reclamation, rogue cloud
-//! rejection, and non-evicting mesh peer relay buffering/forwarding.
-
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
@@ -40,7 +35,6 @@ impl ManagedHttpNode {
         let listener = bind_listener_retry(bind_addr);
         Self::start_with_listener(db_path, listener, config, expect_custody_key)
     }
-
     fn start_with_listener(
         db_path: &Path,
         listener: TcpListener,
@@ -52,7 +46,6 @@ impl ManagedHttpNode {
         let server = RedDBServer::new(runtime).with_edge_sync_config(config);
         let handle = server.serve_in_background_stoppable_on(listener);
         drop(server);
-
         let node = Self {
             addr,
             handle: Some(handle),
@@ -60,11 +53,9 @@ impl ManagedHttpNode {
         node.wait_ready(expect_custody_key);
         node
     }
-
     fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
-
     fn wait_ready(&self, expect_custody_key: bool) {
         let client = HttpEdgeClient::new(3_000);
         let probe_url = if expect_custody_key {
@@ -87,7 +78,6 @@ impl ManagedHttpNode {
             self.addr
         );
     }
-
     fn kill(mut self) -> SocketAddr {
         if let Some(handle) = self.handle.take() {
             handle
@@ -316,7 +306,6 @@ fn run_quorum_ooo_and_device_eviction(
         );
     }
     assert!(journal.stats().active_segments >= 1);
-
     let batch_ooo = SyncBatch::new(
         stream.clone(),
         vec![
@@ -351,7 +340,6 @@ fn run_quorum_ooo_and_device_eviction(
         status_ooo.known_gaps,
         vec![GapRange::new(2, 2).expect("gap 2..=2")]
     );
-
     let batch_fill = SyncBatch::new(
         stream.clone(),
         vec![
@@ -393,7 +381,6 @@ fn verify_degraded_gw2_refusal_and_cloud_drain(
         Some("EDGE_GATEWAY_QUORUM_UNAVAILABLE")
     );
     assert!(json_503.get("receipt").is_none());
-
     let status_reply = client
         .get_json(
             &format!(
@@ -405,7 +392,6 @@ fn verify_degraded_gw2_refusal_and_cloud_drain(
         )
         .expect("GET quorum status on degraded gw-2");
     assert_eq!(status_reply.status, 503);
-
     let (st_drain, json_drain) = post_drain(client, gw2_url, stream, 2);
     assert_eq!(st_drain, 200, "surviving gw-2 drain failed: {json_drain}");
     assert_eq!(json_drain["forwarded_records"].as_u64(), Some(4));
@@ -417,7 +403,6 @@ fn verify_degraded_gw2_refusal_and_cloud_drain(
     cloud_only_trust
         .verify_for_eviction(&cloud_receipt, stream)
         .expect("drained cloud receipt verifies");
-
     let (st_gw2_samples, json_gw2_samples) = get_samples(client, gw2_url, stream);
     assert_eq!(st_gw2_samples, 200);
     assert_eq!(json_gw2_samples["cloud_acked_seq"].as_u64(), Some(4));
@@ -454,7 +439,6 @@ fn verify_post_reclaim_rded_and_post_rejoin_writes(
     );
     assert_eq!(json_replay["accepted_count"].as_u64(), Some(0));
     assert_eq!(json_replay["deduplicated_count"].as_u64(), Some(4));
-
     let tampered_batch = SyncBatch::new(stream.clone(), vec![make_record(2, b"TAMPERED-SEQ-2")])
         .expect("tampered batch");
     let (st_conflict, json_conflict) = post_batch(client, gw2_url, &tampered_batch);
@@ -466,7 +450,6 @@ fn verify_post_reclaim_rded_and_post_rejoin_writes(
         json_conflict["code"].as_str(),
         Some("EDGE_PAYLOAD_CONFLICT")
     );
-
     let batch_5_6 = SyncBatch::new(
         stream.clone(),
         vec![
@@ -478,7 +461,6 @@ fn verify_post_reclaim_rded_and_post_rejoin_writes(
     let (st_56, json_56) = post_batch(client, gw2_url, &batch_5_6);
     assert_eq!(st_56, 200, "post-rejoin ingest failed: {json_56}");
     assert_eq!(json_56["durable_replica_count"].as_u64(), Some(2));
-
     let (st_drain2, json_drain2) = post_drain(client, gw2_url, stream, 4);
     assert_eq!(st_drain2, 200, "second drain failed: {json_drain2}");
     assert_eq!(json_drain2["forwarded_records"].as_u64(), Some(2));
@@ -495,11 +477,9 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
     let gw2_db = dir.path().join("gw2.rdb");
     let journal_path = dir.path().join("device.rdej");
     let client = HttpEdgeClient::new(15_000);
-
     let cloud = ManagedHttpNode::start(&cloud_db, None, EdgeSyncServerConfig::default(), true);
     let cloud_key = fetch_custody_key(&client, &cloud.base_url());
     assert_eq!(cloud_key.custody_tier, "cloud");
-
     let mut listeners = reserve_distinct_listeners(2).into_iter();
     let (gw1_listener, gw1_addr) = listeners.next().expect("gw1 listener");
     let (gw2_listener, gw2_addr) = listeners.next().expect("gw2 listener");
@@ -515,17 +495,14 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         Some(cloud.base_url()),
         Some((cloud_key.key_id.as_str(), cloud_key.verifying_key)),
     );
-
     let gw1 = ManagedHttpNode::start_with_listener(&gw1_db, gw1_listener, gw1_cfg.clone(), true);
     let gw2 = ManagedHttpNode::start_with_listener(&gw2_db, gw2_listener, gw2_cfg, true);
-
     let gw1_key = fetch_custody_key(&client, &gw1.base_url());
     let gw2_key = fetch_custody_key(&client, &gw2.base_url());
     assert_eq!(gw1_key.custody_tier, "redundant_gateway");
     assert_eq!(gw2_key.custody_tier, "redundant_gateway");
     assert!(gw1_key.key_id.starts_with("gw-k-"));
     assert!(gw2_key.key_id.starts_with("gw-k-"));
-
     let cloud_only_trust = CustodyTrustPolicy::new()
         .with_cloud_key(cloud_key.key_id.as_str(), cloud_key.verifying_key)
         .expect("cloud-only trust");
@@ -536,7 +513,6 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         .with_gateway_key(gw2_key.key_id.as_str(), gw2_key.verifying_key)
         .expect("pin gw2")
         .with_allow_gateway_custody(true);
-
     let stream =
         StreamIdentity::new("default", "sensor-site-01", "telemetry", 1).expect("stream id");
     run_quorum_ooo_and_device_eviction(
@@ -547,7 +523,6 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         &device_gw_trust,
         &journal_path,
     );
-
     let killed_gw1_addr = gw1.kill();
     assert_eq!(killed_gw1_addr, gw1_addr);
     verify_degraded_gw2_refusal_and_cloud_drain(
@@ -557,21 +532,18 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
         &stream,
         &cloud_only_trust,
     );
-
     let gw1_restarted = ManagedHttpNode::start(&gw1_db, Some(gw1_addr), gw1_cfg, true);
     let gw1_key_after = fetch_custody_key(&client, &gw1_restarted.base_url());
     assert_eq!(gw1_key_after.authority_id, gw1_key.authority_id);
     assert_eq!(gw1_key_after.key_id, gw1_key.key_id);
     assert_eq!(gw1_key_after.custody_tier, gw1_key.custody_tier);
     assert_eq!(gw1_key_after.verifying_key_hex, gw1_key.verifying_key_hex);
-
     verify_post_reclaim_rded_and_post_rejoin_writes(
         &client,
         &gw2.base_url(),
         &cloud.base_url(),
         &stream,
     );
-
     gw1_restarted.kill();
     gw2.kill();
     cloud.kill();
@@ -581,7 +553,6 @@ fn live_gateway_quorum_ingest_kill_failover_cloud_drain_and_rejoin() {
 fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
     let dir = tempfile::tempdir().expect("tempdir");
     let client = HttpEdgeClient::new(15_000);
-
     let real_cloud = ManagedHttpNode::start(
         &dir.path().join("real_cloud.rdb"),
         None,
@@ -597,7 +568,6 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
     let real_key = fetch_custody_key(&client, &real_cloud.base_url());
     let rogue_key = fetch_custody_key(&client, &rogue_cloud.base_url());
     assert_ne!(real_key.verifying_key_hex, rogue_key.verifying_key_hex);
-
     let mut listeners = reserve_distinct_listeners(2).into_iter();
     let (gw1_listener, gw1_addr) = listeners.next().expect("gw1 listener");
     let (gw2_listener, gw2_addr) = listeners.next().expect("gw2 listener");
@@ -623,7 +593,6 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
         ),
         true,
     );
-
     let stream =
         StreamIdentity::new("default", "sensor-rogue-01", "telemetry", 1).expect("stream id");
     let batch = SyncBatch::new(
@@ -633,7 +602,6 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
     .expect("batch [1, 2]");
     let (st_ing, json_ing) = post_batch(&client, &gw1.base_url(), &batch);
     assert_eq!(st_ing, 200, "quorum ingest failed: {json_ing}");
-
     let (st_rogue, json_rogue) = post_drain(&client, &gw1.base_url(), &stream, 4);
     assert_eq!(
         st_rogue, 502,
@@ -653,7 +621,6 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
             .len(),
         2
     );
-
     let (st_unconf, json_unconf) = post_drain(&client, &gw2.base_url(), &stream, 4);
     assert_eq!(
         st_unconf, 503,
@@ -673,7 +640,6 @@ fn live_gateway_drain_rejects_untrusted_rogue_cloud_without_reclaiming() {
             .len(),
         2
     );
-
     gw1.kill();
     gw2.kill();
     rogue_cloud.kill();
@@ -694,7 +660,6 @@ fn assert_relay_guards(
         )
         .expect("GET relay custody-key");
     assert_eq!(key_reply.status, 404);
-
     let batch = SyncBatch::new(
         stream.clone(),
         vec![make_record(1, b"relay-1"), make_record(2, b"relay-2")],
@@ -706,7 +671,6 @@ fn assert_relay_guards(
         "peer relay must refuse /batches: {json_batch}"
     );
     assert_eq!(json_batch["code"].as_str(), Some("EDGE_RELAY_NO_CUSTODY"));
-
     let relay_endpoint = format!(
         "{relay_url_base}/v1/edge/streams/{}/{}/relay",
         stream.device, stream.stream
@@ -715,7 +679,6 @@ fn assert_relay_guards(
         .post_json(&relay_endpoint, "tenant-b", None, env_b1_bytes)
         .expect("POST tenant mismatch");
     assert_eq!(mismatch_reply.status, 403);
-
     let max_hop_env = RelayEnvelope::new(
         "peer-loop",
         EDGE_RELAY_MAX_HOPS,
@@ -741,7 +704,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     let cloud_db = dir.path().join("cloud.rdb");
     let relay_db = dir.path().join("relay.rdb");
     let client = HttpEdgeClient::new(15_000);
-
     let (cloud_listener, cloud_addr) = reserve_distinct_listeners(1)
         .into_iter()
         .next()
@@ -765,7 +727,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
         relay_max_buffered: 32,
     };
     let relay = ManagedHttpNode::start(&relay_db, None, relay_cfg, false);
-
     let stream =
         StreamIdentity::new("tenant-a", "mesh-sensor-01", "telemetry", 1).expect("stream id");
     let env_b1 = RelayEnvelope::new(
@@ -781,8 +742,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     let env_b1_bytes =
         serde_json::to_vec(&env_b1.to_json_value().expect("env json")).expect("serialize env b1");
     assert_relay_guards(&client, &relay.base_url(), &stream, &env_b1_bytes);
-
-    // Kill cloud -> relay buffers offline with non-evicting 202 and NO receipt.
     assert_eq!(cloud.kill(), cloud_addr);
     let relay_endpoint = format!(
         "{}/v1/edge/streams/{}/{}/relay",
@@ -802,7 +761,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     .expect("env b2");
     let env_b2_bytes = serde_json::to_vec(&env_b2.to_json_value().expect("env b2 json"))
         .expect("serialize env b2");
-
     for (expected_buf, payload) in [(1u64, &env_b1_bytes), (2u64, &env_b2_bytes)] {
         let reply = client
             .post_json(&relay_endpoint, &stream.tenant, None, payload)
@@ -819,11 +777,8 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
         assert_eq!(json["buffered_batches"].as_u64(), Some(expected_buf));
         assert!(json.get("receipt").is_none());
     }
-
     let (st_offline_drain, _) = post_drain(&client, &relay.base_url(), &stream, 16);
     assert_eq!(st_offline_drain, 503);
-
-    // Restart cloud -> drain forwards both buffered batches, then online forward works live.
     let cloud_restarted = ManagedHttpNode::start(
         &cloud_db,
         Some(cloud_addr),
@@ -843,7 +798,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_eq!(json_online_drain["forwarded_batches"].as_u64(), Some(2));
     assert_eq!(json_online_drain["remaining_buffered"].as_u64(), Some(0));
     assert!(json_online_drain.get("receipt").is_none());
-
     let env_b3 = RelayEnvelope::new(
         "peer-0",
         1,
@@ -861,7 +815,6 @@ fn live_peer_relay_never_authorizes_eviction_buffers_offline_and_forwards_upstre
     assert_eq!(online_json["buffered_batches"].as_u64(), Some(0));
     assert_eq!(online_json["authorizes_eviction"].as_bool(), Some(false));
     assert!(online_json.get("receipt").is_none());
-
     assert_cloud_samples_exact(&client, &cloud_restarted.base_url(), &stream, "relay-", 5);
     relay.kill();
     cloud_restarted.kill();

@@ -188,10 +188,8 @@ impl<'a> FilteredTopK<'a> {
             best: std::collections::BinaryHeap::with_capacity(window.min(ceiling)),
         })
     }
-
     pub(in crate::runtime) fn push(&mut self, record: UnifiedRecord) -> crate::RedDBResult<()> {
         use reddb_engine::query::runtime::ordering::FallibleOrderingHost;
-
         if self.window == 0 {
             return Ok(());
         }
@@ -229,7 +227,6 @@ impl<'a> FilteredTopK<'a> {
         }
         Ok(())
     }
-
     pub(in crate::runtime) fn finish(self) -> Vec<UnifiedRecord> {
         self.best
             .into_sorted_vec()

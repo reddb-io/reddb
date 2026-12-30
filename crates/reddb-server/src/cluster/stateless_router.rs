@@ -3246,7 +3246,6 @@ mod tests {
         assert_eq!(last_forward.expected_range_id, 1);
         assert_eq!(last_forward.expected_epoch, 2);
     }
-
     #[test]
     fn cached_router_range_from_proto_maps_ordered_bounds_and_partition_id() {
         let legacy = CachedRouterRange::from_proto(&ClusterTopologyRange {
@@ -3261,7 +3260,6 @@ mod tests {
         assert_eq!(legacy.lower_bound, None);
         assert_eq!(legacy.upper_bound, None);
         assert_eq!(legacy.logical_partition_id, None);
-
         let empty_lower = CachedRouterRange::from_proto(&ClusterTopologyRange {
             collection: "metrics".to_string(),
             range_id: 10,
@@ -3276,7 +3274,6 @@ mod tests {
         assert_eq!(empty_lower.lower_bound, Some(Vec::new()));
         assert_eq!(empty_lower.upper_bound, Some(b"us".to_vec()));
         assert_eq!(empty_lower.logical_partition_id.as_deref(), Some("eu:h0"));
-
         let topo = CachedTopology::from_reply(
             ClusterTopologyReply {
                 ranges: vec![

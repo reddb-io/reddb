@@ -1,22 +1,3 @@
-//! ADR 0089 Step 4 Workload 3 — Multi-Table SQL AI Credits Escrow E2E suite:
-//! 1. `step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cross_range`:
-//!    3-node cluster with `credit_accounts`, `credit_holds`, and `credit_ledger` placed
-//!    on the same single range owner and explicitly co-located via
-//!    `configure_colocated_collections("default", "credit_holds", "credit_accounts")` and
-//!    `configure_colocated_collections("default", "credit_ledger", "credit_accounts")`,
-//!    plus non-co-located `unrelated_audit` on a different owner/range. Exercises
-//!    `BEGIN ... UPDATE credit_accounts ... INSERT INTO credit_holds ... INSERT INTO
-//!    credit_ledger ... COMMIT`, verifies exact conservation (`balance + active_holds ==
-//!    initial_balance`), verifies `ROLLBACK` leaves all 3 tables untouched, and verifies
-//!    that touching both `credit_accounts` and `unrelated_audit` in one transaction fails
-//!    closed with zero partial state.
-//! 2. `step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart`:
-//!    Persistent 3-node RF=3 cluster running multi-table SQL escrow commits before owner
-//!    kill (`kill_and_release`), failing over, committing post-failover escrow
-//!    transactions, restarting the killed node on its persistent disk, and verifying 100%
-//!    escrow conservation and 3-node row parity across `credit_accounts`, `credit_holds`,
-//!    and `credit_ledger`.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -189,7 +170,6 @@ async fn http_query_json_with_retry(runtime: RedDBRuntime, sql: &str) -> serde_j
         })
         .await
         .expect("join http_query_once");
-
         if (status == 503 || status == 504) && attempt < 24 {
             tokio::time::sleep(Duration::from_millis(60)).await;
             continue;
@@ -299,7 +279,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -316,19 +295,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -343,12 +319,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -377,7 +351,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -389,7 +362,6 @@ async fn boot_regional_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -412,7 +384,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -543,7 +514,6 @@ fn read_escrow_snapshot_local(runtime: &RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     let holds_res = runtime
         .execute_query(
             "SELECT account_id, hold_id, amount, status \
@@ -563,7 +533,6 @@ fn read_escrow_snapshot_local(runtime: &RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     let ledger_res = runtime
         .execute_query(
             "SELECT account_id, entry_id, delta, reason \
@@ -583,7 +552,6 @@ fn read_escrow_snapshot_local(runtime: &RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     EscrowSnapshot {
         accounts,
         holds,
@@ -609,7 +577,6 @@ async fn read_escrow_snapshot_http(runtime: RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     let holds_json = http_query_json_with_retry(
         runtime.clone(),
         "SELECT account_id, hold_id, amount, status \
@@ -630,7 +597,6 @@ async fn read_escrow_snapshot_http(runtime: RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     let ledger_json = http_query_json_with_retry(
         runtime,
         "SELECT account_id, entry_id, delta, reason \
@@ -651,7 +617,6 @@ async fn read_escrow_snapshot_http(runtime: RedDBRuntime) -> EscrowSnapshot {
             )
         })
         .collect();
-
     EscrowSnapshot {
         accounts,
         holds,
@@ -688,7 +653,6 @@ fn assert_escrow_conservation(
             .filter(|(aid, _, _, _)| aid == account_id)
             .map(|(_, _, delta, _)| *delta)
             .sum();
-
         assert_eq!(
             balance + active_holds,
             *initial_balance,
@@ -802,9 +766,7 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         5_000,
     )
     .await;
-
     configure_escrow_colocation(&nodes);
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -830,7 +792,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
     })
     .await
     .expect("join create escrow tables");
-
     sync_all_nodes(&nodes);
     let accounts_range = range_snapshot(&nodes[0].coordinator, "credit_accounts", 1);
     let escrow_owner_id = node_id_from_identity(accounts_range.owner());
@@ -840,13 +801,9 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         .expect("distinct owner for unrelated_audit")
         .node_id
         .clone();
-
     ensure_range_owner(&nodes, "credit_holds", 1, &escrow_owner_id).await;
     ensure_range_owner(&nodes, "credit_ledger", 1, &escrow_owner_id).await;
     ensure_range_owner(&nodes, "unrelated_audit", 1, &audit_target_id).await;
-
-    // Confirm exact single-range co-location for all 3 credit tables and distinct owner for
-    // `unrelated_audit`.
     for coll in ["credit_accounts", "credit_holds", "credit_ledger"] {
         let range = range_snapshot(&nodes[0].coordinator, coll, 1);
         assert_eq!(node_id_from_identity(range.owner()), escrow_owner_id);
@@ -858,7 +815,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         escrow_owner_id,
         "unrelated_audit must live on a different range owner than credit_accounts"
     );
-
     let owner_idx = find_node_index(&nodes, &escrow_owner_id);
     let initial_balances = BTreeMap::from([(1i64, 10_000i64), (2i64, 5_000i64)]);
     let rt_seed = nodes[owner_idx].runtime.clone();
@@ -874,8 +830,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
     })
     .await
     .expect("join seed credit_accounts");
-
-    // 1. Committed multi-table AI credits escrow transactions.
     execute_escrow_txn(
         nodes[owner_idx].runtime.clone(),
         1001,
@@ -917,7 +871,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         0,
         "committed single-range transactions must clean up active bindings"
     );
-
     let expected_snapshot = EscrowSnapshot {
         accounts: vec![(1, 8_000), (2, 3_000)],
         holds: vec![
@@ -934,8 +887,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
     let after_commit = read_escrow_snapshot_http(nodes[owner_idx].runtime.clone()).await;
     assert_eq!(after_commit, expected_snapshot);
     assert_escrow_conservation(&after_commit, &initial_balances, "after commit");
-
-    // 2. Rolled-back multi-table escrow transaction must leave all 3 tables untouched.
     execute_escrow_txn(
         nodes[owner_idx].runtime.clone(),
         1004,
@@ -961,9 +912,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         "ROLLBACK must leave credit_accounts, credit_holds, and credit_ledger untouched"
     );
     assert_escrow_conservation(&after_rollback, &initial_balances, "after rollback");
-
-    // 3. Cross-range / non-co-located transaction (`credit_accounts` + `unrelated_audit`)
-    // must fail closed with zero partial commits.
     let rt_cross = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
         let _conn = ConnectionIdGuard::enter(1005);
@@ -989,7 +937,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
     })
     .await
     .expect("join cross-range rejection test");
-
     assert_eq!(
         nodes[owner_idx]
             .coordinator
@@ -1004,7 +951,6 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         "rejected cross-range txn must not mutate credit_accounts"
     );
     assert_escrow_conservation(&after_cross, &initial_balances, "after cross-range reject");
-
     let audit_json = http_query_json_with_retry(
         nodes[0].runtime.clone(),
         "SELECT audit_id, detail FROM unrelated_audit ORDER BY audit_id",
@@ -1018,10 +964,7 @@ async fn step4_colocated_ai_credits_escrow_txn_commits_rolls_back_and_rejects_cr
         0,
         "rejected cross-range write must leave unrelated_audit empty"
     );
-
-    // Confirm 3-node replicated parity across all 3 escrow tables.
     wait_for_escrow_local_parity(&nodes, &expected_snapshot).await;
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1045,9 +988,7 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         700,
     )
     .await;
-
     configure_escrow_colocation(&nodes);
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1068,19 +1009,16 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
     })
     .await
     .expect("join create persistent escrow tables");
-
     sync_all_nodes(&nodes);
     let orig_owner_id =
         node_id_from_identity(range_snapshot(&nodes[0].coordinator, "credit_accounts", 1).owner());
     ensure_range_owner(&nodes, "credit_holds", 1, &orig_owner_id).await;
     ensure_range_owner(&nodes, "credit_ledger", 1, &orig_owner_id).await;
-
     let pre_kill_epoch = range_snapshot(&nodes[0].coordinator, "credit_accounts", 1)
         .epoch()
         .value();
     let owner_idx = find_node_index(&nodes, &orig_owner_id);
     let initial_balances = BTreeMap::from([(1i64, 10_000i64), (2i64, 5_000i64)]);
-
     let rt_seed = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql_with_retry(
@@ -1094,8 +1032,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
     })
     .await
     .expect("join seed persistent credit_accounts");
-
-    // Pre-kill multi-table escrow commits + one rolled-back transaction.
     execute_escrow_txn(
         nodes[owner_idx].runtime.clone(),
         2001,
@@ -1140,7 +1076,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         false,
     )
     .await;
-
     let pre_kill_expected = EscrowSnapshot {
         accounts: vec![(1, 8_000), (2, 3_500)],
         holds: vec![
@@ -1156,15 +1091,11 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
     };
     assert_escrow_conservation(&pre_kill_expected, &initial_balances, "pre-kill");
     wait_for_escrow_local_parity(&nodes, &pre_kill_expected).await;
-
-    // Kill the range owner (`kill_and_release`).
     let victim = nodes.remove(owner_idx);
     let victim_id = victim.node_id.clone();
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
-    // Wait for surviving 2 nodes to elect a leader and fail over all 3 credit tables.
     wait_for_cluster_ready(&nodes, 1).await;
     let failover_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < failover_deadline {
@@ -1191,7 +1122,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
     sync_all_nodes(&nodes);
     let leader = find_leader(&nodes);
     let post_failover_range = range_snapshot(&leader.coordinator, "credit_accounts", 1);
@@ -1204,11 +1134,8 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         post_failover_range.epoch().value() > pre_kill_epoch,
         "credit_accounts/1 epoch must advance across failover"
     );
-
-    // Ensure co-located tables share the same surviving owner after failover.
     ensure_range_owner(&nodes, "credit_holds", 1, &post_failover_owner_id).await;
     ensure_range_owner(&nodes, "credit_ledger", 1, &post_failover_owner_id).await;
-
     let surv_owner_idx = find_node_index(&nodes, &post_failover_owner_id);
     let after_failover = read_escrow_snapshot_http(nodes[surv_owner_idx].runtime.clone()).await;
     assert_eq!(
@@ -1216,8 +1143,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         "all pre-kill escrow commits must survive owner kill and failover"
     );
     assert_escrow_conservation(&after_failover, &initial_balances, "after failover");
-
-    // Commit post-failover multi-table escrow transactions while killed node is still offline.
     execute_escrow_txn(
         nodes[surv_owner_idx].runtime.clone(),
         3001,
@@ -1240,7 +1165,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         true,
     )
     .await;
-
     let final_expected = EscrowSnapshot {
         accounts: vec![(1, 5_500), (2, 3_000)],
         holds: vec![
@@ -1259,11 +1183,8 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
         ],
     };
     assert_escrow_conservation(&final_expected, &initial_balances, "post-failover");
-
     let during_outage = read_escrow_snapshot_http(nodes[surv_owner_idx].runtime.clone()).await;
     assert_eq!(during_outage, final_expected);
-
-    // Restart the killed node on its exact persistent disk path and port.
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step4-credits-kill-restart-cluster".to_owned(),
@@ -1284,12 +1205,9 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
     .await;
     nodes.push(restarted);
     configure_escrow_colocation(&nodes);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
-    // Verify 100% escrow conservation and 3-node local + HTTP row parity across all 3 tables.
     wait_for_escrow_local_parity(&nodes, &final_expected).await;
     for node in &nodes {
         let http_snap = read_escrow_snapshot_http(node.runtime.clone()).await;
@@ -1304,7 +1222,6 @@ async fn step4_ai_credits_escrow_survives_owner_kill_and_persistent_restart() {
             &format!("post-restart HTTP on {}", node.node_id),
         );
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }

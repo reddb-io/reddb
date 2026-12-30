@@ -187,7 +187,6 @@ fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
 fn is_line_start(bytes: &[u8], i: usize) -> bool {
     i == 0 || bytes[i - 1] == b'\n'
 }
-
 fn first_non_ws_on_line(bytes: &[u8], i: usize) -> usize {
     let mut k = i;
     while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {

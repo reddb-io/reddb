@@ -882,16 +882,13 @@ fn bounded_resident_stream_evicts_cold_offsets_and_replays_losslessly() {
     let opts = RedDBOptions::persistent(&db_path)
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
-
     const TOTAL_PER_PART: u64 = 1_500;
     const BATCH_SIZE: u64 = 100;
     let payload_pad = "x".repeat(512);
-
     {
         let rt = RedDBRuntime::with_options(opts.clone()).expect("open bounded runtime");
         exec(&rt, "CREATE STREAM cold_stream PARTITIONS 2");
         exec(&rt, "STREAM GROUP CREATE cold_stream readers FROM EARLIEST");
-
         for partition in 0..2u32 {
             let mut next = 1u64;
             while next <= TOTAL_PER_PART {
@@ -913,20 +910,13 @@ fn bounded_resident_stream_evicts_cold_offsets_and_replays_losslessly() {
                 exec(&rt, &sql);
             }
         }
-
-        // Flush checkpoint so segments hand off to paged B-Tree + OFFSET_INDEX_NAME
-        // and cold segments evict cleanly from resident RAM.
         rt.flush().expect("checkpoint bounded stream");
-
-        // Append a hot post-checkpoint tail on each partition to exercise the
-        // cold disk secondary index + hot resident offset_index merge path!
         for partition in 0..2u32 {
             exec(
                 &rt,
                 &format!("STREAM APPEND cold_stream PARTITION {partition} 'hot-tail-p{partition}'"),
             );
         }
-
         let expected_per_part = TOTAL_PER_PART + 1;
         for partition in 0..2u32 {
             let mut next_offset = 1u64;
@@ -958,8 +948,6 @@ fn bounded_resident_stream_evicts_cold_offsets_and_replays_losslessly() {
             assert_eq!(total_read, expected_per_part);
         }
     }
-
-    // Reopen cold from disk and verify full lossless replay from OFFSET_INDEX_NAME.
     let reopened = RedDBRuntime::with_options(opts).expect("reopen bounded runtime");
     let expected_per_part = TOTAL_PER_PART + 1;
     for partition in 0..2u32 {
@@ -969,7 +957,6 @@ fn bounded_resident_stream_evicts_cold_offsets_and_replays_losslessly() {
         );
         assert_eq!(head.result.records.len(), 5);
         assert_eq!(u64_col(&head.result.records[0], "offset"), 1);
-
         let tail = exec(
             &reopened,
             &format!(

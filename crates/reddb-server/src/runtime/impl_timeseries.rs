@@ -3567,7 +3567,6 @@ mod hydration_tests {
     #[test]
     fn reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible() {
         use hypertable_block_cache::lookup_cached_fence;
-
         let options = |directory: &std::path::Path| {
             RedDBOptions::persistent(directory.join("history.rdb"))
                 .with_bounded_disk_residency(true)
@@ -3656,7 +3655,6 @@ mod hydration_tests {
             assert!(Arc::ptr_eq(&fence, &cached()));
         }
     }
-
     #[test]
     fn revalidation_rejects_a_backing_with_an_unreported_tail() {
         let (_d, opts) = bounded_disk_opts("short.rdb", None);

@@ -2360,7 +2360,6 @@ mod tests {
                 Token::Eof,
             ]
         );
-
         let mut lexer = Lexer::new("SELECT FROM");
         assert_eq!(lexer.peek_token().unwrap().token, Token::Select);
         assert_eq!(lexer.next_token().unwrap().token, Token::Select);

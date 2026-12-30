@@ -1,29 +1,3 @@
-//! ADR 0089 Step 6 live multi-node E2E qualification suite — Workload 2 (Causal Agent Memory &
-//! Vector Search Routing):
-//! 1. `step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_routing`:
-//!    3-node multi-region cluster (`us-east`, `eu-west`, `ap-south`) with a
-//!    multi-range `agent_memory` vector collection (`CREATE VECTOR agent_memory
-//!    DIM 4 METRIC cosine`). Writes an agent memory vector on Node A via HTTP
-//!    `POST /query`, captures and validates the returned `rbm2` `bookmark` via
-//!    `decode_bookmark_compat`, and immediately queries non-owner follower/hot
-//!    mirror nodes with `min_bookmark` (both JSON body and
-//!    `X-RedDB-Min-Bookmark` header) for both SQL reads and `VECTOR SEARCH`
-//!    top-K similarity retrieval, asserting read-your-writes visibility
-//!    (`applied_lsn` / `indexed_lsn >= min_bookmark`) and accurate top-K
-//!    cosine ranking.
-//! 2. `step6_causal_fallback_modes_and_owner_kill_recovery`:
-//!    Verifies `causal_fallback: "wait_then_forward"` serves fresh SQL and
-//!    vector reads from a non-owner mirror even with a tight wait budget when
-//!    the owner has committed the bookmark, while `causal_fallback:
-//!    "fail_closed"` with a short `bookmark_wait_timeout_ms` against a strictly
-//!    ahead bookmark returns HTTP `503` with `code: "causal_bookmark_timeout"`
-//!    for both SQL and `VECTOR SEARCH`. Then kills an owner with
-//!    `kill_and_release`, fails over to a higher ownership epoch, writes new
-//!    outage memories capturing post-failover `rbm2` bookmarks, restarts the
-//!    killed node on its persistent disk, and verifies both SQL and `VECTOR
-//!    SEARCH` reads with post-failover bookmarks succeed with zero lost
-//!    memories.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -436,7 +410,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -451,19 +424,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     .with_failover_unreachable_ms(params.failover_unreachable_ms)
     .with_failure_domains(params.domains)
     .with_spread_key(SpreadLevel::Region);
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -478,12 +448,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -556,7 +524,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -568,7 +535,6 @@ async fn boot_regional_cluster(
         domains.insert(node_id.to_owned(), fd);
         listeners.push((node_id.to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -590,7 +556,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     wait_for_cluster_ready(&nodes, 2).await;
     (nodes, peers, domains)
 }
@@ -599,7 +564,6 @@ async fn boot_regional_cluster(
 async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_routing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (nodes, _, _) = boot_regional_cluster(dir.path(), "step6-causal-ryw-cluster", 10_000).await;
-
     http_query_ok_with_retry(
         nodes[0].runtime.clone(),
         CREATE_AGENT_MEMORY_SQL,
@@ -608,7 +572,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
     )
     .await;
     sync_all_nodes(&nodes);
-
     let coll_id = CollectionId::new("agent_memory").expect("agent_memory coll");
     let snap = nodes[0].coordinator.catalog_snapshot();
     let range_count = snap.ranges_for(&coll_id).count();
@@ -622,9 +585,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         3,
         "agent_memory owners must span all 3 regional nodes: {owners:?}"
     );
-
-    // Seed 12 background memories in the negative/mixed quadrant so our freshly written
-    // basis-aligned memories unambiguously rank #1 under cosine similarity.
     let mut all_expected_contents = BTreeSet::new();
     for i in 0..12usize {
         let key = format!("mem-seed-{i:02}");
@@ -639,8 +599,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         .await;
         all_expected_contents.insert(key);
     }
-
-    // Write `mem-ryw-alpha` on its authoritative Owner Node A via HTTP POST /query.
     let (alpha_key, alpha_range_id, _) =
         find_key_for_owner(&nodes[0].coordinator, "mem-ryw-alpha", &nodes[0].node_id);
     let (_, _, alpha_owner, alpha_mirrors) = route_memory_key(&nodes[0].coordinator, &alpha_key);
@@ -649,7 +607,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         alpha_mirrors.contains(&nodes[1].node_id),
         "Node B must hold a hot mirror for range {alpha_range_id}: {alpha_mirrors:?}"
     );
-
     let alpha_insert_sql =
         insert_memory_sql([1.0, 0.0, 0.0, 0.0], &alpha_key, "org-alpha", "space-1");
     let alpha_write_resp = http_query_ok_with_retry(
@@ -660,16 +617,11 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
     )
     .await;
     all_expected_contents.insert(alpha_key.clone());
-
     let (alpha_bookmark, alpha_rbm) =
         decode_required_rbm2_bookmark(&alpha_write_resp, "agent_memory", alpha_range_id);
     let alpha_entry = alpha_rbm
         .entry_for("agent_memory", alpha_range_id)
         .expect("verified alpha bookmark entry");
-
-    // Immediately query Node B (follower / hot mirror) with `min_bookmark` + `fail_closed`
-    // so Node B must enforce read-your-writes visibility (`applied_lsn` and `indexed_lsn >=
-    // min_bookmark`) for BOTH SQL lookup and top-K vector similarity search.
     let alpha_sql_read = format!("SELECT content FROM agent_memory WHERE content = '{alpha_key}'");
     let (sql_status, sql_resp) = http_post_query(
         nodes[1].runtime.clone(),
@@ -690,7 +642,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         extract_contents_from_http(&sql_resp),
         vec![alpha_key.clone()]
     );
-
     let alpha_vec_sql = "VECTOR SEARCH agent_memory SIMILAR TO [1.0, 0.0, 0.0, 0.0] LIMIT 3";
     let (vec_status, vec_resp) = http_post_query(
         nodes[1].runtime.clone(),
@@ -722,9 +673,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         "top-1 cosine similarity must be ~1.0, got {}",
         alpha_hits[0].1
     );
-
-    // Confirm Node B's local range watermark covers at least `alpha_entry.range_lsn`
-    // (bounded wait handles async third-replica mirror catch-up if Node B routed to owner).
     let wm_deadline = Instant::now() + Duration::from_secs(5);
     let mut node_b_applied = nodes[1]
         .coordinator
@@ -761,10 +709,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
             );
         }
     }
-
-    // Write a second memory `mem-ryw-beta` owned by Node B, forwarded via Node A, and
-    // verify causal `X-RedDB-Min-Bookmark` header propagation on Node C for filtered vector
-    // search + full SQL scatter.
     let (beta_key, beta_range_id, _) =
         find_key_for_owner(&nodes[0].coordinator, "mem-ryw-beta", &nodes[1].node_id);
     let beta_insert_sql = insert_memory_sql([0.0, 1.0, 0.0, 0.0], &beta_key, "org-beta", "space-2");
@@ -778,7 +722,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
     all_expected_contents.insert(beta_key.clone());
     let (beta_bookmark, _) =
         decode_required_rbm2_bookmark(&beta_write_resp, "agent_memory", beta_range_id);
-
     let beta_vec_sql = "VECTOR SEARCH agent_memory SIMILAR TO [0.0, 1.0, 0.0, 0.0] \
                         WHERE org = 'org-beta' MODE EXACT LIMIT 2";
     let (beta_vec_status, beta_vec_resp) = http_post_query(
@@ -800,7 +743,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
     assert_eq!(beta_hits.len(), 1, "expected 1 org-beta hit: {beta_hits:?}");
     assert_eq!(beta_hits[0].0, beta_key);
     assert!(beta_hits[0].1 > 0.99);
-
     let (scatter_status, scatter_resp) = http_post_query(
         nodes[2].runtime.clone(),
         "SELECT content FROM agent_memory ORDER BY content",
@@ -823,7 +765,6 @@ async fn step6_causal_rbm2_bookmark_enforces_read_your_writes_and_vector_search_
         got_contents, all_expected_contents,
         "causal scatter SQL read must return all seeded + freshly written memories"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -834,7 +775,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut nodes, peers, domains) =
         boot_regional_cluster(dir.path(), "step6-causal-kill-cluster", 700).await;
-
     http_query_ok_with_retry(
         nodes[0].runtime.clone(),
         CREATE_AGENT_MEMORY_SQL,
@@ -843,8 +783,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     )
     .await;
     sync_all_nodes(&nodes);
-
-    // Seed 6 baseline memories across the cluster.
     let mut expected_memories = BTreeSet::new();
     for i in 0..6usize {
         let key = format!("mem-base-{i:02}");
@@ -859,9 +797,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         .await;
         expected_memories.insert(key);
     }
-
-    // Write a causal target memory owned by Node 0 and verify both fallback modes from a
-    // non-owner hot mirror (Node 1).
     let (target_key, target_range_id, _) = find_key_for_owner(
         &nodes[0].coordinator,
         "mem-causal-target",
@@ -877,15 +812,11 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     )
     .await;
     expected_memories.insert(target_key.clone());
-
     let (real_bookmark, real_rbm) =
         decode_required_rbm2_bookmark(&target_write_resp, "agent_memory", target_range_id);
     let real_entry = real_rbm
         .entry_for("agent_memory", target_range_id)
         .expect("target bookmark entry");
-
-    // 1. `causal_fallback: "wait_then_forward"` serves fresh data from non-owner mirror even
-    //    with a 1ms wait budget (either caught up locally or transparently forwarded to owner).
     let target_sql_read =
         format!("SELECT content FROM agent_memory WHERE content = '{target_key}'");
     let (fwd_sql_status, fwd_sql_resp) = http_post_query(
@@ -907,7 +838,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         extract_contents_from_http(&fwd_sql_resp),
         vec![target_key.clone()]
     );
-
     let target_vec_sql = "VECTOR SEARCH agent_memory SIMILAR TO [0.0, 0.0, 1.0, 0.0] LIMIT 3";
     let (fwd_vec_status, fwd_vec_resp) = http_post_query(
         nodes[1].runtime.clone(),
@@ -927,10 +857,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     let fwd_hits = extract_vector_hits_from_http(&fwd_vec_resp);
     assert_eq!(fwd_hits[0].0, target_key);
     assert!(fwd_hits[0].1 > 0.99);
-
-    // 2. `causal_fallback: "fail_closed"` with a short `bookmark_wait_timeout_ms` against a
-    //    strictly ahead bookmark (`range_lsn + 10_000`) MUST fail closed with HTTP 503
-    //    `causal_bookmark_timeout` for BOTH SQL and VECTOR SEARCH.
     let future_bookmark = encode_single_range_bookmark(
         real_rbm.catalog_version,
         "agent_memory",
@@ -939,7 +865,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         real_entry.range_lsn.saturating_add(10_000),
     )
     .expect("encode future rbm2 bookmark");
-
     for (label, query_sql) in [
         ("SQL read", target_sql_read.as_str()),
         ("VECTOR SEARCH", target_vec_sql),
@@ -966,8 +891,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
             "fail_closed {label} must emit `causal_bookmark_timeout` code: {timeout_resp}"
         );
     }
-
-    // Also confirm unknown `causal_fallback` values fail closed with HTTP 400.
     let (bad_fb_status, bad_fb_resp) = http_post_query(
         nodes[1].runtime.clone(),
         &target_sql_read,
@@ -987,10 +910,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         bad_fb_resp["code"].as_str(),
         Some("INVALID_CAUSAL_FALLBACK")
     );
-
-    // 3. Kill an owner (`kill_and_release`), fail over to a higher ownership epoch, write new
-    //    outage memories targeting the failed-over range, restart on persistent disk, and
-    //    verify zero lost memories + post-failover bookmark reads.
     let coll_id = CollectionId::new("agent_memory").expect("agent_memory coll");
     let victim_idx = nodes
         .iter()
@@ -1010,16 +929,13 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
             })
         })
         .expect("a node owns an agent_memory range");
-
     let victim_id = nodes[victim_idx].node_id.clone();
     let (outage_primary_key, victim_range_id, victim_pre_kill_epoch) =
         find_key_for_owner(&nodes[0].coordinator, "mem-outage-victim", &victim_id);
-
     let victim = nodes.remove(victim_idx);
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
     let failover_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < failover_deadline {
@@ -1046,8 +962,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         "failed-over range {victim_range_id} must advance ownership epoch: \
          before={victim_pre_kill_epoch}, after={post_failover_epoch}"
     );
-
-    // Write outage memories including `outage_primary_key` on the failed-over range.
     let outage_primary_sql = insert_memory_sql(
         [0.0, 0.0, 0.0, 1.0],
         &outage_primary_key,
@@ -1062,7 +976,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     )
     .await;
     expected_memories.insert(outage_primary_key.clone());
-
     let (outage_bookmark, outage_rbm) =
         decode_required_rbm2_bookmark(&outage_write_resp, "agent_memory", victim_range_id);
     let outage_entry = outage_rbm
@@ -1073,7 +986,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         "post-failover bookmark epoch {} must exceed pre-kill epoch {victim_pre_kill_epoch}",
         outage_entry.ownership_epoch
     );
-
     for (extra_key, extra_emb) in [
         ("mem-outage-extra-1", [0.70, 0.70, 0.0, 0.0]),
         ("mem-outage-extra-2", [0.70, -0.70, 0.0, 0.0]),
@@ -1088,8 +1000,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         .await;
         expected_memories.insert(extra_key.to_owned());
     }
-
-    // Immediately verify post-failover bookmark read on the OTHER surviving node.
     let outage_vec_sql = "VECTOR SEARCH agent_memory SIMILAR TO [0.0, 0.0, 0.0, 1.0] LIMIT 3";
     let surv_vec_resp = http_query_ok_with_retry(
         nodes[1].runtime.clone(),
@@ -1105,8 +1015,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     let surv_hits = extract_vector_hits_from_http(&surv_vec_resp);
     assert_eq!(surv_hits[0].0, outage_primary_key);
     assert!(surv_hits[0].1 > 0.99);
-
-    // Restart the killed owner on its exact persistent disk and port.
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step6-causal-kill-cluster".to_owned(),
@@ -1125,18 +1033,13 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
     })
     .await;
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
     let restarted_node = nodes
         .iter()
         .find(|n| n.node_id == victim_id)
         .expect("restarted node present");
-
-    // Verify full SQL & vector search reads on the RESTARTED node with the post-failover
-    // `rbm2` bookmark succeed with zero lost memories and exact top-K ranking.
     let full_sql_after = http_query_ok_with_retry(
         restarted_node.runtime.clone(),
         "SELECT content FROM agent_memory ORDER BY content",
@@ -1159,7 +1062,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         got_after_set, expected_memories,
         "post-restart memories must match all pre-kill + outage writes with zero loss"
     );
-
     let restarted_outage_vec = http_query_ok_with_retry(
         restarted_node.runtime.clone(),
         outage_vec_sql,
@@ -1177,7 +1079,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         "restarted node must retrieve outage memory at rank #1: {restarted_outage_hits:?}"
     );
     assert!(restarted_outage_hits[0].1 > 0.99);
-
     let restarted_prekill_vec = http_query_ok_with_retry(
         restarted_node.runtime.clone(),
         target_vec_sql,
@@ -1195,7 +1096,6 @@ async fn step6_causal_fallback_modes_and_owner_kill_recovery() {
         "restarted node must retain pre-kill memory at rank #1: {restarted_prekill_hits:?}"
     );
     assert!(restarted_prekill_hits[0].1 > 0.99);
-
     for node in nodes {
         node.kill_and_release().await;
     }

@@ -1106,11 +1106,6 @@ pub(crate) mod tests {
                                 .iter()
                                 .any(|&wave_end| cut < wave_end && cut + 4 > wave_end);
                         if in_trailing_checksum {
-                            // Zeroing only the final 1..=3 bytes of a marked wave's trailing
-                            // CRC32 inside a full-length preallocated file is intentionally
-                            // classified as corruption rather than an unfinished write
-                            // (matching `WalFrames` single-byte damage detection); truncating
-                            // the file (`reserve == 0`) still recovers at these exact offsets.
                             match UnifiedStore::open(&killed) {
                                 Ok(again) => assert_moved_once(&again),
                                 Err(error) => assert!(

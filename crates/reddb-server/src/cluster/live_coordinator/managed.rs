@@ -20,7 +20,6 @@ impl ClusterConfig {
         };
         self.validate_inventory(sup, &voters, &domains)
     }
-
     fn validate_inventory(
         &self,
         sup: &mut SupervisorConfig,
@@ -31,7 +30,6 @@ impl ClusterConfig {
             validate_cluster_layout, LayoutConstraint, MemberLayoutView, SpreadLevel,
             FAILURE_DOMAIN_KEY_HOST,
         };
-
         let mut ids = BTreeSet::new();
         if !voters
             .split(',')
@@ -156,12 +154,10 @@ impl Reconciliation {
         self.stable_since.store(0, Ordering::Relaxed);
         self.next_balance.store(0, Ordering::Relaxed);
     }
-
     pub(super) fn note_displacement(&self, collection: &str) {
         self.displaced.lock().insert(collection.to_owned());
         self.reset_stability();
     }
-
     fn balance_due(&self, now: u64, window: u64, term: u64) -> bool {
         let since = self.stable_since.load(Ordering::Relaxed);
         if since == 0 || self.stable_term.load(Ordering::Relaxed) != term {
@@ -180,7 +176,6 @@ impl LiveClusterCoordinator {
                 && self.supervisor.has_valid_cluster_lease()
                 && self.peers.read().contains_key(&self.config.node_id))
     }
-
     pub(super) fn wait_for_admission(&self, deadline: Option<Instant>) -> RedDBResult<()> {
         while !self.ready_to_route() {
             if self.supervisor.is_stopped() || deadline.is_none_or(|t| Instant::now() >= t) {
@@ -191,7 +186,6 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
-
     pub(super) fn check_inventory_peer(&self, peer: &ClusterPeerInfo) -> Result<(), String> {
         if peer.is_witness {
             return Err(
@@ -203,11 +197,9 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
-
     pub(crate) fn auto_failback_allowed_for_cluster(&self) -> bool {
         use crate::cluster::failure_domain::FAILURE_DOMAIN_KEY_REGION;
         use crate::cluster::regional_failover::RegionalFailoverController;
-
         let spread_is_region = self
             .config
             .spread_key
@@ -238,7 +230,6 @@ impl LiveClusterCoordinator {
         let is_regional_policy = spread_is_region || distinct_regions.len() >= 2;
         RegionalFailoverController::default().should_allow_auto_failback(is_regional_policy)
     }
-
     pub(super) fn describe_placement(&self, id: &str, object: &mut Object) {
         use crate::json::Value;
         object.insert(
@@ -261,7 +252,6 @@ impl LiveClusterCoordinator {
             object.insert("failure_domains".into(), Value::Object(map));
         }
     }
-
     pub(super) fn describe_membership(&self, object: &mut Object) {
         use crate::json::Value;
         let peers = self.peers.read();
@@ -282,7 +272,6 @@ impl LiveClusterCoordinator {
             Value::Bool(self.supervisor.has_valid_cluster_lease()),
         );
     }
-
     pub(super) async fn reconcile_membership(self: &Arc<Self>, live: &BTreeSet<String>) {
         if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
             return;
@@ -333,7 +322,6 @@ impl LiveClusterCoordinator {
             tracing::warn!(%error, "automatic cluster rebalance deferred");
         }
     }
-
     pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
         if !self.auto_failback_allowed_for_cluster() {
             return;
@@ -402,9 +390,7 @@ impl LiveClusterCoordinator {
 mod tests {
     use super::*;
     use crate::replication::FailoverProfile;
-
     const PLACEMENT: &str = "a=h1/d1,b=h2/d2,c=h3/d3,d=h1/d4";
-
     #[test]
     fn returning_member_must_stay_live_in_one_leader_term() {
         let state = Reconciliation::default();
@@ -417,7 +403,6 @@ mod tests {
         assert!(state.balance_due(1450, 450, 4));
         assert_eq!(state.displaced.lock().len(), 1);
     }
-
     #[tokio::test]
     async fn interrupted_auto_join_leaves_a_recheck_but_opt_out_does_not() {
         let (peer, _, _) =
@@ -436,7 +421,6 @@ mod tests {
             BTreeSet::from(["kv".into()])
         );
     }
-
     fn config() -> (ClusterConfig, SupervisorConfig) {
         let peers = ["a", "b", "c", "d"]
             .map(|id| ClusterPeerInfo::data(id, format!("http://{id}:55055"), "", ""));
@@ -455,7 +439,6 @@ mod tests {
         cfg.failover_unreachable_ms = 2000;
         (cfg, supervisor)
     }
-
     #[test]
     fn peers_agree_independent_of_order_and_local_identity() {
         let (mut cfg, mut sup) = config();
@@ -479,7 +462,6 @@ mod tests {
                 .unwrap()
         );
     }
-
     #[test]
     fn refuse_ambiguous_voters_endpoints_disks_and_unsafe_leases() {
         let (mut cfg, mut sup) = config();
@@ -508,7 +490,6 @@ mod tests {
             .validate_inventory(&mut sup, "a,b,c", &placement)
             .is_err());
     }
-
     fn supervisor_for(local_id: &str, peers: &[ClusterPeerInfo]) -> SupervisorConfig {
         let local_addr = peers
             .iter()
@@ -527,13 +508,11 @@ mod tests {
         .with_timings(120, 1600, 300, 1100, 800)
         .with_shared_secret("test")
     }
-
     fn coordinator_with_domains(
         spread_key: Option<crate::cluster::failure_domain::SpreadLevel>,
         domains_spec: Option<&str>,
     ) -> Arc<LiveClusterCoordinator> {
         use crate::cluster::failure_domain::FailureDomainMap;
-
         let peers = vec![
             ClusterPeerInfo::data("a", "http://a:55055", "http://a:8080", ""),
             ClusterPeerInfo::data("b", "http://b:55055", "http://b:8080", ""),
@@ -566,11 +545,9 @@ mod tests {
         }
         LiveClusterCoordinator::new(cfg, sup)
     }
-
     #[test]
     fn witness_voter_inventory_passes_for_rf2_and_rejects_invalid_witness_layouts() {
         use crate::cluster::failure_domain::SpreadLevel;
-
         let peers = vec![
             ClusterPeerInfo::data("a", "http://a:55055", "", ""),
             ClusterPeerInfo::data("b", "http://b:55055", "", ""),
@@ -585,7 +562,6 @@ mod tests {
             .validate_inventory(&mut sup, "a,b,w", &placement)
             .expect("2 data voters + 1 witness voter with RF=2 must pass");
         assert_eq!(sup.peers.len(), 3);
-
         let mut reordered_sup = supervisor_for("b", &peers);
         let mut reordered_cfg = cfg.clone();
         reordered_cfg.node_id = "b".into();
@@ -596,7 +572,6 @@ mod tests {
                 .validate_inventory(&mut reordered_sup, "w,b,a", &placement)
                 .expect("digest must be deterministic independent of peer/voter order")
         );
-
         let mut regional_sup = supervisor_for("a", &peers);
         let mut regional_cfg = cfg.clone().with_spread_key(SpreadLevel::Region);
         let regional_domains = FailureDomains::parse(
@@ -609,7 +584,6 @@ mod tests {
             .validate_inventory(&mut regional_sup, "a,b,w", &regional_domains)
             .expect("2 data regions + 1 witness region with RF=2 must pass");
         assert_ne!(digest, regional_digest);
-
         regional_cfg.replication_factor = 3;
         let mut rf3_sup = supervisor_for("a", &peers);
         assert!(
@@ -625,7 +599,6 @@ mod tests {
                 .is_err(),
             "RF=3 with only 2 data voters + 1 witness must be rejected"
         );
-
         let non_voter_witness_peers = vec![
             ClusterPeerInfo::data("a", "http://a:55055", "", ""),
             ClusterPeerInfo::data("b", "http://b:55055", "", ""),
@@ -651,7 +624,6 @@ mod tests {
                 .is_err(),
             "non-voting witness must be rejected"
         );
-
         let all_witness_peers = vec![
             ClusterPeerInfo::witness("w1", "http://w1:55055"),
             ClusterPeerInfo::witness("w2", "http://w2:55055"),
@@ -678,7 +650,6 @@ mod tests {
             "all-witness voter set must be rejected"
         );
     }
-
     #[test]
     fn check_inventory_peer_rejects_witness_and_allows_non_voter_data_peer() {
         let voter_peers = vec![
@@ -714,11 +685,9 @@ mod tests {
             .is_err());
         assert!(coord.check_inventory_peer(&standby).is_ok());
     }
-
     #[test]
     fn auto_failback_gate_blocks_multi_region_and_allows_single_region_or_non_regional() {
         use crate::cluster::failure_domain::SpreadLevel;
-
         let multi_region_spread = coordinator_with_domains(
             Some(SpreadLevel::Region),
             Some(
@@ -728,7 +697,6 @@ mod tests {
             ),
         );
         assert!(!multi_region_spread.auto_failback_allowed_for_cluster());
-
         let multi_region_labels_only = coordinator_with_domains(
             None,
             Some(
@@ -738,7 +706,6 @@ mod tests {
             ),
         );
         assert!(!multi_region_labels_only.auto_failback_allowed_for_cluster());
-
         let single_region_zone_spread = coordinator_with_domains(
             Some(SpreadLevel::Zone),
             Some(
@@ -748,7 +715,6 @@ mod tests {
             ),
         );
         assert!(single_region_zone_spread.auto_failback_allowed_for_cluster());
-
         let zone_only = coordinator_with_domains(
             Some(SpreadLevel::Zone),
             Some(
@@ -758,15 +724,12 @@ mod tests {
             ),
         );
         assert!(zone_only.auto_failback_allowed_for_cluster());
-
         let no_regions = coordinator_with_domains(None, None);
         assert!(no_regions.auto_failback_allowed_for_cluster());
     }
-
     #[tokio::test]
     async fn reconcile_return_skips_auto_failback_in_multi_region_cluster() {
         use crate::cluster::failure_domain::SpreadLevel;
-
         let coord = coordinator_with_domains(
             Some(SpreadLevel::Region),
             Some(

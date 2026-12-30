@@ -18,22 +18,13 @@ pub(crate) const STREAM_MAX_WAIT_MS_DEFAULT: u64 = 60_000;
 
 pub(crate) const STREAM_DEDUP_WINDOW_MS_DEFAULT: u64 = 300_000;
 
-/// Hot resident offset-index entries kept per partition before pruning
-/// oldest entries whose rows have already been evicted to paged storage.
 const HOT_OFFSET_INDEX_PRUNE_THRESHOLD: usize = 16_384;
-/// Maximum evicted offset-index entries pruned per append batch to keep
-/// steady-state write latency strictly O(1) amortized.
 const HOT_OFFSET_INDEX_PRUNE_BATCH: usize = 1_024;
 struct PartitionState {
     allocated_tail: u64,
     committed_tail: u64,
     active_uncommitted: BTreeSet<(u64, u64)>,
     offset_index: BTreeMap<u64, EntityId>,
-    /// Highest offset that may exist only on disk (pre-open persisted tail or
-    /// already pruned from `offset_index` after cold segment eviction). Any
-    /// read starting strictly above `pruned_up_to` is guaranteed to be covered
-    /// completely by `offset_index` without touching `store.secondary_index()`
-    /// or `vault_publication_lock`.
     pruned_up_to: u64,
 }
 
@@ -47,7 +38,6 @@ impl PartitionState {
             pruned_up_to: tail,
         }
     }
-
     fn last_stable_offset(&self) -> u64 {
         match self.active_uncommitted.first() {
             Some(&(min_uncommitted, _)) => {
@@ -85,7 +75,6 @@ impl<'a> AutoCommitOffsetGuard<'a> {
             .as_ref()
             .expect("invariant: reservation active until commit or drop")
     }
-
     pub(crate) fn commit(mut self, scope: &str) {
         if let Some(res) = self.reservation.take() {
             self.coordinator.complete_reservation(&res, true, scope);
@@ -135,11 +124,9 @@ impl StreamWaitRegistry {
             cancelled: AtomicBool::new(false),
         }
     }
-
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
     fn slot_for(&self, scope: &str, stream: &str) -> Arc<WaitSlot> {
         let key = (scope.to_string(), stream.to_string());
         let mut slots = self.slots.lock();
@@ -149,13 +136,11 @@ impl StreamWaitRegistry {
                 .or_insert_with(|| Arc::new(WaitSlot::new())),
         )
     }
-
     pub(crate) fn snapshot_generation(&self, scope: &str, stream: &str) -> (Arc<WaitSlot>, u64) {
         let slot = self.slot_for(scope, stream);
         let generation = *slot.generation.lock();
         (slot, generation)
     }
-
     pub(crate) fn notify(&self, scope: &str, stream: &str) {
         let slot = {
             let slots = self.slots.lock();
@@ -168,7 +153,6 @@ impl StreamWaitRegistry {
             slot.notify.notify_waiters();
         }
     }
-
     pub(crate) fn wait_sync(
         &self,
         slot: &Arc<WaitSlot>,
@@ -202,7 +186,6 @@ impl StreamWaitRegistry {
             }
         }
     }
-
     pub(crate) async fn wait_async(
         &self,
         slot: &Arc<WaitSlot>,
@@ -239,7 +222,6 @@ impl StreamWaitRegistry {
             }
         }
     }
-
     pub(crate) fn cancel_all(&self) {
         self.cancelled.store(true, Ordering::Release);
         let slots: Vec<Arc<WaitSlot>> = self.slots.lock().values().cloned().collect();
@@ -305,9 +287,6 @@ pub(crate) struct StreamCoordinator {
     tx_reservations: Mutex<HashMap<u64, Vec<(OffsetReservation, String)>>>,
     round_robin: Mutex<HashMap<String, u64>>,
     group_members: Mutex<HashMap<(String, String), BTreeMap<String, u64>>>,
-    /// Process-local cache of `(stream, group)` pairs already persisted in
-    /// `red.stream.meta` so hot `StreamSubscribe` / `STREAM READ` loops skip
-    /// scanning `red.stream.meta` (and acquiring `vault_publication_lock`).
     known_groups: Mutex<HashSet<(String, String)>>,
     next_token: AtomicU64,
     pub(crate) wait_registry: Arc<StreamWaitRegistry>,
@@ -333,7 +312,6 @@ impl StreamCoordinator {
             telemetry: Arc::new(StreamTelemetry::default()),
         }
     }
-
     pub(crate) fn choose_partition(
         &self,
         stream: &str,
@@ -361,7 +339,6 @@ impl StreamCoordinator {
         *counter = counter.wrapping_add(1);
         u32::try_from(chosen).expect("invariant: modulo u32 fits u32")
     }
-
     fn ensure_partition_loaded<'a>(
         map: &'a mut HashMap<(String, u32), PartitionState>,
         store: &UnifiedStore,
@@ -377,9 +354,6 @@ impl StreamCoordinator {
                 PartitionState::from_persisted(persisted, resident_index)
             })
     }
-
-    /// Record newly written `(partition, offset, entity_id)` entries and prune
-    /// evicted cold offset-index entries past [`HOT_OFFSET_INDEX_PRUNE_THRESHOLD`].
     pub(crate) fn record_appended_entities(
         &self,
         store: &UnifiedStore,
@@ -420,8 +394,6 @@ impl StreamCoordinator {
                         break;
                     };
                     if manager.get_with(oldest_id, |_| ()).is_some() {
-                        // Still resident in SegmentManager — stop here so every
-                        // uncheckpointed row stays indexed in O(log N).
                         break;
                     }
                     state.offset_index.remove(&oldest_off);
@@ -431,16 +403,10 @@ impl StreamCoordinator {
             }
         }
     }
-
-    /// Highest offset on `(stream, partition)` that may live only on paged disk
-    /// storage (not in the resident `offset_index`). Callers reading with
-    /// `from_offset > pruned_up_to` can read strictly via `offset_index` without
-    /// acquiring `vault_publication_lock` for a disk secondary index lookup.
     pub(crate) fn pruned_up_to(&self, store: &UnifiedStore, stream: &str, partition: u32) -> u64 {
         let mut map = self.partitions.lock();
         Self::ensure_partition_loaded(&mut map, store, stream, partition).pruned_up_to
     }
-
     pub(crate) fn remove_indexed_offsets(&self, stream: &str, partition: u32, offsets: &[u64]) {
         if offsets.is_empty() {
             return;
@@ -452,7 +418,6 @@ impl StreamCoordinator {
             }
         }
     }
-
     pub(crate) fn collect_indexed_offsets_window(
         &self,
         store: &UnifiedStore,
@@ -474,7 +439,6 @@ impl StreamCoordinator {
             .map(|(&off, &id)| (off, id))
             .collect()
     }
-
     pub(crate) fn reserve_autocommit(
         &self,
         store: &UnifiedStore,
@@ -488,7 +452,6 @@ impl StreamCoordinator {
             reservation: Some(reservation),
         }
     }
-
     pub(crate) fn reserve_transactional(
         &self,
         store: &UnifiedStore,
@@ -506,7 +469,6 @@ impl StreamCoordinator {
             .push((reservation.clone(), scope.to_string()));
         reservation
     }
-
     fn reserve_inner(
         &self,
         store: &UnifiedStore,
@@ -530,7 +492,6 @@ impl StreamCoordinator {
             token,
         }
     }
-
     fn complete_reservation(&self, res: &OffsetReservation, committed: bool, scope: &str) {
         let advanced = {
             let mut map = self.partitions.lock();
@@ -559,7 +520,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(scope, &res.stream);
         }
     }
-
     pub(crate) fn finalize_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -587,7 +547,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(&scope, &stream);
         }
     }
-
     pub(crate) fn discard_tx(&self, conn_id: u64) {
         let Some(entries) = self.tx_reservations.lock().remove(&conn_id) else {
             return;
@@ -615,7 +574,6 @@ impl StreamCoordinator {
             self.wait_registry.notify(&scope, &stream);
         }
     }
-
     pub(crate) fn last_stable_offset(
         &self,
         store: &UnifiedStore,
@@ -626,40 +584,31 @@ impl StreamCoordinator {
         let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
         state.last_stable_offset()
     }
-
     pub(crate) fn committed_tail(&self, store: &UnifiedStore, stream: &str, partition: u32) -> u64 {
         let mut map = self.partitions.lock();
         let state = Self::ensure_partition_loaded(&mut map, store, stream, partition);
         state.committed_tail
     }
-
     pub(crate) fn drop_stream(&self, stream: &str) {
         self.partitions.lock().retain(|(s, _), _| s != stream);
         self.round_robin.lock().remove(stream);
         self.group_members.lock().retain(|(s, _), _| s != stream);
         self.known_groups.lock().retain(|(s, _)| s != stream);
     }
-
     pub(crate) fn drop_group(&self, stream: &str, group: &str) {
         let key = (stream.to_string(), group.to_string());
         self.group_members.lock().remove(&key);
         self.known_groups.lock().remove(&key);
     }
-
-    /// Returns true if `(stream, group)` was already verified/persisted in
-    /// `red.stream.meta` during this process lifetime.
     pub(crate) fn is_known_group(&self, stream: &str, group: &str) -> bool {
         let guard = self.known_groups.lock();
         guard.iter().any(|(s, g)| s == stream && g == group)
     }
-
-    /// Remember that `(stream, group)` exists durably in `red.stream.meta`.
     pub(crate) fn mark_known_group(&self, stream: &str, group: &str) {
         self.known_groups
             .lock()
             .insert((stream.to_string(), group.to_string()));
     }
-
     pub(crate) fn heartbeat_and_assign_partitions(
         &self,
         stream: &str,
@@ -686,7 +635,6 @@ impl StreamCoordinator {
             .filter(|p| (*p as usize) % member_count == rank)
             .collect()
     }
-
     pub(crate) fn partition_owner(
         &self,
         stream: &str,

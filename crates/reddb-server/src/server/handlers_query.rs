@@ -3381,14 +3381,12 @@ mod tests {
         );
         assert_eq!(post("/v1/query", &[], &[], bad).status, 400);
     }
-
     #[test]
     fn http_query_maps_causal_bookmark_timeout_and_scatter_unavailability_to_503() {
         use crate::cluster::live_coordinator::{
             CAUSAL_BOOKMARK_TIMEOUT, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
             MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
         };
-
         for msg in [
             CAUSAL_BOOKMARK_TIMEOUT.to_string(),
             format!("{CAUSAL_BOOKMARK_TIMEOUT}: range 7 behind lsn 42"),
@@ -3414,7 +3412,6 @@ mod tests {
                 Some(msg.as_str())
             );
         }
-
         for err in [
             RedDBError::ReadOnly(CLUSTER_NOT_READY.to_string()),
             RedDBError::Query(OWNER_UNAVAILABLE.to_string()),
@@ -3441,12 +3438,10 @@ mod tests {
                 "{err}"
             );
         }
-
         let uncertain =
             super::map_cluster_query_error(&RedDBError::Query(FORWARD_UNCERTAIN.to_string()))
                 .expect("forward uncertain maps to 504");
         assert_eq!(uncertain.status, 504, "{}", body_str(&uncertain));
-
         for client_msg in [
             "invalid causal bookmark: invalid prefix",
             "table not found: cluster causal bookmark timeout",
@@ -3459,7 +3454,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn http_query_resolves_partial_regions_and_causal_options_from_body_and_headers() {
         let mut headers = BTreeMap::new();
@@ -3480,7 +3474,6 @@ mod tests {
             "fail_closed".to_string(),
         );
         let empty_query = BTreeMap::new();
-
         for body in [
             br#"{"query":"SELECT 1"}"#.as_slice(),
             b"SELECT 1".as_slice(),
@@ -3501,7 +3494,6 @@ mod tests {
             );
             assert_eq!(opts.causal_fallback.as_deref(), Some("fail_closed"));
         }
-
         let body_override = br#"{
             "query": "SELECT 1",
             "allow_partial_regions": false,
@@ -3527,7 +3519,6 @@ mod tests {
             body_opts.causal_fallback.as_deref(),
             Some("wait_then_forward")
         );
-
         let valid_body = br#"{"query":"SELECT 1"}"#;
         for (name, val, expected_code) in [
             (
@@ -3587,7 +3578,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn http_query_routes_sql_vector_and_hybrid_with_causal_and_partial_options() {
         let server = make_server();
@@ -3605,7 +3595,6 @@ mod tests {
                 .status,
             200
         );
-
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
         headers.insert(
@@ -3624,7 +3613,6 @@ mod tests {
             "x-reddb-causal-fallback".to_string(),
             "wait_then_forward".to_string(),
         );
-
         let queries = [
             ("SELECT id FROM docs_http", "table"),
             (
@@ -3636,7 +3624,6 @@ mod tests {
                 "hybrid",
             ),
         ];
-
         for path in ["/query", "/v1/query"] {
             for (query, expected_statement) in queries {
                 let body = format!(
@@ -3675,7 +3662,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn http_query_envelope_serializes_rbm2_bookmark_and_freshness_only_when_populated() {
         use crate::cluster::scatter_partial::{
@@ -3683,7 +3669,6 @@ mod tests {
         };
         use crate::presentation::query_result_toon::QueryResponseFormat;
         use reddb_wire::replication::{RangeBookmarkEntry, RangeCausalBookmark};
-
         let server = make_server();
         let rbm2_token = RangeCausalBookmark::single(
             7,
@@ -3692,7 +3677,6 @@ mod tests {
         .expect("valid rbm2 bookmark")
         .encode_token();
         assert!(rbm2_token.starts_with("rbm2."), "{rbm2_token}");
-
         let mut regions = BTreeMap::new();
         regions.insert(
             "us-east".to_string(),
@@ -3710,7 +3694,6 @@ mod tests {
         }];
         let report =
             build_scatter_report(true, 7, regions, omitted).expect("opt-in partial scatter report");
-
         let scope = crate::runtime::QueryExecutionMetadataScope::enter(
             crate::runtime::QueryRequestOptions {
                 allow_partial_regions: true,
@@ -3725,7 +3708,6 @@ mod tests {
         let envelope_metadata = scope.finish();
         assert!(crate::runtime::current_query_request_options().is_none());
         assert!(!envelope_metadata.is_empty());
-
         let mut select_result = crate::runtime::RuntimeQueryResult::ok_records(
             "SELECT id FROM memories".to_string(),
             vec!["id".to_string()],
@@ -3733,7 +3715,6 @@ mod tests {
             "select",
         );
         select_result.bookmark = Some(rbm2_token.clone());
-
         let mut insert_result = crate::runtime::RuntimeQueryResult::dml_result(
             "INSERT INTO memories (id) VALUES (7)".to_string(),
             1,
@@ -3741,7 +3722,6 @@ mod tests {
             "cluster-coordinator",
         );
         insert_result.bookmark = Some(rbm2_token.clone());
-
         for result in [&select_result, &insert_result] {
             let resp = server.encode_query_ok_response(
                 result,
@@ -3791,7 +3771,6 @@ mod tests {
             );
             assert!(parsed.get("range_trace").is_none());
         }
-
         let plain_select = crate::runtime::RuntimeQueryResult::ok_records(
             "SELECT id FROM memories".to_string(),
             vec!["id".to_string()],

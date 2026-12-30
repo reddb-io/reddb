@@ -3,16 +3,9 @@ use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-/// Minimum logical sector granularity for `O_DIRECT | O_DSYNC` fresh-sector V4 WAL waves.
 pub const WAL_DIRECT_MIN_SECTOR_BYTES: usize = 512;
-/// Page/4Kn sector granularity and buffer alignment for `O_DIRECT | O_DSYNC` V4 WAL waves.
 pub const WAL_DIRECT_SECTOR_BYTES: usize = 4096;
-/// Encoded byte overhead of a [`MainWalRecordType::Padding`] frame:
-/// 1 (tag) + 8 (term) + 8 (ownership_epoch) + 4 (pad_len) + 4 (crc32).
 pub const WAL_PADDING_FRAME_OVERHEAD_BYTES: usize = 25;
-/// Non-zero fill pattern inside [`MainWalRecordType::Padding`] frames so
-/// `wal_waves::zero_blocks_in` continues to distinguish written padding from
-/// unwritten pre-zeroed disk blocks on a power cut.
 pub const WAL_PADDING_FILL_BYTE: u8 = 0xAA;
 const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
     1024 * 1024
@@ -35,7 +28,6 @@ pub enum MainWalRecordType {
     VectorInsert = 9,
     ProbabilisticDelta = 10,
     PageOwnership = 11,
-    /// Non-zero CRC-protected sector alignment padding inside V4 WAL waves.
     Padding = 12,
 }
 
@@ -524,10 +516,6 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
     Ok(())
 }
 
-/// Compute the exact number of bytes to append after `end_offset` so the
-/// resulting WAL offset lands on a `sector_bytes` boundary using either zero
-/// bytes (already aligned) or a valid [`MainWalRecordType::Padding`] frame
-/// (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
 #[inline]
 pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> usize {
     if sector_bytes <= WAL_PADDING_FRAME_OVERHEAD_BYTES {
@@ -546,17 +534,11 @@ pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> 
     }
 }
 
-/// Compute the exact number of bytes to append after `end_offset` so the
-/// resulting WAL offset lands on a [`WAL_DIRECT_SECTOR_BYTES`] (4 KiB)
-/// boundary using either zero bytes (already aligned) or a valid
-/// [`MainWalRecordType::Padding`] frame (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
 #[inline]
 pub fn wal_padding_total_for_sector_alignment(end_offset: u64) -> usize {
     wal_padding_total_for_alignment(end_offset, WAL_DIRECT_SECTOR_BYTES)
 }
 
-/// Append a CRC-protected non-zero [`MainWalRecordType::Padding`] frame whose
-/// encoded size equals `total_pad_bytes` (or no-op when `total_pad_bytes == 0`).
 pub fn append_wal_sector_padding_into(
     total_pad_bytes: usize,
     term: u64,
@@ -1393,17 +1375,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn wal_padding_sector_alignment_round_trips_and_covers_edge_gaps() {
         let sector = WAL_DIRECT_SECTOR_BYTES as u64;
-        // Already sector-aligned -> zero padding required.
         assert_eq!(wal_padding_total_for_sector_alignment(0), 0);
         assert_eq!(wal_padding_total_for_sector_alignment(sector), 0);
         assert_eq!(wal_padding_total_for_sector_alignment(sector * 5), 0);
-
-        // Edge gaps: header offset (8), exact minimum padding frame (4096 - 25 = 4071),
-        // and sub-header gap (4096 - 16 = 4080, which must spill cleanly into the next sector).
         for end_offset in [
             8u64,
             100,
@@ -1424,12 +1401,9 @@ mod tests {
                 0,
                 "end_offset={end_offset} + pad_total={pad_total} must land on 4 KiB boundary"
             );
-
             let mut buf = Vec::new();
             append_wal_sector_padding_into(pad_total, 7, &mut buf).unwrap();
             assert_eq!(buf.len(), pad_total);
-            // Every payload byte must be non-zero (`0xAA`) so zero-block torn-write
-            // detection never mistakes valid padding for an unwritten sector.
             let payload_len = pad_total - WAL_PADDING_FRAME_OVERHEAD_BYTES;
             let payload_start = 1 + 8 + 8 + 4;
             assert!(
@@ -1438,7 +1412,6 @@ mod tests {
                     .all(|&b| b == WAL_PADDING_FILL_BYTE),
                 "padding payload must be filled with WAL_PADDING_FILL_BYTE"
             );
-
             let mut cursor = Cursor::new(&buf);
             let (term, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
                 .unwrap()
@@ -1451,8 +1424,6 @@ mod tests {
                 }
             );
             assert_eq!(cursor.position() as usize, pad_total);
-
-            // Corrupting a single padding payload byte must fail CRC verification.
             if payload_len > 0 {
                 let mut corrupted = buf.clone();
                 corrupted[payload_start + payload_len / 2] ^= 0x01;
@@ -1462,9 +1433,6 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
         }
-
-        // WalFrames must transparently skip Padding inside V4 marked waves while
-        // preserving exact real-record replay and wave-mark integrity.
         let mut wal = crate::encode_marked_wal_file_header().to_vec();
         let wave0_start = wal.len() as u64;
         wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
@@ -1476,7 +1444,6 @@ mod tests {
         append_wal_sector_padding_into(pad0, 1, &mut wal).unwrap();
         crate::complete_wal_wave_mark(&mut wal[wave0_start as usize..], wave0_start).unwrap();
         assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
-
         let wave1_start = wal.len() as u64;
         wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
         let rec3 = MainWalRecordFrame::Begin { tx_id: 12 };
@@ -1486,9 +1453,7 @@ mod tests {
         crate::complete_wal_wave_mark(&mut wal[wave1_start as usize..], wave1_start).unwrap();
         assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
         let logical_end = wal.len() as u64;
-        // Trailing pre-allocated zero tail as in a V4 WAL file.
         wal.resize(wal.len() + 16_384, 0);
-
         let header_bytes: [u8; crate::WAL_FILE_HEADER_BYTES] = wal[..crate::WAL_FILE_HEADER_BYTES]
             .try_into()
             .expect("header slice length");
@@ -1505,10 +1470,6 @@ mod tests {
         assert_eq!(decoded, vec![rec1.clone(), rec2.clone(), rec3]);
         assert_eq!(frames.position(), logical_end);
         assert_eq!(frames.records_end(), logical_end);
-
-        // A torn wave appended at `records_end()` after a sector-padded wave must
-        // report `UnexpectedEof` (recoverable torn tail) and preserve the padded
-        // wave's end as `records_end()` so truncation cuts before Wave 2's mark.
         let mut torn = crate::encode_marked_wal_file_header().to_vec();
         let w0 = torn.len() as u64;
         torn.resize(torn.len() + crate::WAL_WAVE_MARK_BYTES, 0);
@@ -1523,7 +1484,6 @@ mod tests {
         crate::complete_wal_wave_mark(&mut partial_wave, w1).unwrap();
         torn.extend_from_slice(&partial_wave[..crate::WAL_WAVE_MARK_BYTES + 8]);
         torn.resize(torn.len() + 4096, 0);
-
         let mut cursor = Cursor::new(torn);
         cursor.set_position(crate::WAL_FILE_HEADER_BYTES as u64);
         let mut torn_frames = crate::WalFrames::new(cursor, header, 0);

@@ -39,13 +39,11 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn tables_with_unlisted_chunks(&self) -> Vec<String> {
         let mut specs = self.db().hypertables().list();
         specs.retain(|spec| !spec.chunks_complete);
         specs.into_iter().map(|spec| spec.name).collect()
     }
-
     pub(super) fn list_all_chunks(
         &self,
         table: &str,
@@ -109,20 +107,16 @@ mod tests {
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
     use crate::RedDBOptions;
     use std::path::Path;
-
     const HOUR: u64 = 3_600_000_000_000;
     const DAY: u64 = 24 * HOUR;
     const START: u64 = 20_000 * DAY;
-
     fn run(runtime: &RedDBRuntime, sql: &str) {
         runtime.execute_query(sql).expect(sql);
     }
-
     fn found(runtime: &RedDBRuntime, sql: &str) -> usize {
         let answer = runtime.execute_query(sql).expect(sql);
         answer.result.records.len()
     }
-
     fn chunks(runtime: &RedDBRuntime, table: &str) -> Vec<(u64, u64)> {
         let chunks = runtime.db().hypertables().show_chunks(table);
         chunks
@@ -130,12 +124,10 @@ mod tests {
             .map(|chunk| ((chunk.id.start_ns - START) / HOUR, chunk.row_count))
             .collect()
     }
-
     fn complete(runtime: &RedDBRuntime, table: &str) -> bool {
         let spec = runtime.db().hypertables().get(table).expect(table);
         spec.chunks_complete
     }
-
     fn hours() -> RedDBRuntime {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         run(
@@ -149,12 +141,10 @@ mod tests {
         );
         runtime
     }
-
     fn open(path: &Path) -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::persistent(path.join("data.rdb")))
             .expect("runtime")
     }
-
     fn write_before_exit(path: &Path, _: &str) -> RedDBRuntime {
         let runtime = open(path);
         run(
@@ -181,7 +171,6 @@ mod tests {
         add(3);
         runtime
     }
-
     #[test]
     fn a_time_range_finds_rows_that_came_after_the_last_checkpoint() {
         let directory = run_hypertable_writer(
@@ -212,7 +201,6 @@ mod tests {
         drop(runtime);
         check(&open(crashed));
     }
-
     #[test]
     fn an_update_of_the_time_keeps_the_row_in_reach() {
         let runtime = hours();
@@ -222,7 +210,6 @@ mod tests {
         assert_eq!(found(&runtime, &sql), 1);
         assert!(complete(&runtime, "t"));
     }
-
     #[test]
     fn a_time_range_finds_rows_that_were_not_inserted_with_sql() {
         let runtime = hours();
@@ -249,7 +236,6 @@ mod tests {
             assert_eq!(found(&runtime, &sql), 1, "{sql}");
         }
     }
-
     #[test]
     fn a_time_without_a_chunk_is_never_skipped() {
         for time in ["-5", "5000000000000000.5"] {
@@ -265,7 +251,6 @@ mod tests {
             assert!(!complete(&runtime, "t"));
         }
     }
-
     #[test]
     fn the_list_of_an_older_version_is_completed_once() {
         let runtime = hours();
@@ -283,11 +268,9 @@ mod tests {
         db.hypertables().drop_hypertable("t");
         db.hypertables().register(spec);
         db.hypertables().route("t", START);
-
         let sql = format!("SELECT v FROM t WHERE ts >= {late}");
         assert_eq!(found(&runtime, &sql), 2);
         assert_eq!(runtime.tables_with_unlisted_chunks(), ["t"]);
-
         runtime.list_all_chunks("t", || true).expect("stopped");
         assert!(!complete(&runtime, "t"), "a shutdown came first");
         runtime.list_all_chunks("t", || false).expect("list");

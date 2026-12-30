@@ -1965,7 +1965,6 @@ mod tests {
         use crate::auth::policies::Policy;
         use crate::auth::store::{AuthStore, PrincipalRef};
         use crate::auth::{AuthConfig, Role, UserId};
-
         reset_thread_locals();
         let rt = fresh_runtime();
         for sql in [

@@ -41,7 +41,6 @@ pub fn is_wal_wave_mark(frame: &MainWalRecordFrame) -> bool {
     )
 }
 
-/// Whether a record is internal 4 KiB sector-alignment padding within a wave.
 pub fn is_wal_padding(frame: &MainWalRecordFrame) -> bool {
     matches!(frame, MainWalRecordFrame::Padding { .. })
 }

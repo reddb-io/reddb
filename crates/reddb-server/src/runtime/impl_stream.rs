@@ -993,10 +993,6 @@ impl RedDBRuntime {
                 .map(|r| r.expect("invariant: all entries deduplicated"))
                 .collect());
         }
-
-        // Admit stream growth against `SegmentArena` BEFORE reserving LSO
-        // fences (`autocommit_guards`) so a memory-pressure checkpoint never
-        // stalls live consumers behind an uncommitted LSO fence.
         let per_row_fixed = std::mem::size_of::<UnifiedEntity>() as u64 + 7 * 64;
         let growth_bytes: u64 = by_partition
             .values()

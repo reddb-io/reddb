@@ -4884,7 +4884,6 @@ fn format_minimal_fallback(ctx: &AskContext, question: &str) -> String {
     out.push_str(&format!("Question: {question}\n"));
     out
 }
-
 fn citations_to_json(citations: &[Citation], source_urns: &[String]) -> json::Value {
     json::Value::Array(
         citations

@@ -647,9 +647,6 @@ pub struct SegmentManager {
     backing: ShardedRwLock<Option<backing::BackingRead>>,
     backing_revision: AtomicU64,
     unconfirmed_removals: parking_lot::Mutex<Vec<EntityId>>,
-    /// Collections that never serve KV `key` lookups (e.g. Durable Streams)
-    /// skip per-segment `SegmentKeyLookup` maintenance and checkpoint
-    /// `native_key_index` B-Tree rebuilds.
     skip_key_lookup: AtomicBool,
 }
 
@@ -4356,7 +4353,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn key_lookup_matches_snapshot_scan_across_segments() {
         let m = Arc::new(SegmentManager::new("keys"));

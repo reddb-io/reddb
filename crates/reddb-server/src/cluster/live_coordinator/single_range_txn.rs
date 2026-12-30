@@ -47,7 +47,6 @@ impl SingleRangeTxnDecision {
     pub fn is_allowed(&self) -> bool {
         matches!(self, Self::Allowed(_))
     }
-
     pub fn binding(&self) -> Option<&SingleRangeTxnBinding> {
         match self {
             Self::Allowed(binding) => Some(binding),
@@ -142,7 +141,6 @@ impl SingleRangeTxnRegistry {
     pub fn new() -> Self {
         Self::with_database(DEFAULT_POLICY_DATABASE)
     }
-
     pub fn with_database(database: impl Into<String>) -> Self {
         let raw = database.into();
         let normalized = raw.trim();
@@ -156,11 +154,9 @@ impl SingleRangeTxnRegistry {
             active: Mutex::new(HashMap::new()),
         }
     }
-
     pub fn database(&self) -> &str {
         &self.database
     }
-
     pub fn admit_target(
         &self,
         connection_id: u64,
@@ -178,7 +174,6 @@ impl SingleRangeTxnRegistry {
             policy_store,
         )
     }
-
     pub fn admit_target_in_database(
         &self,
         connection_id: u64,
@@ -190,7 +185,6 @@ impl SingleRangeTxnRegistry {
     ) -> SingleRangeTxnDecision {
         let local_owner = normalize_node_id(local_node_id);
         let target_owner = normalize_node_id(target_range.owner().as_str());
-
         if local_owner.is_empty() || target_owner != local_owner {
             return SingleRangeTxnDecision::RejectNotOwner {
                 owner_id: target_owner.to_owned(),
@@ -200,7 +194,6 @@ impl SingleRangeTxnRegistry {
                 ),
             };
         }
-
         if target_range.collection().as_str() != target_collection {
             return SingleRangeTxnDecision::RejectCrossRange {
                 reason: format!(
@@ -210,7 +203,6 @@ impl SingleRangeTxnRegistry {
                 ),
             };
         }
-
         let mut active = self.active.lock();
         let Some(existing) = active.get_mut(&connection_id) else {
             let colocation_group = policy_store.and_then(|store| {
@@ -243,7 +235,6 @@ impl SingleRangeTxnRegistry {
             );
             return SingleRangeTxnDecision::Allowed(binding);
         };
-
         if existing.binding.anchor_owner_id.as_str() != target_owner {
             return SingleRangeTxnDecision::RejectNotOwner {
                 owner_id: target_owner.to_owned(),
@@ -254,7 +245,6 @@ impl SingleRangeTxnRegistry {
                 ),
             };
         }
-
         if let Some((bound_range_id, bound_epoch)) = existing
             .bound_ranges
             .get(target_collection)
@@ -268,7 +258,6 @@ impl SingleRangeTxnRegistry {
                 bound_epoch,
             );
         }
-
         admit_colocated_collection(
             existing,
             database,
@@ -277,25 +266,21 @@ impl SingleRangeTxnRegistry {
             policy_store,
         )
     }
-
     pub fn active_binding(&self, connection_id: u64) -> Option<SingleRangeTxnBinding> {
         self.active
             .lock()
             .get(&connection_id)
             .map(|state| state.binding.clone())
     }
-
     pub fn active_txn_count(&self) -> usize {
         self.active.lock().len()
     }
-
     pub fn commit_or_rollback(&self, connection_id: u64) -> Option<SingleRangeTxnBinding> {
         self.active
             .lock()
             .remove(&connection_id)
             .map(|state| state.binding)
     }
-
     pub fn verify_commit_epochs(
         &self,
         connection_id: u64,
@@ -377,7 +362,6 @@ fn admit_colocated_collection(
             reason: "no placement policy store available to verify explicit colocation".to_owned(),
         };
     };
-
     let anchor_group = match resolve_explicit_colocation_group(store, database, anchor_collection) {
         Ok(Some(root)) => root,
         Ok(None) => {
@@ -397,7 +381,6 @@ fn admit_colocated_collection(
             };
         }
     };
-
     let target_group = match resolve_explicit_colocation_group(store, database, target_collection) {
         Ok(Some(root)) => root,
         Ok(None) => {
@@ -417,7 +400,6 @@ fn admit_colocated_collection(
             };
         }
     };
-
     if anchor_group != target_group {
         return SingleRangeTxnDecision::RejectNotColocated {
             anchor_collection: anchor_collection.to_owned(),
@@ -427,7 +409,6 @@ fn admit_colocated_collection(
             ),
         };
     }
-
     if let Some(bound_group) = existing.binding.colocation_group.as_deref() {
         if bound_group != anchor_group.as_str() {
             return SingleRangeTxnDecision::RejectNotColocated {
@@ -439,11 +420,9 @@ fn admit_colocated_collection(
             };
         }
     }
-
     if let Err(reason) = verify_partition_alignment(&existing.anchor_state, target_range) {
         return SingleRangeTxnDecision::RejectCrossRange { reason };
     }
-
     let bound_state = BoundRangeState::from_ownership(target_range);
     existing.binding.colocation_group = Some(anchor_group);
     existing
@@ -493,7 +472,6 @@ fn verify_partition_alignment(
             target_range.shard_key_mode()
         ));
     }
-
     match (
         anchor.logical_partition_id.as_deref(),
         target_range.logical_partition_id(),
@@ -555,11 +533,9 @@ mod tests {
     use super::*;
     use crate::cluster::identity::NodeIdentity;
     use crate::cluster::ownership::{PlacementMetadata, RangeBound};
-
     fn node(name: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(format!("CN={name}")).expect("valid test node id")
     }
-
     fn slot_bounds(slot_start: u16, slot_end: u16) -> RangeBounds {
         let lower = if slot_start == 0 {
             RangeBound::Min
@@ -569,7 +545,6 @@ mod tests {
         let upper = RangeBound::key(slot_end.to_be_bytes());
         RangeBounds::new(lower, upper).expect("valid slot bounds")
     }
-
     fn make_range(
         collection: &str,
         range_id: u64,
@@ -592,7 +567,6 @@ mod tests {
         }
         range
     }
-
     fn ai_credits_policy_store() -> PlacementPolicyStore {
         let mut store = PlacementPolicyStore::new();
         store
@@ -603,7 +577,6 @@ mod tests {
             .expect("colocate credit_ledger with credit_accounts");
         store
     }
-
     #[test]
     fn single_range_multi_statement_txn_allows_repeated_writes_on_same_range() {
         let registry = SingleRangeTxnRegistry::new();
@@ -615,14 +588,12 @@ mod tests {
             slot_bounds(0, 1024),
             Some("tenant:acme"),
         );
-
         let first = registry.admit_target(42, "node-a", "credit_accounts", &range, None);
         assert!(first.is_allowed());
         assert_eq!(
             first.binding().expect("first binding").touched_write_count,
             1
         );
-
         let second = registry.admit_target(42, "CN=node-a", "credit_accounts", &range, None);
         let binding = second
             .binding()
@@ -640,26 +611,22 @@ mod tests {
             BTreeSet::from(["credit_accounts".to_owned()])
         );
         assert_eq!(binding.touched_write_count, 2);
-
         let mut catalog = ShardOwnershipCatalog::new();
         catalog
             .apply_update(range)
             .expect("register range in catalog");
         assert!(registry.verify_commit_epochs(42, &catalog).is_ok());
-
         let cleaned = registry
             .commit_or_rollback(42)
             .expect("binding cleaned up on commit");
         assert_eq!(cleaned.touched_write_count, 2);
         assert_eq!(registry.active_txn_count(), 0);
     }
-
     #[test]
     fn colocated_ai_credits_escrow_allows_accounts_holds_and_ledger_on_same_partition() {
         let registry = SingleRangeTxnRegistry::new();
         let policy_store = ai_credits_policy_store();
         let bounds = slot_bounds(0, 2048);
-
         let accounts_range = make_range(
             "credit_accounts",
             1,
@@ -684,7 +651,6 @@ mod tests {
             bounds,
             Some("org:42"),
         );
-
         let d1 = registry.admit_target(
             100,
             "node-us-1",
@@ -693,7 +659,6 @@ mod tests {
             Some(&policy_store),
         );
         assert!(d1.is_allowed());
-
         let d2 = registry.admit_target(
             100,
             "node-us-1",
@@ -702,7 +667,6 @@ mod tests {
             Some(&policy_store),
         );
         assert!(d2.is_allowed());
-
         let d3 = registry.admit_target(
             100,
             "node-us-1",
@@ -721,7 +685,6 @@ mod tests {
             ])
         );
         assert_eq!(binding.touched_write_count, 3);
-
         let mut catalog = ShardOwnershipCatalog::new();
         catalog
             .apply_update(accounts_range)
@@ -733,7 +696,6 @@ mod tests {
             .apply_update(ledger_range)
             .expect("apply ledger range");
         assert!(registry.verify_commit_epochs(100, &catalog).is_ok());
-
         let child_first_d1 = registry.admit_target(
             101,
             "node-us-1",
@@ -761,12 +723,10 @@ mod tests {
         );
         assert!(child_first_d2.is_allowed());
     }
-
     #[test]
     fn colocated_hash_slot_range_allows_matching_bounds_and_rejects_mismatched_bounds() {
         let registry = SingleRangeTxnRegistry::new();
         let policy_store = ai_credits_policy_store();
-
         let accounts_r1 = make_range(
             "credit_accounts",
             1,
@@ -791,7 +751,6 @@ mod tests {
             slot_bounds(2048, 4096),
             None,
         );
-
         assert!(registry
             .admit_target(
                 7,
@@ -804,7 +763,6 @@ mod tests {
         assert!(registry
             .admit_target(7, "node-a", "credit_holds", &holds_r1, Some(&policy_store))
             .is_allowed());
-
         let mismatched = registry.admit_target(
             7,
             "node-a",
@@ -817,13 +775,11 @@ mod tests {
             SingleRangeTxnDecision::RejectCrossRange { .. }
         ));
     }
-
     #[test]
     fn unrelated_non_colocated_table_on_same_node_is_rejected_fail_closed() {
         let registry = SingleRangeTxnRegistry::new();
         let policy_store = ai_credits_policy_store();
         let bounds = slot_bounds(0, 2048);
-
         let accounts_range = make_range(
             "credit_accounts",
             1,
@@ -840,7 +796,6 @@ mod tests {
             bounds,
             Some("org:42"),
         );
-
         assert!(registry
             .admit_target(
                 55,
@@ -850,7 +805,6 @@ mod tests {
                 Some(&policy_store)
             )
             .is_allowed());
-
         let rejected_unrelated = registry.admit_target(
             55,
             "node-a",
@@ -867,7 +821,6 @@ mod tests {
             } if anchor_collection.as_str() == "credit_accounts"
                 && target_collection.as_str() == "audit_logs"
         ));
-
         let rejected_no_store = registry.admit_target(
             55,
             "node-a",
@@ -887,7 +840,6 @@ mod tests {
             SingleRangeTxnDecision::RejectNotColocated { .. }
         ));
     }
-
     #[test]
     fn different_range_of_same_table_is_rejected_as_cross_range() {
         let registry = SingleRangeTxnRegistry::new();
@@ -907,7 +859,6 @@ mod tests {
             slot_bounds(2048, 4096),
             None,
         );
-
         assert!(registry
             .admit_target(9, "node-a", "credit_accounts", &r1, None)
             .is_allowed());
@@ -917,7 +868,6 @@ mod tests {
             SingleRangeTxnDecision::RejectCrossRange { .. }
         ));
     }
-
     #[test]
     fn remote_owner_target_is_rejected_not_owner() {
         let registry = SingleRangeTxnRegistry::new();
@@ -929,7 +879,6 @@ mod tests {
             slot_bounds(0, 2048),
             None,
         );
-
         let decision =
             registry.admit_target(12, "node-local", "credit_accounts", &remote_range, None);
         assert!(matches!(
@@ -939,13 +888,11 @@ mod tests {
         ));
         assert!(registry.active_binding(12).is_none());
     }
-
     #[test]
     fn single_range_txn_rejects_commit_after_owner_kill_epoch_change() {
         let registry = SingleRangeTxnRegistry::new();
         let policy_store = ai_credits_policy_store();
         let bounds = slot_bounds(0, 2048);
-
         let accounts_v1 = make_range(
             "credit_accounts",
             1,
@@ -962,7 +909,6 @@ mod tests {
             bounds,
             Some("org:99"),
         );
-
         assert!(registry
             .admit_target(
                 77,
@@ -981,10 +927,8 @@ mod tests {
                 Some(&policy_store)
             )
             .is_allowed());
-
         let accounts_v2 = accounts_v1.transfer_to(node("node-us-1"), [node("node-eu-1")]);
         assert_eq!(accounts_v2.epoch().value(), 2);
-
         let mid_txn_epoch_change = registry.admit_target(
             77,
             "node-us-1",
@@ -999,17 +943,14 @@ mod tests {
                 actual_epoch: 2,
             }
         );
-
         let holds_killed_promoted = holds_v1.transfer_to(node("node-eu-1"), [node("node-ap-1")]);
         assert_eq!(holds_killed_promoted.epoch().value(), 2);
-
         let mut catalog = ShardOwnershipCatalog::new();
         catalog
             .apply_update(accounts_v1)
             .expect("apply initial accounts");
         catalog.apply_update(holds_v1).expect("apply initial holds");
         assert!(registry.verify_commit_epochs(77, &catalog).is_ok());
-
         catalog
             .apply_update(holds_killed_promoted)
             .expect("simulate owner kill and promotion bumping epoch");
@@ -1019,7 +960,6 @@ mod tests {
         assert!(commit_err.contains("credit_holds/1"));
         assert!(commit_err.contains("expected epoch 1"));
         assert!(commit_err.contains("actual epoch 2"));
-
         let _ = registry.commit_or_rollback(77);
         assert_eq!(registry.active_txn_count(), 0);
     }

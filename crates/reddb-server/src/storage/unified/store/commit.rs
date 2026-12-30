@@ -583,11 +583,7 @@ fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
 #[derive(Debug, Default)]
 struct CommitState {
     durable_lsn: u64,
-    /// Highest WAL LSN already written into the OS kernel page cache via
-    /// `append_bytes_to_os_cache` (or durably synced). Monotonic `>= durable_lsn`.
     written_lsn: u64,
-    /// Highest `tx_id` written to OS page cache in `DurabilityMode::Async`,
-    /// published to `durable_commit_seq` once the background `fdatasync` lands.
     written_max_tx_id: u64,
     pending_target_lsn: u64,
     pending_statements: usize,
@@ -600,8 +596,6 @@ struct CommitState {
     linger_target_stmts: usize,
     linger_target_bytes: u64,
     flushing_min_tx_id: u64,
-    /// Number of threads currently parked waiting for `durable_lsn`
-    /// (group-commit durability or `Async` ring backpressure).
     waiters: usize,
     async_cache_waiters: usize,
     flusher_waiting_on_flushing: bool,
@@ -728,8 +722,6 @@ pub(crate) struct WalAppendQueue {
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
     queued_bytes: CachePaddedAtomicU64,
     marks: bool,
-    /// Non-zero sector granularity (512 B or 4 KiB) when the underlying Linux
-    /// ext4/xfs WAL supports fresh-sector `O_DIRECT | O_DSYNC` waves.
     sector_align_bytes: usize,
 }
 
@@ -910,13 +902,6 @@ impl WalAppendQueue {
     fn drain_ping_pong(&self) -> DrainedWalWave {
         self.drain_ping_pong_aligned(false)
     }
-
-    /// Ping-pong O(1) swap of the contiguous staging buffer. When
-    /// `align_to_sector && self.sector_align_bytes > 0 && self.marks`, pads the
-    /// wave tail with a CRC-protected non-zero `Padding` frame so the wave
-    /// lands on an exact `O_DIRECT` sector boundary and subsequent durable
-    /// waves execute single-syscall `O_DIRECT | O_DSYNC` writes without ever
-    /// overwriting a prior committed sector.
     fn drain_ping_pong_aligned(&self, align_to_sector: bool) -> DrainedWalWave {
         let mut swap_buf = {
             let mut spare = self.ping_pong_spare.lock();
@@ -3651,9 +3636,6 @@ impl StoreCommitCoordinator {
                 target_lsn,
                 self.wal_generation.load(Ordering::Acquire),
             ),
-            // Opt-in delayed durability (`Async` / `everysec`): write staged WAL
-            // bytes immediately into OS page cache so committed records survive
-            // `SIGKILL`, while deferring `fdatasync` off-lock to the background flusher.
             DurabilityMode::Async => {
                 self.ensure_background_flusher(lane_id);
                 let generation = self.wal_generation.load(Ordering::Acquire);
@@ -3849,7 +3831,6 @@ impl StoreCommitCoordinator {
                         let drained_stmts = state.pending_statements;
                         let drained_bytes = state.pending_wal_bytes;
                         drop(state);
-
                         let _epoch = lane.queue.epoch.read_recursive();
                         let flush_started = Instant::now();
                         let wave = lane.queue.drain_ping_pong_aligned(true);
@@ -4100,7 +4081,6 @@ impl StoreCommitCoordinator {
                     Ok((group_sync, wave_max_tx))
                 })();
                 queue.recycle_ping_pong_buf(wave.bytes);
-
                 let (group_sync, sync_tx_id) = match prep_result {
                     Ok((gs, wave_max_tx)) => {
                         let mut g = state_lock.lock();
@@ -4127,7 +4107,6 @@ impl StoreCommitCoordinator {
                         return;
                     }
                 };
-
                 let sync_res = group_sync.sync();
                 let flush_elapsed = flush_started.elapsed();
                 let durable_res = match sync_res {
@@ -4145,7 +4124,6 @@ impl StoreCommitCoordinator {
                         Err(err)
                     }
                 };
-
                 let mut guard = state_lock.lock();
                 match durable_res {
                     Ok(durable_lsn) => {
@@ -8813,7 +8791,6 @@ mod bounded_wal_replay_tests {
             );
         }
     }
-
     #[test]
     fn async_everysec_writes_immediately_to_os_cache_before_window_expires() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -8824,13 +8801,11 @@ mod bounded_wal_replay_tests {
             ..GroupCommitOptions::default()
         };
         config.wal_lanes = Some(1);
-
         let store = UnifiedStore::open_with_config(&db_path, config.clone()).expect("open");
         store
             .create_collection("events")
             .expect("create collection");
         let fsyncs_before = store.wal_fsync_count();
-
         for i in 0..50i64 {
             let row = UnifiedEntity::table_row(
                 EntityId::new(0),
@@ -8840,12 +8815,6 @@ mod bounded_wal_replay_tests {
             );
             store.insert_auto("events", row).expect("insert_auto");
         }
-
-        // Immediately after insert_auto returns — LONG before the 5,000 ms
-        // background fdatasync window fires — every committed WAL record must
-        // ALREADY be present in the OS page cache so a process SIGKILL loses
-        // zero acknowledged writes, while foreground inserts performed zero
-        // blocking fsyncs.
         assert_eq!(
             store.wal_fsync_count(),
             fsyncs_before,
@@ -8867,8 +8836,6 @@ mod bounded_wal_replay_tests {
             wal_commits >= 50,
             "expected >= 50 committed WAL batches immediately visible in OS page cache, saw {wal_commits}"
         );
-
-        // Clean drop syncs the written frontier and reopen recovers all 50 rows.
         drop(store);
         let reopened = UnifiedStore::open_with_config(&db_path, config).expect("reopen");
         assert_eq!(

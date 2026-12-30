@@ -40,7 +40,6 @@ impl Samples {
         }
         members
     }
-
     #[cfg(test)]
     fn snapshot(&self, now: Instant) -> Value {
         Value::Object(self.snapshot_object(now))
@@ -277,7 +276,6 @@ fn witness_snapshot_reports_role_and_kind_without_data_only_fields() {
 #[tokio::test]
 async fn describe_members_and_topology_report_witness_without_data_fields() {
     use crate::replication::FailoverProfile;
-
     let peers = vec![
         ClusterPeerInfo::data("obs-a", "http://obs-a:55055", "http://obs-a:8080", ""),
         ClusterPeerInfo::data("obs-b", "http://obs-b:55055", "http://obs-b:8080", ""),
@@ -311,14 +309,12 @@ async fn describe_members_and_topology_report_witness_without_data_fields() {
         .tokio_handle
         .set(tokio::runtime::Handle::current())
         .expect("invariant: tokio_handle unset");
-
     let mut object = Object::new();
     coord.describe_members(&mut object);
     if let Some((_, task)) = coord.managed.observations.lock().refresh.take() {
         task.abort();
     }
     coord.describe_topology(&mut object, Some((4096, 2048)), true);
-
     let health = object
         .get("member_health")
         .and_then(Value::as_object)
@@ -333,7 +329,6 @@ async fn describe_members_and_topology_report_witness_without_data_fields() {
     assert!(!witness_health.contains_key("ready"));
     assert!(!witness_health.contains_key("volume_total_bytes"));
     assert!(!witness_health.contains_key("volume_available_bytes"));
-
     let nodes = object
         .get("topology")
         .and_then(|topo| topo.get("nodes"))
@@ -353,7 +348,6 @@ async fn describe_members_and_topology_report_witness_without_data_fields() {
     assert!(!witness_node.contains_key("ready"));
     assert!(!witness_node.contains_key("volume_total_bytes"));
     assert!(!witness_node.contains_key("volume_available_bytes"));
-
     let local_node = nodes
         .iter()
         .find_map(|node| {

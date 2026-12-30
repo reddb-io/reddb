@@ -3407,7 +3407,6 @@ fn execute_runtime_canonical_table_query_inner(
                             continue;
                         }
                     }
-
                     let ids = super::helpers::lookup_hash_conjunct(
                         &query.table,
                         &candidate.index,
@@ -3624,7 +3623,6 @@ fn execute_runtime_canonical_table_query_inner(
                     Some(table_alias),
                 )
             });
-
             if !query.order_by.is_empty() {
                 materialization_limit::guard(db, "sort", records.len())?;
                 let resolved_order_by = resolve_order_by_projection_aliases(
@@ -3704,7 +3702,6 @@ fn execute_runtime_canonical_table_query_inner(
             })
         });
     let tag_index_can_filter = tag_series_candidates_for_filter.is_some();
-
     if effective_filter.is_some()
         && !effective_filter
             .as_ref()
@@ -5751,7 +5748,6 @@ mod tests {
             "{error:?}"
         );
     }
-
     #[test]
     fn filtered_and_computed_top_k_match_the_full_ordered_result() {
         let runtime = rt();

@@ -837,7 +837,6 @@ mod tests {
         let q = SparqlParser::parse("SELECT * WHERE { ?s ?p ?o }").unwrap();
         assert!(q.select.contains(&"*".to_string()));
     }
-
     #[test]
     fn test_to_query_expr() {
         let q = SparqlParser::parse("SELECT ?host ?ip WHERE { ?host :hasIP ?ip }").unwrap();

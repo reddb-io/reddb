@@ -133,7 +133,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-
     if let Some(ref target) = target_node_id {
         if coord.peer_info(target).is_some_and(|peer| peer.is_witness) {
             return Err(StrictRecoveryError::InvalidInput(format!(
@@ -141,7 +140,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
             )));
         }
     }
-
     coord.sync_from_supervisor_log();
     let current_range = coord
         .catalog
@@ -156,7 +154,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
         })?;
     let old_epoch = current_range.epoch().value();
     let current_owner_id = node_id_from_identity(current_range.owner());
-
     let (spec_opt, joint_new_spec) =
         match coord.strict_writes.range_config(&collection, req.range_id) {
             Some(cfg) => (Some(cfg.spec), cfg.joint_new_spec),
@@ -165,7 +162,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
                 None,
             ),
         };
-
     let mut probe_node_ids = BTreeSet::new();
     probe_node_ids.insert(current_owner_id.clone());
     for replica in current_range.hot_mirror_replicas() {
@@ -180,12 +176,10 @@ pub(super) fn execute_manual_strict_recovery_impl(
     if let Some(ref target) = target_node_id {
         probe_node_ids.insert(target.clone());
     }
-
     let raw_probes =
         probe_all_replicas(coord, &collection, req.range_id, old_epoch, &probe_node_ids)?;
     let mut replicas = Vec::with_capacity(probe_node_ids.len());
     let mut probed_map: BTreeMap<String, Result<ReplicaCursorProbe, String>> = BTreeMap::new();
-
     for node_id in probe_node_ids {
         let outcome = raw_probes
             .get(&node_id)
@@ -201,18 +195,15 @@ pub(super) fn execute_manual_strict_recovery_impl(
         replicas.push(view);
         probed_map.insert(node_id, probe_res);
     }
-
     let observed_highest_lsn = replicas
         .iter()
         .filter(|view| view.reachable)
         .map(|view| view.committed_lsn.max(view.last_lsn))
         .max()
         .unwrap_or(0);
-
     let probe_client = LiveProbeClient {
         responses: probed_map.clone(),
     };
-
     let Some(ref active_spec) = spec_opt else {
         let reason = format!(
             "no strict cross-region quorum spec is available for {collection}/{} to prove zero-loss recovery",
@@ -259,7 +250,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
             replicas,
         });
     };
-
     match plan_manual_strict_recovery(
         req.range_id,
         old_epoch,
@@ -281,7 +271,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
             } else {
                 reason_trimmed.clone()
             };
-
             if let Some(ref directive) = plan.tail_copy_needed {
                 if let Err(tail_err) = execute_sibling_tail_copy(
                     coord,
@@ -320,7 +309,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
                     );
                 }
             }
-
             let promoted_node_id = plan.epoch_seal.successor_node_id;
             let new_epoch =
                 promote_range_via_failover_entry(coord, &current_range, &promoted_node_id)?;
@@ -362,7 +350,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
                     return Err(StrictRecoveryError::InvalidInput(rejection.to_string()));
                 }
             }
-
             if !req.allow_data_loss_override {
                 return Err(StrictRecoveryError::RequiresOverride(
                     StrictRecoveryResponse {
@@ -380,7 +367,6 @@ pub(super) fn execute_manual_strict_recovery_impl(
                     },
                 ));
             }
-
             let chosen = select_override_successor(
                 coord,
                 &current_range,
@@ -430,7 +416,6 @@ fn synthesize_fallback_strict_spec(
         .domain_value(owner_id, "region")
         .map(str::to_owned)
         .unwrap_or_else(|| format!("region-{owner_id}"));
-
     let mut local_replicas = Vec::new();
     let mut remote_replicas = Vec::new();
     for replica_id in current_range.hot_mirror_replicas() {
@@ -483,7 +468,6 @@ fn probe_all_replicas(
     let mut results: BTreeMap<String, Result<ClusterRangeCursorProbeReply, String>> =
         BTreeMap::new();
     let mut remote_targets: Vec<(String, String)> = Vec::new();
-
     for node_id in node_ids {
         if node_id == &coord.config.node_id {
             let reply = coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
@@ -506,11 +490,9 @@ fn probe_all_replicas(
             }
         }
     }
-
     if remote_targets.is_empty() {
         return Ok(results);
     }
-
     let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
     let remote_outcomes = coord
         .block_on_cluster(async {
@@ -539,7 +521,6 @@ fn probe_all_replicas(
             out
         })
         .map_err(|err| StrictRecoveryError::Internal(err.to_string()))?;
-
     for (node_id, outcome) in remote_outcomes {
         if !node_id.is_empty() {
             results.insert(node_id, outcome);
@@ -616,7 +597,6 @@ fn convert_probe_outcome(
                     ReplicaDurabilityClass::InMemory
                 }
             };
-
             let tail_hash_res: Result<([u8; 32], Option<String>), String> =
                 if reply.tail_hash_blake3.is_empty() {
                     Ok(([0u8; 32], None))
@@ -629,7 +609,6 @@ fn convert_probe_outcome(
                         reply.tail_hash_blake3.len()
                     ))
                 };
-
             let (head_hash_hex, probe_res) = match tail_hash_res {
                 Err(hash_err) => {
                     note = Some(hash_err.clone());
@@ -677,7 +656,6 @@ fn convert_probe_outcome(
                     )
                 }
             };
-
             let view = StrictRecoveryReplicaView {
                 node_id: expected_node_id.to_owned(),
                 reachable: true,
@@ -722,7 +700,6 @@ fn execute_sibling_tail_copy(
         through_lsn: directive.through_lsn,
         expected_tail_hash,
     };
-
     let tail_reply = if directive.from_node_id == coord.config.node_id {
         coord.handle_fetch_range_wal_tail(tail_req)
     } else {
@@ -739,7 +716,6 @@ fn execute_sibling_tail_copy(
             ))
             .map_err(|err| err.to_string())??
     };
-
     if !tail_reply.ok {
         return Err(if tail_reply.error.is_empty() {
             "donor rejected sibling WAL tail fetch".to_owned()
@@ -759,7 +735,6 @@ fn execute_sibling_tail_copy(
             directive.from_node_id, directive.after_lsn, directive.through_lsn
         ));
     }
-
     let batch_req = ClusterRangeBatchRequest {
         collection: collection.to_owned(),
         range_id,
@@ -770,7 +745,6 @@ fn execute_sibling_tail_copy(
         known_committed_lsn: directive.through_lsn,
         ..Default::default()
     };
-
     let batch_reply = if directive.to_node_id == coord.config.node_id {
         coord.handle_replicate_range_batch(batch_req)
     } else {
@@ -786,7 +760,6 @@ fn execute_sibling_tail_copy(
             ))
             .map_err(|err| err.to_string())??
     };
-
     if !batch_reply.accepted {
         return Err(if batch_reply.error.is_empty() {
             format!(
@@ -831,7 +804,6 @@ fn select_override_successor(
                 .map(node_id_from_identity),
         )
         .collect();
-
     if let Some(target) = target_node_id {
         if coord.peer_info(target).is_some_and(|p| p.is_witness) {
             return Err(StrictRecoveryError::InvalidInput(format!(
@@ -858,7 +830,6 @@ fn select_override_successor(
         }
         return Ok(target.to_owned());
     }
-
     let mut candidates: Vec<(bool, bool, bool, u64, u64, u64, String)> = Vec::new();
     for view in replicas {
         if !view.reachable {
@@ -888,7 +859,6 @@ fn select_override_successor(
             view.node_id.clone(),
         ));
     }
-
     candidates
         .into_iter()
         .max_by(|left, right| {
@@ -930,7 +900,6 @@ fn promote_range_via_failover_entry(
     let event = ClusterCatalogEvent::FailoverRanges { ranges: vec![wire] };
     let payload = serde_json::to_vec(&event)
         .map_err(|err| StrictRecoveryError::Internal(format!("serialize FailoverRanges: {err}")))?;
-
     let reply = coord
         .block_on_cluster(
             coord
@@ -939,14 +908,12 @@ fn promote_range_via_failover_entry(
         )
         .map_err(|err| StrictRecoveryError::Internal(err.to_string()))?
         .map_err(StrictRecoveryError::Unavailable)?;
-
     if !reply.committed {
         return Err(StrictRecoveryError::Unavailable(format!(
             "manual strict recovery FailoverRanges not committed by supervisor quorum: {}",
             reply.error
         )));
     }
-
     let coll_id = current_range.collection().clone();
     let rid = current_range.range_id();
     let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
