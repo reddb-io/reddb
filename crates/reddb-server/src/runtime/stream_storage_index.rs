@@ -81,13 +81,6 @@ pub(crate) const META_KIND_DEDUP: &str = "stream_dedup";
 const OFFSET_INDEX_NAME: &str = "\0reddb/stream-offset-v1";
 const OFFSET_INDEX_DEFINITION: &[u8] = b"stream-offset-v1:partition-be32:offset-be64";
 
-const TIMESTAMP_INDEX_NAME: &str = "\0reddb/stream-timestamp-v1";
-const TIMESTAMP_INDEX_DEFINITION: &[u8] =
-    b"stream-timestamp-v1:partition-be32:timestamp-ms-be64:offset-be64";
-
-const KEY_INDEX_NAME: &str = "\0reddb/stream-key-v1";
-const KEY_INDEX_DEFINITION: &[u8] = b"stream-key-v1:partition-be32:key-sha256:offset-be64";
-
 const META_STREAM_INDEX_NAME: &str = "\0reddb/stream-meta-v1";
 const META_STREAM_INDEX_DEFINITION: &[u8] = b"stream-meta-v1:kind-sha256:stream-sha256";
 
@@ -217,63 +210,24 @@ impl SecondaryIndexProjector for StreamOffsetProjection {
         let Some(row) = entity.data.as_row() else {
             return Ok(None);
         };
-        let Some(offset) = row_u64(row, "offset") else {
-            return Ok(None);
+        let (partition, offset) = if is_canonical_stream_row(row, None) {
+            let Some(offset) = value_as_u64(&row.columns[COL_OFFSET]) else {
+                return Ok(None);
+            };
+            let partition = value_as_u64(&row.columns[COL_PARTITION])
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            (partition, offset)
+        } else {
+            let Some(offset) = row_u64(row, "offset") else {
+                return Ok(None);
+            };
+            (row_u32(row, "partition").unwrap_or(0), offset)
         };
-        let partition = row_u32(row, "partition").unwrap_or(0);
         key[0] = 1;
         key[1..5].copy_from_slice(&partition.to_be_bytes());
         key[5..13].copy_from_slice(&offset.to_be_bytes());
         Ok(Some(13))
-    }
-}
-
-struct StreamTimestampProjection;
-
-impl SecondaryIndexProjector for StreamTimestampProjection {
-    fn project(
-        &self,
-        entity: &UnifiedEntity,
-        key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
-    ) -> Result<Option<usize>, StoreError> {
-        let Some(row) = entity.data.as_row() else {
-            return Ok(None);
-        };
-        let Some(offset) = row_u64(row, "offset") else {
-            return Ok(None);
-        };
-        let partition = row_u32(row, "partition").unwrap_or(0);
-        let timestamp_ms = row_u64(row, "timestamp_ms")
-            .or_else(|| row_u64(row, "created_at"))
-            .unwrap_or_else(|| entity.created_at.saturating_mul(1_000));
-        key[0] = 1;
-        key[1..5].copy_from_slice(&partition.to_be_bytes());
-        key[5..13].copy_from_slice(&timestamp_ms.to_be_bytes());
-        key[13..21].copy_from_slice(&offset.to_be_bytes());
-        Ok(Some(21))
-    }
-}
-
-struct StreamKeyProjection;
-
-impl SecondaryIndexProjector for StreamKeyProjection {
-    fn project(
-        &self,
-        entity: &UnifiedEntity,
-        key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
-    ) -> Result<Option<usize>, StoreError> {
-        let Some(row) = entity.data.as_row() else {
-            return Ok(None);
-        };
-        let (Some(offset), Some(event_key)) = (row_u64(row, "offset"), row_text(row, "key")) else {
-            return Ok(None);
-        };
-        let partition = row_u32(row, "partition").unwrap_or(0);
-        key[0] = 1;
-        key[1..5].copy_from_slice(&partition.to_be_bytes());
-        key[5..37].copy_from_slice(&digest(&event_key));
-        key[37..45].copy_from_slice(&offset.to_be_bytes());
-        Ok(Some(45))
     }
 }
 
@@ -304,10 +258,7 @@ fn store_enabled(store: &UnifiedStore) -> bool {
 
 pub(crate) fn prepare(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let store = runtime.db().store();
-    if !store_enabled(store.as_ref()) {
-        return Ok(());
-    }
-    if store.get_collection(STREAM_META_COLLECTION).is_some() {
+    if store_enabled(store.as_ref()) && store.get_collection(STREAM_META_COLLECTION).is_some() {
         prepare_meta_store(store.as_ref())?;
     }
     for collection in runtime.db().catalog_model_snapshot().collections {
@@ -319,32 +270,29 @@ pub(crate) fn prepare(runtime: &RedDBRuntime) -> RedDBResult<()> {
 }
 
 pub(crate) fn prepare_stream_store(store: &UnifiedStore, stream: &str) -> RedDBResult<()> {
-    if !store_enabled(store) || store.get_collection(stream).is_none() {
+    let Some(manager) = store.get_collection(stream) else {
+        return Ok(());
+    };
+    if manager.skips_key_lookup() {
         return Ok(());
     }
-    store.register_secondary_index(
-        stream,
-        OFFSET_INDEX_NAME,
-        identity(OFFSET_INDEX_DEFINITION),
-        Arc::new(StreamOffsetProjection),
-    )?;
-    store.register_secondary_index(
-        stream,
-        TIMESTAMP_INDEX_NAME,
-        identity(TIMESTAMP_INDEX_DEFINITION),
-        Arc::new(StreamTimestampProjection),
-    )?;
-    store.register_secondary_index(
-        stream,
-        KEY_INDEX_NAME,
-        identity(KEY_INDEX_DEFINITION),
-        Arc::new(StreamKeyProjection),
-    )?;
+    if store_enabled(store) {
+        store.register_secondary_index(
+            stream,
+            OFFSET_INDEX_NAME,
+            identity(OFFSET_INDEX_DEFINITION),
+            Arc::new(StreamOffsetProjection),
+        )?;
+    }
+    manager.set_skip_key_lookup(true);
     Ok(())
 }
 
 pub(crate) fn prepare_meta_store(store: &UnifiedStore) -> RedDBResult<()> {
-    if !store_enabled(store) || store.get_collection(STREAM_META_COLLECTION).is_none() {
+    if !store_enabled(store)
+        || store.get_collection(STREAM_META_COLLECTION).is_none()
+        || store.has_secondary_index_spec(STREAM_META_COLLECTION, META_STREAM_INDEX_NAME)
+    {
         return Ok(());
     }
     store.register_secondary_index(
@@ -521,66 +469,70 @@ pub(crate) fn load_partition_tail_and_resident_index(
     };
     let shared_schema = manager.column_schema();
     let mut resident_index = BTreeMap::new();
-    if let Some(index) = store.secondary_index(
-        stream,
-        OFFSET_INDEX_NAME,
-        &identity(OFFSET_INDEX_DEFINITION),
-    ) {
-        let mut lower = [0u8; 13];
-        lower[0] = 1;
-        lower[1..5].copy_from_slice(&partition.to_be_bytes());
-        lower[5..13].copy_from_slice(&0u64.to_be_bytes());
-
-        let mut upper = [0u8; 13];
-        upper[0] = 1;
-        upper[1..5].copy_from_slice(&partition.to_be_bytes());
-        upper[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
-
-        if let Ok(mut cursor) = index.ordered_range(
-            Bound::Included(lower.as_slice()),
-            Bound::Included(upper.as_slice()),
+    if manager.has_backing() {
+        if let Some(index) = store.secondary_index(
+            stream,
+            OFFSET_INDEX_NAME,
+            &identity(OFFSET_INDEX_DEFINITION),
         ) {
-            let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
-            let mut max_off = 0u64;
-            let limit = read_limit(&manager);
-            while let Ok(Some((len, id))) = cursor.next_posting(&mut posting) {
-                if len < 13 || manager.backing_row_is_shadowed(id) {
-                    continue;
-                }
-                let off = u64::from_be_bytes([
-                    posting[5],
-                    posting[6],
-                    posting[7],
-                    posting[8],
-                    posting[9],
-                    posting[10],
-                    posting[11],
-                    posting[12],
-                ]);
-                if off > max_off {
-                    if let Ok(Some(entity)) = manager.try_get(id, limit) {
-                        if entity_visible(None, &entity) {
-                            max_off = off;
-                        }
+            let mut lower = [0u8; 13];
+            lower[0] = 1;
+            lower[1..5].copy_from_slice(&partition.to_be_bytes());
+            lower[5..13].copy_from_slice(&0u64.to_be_bytes());
+
+            let mut upper = [0u8; 13];
+            upper[0] = 1;
+            upper[1..5].copy_from_slice(&partition.to_be_bytes());
+            upper[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
+
+            if let Ok(mut cursor) = index.ordered_range(
+                Bound::Included(lower.as_slice()),
+                Bound::Included(upper.as_slice()),
+            ) {
+                let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
+                let mut max_off = 0u64;
+                let limit = read_limit(&manager);
+                while let Ok(Some((len, id))) = cursor.next_posting(&mut posting) {
+                    if len < 13 || manager.backing_row_is_shadowed(id) {
+                        continue;
                     }
-                }
-            }
-            manager.for_each_entity(|entity| {
-                if entity_visible(None, entity) {
-                    if let Some(decoded) =
-                        decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
-                    {
-                        if decoded.partition == partition {
-                            if decoded.offset > max_off {
-                                max_off = decoded.offset;
+                    let off = u64::from_be_bytes([
+                        posting[5],
+                        posting[6],
+                        posting[7],
+                        posting[8],
+                        posting[9],
+                        posting[10],
+                        posting[11],
+                        posting[12],
+                    ]);
+                    if off > max_off {
+                        if let Ok(Some(entity)) = manager.try_get(id, limit) {
+                            if entity_visible(None, &entity) {
+                                max_off = off;
                             }
-                            resident_index.insert(decoded.offset, entity.id);
                         }
                     }
                 }
-                true
-            });
-            return (max_off, resident_index);
+                // Seed resident index from uncheckpointed resident rows once.
+                manager.for_each_entity(|entity| {
+                    if entity_visible(None, entity) {
+                        if let Some(decoded) = decode_stream_entity(
+                            entity,
+                            shared_schema.as_deref().map(Vec::as_slice),
+                        ) {
+                            if decoded.partition == partition {
+                                if decoded.offset > max_off {
+                                    max_off = decoded.offset;
+                                }
+                                resident_index.insert(decoded.offset, entity.id);
+                            }
+                        }
+                    }
+                    true
+                });
+                return (max_off, resident_index);
+            }
         }
     }
 
@@ -652,108 +604,134 @@ pub(crate) fn read_partition_range(
     let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
     let budget_limit = read_limit(&manager);
 
-    if let Some(index) = store.secondary_index(
-        stream,
-        OFFSET_INDEX_NAME,
-        &identity(OFFSET_INDEX_DEFINITION),
-    ) {
-        let mut lower = [0u8; 13];
-        lower[0] = 1;
-        lower[1..5].copy_from_slice(&partition.to_be_bytes());
-        lower[5..13].copy_from_slice(&from_offset.to_be_bytes());
+    // Fast path: when no cold offsets exist at or above `from_offset` (unbacked
+    // stream or live tailing above `pruned_up_to`), read straight from
+    // `StreamCoordinator`'s O(log N) resident offset index without ever
+    // acquiring `vault_publication_lock` for a disk secondary-index lookup.
+    let needs_disk_index =
+        manager.has_backing() && from_offset <= coordinator.pruned_up_to(store, stream, partition);
 
-        let mut upper = [0u8; 13];
-        upper[0] = 1;
-        upper[1..5].copy_from_slice(&partition.to_be_bytes());
-        upper[5..13].copy_from_slice(&max_offset.to_be_bytes());
+    if needs_disk_index {
+        if let Some(index) = store.secondary_index(
+            stream,
+            OFFSET_INDEX_NAME,
+            &identity(OFFSET_INDEX_DEFINITION),
+        ) {
+            let mut lower = [0u8; 13];
+            lower[0] = 1;
+            lower[1..5].copy_from_slice(&partition.to_be_bytes());
+            lower[5..13].copy_from_slice(&from_offset.to_be_bytes());
 
-        let mut cursor = index.ordered_range(
-            Bound::Included(lower.as_slice()),
-            Bound::Included(upper.as_slice()),
-        )?;
-        let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
-        let mut rows = Vec::with_capacity(limit.min(512));
-        let mut seen_ids = HashSet::new();
-        while rows.len() < limit {
-            let Some((_, id)) = cursor.next_posting(&mut posting)? else {
-                break;
-            };
-            if manager.backing_row_is_shadowed(id) {
-                continue;
-            }
-            let Some(entity) = manager.try_get(id, budget_limit)? else {
-                continue;
-            };
-            if !entity_visible(snap_ctx, &entity) {
-                continue;
-            }
-            let Some(event) = decode_stream_entity(&entity, shared_slice) else {
-                continue;
-            };
-            if event.partition != partition
-                || event.offset < from_offset
-                || event.offset > max_offset
-            {
-                continue;
-            }
-            seen_ids.insert(id);
-            rows.push(event);
-        }
-        let mut cursor_off = from_offset;
-        let mut resident_added = 0usize;
-        while resident_added < limit && cursor_off <= max_offset {
-            let window = (limit - resident_added).max(32);
-            let candidates = coordinator.collect_indexed_offsets_window(
-                store, stream, partition, cursor_off, max_offset, window,
-            );
-            if candidates.is_empty() {
-                break;
-            }
-            let batch_len = candidates.len();
-            let last_off = candidates[batch_len - 1].0;
-            for (_, id) in candidates {
-                if seen_ids.contains(&id) {
+            let mut upper = [0u8; 13];
+            upper[0] = 1;
+            upper[1..5].copy_from_slice(&partition.to_be_bytes());
+            upper[5..13].copy_from_slice(&max_offset.to_be_bytes());
+
+            let mut cursor = index.ordered_range(
+                Bound::Included(lower.as_slice()),
+                Bound::Included(upper.as_slice()),
+            )?;
+            let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
+            let mut rows = Vec::with_capacity(limit.min(512));
+            let mut seen_ids = HashSet::new();
+            while rows.len() < limit {
+                let Some((_, id)) = cursor.next_posting(&mut posting)? else {
+                    break;
+                };
+                if manager.backing_row_is_shadowed(id) {
                     continue;
                 }
-                if let Some(event) =
-                    fetch_stream_event_by_id(&manager, id, snap_ctx, shared_slice, budget_limit)?
+                let Some(entity) = manager.try_get(id, budget_limit)? else {
+                    continue;
+                };
+                if !entity_visible(snap_ctx, &entity) {
+                    continue;
+                }
+                let Some(event) = decode_stream_entity(&entity, shared_slice) else {
+                    continue;
+                };
+                if event.partition != partition
+                    || event.offset < from_offset
+                    || event.offset > max_offset
                 {
-                    if event.partition == partition
-                        && event.offset >= from_offset
-                        && event.offset <= max_offset
-                    {
-                        seen_ids.insert(id);
-                        rows.push(event);
-                        resident_added += 1;
-                        if resident_added >= limit {
-                            break;
+                    continue;
+                }
+                seen_ids.insert(id);
+                rows.push(event);
+            }
+            // 2. Merge up to `limit` uncheckpointed resident rows via O(log N + limit) offset index.
+            //    When disk already yielded `limit` ascending events, no resident row
+            //    with offset greater than `rows.last()` can enter the top `limit`.
+            let effective_max_offset = if rows.len() >= limit {
+                rows.last().map_or(max_offset, |e| e.offset.min(max_offset))
+            } else {
+                max_offset
+            };
+            let mut cursor_off = from_offset;
+            let mut resident_added = 0usize;
+            while resident_added < limit && cursor_off <= effective_max_offset {
+                let window = (limit - resident_added).max(32);
+                let candidates = coordinator.collect_indexed_offsets_window(
+                    store,
+                    stream,
+                    partition,
+                    cursor_off,
+                    effective_max_offset,
+                    window,
+                );
+                if candidates.is_empty() {
+                    break;
+                }
+                let batch_len = candidates.len();
+                let last_off = candidates[batch_len - 1].0;
+                for (_, id) in candidates {
+                    if seen_ids.contains(&id) {
+                        continue;
+                    }
+                    if let Some(event) = fetch_stream_event_by_id(
+                        &manager,
+                        id,
+                        snap_ctx,
+                        shared_slice,
+                        budget_limit,
+                    )? {
+                        if event.partition == partition
+                            && event.offset >= from_offset
+                            && event.offset <= max_offset
+                        {
+                            seen_ids.insert(id);
+                            rows.push(event);
+                            resident_added += 1;
+                            if resident_added >= limit {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if batch_len < window || last_off == u64::MAX {
-                break;
-            }
-            cursor_off = last_off.saturating_add(1);
-        }
-        rows.sort_by_key(|event| event.offset);
-        let mut out = Vec::with_capacity(rows.len().min(limit));
-        let mut bytes_acc = 0u64;
-        for event in rows {
-            if out.len() >= limit {
-                break;
-            }
-            if let Some(budget) = max_bytes {
-                if !out.is_empty() && bytes_acc.saturating_add(event.estimated_bytes) > budget {
+                if batch_len < window || last_off == u64::MAX {
                     break;
                 }
+                cursor_off = last_off.saturating_add(1);
             }
-            bytes_acc = bytes_acc.saturating_add(event.estimated_bytes);
-            out.push(event);
+            rows.sort_by_key(|event| event.offset);
+            let mut out = Vec::with_capacity(rows.len().min(limit));
+            let mut bytes_acc = 0u64;
+            for event in rows {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(budget) = max_bytes {
+                    if !out.is_empty() && bytes_acc.saturating_add(event.estimated_bytes) > budget {
+                        break;
+                    }
+                }
+                bytes_acc = bytes_acc.saturating_add(event.estimated_bytes);
+                out.push(event);
+            }
+            return Ok(out);
         }
-        return Ok(out);
     }
-    if !manager.has_backing() {
+    if !needs_disk_index {
         let mut out = Vec::with_capacity(limit.min(512));
         let mut bytes_acc = 0u64;
         let mut cursor_off = from_offset;
@@ -910,70 +888,6 @@ pub(crate) fn first_offset_at_or_after_timestamp(
         return Ok(None);
     };
     let shared_schema = manager.column_schema();
-    if let Some(index) = store.secondary_index(
-        stream,
-        TIMESTAMP_INDEX_NAME,
-        &identity(TIMESTAMP_INDEX_DEFINITION),
-    ) {
-        let mut lower = [0u8; 21];
-        lower[0] = 1;
-        lower[1..5].copy_from_slice(&partition.to_be_bytes());
-        lower[5..13].copy_from_slice(&target_timestamp_ms.to_be_bytes());
-        lower[13..21].copy_from_slice(&0u64.to_be_bytes());
-
-        let mut upper = [0u8; 21];
-        upper[0] = 1;
-        upper[1..5].copy_from_slice(&partition.to_be_bytes());
-        upper[5..13].copy_from_slice(&u64::MAX.to_be_bytes());
-        upper[13..21].copy_from_slice(&u64::MAX.to_be_bytes());
-
-        let mut cursor = index.ordered_range(
-            Bound::Included(lower.as_slice()),
-            Bound::Included(upper.as_slice()),
-        )?;
-        let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
-        let mut best: Option<u64> = None;
-        let budget_limit = read_limit(&manager);
-        while let Some((_, id)) = cursor.next_posting(&mut posting)? {
-            if manager.backing_row_is_shadowed(id) {
-                continue;
-            }
-            let Some(entity) = manager.try_get(id, budget_limit)? else {
-                continue;
-            };
-            if !entity_visible(snap_ctx, &entity) {
-                continue;
-            }
-            let Some(event) =
-                decode_stream_entity(&entity, shared_schema.as_deref().map(Vec::as_slice))
-            else {
-                continue;
-            };
-            if event.partition == partition
-                && event.timestamp_ms >= target_timestamp_ms
-                && event.offset <= max_offset
-            {
-                best = Some(best.map_or(event.offset, |cur| cur.min(event.offset)));
-            }
-        }
-        manager.for_each_entity(|entity| {
-            if entity_visible(snap_ctx, entity) {
-                if let Some(event) =
-                    decode_stream_entity(entity, shared_schema.as_deref().map(Vec::as_slice))
-                {
-                    if event.partition == partition
-                        && event.timestamp_ms >= target_timestamp_ms
-                        && event.offset <= max_offset
-                    {
-                        best = Some(best.map_or(event.offset, |cur| cur.min(event.offset)));
-                    }
-                }
-            }
-            true
-        });
-        return Ok(best);
-    }
-
     let mut best: Option<u64> = None;
     visit_visible_entities(&manager, snap_ctx, |entity| {
         if let Some(event) =
@@ -1077,54 +991,54 @@ fn meta_rows_for_stream(
     let Some(manager) = store.get_collection(STREAM_META_COLLECTION) else {
         return Vec::new();
     };
-    if let (Some(stream_name), Some(index)) = (
-        stream,
-        store.secondary_index(
+    if let (true, Some(stream_name)) = (manager.has_backing(), stream) {
+        if let Some(index) = store.secondary_index(
             STREAM_META_COLLECTION,
             META_STREAM_INDEX_NAME,
             &identity(META_STREAM_INDEX_DEFINITION),
-        ),
-    ) {
-        let mut key = [0u8; 65];
-        key[0] = 1;
-        key[1..33].copy_from_slice(&digest(kind));
-        key[33..65].copy_from_slice(&digest(stream_name));
-        if let Ok(mut cursor) = index.candidates(&key) {
-            let mut out = Vec::new();
-            let mut seen_ids = HashSet::new();
-            let budget_limit = read_limit(&manager);
-            while let Ok(Some(id)) = cursor.next_id() {
-                if manager.backing_row_is_shadowed(id) {
-                    continue;
-                }
-                if let Ok(Some(entity)) = manager.try_get(id, budget_limit) {
-                    if !entity_visible(None, &entity) {
+        ) {
+            let mut key = [0u8; 65];
+            key[0] = 1;
+            key[1..33].copy_from_slice(&digest(kind));
+            key[33..65].copy_from_slice(&digest(stream_name));
+            if let Ok(mut cursor) = index.candidates(&key) {
+                let mut out = Vec::new();
+                let mut seen_ids = HashSet::new();
+                let budget_limit = read_limit(&manager);
+                while let Ok(Some(id)) = cursor.next_id() {
+                    if manager.backing_row_is_shadowed(id) {
                         continue;
+                    }
+                    if let Ok(Some(entity)) = manager.try_get(id, budget_limit) {
+                        if !entity_visible(None, &entity) {
+                            continue;
+                        }
+                        if let Some(row) = entity.data.as_row() {
+                            if row_text(row, "kind").as_deref() == Some(kind)
+                                && row_text(row, "stream").as_deref() == Some(stream_name)
+                            {
+                                seen_ids.insert(id);
+                                out.push((entity.id, row.clone()));
+                            }
+                        }
+                    }
+                }
+                // Merge uncheckpointed resident metadata rows.
+                manager.for_each_entity(|entity| {
+                    if seen_ids.contains(&entity.id) || !entity_visible(None, entity) {
+                        return true;
                     }
                     if let Some(row) = entity.data.as_row() {
                         if row_text(row, "kind").as_deref() == Some(kind)
                             && row_text(row, "stream").as_deref() == Some(stream_name)
                         {
-                            seen_ids.insert(id);
                             out.push((entity.id, row.clone()));
                         }
                     }
-                }
+                    true
+                });
+                return out;
             }
-            manager.for_each_entity(|entity| {
-                if seen_ids.contains(&entity.id) || !entity_visible(None, entity) {
-                    return true;
-                }
-                if let Some(row) = entity.data.as_row() {
-                    if row_text(row, "kind").as_deref() == Some(kind)
-                        && row_text(row, "stream").as_deref() == Some(stream_name)
-                    {
-                        out.push((entity.id, row.clone()));
-                    }
-                }
-                true
-            });
-            return out;
         }
     }
 

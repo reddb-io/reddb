@@ -254,6 +254,16 @@ impl UnifiedStore {
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
 
+    /// Fast read-only check whether a secondary index specification is already
+    /// registered for `(collection, name)`, avoiding `vault_publication_lock`
+    /// and spec-map write locks on hot idempotent ensure paths.
+    pub(crate) fn has_secondary_index_spec(&self, collection: &str, name: &str) -> bool {
+        let collection = Self::canonical_collection(collection);
+        self.secondary_index_specs
+            .read()
+            .get(collection)
+            .is_some_and(|indices| indices.contains_key(name))
+    }
     pub fn register_secondary_index(
         &self,
         collection: &str,
