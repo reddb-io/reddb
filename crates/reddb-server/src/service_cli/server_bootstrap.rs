@@ -695,60 +695,7 @@ fn attach_env_supervisor(
         redwire_addr,
     ) {
         Ok(Some(mut cluster_cfg)) => {
-            let sup_peers: Vec<_> = cluster_cfg
-                .peers
-                .iter()
-                .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
-                .collect();
-            let mut sup_cfg =
-                crate::replication::supervisor::SupervisorConfig::from_failover_profile(
-                    cluster_cfg.node_id.clone(),
-                    cluster_cfg.grpc_advertise_addr.clone(),
-                    sup_peers,
-                    profile,
-                )
-                .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
-            let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
-                &cluster_cfg.node_id,
-                &cluster_cfg.grpc_advertise_addr,
-                profile,
-                true,
-            );
-            if let Some(env_sup) = if managed {
-                env_sup?
-            } else {
-                env_sup.ok().flatten()
-            } {
-                sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
-                sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
-                sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
-                sup_cfg.lease_window_ms = env_sup.lease_window_ms;
-                sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
-                sup_cfg.shared_secret = env_sup.shared_secret;
-            }
-            if managed {
-                let explicit_failover_ms = std::env::var("REDDB_CLUSTER_FAILOVER_MS")
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty());
-                let explicit_election_timeout_ms =
-                    std::env::var("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS")
-                        .ok()
-                        .is_some_and(|v| !v.trim().is_empty());
-                apply_managed_cluster_default_timings(
-                    &mut cluster_cfg,
-                    &mut sup_cfg,
-                    explicit_failover_ms,
-                    explicit_election_timeout_ms,
-                );
-            } else {
-                let is_set = |name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
-                if !is_set("REDDB_SUPERVISOR_LEASE_WINDOW_MS")
-                    && !is_set("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS")
-                {
-                    end_lease_with_the_election_timeout(&mut sup_cfg);
-                }
-                keep_owners_for_their_lease(&mut cluster_cfg, &sup_cfg);
-            }
+            let mut sup_cfg = build_sharded_supervisor_config(&mut cluster_cfg, profile, managed)?;
             let inventory = if managed {
                 Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
             } else {
@@ -859,24 +806,8 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         "{}://{bind_addr}",
         if tls.is_some() { "https" } else { "http" }
     );
-    let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
-        &default_node_id,
-        &default_advertise,
-        crate::replication::FailoverProfile::BALANCED,
-        true,
-    )?
-    .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
-    if let Ok(raw_domains) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") {
-        let trimmed = raw_domains.trim();
-        if !trimmed.is_empty() {
-            let domains =
-                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(trimmed)
-                    .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
-            if let Some(local_fd) = domains.get(&sup_cfg.node_id) {
-                sup_cfg.failure_domains = local_fd.as_map().clone();
-            }
-        }
-    }
+    let (sup_cfg, inventory_id) =
+        build_witness_supervisor_config(&default_node_id, &default_advertise)?;
     crate::utils::check_protecting_switches()?;
     let no_auth = config.no_auth || env_truthy("REDDB_NO_AUTH") || env_truthy("REDDB_DEV");
     let preset = config.bootstrap.resolved_preset_for_options()?;
@@ -890,8 +821,12 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
             || env_truthy("REDDB_REQUIRE_AUTH")
             || matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD));
     require_supervisor_secret(auth_enabled, &sup_cfg)?;
-    let supervisor =
-        crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
+    let managed = inventory_id.is_some();
+    let supervisor = crate::replication::supervisor::SupervisorNode::new_witness_with_inventory(
+        &state_dir,
+        sup_cfg,
+        inventory_id,
+    )?;
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
     let bound_addr = bound_addr(&bind_addr, listener.local_addr());
@@ -914,11 +849,103 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         bind = %bound_addr,
         state_dir = %state_dir.display(),
         node_id = %witness_server.supervisor().node_id(),
+        managed,
         "witness supervisor online (no data plane)"
     );
     tokio_runtime
         .block_on(witness_server.serve_on(listener))
         .map_err(|err| format!("witness gRPC server: {err}"))
+}
+
+fn build_witness_supervisor_config(
+    default_node_id: &str,
+    advertise_addr: &str,
+) -> Result<
+    (
+        crate::replication::supervisor::SupervisorConfig,
+        Option<String>,
+    ),
+    String,
+> {
+    let profile = RedDBOptions::default().replication.failover_profile;
+    let managed = std::env::var("REDDB_CLUSTER_VOTERS").is_ok_and(|v| !v.trim().is_empty());
+    let has_cluster_peers =
+        std::env::var("REDDB_CLUSTER_PEERS").is_ok_and(|v| !v.trim().is_empty());
+
+    if managed || has_cluster_peers {
+        let Some(mut cluster_cfg) =
+            crate::cluster::ClusterConfig::from_env(default_node_id, advertise_addr, "", "")?
+        else {
+            return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into());
+        };
+        normalize_witness_cluster_config(&mut cluster_cfg);
+        let mut sup_cfg = build_sharded_supervisor_config(&mut cluster_cfg, profile, managed)?;
+        sup_cfg.cluster_id = Some(cluster_cfg.cluster_id.clone());
+        if let Some(local_fd) = cluster_cfg.failure_domains.get(&sup_cfg.node_id) {
+            sup_cfg.failure_domains = local_fd.as_map().clone();
+        }
+        let inventory_id = if managed {
+            Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
+        } else {
+            None
+        };
+        return Ok((sup_cfg, inventory_id));
+    }
+
+    let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
+        default_node_id,
+        advertise_addr,
+        profile,
+        true,
+    )?
+    .ok_or_else(|| "witness supervisor configuration unavailable".to_string())?;
+    if let Ok(raw_domains) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") {
+        let trimmed = raw_domains.trim();
+        if !trimmed.is_empty() {
+            let domains =
+                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(trimmed)
+                    .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
+            if let Some(local_fd) = domains.get(&sup_cfg.node_id) {
+                sup_cfg.failure_domains = local_fd.as_map().clone();
+            }
+        }
+    }
+    Ok((sup_cfg, None))
+}
+
+fn normalize_witness_cluster_config(cluster_cfg: &mut crate::cluster::ClusterConfig) {
+    cluster_cfg.http_advertise_addr.clear();
+    cluster_cfg.redwire_advertise_addr.clear();
+    if let Some(local_peer) = cluster_cfg
+        .peers
+        .iter_mut()
+        .find(|peer| peer.node_id == cluster_cfg.node_id)
+    {
+        local_peer.is_witness = true;
+        local_peer.http_addr.clear();
+        local_peer.redwire_addr.clear();
+        if local_peer.grpc_addr.is_empty() {
+            local_peer.grpc_addr = cluster_cfg.grpc_advertise_addr.clone();
+        }
+    } else {
+        let mut local_peer = crate::cluster::ClusterPeerInfo::witness(
+            cluster_cfg.node_id.clone(),
+            cluster_cfg.grpc_advertise_addr.clone(),
+        );
+        if let Some(local_fd) = cluster_cfg.failure_domains.get(&cluster_cfg.node_id) {
+            local_peer.failure_domains = local_fd.as_map().clone();
+        }
+        cluster_cfg.peers.push(local_peer);
+    }
+    assert!(
+        cluster_cfg.peers.iter().any(|peer| {
+            peer.node_id == cluster_cfg.node_id
+                && peer.is_witness
+                && peer.http_addr.is_empty()
+                && peer.redwire_addr.is_empty()
+        }),
+        "invariant: normalized witness cluster config marks local node as witness without data endpoints"
+    );
 }
 
 fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String> {
@@ -1283,6 +1310,87 @@ fn plaintext_listener_needs_warning(
     plaintext && !crate::transport::is_loopback_bind(&descriptor.bind_addr)
 }
 
+fn build_sharded_supervisor_config(
+    cluster_cfg: &mut crate::cluster::ClusterConfig,
+    profile: crate::replication::FailoverProfile,
+    managed: bool,
+) -> Result<crate::replication::supervisor::SupervisorConfig, String> {
+    let sup_peers: Vec<_> = cluster_cfg
+        .peers
+        .iter()
+        .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
+        .collect();
+    let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+        cluster_cfg.node_id.clone(),
+        cluster_cfg.grpc_advertise_addr.clone(),
+        sup_peers,
+        profile,
+    )
+    .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+    let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
+        &cluster_cfg.node_id,
+        &cluster_cfg.grpc_advertise_addr,
+        profile,
+        true,
+    );
+    if let Some(env_sup) = if managed {
+        env_sup?
+    } else {
+        env_sup.ok().flatten()
+    } {
+        sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
+        sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
+        sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
+        sup_cfg.lease_window_ms = env_sup.lease_window_ms;
+        sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
+        sup_cfg.shared_secret = env_sup.shared_secret;
+    }
+    let is_set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    if managed {
+        let explicit_failover_ms = is_set("REDDB_CLUSTER_FAILOVER_MS");
+        let explicit_election_timeout_ms = is_set("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS");
+        apply_managed_cluster_default_timings(
+            cluster_cfg,
+            &mut sup_cfg,
+            explicit_failover_ms,
+            explicit_election_timeout_ms,
+        );
+    } else {
+        if !is_set("REDDB_SUPERVISOR_LEASE_WINDOW_MS")
+            && !is_set("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS")
+        {
+            end_lease_with_the_election_timeout(&mut sup_cfg);
+        }
+        keep_owners_for_their_lease(cluster_cfg, &sup_cfg);
+        validate_sharded_cluster_timings(&sup_cfg, cluster_cfg.failover_unreachable_ms)?;
+    }
+    Ok(sup_cfg)
+}
+
+fn validate_sharded_cluster_timings(
+    sup: &crate::replication::supervisor::SupervisorConfig,
+    failover_unreachable_ms: u64,
+) -> Result<(), String> {
+    if sup.heartbeat_interval_ms == 0
+        || sup.heartbeat_interval_ms >= sup.lease_safety_margin_ms
+        || sup.lease_safety_margin_ms >= sup.lease_window_ms
+        || sup.lease_window_ms >= failover_unreachable_ms
+        || sup.election_timeout_base_ms < sup.lease_window_ms
+    {
+        return Err(format!(
+            "sharded cluster timing requires 0 < heartbeat ({}ms) < lease safety margin ({}ms) < \
+             lease window ({}ms) < failover ({}ms) and election timeout ({}ms) >= lease window ({}ms)",
+            sup.heartbeat_interval_ms,
+            sup.lease_safety_margin_ms,
+            sup.lease_window_ms,
+            failover_unreachable_ms,
+            sup.election_timeout_base_ms,
+            sup.lease_window_ms,
+        ));
+    }
+    Ok(())
+}
+
 fn apply_managed_cluster_default_timings(
     cluster_cfg: &mut crate::cluster::ClusterConfig,
     sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
@@ -1627,5 +1735,307 @@ mod tests {
         apply_managed_cluster_default_timings(&mut cluster_cfg, &mut sup_cfg, true, true);
         assert_eq!(cluster_cfg.failover_unreachable_ms, 600);
         assert_eq!(sup_cfg.election_timeout_base_ms, 1_000);
+    }
+
+    #[test]
+    fn wave9d_validate_sharded_cluster_timings_accepts_all_shipped_profiles_and_rejects_unsafe_overrides(
+    ) {
+        use crate::cluster::ClusterConfig;
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+        use crate::replication::FailoverProfile;
+
+        for &profile in FailoverProfile::shipped() {
+            let mut unmanaged_cluster = ClusterConfig::new(
+                "cluster-1",
+                "n1",
+                "http://127.0.0.1:6101",
+                "http://127.0.0.1:5001",
+                "127.0.0.1:5002",
+                Vec::new(),
+            );
+            let mut unmanaged_sup = SupervisorConfig::from_failover_profile(
+                "n1",
+                "http://127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            end_lease_with_the_election_timeout(&mut unmanaged_sup);
+            keep_owners_for_their_lease(&mut unmanaged_cluster, &unmanaged_sup);
+            validate_sharded_cluster_timings(
+                &unmanaged_sup,
+                unmanaged_cluster.failover_unreachable_ms,
+            )
+            .expect("normalized unmanaged profile timings must pass");
+
+            let mut managed_cluster = ClusterConfig::new(
+                "cluster-1",
+                "n1",
+                "http://127.0.0.1:6101",
+                "http://127.0.0.1:5001",
+                "127.0.0.1:5002",
+                Vec::new(),
+            );
+            let mut managed_sup = SupervisorConfig::from_failover_profile(
+                "n1",
+                "http://127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            apply_managed_cluster_default_timings(
+                &mut managed_cluster,
+                &mut managed_sup,
+                false,
+                false,
+            );
+            validate_sharded_cluster_timings(&managed_sup, managed_cluster.failover_unreachable_ms)
+                .expect("normalized managed profile timings must pass");
+        }
+
+        let mut base_cluster = ClusterConfig::new(
+            "cluster-1",
+            "n1",
+            "http://127.0.0.1:6101",
+            "http://127.0.0.1:5001",
+            "127.0.0.1:5002",
+            Vec::new(),
+        );
+        let mut base_sup = SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:6101",
+            Vec::new(),
+            FailoverProfile::BALANCED,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        end_lease_with_the_election_timeout(&mut base_sup);
+        keep_owners_for_their_lease(&mut base_cluster, &base_sup);
+        let base_failover = base_cluster.failover_unreachable_ms;
+
+        let mut election_before_lease = base_sup.clone();
+        election_before_lease.election_timeout_base_ms = election_before_lease.lease_window_ms - 1;
+        assert!(validate_sharded_cluster_timings(&election_before_lease, base_failover).is_err());
+
+        let mut margin_equals_lease = base_sup.clone();
+        margin_equals_lease.lease_safety_margin_ms = margin_equals_lease.lease_window_ms;
+        assert!(validate_sharded_cluster_timings(&margin_equals_lease, base_failover).is_err());
+
+        let mut margin_above_lease = base_sup.clone();
+        margin_above_lease.lease_safety_margin_ms = margin_above_lease.lease_window_ms + 1;
+        assert!(validate_sharded_cluster_timings(&margin_above_lease, base_failover).is_err());
+
+        assert!(validate_sharded_cluster_timings(&base_sup, base_sup.lease_window_ms).is_err());
+        assert!(validate_sharded_cluster_timings(&base_sup, base_sup.lease_window_ms - 1).is_err());
+
+        let mut heartbeat_equals_margin = base_sup.clone();
+        heartbeat_equals_margin.heartbeat_interval_ms =
+            heartbeat_equals_margin.lease_safety_margin_ms;
+        assert!(validate_sharded_cluster_timings(&heartbeat_equals_margin, base_failover).is_err());
+
+        let mut zero_heartbeat = base_sup;
+        zero_heartbeat.heartbeat_interval_ms = 0;
+        assert!(validate_sharded_cluster_timings(&zero_heartbeat, base_failover).is_err());
+    }
+
+    #[test]
+    fn wave9d_witness_peer_normalization_preserves_cluster_peers_without_corrupting_data_peers() {
+        use crate::cluster::ClusterConfig;
+
+        let peers_env = "n1=grpc=http://n1:55055;http=http://n1:5000;wire=n1:5050,\
+            n2=grpc=http://n2:55055;http=http://n2:5000;wire=n2:5050,\
+            w1=grpc=http://w1:55055;role=witness";
+        let domains_env = "n1=zone=az-a;n2=zone=az-b;w1=zone=az-c";
+        if crate::ran_with_test_env(&[
+            ("REDDB_TOPOLOGY", "cluster"),
+            ("REDDB_CLUSTER_ID", "wave9d-test"),
+            ("REDDB_CLUSTER_PEERS", peers_env),
+            ("REDDB_CLUSTER_FAILURE_DOMAINS", domains_env),
+            ("REDDB_NODE_ID", ""),
+            ("REDDB_GRPC_ADVERTISE_ADDR", ""),
+            ("REDDB_HTTP_ADVERTISE_ADDR", ""),
+            ("REDDB_REDWIRE_ADVERTISE_ADDR", ""),
+            ("REDDB_CLUSTER_VOTERS", ""),
+        ]) {
+            return;
+        }
+
+        let data_cfg =
+            ClusterConfig::from_env("n1", "http://n1:55055", "http://n1:5000", "n1:5050")
+                .expect("parse data cluster config")
+                .expect("data cluster config present");
+
+        let mut witness_cfg = ClusterConfig::from_env("w1", "http://w1:55055", "", "")
+            .expect("parse witness cluster config")
+            .expect("witness cluster config present");
+        witness_cfg.http_advertise_addr = "http://polluted:5000".to_string();
+        witness_cfg.redwire_advertise_addr = "polluted:5050".to_string();
+        if let Some(local) = witness_cfg.peers.iter_mut().find(|p| p.node_id == "w1") {
+            local.is_witness = false;
+            local.http_addr = "http://polluted:5000".to_string();
+            local.redwire_addr = "polluted:5050".to_string();
+        }
+
+        normalize_witness_cluster_config(&mut witness_cfg);
+
+        assert_eq!(witness_cfg.peers, data_cfg.peers);
+        assert!(witness_cfg.http_advertise_addr.is_empty());
+        assert!(witness_cfg.redwire_advertise_addr.is_empty());
+        assert_eq!(witness_cfg.peers.len(), 3);
+        assert!(!witness_cfg.peers[0].is_witness);
+        assert_eq!(witness_cfg.peers[0].http_addr, "http://n1:5000");
+        assert_eq!(witness_cfg.peers[0].redwire_addr, "n1:5050");
+        assert!(!witness_cfg.peers[1].is_witness);
+        assert_eq!(witness_cfg.peers[1].http_addr, "http://n2:5000");
+        assert_eq!(witness_cfg.peers[1].redwire_addr, "n2:5050");
+        assert!(witness_cfg.peers[2].is_witness);
+        assert_eq!(witness_cfg.peers[2].grpc_addr, "http://w1:55055");
+        assert!(witness_cfg.peers[2].http_addr.is_empty());
+        assert!(witness_cfg.peers[2].redwire_addr.is_empty());
+        assert_eq!(
+            witness_cfg.peers[2]
+                .failure_domains
+                .get("zone")
+                .map(String::as_str),
+            Some("az-c")
+        );
+
+        let mut missing_self_cfg = witness_cfg.clone();
+        missing_self_cfg.peers.retain(|peer| peer.node_id != "w1");
+        normalize_witness_cluster_config(&mut missing_self_cfg);
+        assert_eq!(missing_self_cfg.peers, data_cfg.peers);
+    }
+
+    #[test]
+    fn wave9d_witness_unmanaged_sharded_cluster_uses_cluster_peers() {
+        use crate::replication::supervisor::SupervisorMode;
+        use crate::replication::MemberKind;
+
+        if crate::ran_with_test_env(&[
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_NODE_ID", "w1"),
+            ("REDDB_CLUSTER_ID", "wave9d-unmanaged"),
+            (
+                "REDDB_CLUSTER_PEERS",
+                "n1=grpc=http://127.0.0.1:6101;http=http://127.0.0.1:5001,\
+                 n2=grpc=http://127.0.0.1:6102;http=http://127.0.0.1:5002,\
+                 w1=grpc=http://127.0.0.1:6103;role=witness",
+            ),
+            ("REDDB_CLUSTER_VOTERS", ""),
+            ("REDDB_CLUSTER_FAILURE_DOMAINS", "n1=h1;n2=h2;w1=h3"),
+            ("REDDB_CLUSTER_FAILOVER_MS", ""),
+            ("REDDB_GRPC_ADVERTISE_ADDR", ""),
+            ("REDDB_HTTP_ADVERTISE_ADDR", ""),
+            ("REDDB_REDWIRE_ADVERTISE_ADDR", ""),
+            ("REDDB_SUPERVISOR_PEERS", ""),
+            ("REDDB_SUPERVISOR_HEARTBEAT_MS", ""),
+            ("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", ""),
+            ("REDDB_SUPERVISOR_ELECTION_JITTER_MS", ""),
+            ("REDDB_SUPERVISOR_LEASE_WINDOW_MS", ""),
+            ("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", ""),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", ""),
+        ]) {
+            return;
+        }
+
+        let (sup_cfg, inventory_id) =
+            build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
+                .expect("unmanaged sharded witness config must succeed");
+        assert_eq!(sup_cfg.mode, SupervisorMode::ShardedCluster);
+        assert!(inventory_id.is_none());
+        assert_eq!(sup_cfg.node_id, "w1");
+        assert_eq!(sup_cfg.cluster_id.as_deref(), Some("wave9d-unmanaged"));
+        assert_eq!(
+            sup_cfg.failure_domains.get("host").map(String::as_str),
+            Some("h3")
+        );
+        assert_eq!(sup_cfg.peers.len(), 3);
+        assert_eq!(sup_cfg.peers[0].id, "n1");
+        assert_eq!(sup_cfg.peers[0].kind, MemberKind::Data);
+        assert_eq!(sup_cfg.peers[1].id, "n2");
+        assert_eq!(sup_cfg.peers[1].kind, MemberKind::Data);
+        assert_eq!(sup_cfg.peers[2].id, "w1");
+        assert_eq!(sup_cfg.peers[2].kind, MemberKind::Witness);
+        assert!(sup_cfg.election_timeout_base_ms >= sup_cfg.lease_window_ms);
+        assert!(sup_cfg.heartbeat_interval_ms < sup_cfg.lease_safety_margin_ms);
+        assert!(sup_cfg.lease_safety_margin_ms < sup_cfg.lease_window_ms);
+    }
+
+    #[test]
+    fn wave9d_witness_unmanaged_sharded_cluster_rejects_election_before_lease() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_NODE_ID", "w1"),
+            (
+                "REDDB_CLUSTER_PEERS",
+                "n1=http://127.0.0.1:6101,n2=http://127.0.0.1:6102,w1=http://127.0.0.1:6103|witness",
+            ),
+            ("REDDB_CLUSTER_VOTERS", ""),
+            ("REDDB_CLUSTER_FAILURE_DOMAINS", ""),
+            ("REDDB_CLUSTER_FAILOVER_MS", ""),
+            ("REDDB_GRPC_ADVERTISE_ADDR", ""),
+            ("REDDB_HTTP_ADVERTISE_ADDR", ""),
+            ("REDDB_REDWIRE_ADVERTISE_ADDR", ""),
+            ("REDDB_SUPERVISOR_PEERS", ""),
+            ("REDDB_SUPERVISOR_HEARTBEAT_MS", "200"),
+            ("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", "500"),
+            ("REDDB_SUPERVISOR_ELECTION_JITTER_MS", "100"),
+            ("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "2000"),
+            ("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "1000"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", ""),
+        ]) {
+            return;
+        }
+
+        let err = build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
+            .expect_err("election timeout shorter than lease window must fail closed");
+        assert!(err.contains("election timeout"), "{err}");
+    }
+
+    #[test]
+    fn wave9d_witness_managed_voters_without_cluster_peers_fails_closed() {
+        if crate::ran_with_test_env(&[
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_NODE_ID", "w1"),
+            ("REDDB_CLUSTER_PEERS", ""),
+            ("REDDB_CLUSTER_VOTERS", "n1,n2,w1"),
+            ("REDDB_SUPERVISOR_PEERS", ""),
+        ]) {
+            return;
+        }
+
+        let err = build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
+            .expect_err("managed witness without REDDB_CLUSTER_PEERS must fail closed");
+        assert!(err.contains("REDDB_CLUSTER_PEERS"), "{err}");
+    }
+
+    #[test]
+    fn wave9d_witness_legacy_primary_replica_bootstrap_preserved() {
+        use crate::replication::supervisor::SupervisorMode;
+
+        if crate::ran_with_test_env(&[
+            ("REDDB_TOPOLOGY", ""),
+            ("REDDB_NODE_ID", "w1"),
+            ("REDDB_CLUSTER_PEERS", ""),
+            ("REDDB_CLUSTER_VOTERS", ""),
+            ("REDDB_CLUSTER_FAILURE_DOMAINS", "w1=zone=az-c"),
+            ("REDDB_SUPERVISOR_PEERS", "n1=http://127.0.0.1:6101"),
+            ("REDDB_SUPERVISOR_SHARED_SECRET", "legacy-secret"),
+        ]) {
+            return;
+        }
+
+        let (sup_cfg, inventory_id) =
+            build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
+                .expect("legacy witness config must succeed");
+        assert_eq!(sup_cfg.mode, SupervisorMode::PrimaryReplica);
+        assert!(inventory_id.is_none());
+        assert_eq!(sup_cfg.node_id, "w1");
+        assert_eq!(sup_cfg.peers.len(), 1);
+        assert_eq!(sup_cfg.peers[0].id, "n1");
+        assert_eq!(sup_cfg.shared_secret.as_deref(), Some("legacy-secret"));
+        assert_eq!(
+            sup_cfg.failure_domains.get("zone").map(String::as_str),
+            Some("az-c")
+        );
     }
 }

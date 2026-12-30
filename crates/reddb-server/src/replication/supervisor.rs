@@ -394,6 +394,7 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
+    peer_rtt_ms: HashMap<String, (f64, Instant)>,
     peer_lease_clock: HashMap<String, u64>,
     heartbeat_seq: u64,
     peer_heartbeat_seq: HashMap<String, u64>,
@@ -674,54 +675,63 @@ impl SupervisorNode {
             && matches!(runtime.replication_role(), ReplicationRole::Standalone))
         .then(|| runtime.current_durable_logical_lsn());
         let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
-        let (initial_leader_id, initial_leader_addr, is_control_leader) =
-            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                let mut data_ids: Vec<&str> = config
-                    .peers
-                    .iter()
-                    .filter(|p| matches!(p.kind, MemberKind::Data))
-                    .map(|p| p.id.as_str())
-                    .collect();
-                data_ids.push(config.node_id.as_str());
-                data_ids.sort_unstable();
-                data_ids.dedup();
-                let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
-                if lowest == config.node_id.as_str() {
-                    (
-                        Some(config.node_id.clone()),
-                        Some(config.advertise_addr.clone()),
-                        true,
-                    )
-                } else {
-                    let seed_addr = config
-                        .peers
-                        .iter()
-                        .find(|p| p.id == lowest)
-                        .map(|p| p.addr.clone());
-                    (Some(lowest.to_string()), seed_addr, false)
-                }
-            } else {
-                match runtime.replication_role() {
-                    ReplicationRole::Primary => (
-                        Some(config.node_id.clone()),
-                        Some(config.advertise_addr.clone()),
-                        true,
-                    ),
-                    ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr), false),
-                    ReplicationRole::Standalone => (None, None, false),
-                }
-            };
-        let now = Instant::now();
-        let initial_cluster_lease =
-            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
-                Some(
-                    now + Duration::from_millis(
-                        config.lease_window_ms.max(config.lease_safety_margin_ms),
-                    ),
+        let restarted_multi_node_sharded = config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && config.peers.len() > 1
+            && initial_cp_commit_index > 0;
+        let (initial_leader_id, initial_leader_addr, is_control_leader) = if config.mode
+            == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && !restarted_multi_node_sharded
+        {
+            let mut data_ids: Vec<&str> = config
+                .peers
+                .iter()
+                .filter(|p| matches!(p.kind, MemberKind::Data))
+                .map(|p| p.id.as_str())
+                .collect();
+            data_ids.push(config.node_id.as_str());
+            data_ids.sort_unstable();
+            data_ids.dedup();
+            let lowest = data_ids.first().copied().unwrap_or(config.node_id.as_str());
+            if lowest == config.node_id.as_str() {
+                (
+                    Some(config.node_id.clone()),
+                    Some(config.advertise_addr.clone()),
+                    true,
                 )
             } else {
-                None
-            };
+                let seed_addr = config
+                    .peers
+                    .iter()
+                    .find(|p| p.id == lowest)
+                    .map(|p| p.addr.clone());
+                (Some(lowest.to_string()), seed_addr, false)
+            }
+        } else {
+            match runtime.replication_role() {
+                ReplicationRole::Primary => (
+                    Some(config.node_id.clone()),
+                    Some(config.advertise_addr.clone()),
+                    true,
+                ),
+                ReplicationRole::Replica { primary_addr } => (None, Some(primary_addr), false),
+                ReplicationRole::Standalone => (None, None, false),
+            }
+        };
+        let now = Instant::now();
+        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
+            && inventory_id.is_none()
+            && !restarted_multi_node_sharded
+        {
+            Some(
+                now + Duration::from_millis(
+                    config.lease_window_ms.max(config.lease_safety_margin_ms),
+                ),
+            )
+        } else {
+            None
+        };
         let mut initial_peer_seen = HashMap::new();
         for peer in &config.peers {
             if peer.id != config.node_id {
@@ -751,6 +761,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: initial_cluster_lease,
                 peers_reachable: 0,
                 peer_last_seen: initial_peer_seen,
+                peer_rtt_ms: HashMap::new(),
                 peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
@@ -791,6 +802,14 @@ impl SupervisorNode {
     }
 
     pub fn new_witness(state_dir: &Path, config: SupervisorConfig) -> Result<Arc<Self>, String> {
+        Self::new_witness_with_inventory(state_dir, config, None)
+    }
+
+    pub fn new_witness_with_inventory(
+        state_dir: &Path,
+        config: SupervisorConfig,
+        inventory_id: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(state_dir)
             .map_err(|err| format!("create witness state dir {}: {err}", state_dir.display()))?;
         let subject = if config.node_id.contains('=') {
@@ -857,7 +876,7 @@ impl SupervisorNode {
 
         let node = Arc::new(Self {
             config,
-            inventory_id: None,
+            inventory_id,
             managed_ballot: Mutex::new(None),
             profile: SupervisorProfileInner::Witness {
                 witness,
@@ -874,6 +893,7 @@ impl SupervisorNode {
                 cluster_lease_deadline: None,
                 peers_reachable: 0,
                 peer_last_seen: HashMap::new(),
+                peer_rtt_ms: HashMap::new(),
                 peer_lease_clock: HashMap::new(),
                 heartbeat_seq: 0,
                 peer_heartbeat_seq: HashMap::new(),
@@ -1424,6 +1444,7 @@ impl SupervisorNode {
         {
             let mut tracker = self.tracker.lock();
             tracker.peer_last_seen.remove(node_id);
+            tracker.peer_rtt_ms.remove(node_id);
             tracker.peer_lease_clock.remove(node_id);
             tracker.peer_heartbeat_seq.remove(node_id);
             tracker.peer_watermark_requested_at.remove(node_id);
@@ -1554,6 +1575,62 @@ impl SupervisorNode {
             .filter(|(_, seen)| now.saturating_duration_since(**seen) <= max_age)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    pub fn record_peer_rtt_ms(&self, peer_id: &str, rtt_ms: f64) {
+        if peer_id.is_empty() || !rtt_ms.is_finite() || rtt_ms < 0.0 {
+            return;
+        }
+        self.tracker
+            .lock()
+            .peer_rtt_ms
+            .insert(peer_id.to_owned(), (rtt_ms, Instant::now()));
+    }
+
+    pub fn peer_rtt_snapshot(&self) -> Vec<(String, f64, Instant)> {
+        self.tracker
+            .lock()
+            .peer_rtt_ms
+            .iter()
+            .map(|(peer_id, &(rtt_ms, observed_at))| (peer_id.clone(), rtt_ms, observed_at))
+            .collect()
+    }
+
+    fn peer_id_for_addr(&self, addr: &str) -> Option<String> {
+        let normalized = normalize_endpoint_addr(addr);
+        if normalized.is_empty() {
+            return None;
+        }
+        if let Some(peer) = self
+            .config
+            .peers
+            .iter()
+            .find(|p| p.id != self.config.node_id && p.addr == normalized)
+        {
+            return Some(peer.id.clone());
+        }
+        if let Some(peer) = self
+            .dynamic_peers
+            .lock()
+            .iter()
+            .find(|p| p.id != self.config.node_id && p.addr == normalized)
+        {
+            return Some(peer.id.clone());
+        }
+        self.voter_peer_addrs
+            .lock()
+            .iter()
+            .find(|(id, peer_addr)| {
+                id.as_str() != self.config.node_id
+                    && normalize_endpoint_addr(peer_addr) == normalized
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    fn record_peer_rtt_for_addr(&self, addr: &str, rtt_ms: f64) {
+        if let Some(peer_id) = self.peer_id_for_addr(addr) {
+            self.record_peer_rtt_ms(&peer_id, rtt_ms);
+        }
     }
 
     pub fn cached_control_plane_commit_index(&self) -> u64 {
@@ -1716,7 +1793,10 @@ impl SupervisorNode {
     }
 
     fn competing_ballot(&self, previous: Option<(u64, Instant)>, term: u64) -> bool {
-        self.has_valid_cluster_lease()
+        let active_lease = !self.config.peers.is_empty()
+            && self.config.self_fence_on_quorum_loss
+            && self.has_valid_cluster_lease();
+        active_lease
             || previous.is_some_and(|(last, when)| {
                 term > last
                     && when.elapsed() < Duration::from_millis(self.config.election_timeout_base_ms)
@@ -1724,10 +1804,9 @@ impl SupervisorNode {
     }
 
     pub fn persist_self_vote_and_term(&self, new_term: u64) -> Result<(), String> {
-        let ballot = self
-            .inventory_id
-            .as_ref()
-            .map(|_| self.managed_ballot.lock());
+        let ballot = (self.inventory_id.is_some()
+            || self.config.mode == SupervisorMode::ShardedCluster)
+            .then(|| self.managed_ballot.lock());
         if ballot
             .as_ref()
             .is_some_and(|last| self.competing_ballot(**last, new_term))
@@ -1922,10 +2001,8 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        let ballot = self
-            .inventory_id
-            .as_ref()
-            .map(|_| self.managed_ballot.lock());
+        let sharded = self.config.mode == SupervisorMode::ShardedCluster;
+        let ballot = (self.inventory_id.is_some() || sharded).then(|| self.managed_ballot.lock());
         if ballot
             .as_ref()
             .is_some_and(|last| self.competing_ballot(**last, req.term))
@@ -1946,7 +2023,7 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        if ballot.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
+        if sharded {
             let tip = metadata.get("x-reddb-control-tip").and_then(|v| {
                 let (term, index) = v.to_str().ok()?.split_once('/')?;
                 Some((term.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
@@ -2119,9 +2196,8 @@ impl SupervisorNode {
     }
 
     pub fn handle_heartbeat(&self, req: SupervisorHeartbeatRequest) -> SupervisorHeartbeatReply {
-        let managed =
-            self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster;
-        let ballot = managed.then(|| self.managed_ballot.lock());
+        let sharded = self.config.mode == SupervisorMode::ShardedCluster;
+        let ballot = sharded.then(|| self.managed_ballot.lock());
         let local_term = self.current_term();
         let local_applied = self.heartbeat_applied_lsn();
 
@@ -2155,9 +2231,9 @@ impl SupervisorNode {
             .max(local_commit_index);
         let behind = if malformed_entries || has_gap {
             true
-        } else if managed {
+        } else if sharded {
             if is_full_prefix {
-                (entries.len() as u64) < committed_floor
+                u64::try_from(entries.len()).unwrap_or(u64::MAX) < committed_floor
             } else if req_entries_empty {
                 committed_floor > 0 && !synced_with_leader
             } else {
@@ -2263,8 +2339,8 @@ impl SupervisorNode {
         } else {
             Vec::new()
         };
-        let _ballot = managed.then(|| self.managed_ballot.lock());
-        if managed && self.current_term() != req.term {
+        let _ballot = sharded.then(|| self.managed_ballot.lock());
+        if sharded && self.current_term() != req.term {
             return SupervisorHeartbeatReply {
                 peer_term: self.current_term(),
                 peer_id: self.config.node_id.clone(),
@@ -3310,10 +3386,7 @@ impl SupervisorNode {
                         let deadline =
                             now + Duration::from_millis(self.config.lease_safety_margin_ms);
                         {
-                            let _ballot = self
-                                .inventory_id
-                                .as_ref()
-                                .map(|_| self.managed_ballot.lock());
+                            let _ballot = self.managed_ballot.lock();
                             if self.current_term() != round_term || !self.is_control_leader() {
                                 continue;
                             }
@@ -3560,36 +3633,60 @@ impl SupervisorNode {
             seed = seed.wrapping_mul(0x100000001b3);
         }
         seed ^= round.wrapping_mul(0x9e3779b97f4a7c15);
-        if self.inventory_id.is_some() && self.is_voter(self.node_id()) {
-            let voters = &self.config.peers;
-            let slot = self.config.election_timeout_jitter_ms / voters.len() as u64;
-            if slot > 0 {
-                let rank = voters
+        if self.inventory_id.is_some() && self.is_electable_voter(self.node_id()) {
+            let electable_count = u64::try_from(
+                self.config
+                    .peers
                     .iter()
-                    .filter(|p| p.id.as_str() < self.node_id())
-                    .count() as u64;
+                    .filter(|p| matches!(p.kind, MemberKind::Data))
+                    .count(),
+            )
+            .unwrap_or(0);
+            let slot = self
+                .config
+                .election_timeout_jitter_ms
+                .checked_div(electable_count)
+                .unwrap_or(0);
+            if slot > 0 {
+                let rank = u64::try_from(
+                    self.config
+                        .peers
+                        .iter()
+                        .filter(|p| {
+                            matches!(p.kind, MemberKind::Data) && p.id.as_str() < self.node_id()
+                        })
+                        .count(),
+                )
+                .unwrap_or(0);
                 let spread = (slot / 4).max(1);
                 let start = if self.config.mode == SupervisorMode::ShardedCluster
                     && self.config.election_timeout_base_ms >= self.config.lease_window_ms
                     && self.config.election_timeout_base_ms >= self.config.lease_safety_margin_ms
                 {
-                    rank * slot
+                    rank.saturating_mul(slot)
                 } else {
-                    (rank + 1) * slot - spread
+                    rank.saturating_add(1)
+                        .saturating_mul(slot)
+                        .saturating_sub(spread)
                 };
-                let offset = start + seed % spread;
+                let offset = start.saturating_add(seed % spread);
                 return Duration::from_millis(self.config.election_timeout_base_ms)
                     + Duration::from_millis(offset);
             }
         }
         if let Some(machine) = self.voter_machine.lock().as_ref() {
-            let active_ids = machine.active_config().active_voter_ids();
-            let voter_count = u64::try_from(active_ids.len()).unwrap_or(0);
-            if voter_count > 0 && active_ids.contains(self.node_id()) {
+            let active_cfg = machine.active_config();
+            let electable_ids: BTreeSet<String> = active_cfg
+                .active_voter_ids()
+                .into_iter()
+                .filter(|id| active_cfg.is_electable_leader(id))
+                .collect();
+            let voter_count = u64::try_from(electable_ids.len()).unwrap_or(0);
+            if voter_count > 0 && electable_ids.contains(self.node_id()) {
                 let slot = self.config.election_timeout_jitter_ms / voter_count;
                 if slot > 0 {
                     let rank = u64::try_from(
-                        active_ids
+                        electable_ids
                             .iter()
                             .filter(|id| id.as_str() < self.node_id())
                             .count(),
@@ -3798,9 +3895,11 @@ impl SupervisorNode {
                     sent_matched_base,
                     sent_last_index,
                 } = plan;
+                let started = Instant::now();
                 let res = node
                     .send_heartbeat_rpc(&peer.addr, request, peer_rpc_timeout)
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 {
                     let mut tracker = node.tracker.lock();
                     tracker.record_peer_control_outcome_at(
@@ -3837,9 +3936,15 @@ impl SupervisorNode {
                         tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
                         let seq = tracker.heartbeat_seq;
                         tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
+                        let observed_at = Instant::now();
                         tracker
                             .peer_last_seen
-                            .insert(responder_id.clone(), Instant::now());
+                            .insert(responder_id.clone(), observed_at);
+                        if !responder_id.is_empty() && elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+                            tracker
+                                .peer_rtt_ms
+                                .insert(responder_id, (elapsed_ms, observed_at));
+                        }
                     }
                 }
                 let _ = tx_peer.send((peer, res));
@@ -3891,13 +3996,8 @@ impl SupervisorNode {
                         let deadline = Instant::now()
                             + Duration::from_millis(self.config.lease_safety_margin_ms);
                         if self.config.mode == SupervisorMode::ShardedCluster {
-                            let _ballot = self
-                                .inventory_id
-                                .as_ref()
-                                .map(|_| self.managed_ballot.lock());
-                            if self.inventory_id.is_some()
-                                && (self.current_term() != term || !self.is_control_leader())
-                            {
+                            let _ballot = self.managed_ballot.lock();
+                            if self.current_term() != term || !self.is_control_leader() {
                                 return BTreeSet::new();
                             }
                             let mut tracker = self.tracker.lock();
@@ -3984,7 +4084,10 @@ impl SupervisorNode {
             } else {
                 ElectionCoordinator::run(&req, &mut tx, timeout)
             };
-            if result.is_elected() && tx.node.inventory_id.is_some() && !tx.node.is_control_leader()
+            if result.is_elected()
+                && (tx.node.inventory_id.is_some()
+                    || tx.node.config.mode == SupervisorMode::ShardedCluster)
+                && !tx.node.is_control_leader()
             {
                 return ElectionOutcome::NotElectable;
             }
@@ -4061,7 +4164,7 @@ impl SupervisorNode {
         req: SupervisorVoteRequest,
     ) -> Result<Request<SupervisorVoteRequest>, String> {
         let mut request = self.decorate_outbound(req);
-        if self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
+        if self.config.mode == SupervisorMode::ShardedCluster {
             let (_, last_index, last_term) = self
                 .control_log()
                 .summary()
@@ -4214,10 +4317,14 @@ impl SupervisorNode {
             })
         });
         let mut client = supervisor_client(channel);
+        let started = Instant::now();
         let reply =
             tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await;
         match reply {
-            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Ok(response)) => {
+                self.record_peer_rtt_for_addr(addr, started.elapsed().as_secs_f64() * 1000.0);
+                Ok(response.into_inner())
+            }
             Ok(Err(err)) if is_message_too_large(&err) => Err(ForwardQueryError::TooLarge {
                 message: answer_too_large(&err),
                 sent: true,
@@ -4272,13 +4379,17 @@ impl SupervisorNode {
     ) -> Result<ClusterRangeBatchReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
         let mut client = supervisor_client(channel);
+        let started = Instant::now();
         match tokio::time::timeout(
             timeout,
             client.replicate_range_batch(self.decorate_outbound(req)),
         )
         .await
         {
-            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Ok(response)) => {
+                self.record_peer_rtt_for_addr(addr, started.elapsed().as_secs_f64() * 1000.0);
+                Ok(response.into_inner())
+            }
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
                 Err(err.to_string())
@@ -4620,9 +4731,14 @@ impl SupervisorNode {
             let reply = client.supervisor_status(request).await.ok()?;
             let digest = reply.metadata().get("x-reddb-inventory")?;
             let status = reply.get_ref();
+            let expected_profile = if matches!(peer.kind, MemberKind::Witness) {
+                "witness"
+            } else {
+                "data"
+            };
             (digest.as_bytes() == expected.as_bytes()
                 && status.node_id == peer.id
-                && status.profile == "data")
+                && status.profile == expected_profile)
                 .then(|| reply.into_inner())
         };
         tokio::time::timeout(timeout, status).await.ok().flatten()
@@ -4948,11 +5064,7 @@ impl ElectionTransport for GrpcElectionTransport {
             {
                 return;
             }
-            let _ballot = self
-                .node
-                .inventory_id
-                .as_ref()
-                .map(|_| self.node.managed_ballot.lock());
+            let _ballot = self.node.managed_ballot.lock();
             if self.node.current_term() != new_term || self.node.is_stopped() {
                 return;
             }
@@ -6997,5 +7109,411 @@ mod tests {
         });
         assert!(!refused.granted);
         assert_eq!(refused.refusal_reason, "not_voter");
+    }
+
+    #[tokio::test]
+    async fn witness_with_inventory_enforces_inventory_auth_and_survives_crash_reopen() {
+        let witness_dir = tempfile::tempdir().expect("witness tempdir");
+        let data_dir = tempfile::tempdir().expect("data tempdir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind witness listener");
+        let witness_addr = format!(
+            "http://{}",
+            listener.local_addr().expect("witness local addr")
+        );
+        let inventory = "inv-witness-hardening-01";
+        let peers = vec![
+            SupervisorPeer::witness("a-witness", witness_addr.clone()),
+            SupervisorPeer::data("data-1", "http://127.0.0.1:56401"),
+            SupervisorPeer::data("data-2", "http://127.0.0.1:56402"),
+        ];
+        let witness_cfg = SupervisorConfig::from_failover_profile(
+            "a-witness",
+            witness_addr.clone(),
+            peers.clone(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_cluster_id("managed-witness-cluster")
+        .with_mode(SupervisorMode::ShardedCluster);
+
+        let witness = SupervisorNode::new_witness_with_inventory(
+            witness_dir.path(),
+            witness_cfg.clone(),
+            Some(inventory.into()),
+        )
+        .expect("boot managed witness");
+        assert_eq!(witness.inventory_id(), Some(inventory));
+        assert!(!witness.boots_data_plane());
+        assert_eq!(witness.profile(), RuntimeProfile::Witness);
+        assert!(witness.is_voter("a-witness"));
+        assert!(!witness.is_electable_voter("a-witness"));
+
+        // Enforce x-reddb-inventory auth parity on witness nodes.
+        assert!(witness.verify_inbound_auth(&Default::default()).is_err());
+        let mut wrong_meta = tonic::metadata::MetadataMap::new();
+        wrong_meta.insert(
+            "x-reddb-inventory",
+            "wrong-inventory".parse().expect("valid header"),
+        );
+        assert!(witness.verify_inbound_auth(&wrong_meta).is_err());
+        assert!(witness
+            .verify_inbound_auth(witness.decorate_outbound(()).metadata())
+            .is_ok());
+
+        // Witness must refuse to campaign or self-vote.
+        assert_eq!(
+            witness.run_election_round().await,
+            ElectionOutcome::NotElectable
+        );
+        assert!(witness.persist_self_vote_and_term(2).is_err());
+        witness.start_background_loop(&tokio::runtime::Handle::current());
+        assert!(witness.loop_handle.lock().is_none());
+
+        // Serve witness status and verify inventory_status matches witness profile without
+        // requiring data-only ready_to_route, and rejects mismatched data profile.
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&witness));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+
+        let open_data = |id: &str| {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+                data_dir.path().join(format!("{id}.rdb")),
+            ))
+            .expect("open data runtime");
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:56400"),
+                peers.clone(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_cluster_id("managed-witness-cluster")
+            .with_mode(SupervisorMode::ShardedCluster)
+            .with_timings(80, 1150, 120, 1100, 800);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some(inventory.into()))
+        };
+        let data1 = open_data("data-1");
+        let data2 = open_data("data-2");
+
+        let witness_peer = SupervisorPeer::witness("a-witness", witness_addr.clone());
+        PROBE_WATCHDOG
+            .scope(Duration::from_secs(15), async {
+                assert!(data1.matches_inventory(&witness_peer).await);
+                let observed = data1
+                    .inventory_status(&witness_peer, true)
+                    .await
+                    .expect("witness status should match inventory");
+                assert_eq!(observed.profile, "witness");
+                assert_eq!(observed.ready_to_route, None);
+                assert!(
+                    !data1
+                        .matches_inventory(&SupervisorPeer::data("a-witness", witness_addr))
+                        .await
+                );
+            })
+            .await;
+
+        // Election jitter slots exclude non-electable witness "a-witness" even though it sorts
+        // before "data-1" and "data-2": 2 electable voters -> slot = 120 / 2 = 60, spread = 15.
+        for _ in 0..8 {
+            let t1 = data1.next_election_timeout().as_millis();
+            let t2 = data2.next_election_timeout().as_millis();
+            assert!((1150..1165).contains(&t1), "data-1 slot shifted: {t1}");
+            assert!((1210..1225).contains(&t2), "data-2 slot shifted: {t2}");
+        }
+
+        // Persist LastVote on witness, simulate crash, reopen, and verify double-vote refusal.
+        let granted = witness.handle_request_vote(SupervisorVoteRequest {
+            candidate_id: "data-1".into(),
+            term: 3,
+            last_log_lsn: 0,
+            dry_run: false,
+            candidate_addr: "http://127.0.0.1:56401".into(),
+        });
+        assert!(granted.granted);
+        assert_eq!(granted.voted_for, "data-1");
+
+        server.abort();
+        let _ = server.await;
+        drop(witness);
+
+        let reopened = SupervisorNode::new_witness_with_inventory(
+            witness_dir.path(),
+            witness_cfg,
+            Some(inventory.into()),
+        )
+        .expect("reopen managed witness after crash");
+        assert_eq!(reopened.inventory_id(), Some(inventory));
+        assert_eq!(reopened.current_term(), 3);
+        assert!(reopened.verify_inbound_auth(&wrong_meta).is_err());
+        assert_eq!(
+            reopened.run_election_round().await,
+            ElectionOutcome::NotElectable
+        );
+
+        let double_vote = reopened.handle_request_vote(SupervisorVoteRequest {
+            candidate_id: "data-2".into(),
+            term: 3,
+            last_log_lsn: 0,
+            dry_run: false,
+            candidate_addr: "http://127.0.0.1:56402".into(),
+        });
+        assert!(!double_vote.granted);
+        assert_eq!(double_vote.refusal_reason, "already_voted");
+        assert_eq!(double_vote.voted_for, "data-1");
+
+        let has_rdb = std::fs::read_dir(witness_dir.path())
+            .expect("read witness dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("rdb"));
+        assert!(!has_rdb, "managed witness must never create a .rdb file");
+    }
+
+    #[test]
+    fn unmanaged_sharded_cluster_rejects_stale_control_tip_and_competing_vote_during_lease() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |id: &str| {
+            let path = dir.path().join(format!("{id}.rdb"));
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime");
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                ["a", "b", "c"]
+                    .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster)
+            .with_timings(120, 1600, 300, 1100, 800);
+            SupervisorNode::new_data(rt, cfg)
+        };
+        let voter = open("a");
+        let candidate = open("b");
+        assert!(voter.inventory_id().is_none());
+        assert!(voter.is_control_leader());
+        assert!(voter.has_valid_cluster_lease());
+
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+        let first = voter
+            .control_log()
+            .append(1, kind, vec![1])
+            .expect("append entry 1");
+        voter.control_log().commit_entry(&first).expect("commit 1");
+        candidate
+            .control_log()
+            .replicate_entries(&[first], 1)
+            .expect("replicate entry 1");
+        let second = voter
+            .control_log()
+            .append(2, kind, vec![2])
+            .expect("append entry 2");
+        voter.control_log().commit_entry(&second).expect("commit 2");
+
+        let vote = |candidate_id: &str, term: u64, dry_run: bool| SupervisorVoteRequest {
+            candidate_id: candidate_id.into(),
+            term,
+            last_log_lsn: 42,
+            dry_run,
+            ..Default::default()
+        };
+
+        // Unmanaged ShardedCluster attaches x-reddb-control-tip on vote requests.
+        let stale_req = candidate
+            .vote_request(vote("b", 3, false))
+            .expect("build unmanaged vote request");
+        assert_eq!(
+            stale_req
+                .metadata()
+                .get("x-reddb-control-tip")
+                .and_then(|v| v.to_str().ok()),
+            Some("1/1")
+        );
+
+        // Active cluster lease refuses competing votes and self-votes.
+        let during_lease = voter.handle_vote_rpc(stale_req);
+        assert!(!during_lease.granted);
+        assert_eq!(during_lease.refusal_reason, "leader_alive");
+        assert!(voter.persist_self_vote_and_term(3).is_err());
+
+        // Expire lease: stale or missing x-reddb-control-tip must be refused.
+        voter.tracker.lock().cluster_lease_deadline = None;
+        assert!(!voter.has_valid_cluster_lease());
+        for dry_run in [true, false] {
+            let req = candidate
+                .vote_request(vote("b", 3, dry_run))
+                .expect("stale vote request");
+            let reply = voter.handle_vote_rpc(req);
+            assert!(!reply.granted, "dry_run={dry_run}");
+            assert_eq!(reply.refusal_reason, "control_log_behind");
+        }
+        let missing_tip = voter.handle_request_vote(vote("b", 3, false));
+        assert!(!missing_tip.granted);
+        assert_eq!(missing_tip.refusal_reason, "control_log_behind");
+
+        // Unmanaged ShardedCluster handle_heartbeat rejects behind/conflicting logs fail-closed
+        // without renewing cluster_lease_deadline.
+        let behind_hb = voter.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "b".into(),
+            term: 2,
+            lease_duration_ms: 5_000,
+            ..Default::default()
+        });
+        assert!(!behind_hb.accepted);
+        assert!(!voter.has_valid_cluster_lease());
+
+        let conflicting_hb = voter.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "b".into(),
+            term: 2,
+            lease_duration_ms: 5_000,
+            control_plane_entries: vec![
+                SupervisorControlPlaneEntry {
+                    index: 1,
+                    term: 1,
+                    kind: u32::from(kind.as_u8()),
+                    payload: vec![1],
+                },
+                SupervisorControlPlaneEntry {
+                    index: second.index,
+                    term: second.term,
+                    kind: u32::from(kind.as_u8()),
+                    payload: vec![9],
+                },
+            ],
+            ..Default::default()
+        });
+        assert!(!conflicting_hb.accepted);
+        assert!(!voter.has_valid_cluster_lease());
+
+        // Catch candidate up: real vote is granted, steps down voter, and blocks immediate
+        // competing higher-term ballots during the ballot window.
+        let saved = voter.control_log().load_state().expect("load voter log");
+        candidate
+            .control_log()
+            .replicate_entries(&saved.entries, saved.commit_index)
+            .expect("catch candidate up");
+        let eligible = candidate
+            .vote_request(vote("b", 3, false))
+            .expect("caught-up vote request");
+        assert_eq!(
+            eligible
+                .metadata()
+                .get("x-reddb-control-tip")
+                .and_then(|v| v.to_str().ok()),
+            Some("2/2")
+        );
+        let granted = voter.handle_vote_rpc(eligible);
+        assert!(granted.granted);
+        assert!(!voter.is_control_leader());
+
+        let competing = voter.handle_vote_rpc(
+            candidate
+                .vote_request(vote("c", 4, false))
+                .expect("competing vote request"),
+        );
+        assert!(!competing.granted);
+        assert_eq!(competing.refusal_reason, "leader_alive");
+        assert!(voter.persist_self_vote_and_term(4).is_err());
+
+        // Reopening a multi-node unmanaged ShardedCluster with committed control-log
+        // entries must NOT grant an unearned leadership role or cluster lease on restart.
+        drop(voter);
+        let reopened_rt =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb")))
+                .expect("reopen runtime");
+        let reopened_cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            "http://a:5001",
+            ["a", "b", "c"]
+                .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster)
+        .with_timings(120, 1600, 300, 1100, 800);
+        let reopened = SupervisorNode::new_data(reopened_rt, reopened_cfg);
+        assert!(!reopened.is_control_leader());
+        assert!(!reopened.has_valid_cluster_lease());
+        assert!(reopened.persist_self_vote_and_term(5).is_ok());
+    }
+
+    #[tokio::test]
+    async fn passive_peer_rtt_records_valid_samples_and_ignores_invalid_values() {
+        let dir = tempfile::tempdir().expect("rtt tempdir");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind peer listener");
+        let peer_addr = format!("http://{}", listener.local_addr().expect("peer local addr"));
+
+        let cfg1 = SupervisorConfig::from_failover_profile(
+            "node-1",
+            "http://127.0.0.1:56501",
+            vec![SupervisorPeer::data("node-2", peer_addr.clone())],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let cfg2 = SupervisorConfig::from_failover_profile(
+            "node-2",
+            peer_addr.clone(),
+            vec![SupervisorPeer::data("node-1", "http://127.0.0.1:1")],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let rt1 =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("node-1.rdb")))
+                .expect("runtime 1");
+        let rt2 =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("node-2.rdb")))
+                .expect("runtime 2");
+        let node1 = SupervisorNode::new_data(rt1, cfg1);
+        let node2 = SupervisorNode::new_data(rt2, cfg2);
+
+        assert!(node1.peer_rtt_snapshot().is_empty());
+
+        // Invalid peer IDs and non-finite or negative RTT values must be ignored.
+        node1.record_peer_rtt_ms("", 2.5);
+        node1.record_peer_rtt_ms("node-2", -0.5);
+        node1.record_peer_rtt_ms("node-2", f64::NAN);
+        node1.record_peer_rtt_ms("node-2", f64::INFINITY);
+        node1.record_peer_rtt_ms("node-2", f64::NEG_INFINITY);
+        assert!(node1.peer_rtt_snapshot().is_empty());
+
+        // Valid samples update in place and are cleaned up on peer removal.
+        node1.record_peer_rtt_ms("node-3", 0.0);
+        node1.record_peer_rtt_ms("node-3", 12.5);
+        let snap = node1.peer_rtt_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].0, "node-3");
+        assert!((snap[0].1 - 12.5).abs() < f64::EPSILON);
+
+        node1.remove_dynamic_peer("node-3");
+        assert!(node1.peer_rtt_snapshot().is_empty());
+
+        // Address lookup resolves known cluster peer IDs.
+        assert_eq!(
+            node1.peer_id_for_addr(&peer_addr).as_deref(),
+            Some("node-2")
+        );
+
+        // Passive RTT capture during live heartbeat RPC (zero extra probe RPCs).
+        let service = crate::grpc::GrpcSupervisorService::new(node2);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+
+        assert_eq!(node1.broadcast_heartbeat_once().await, 2);
+        let live_snap = node1.peer_rtt_snapshot();
+        assert_eq!(live_snap.len(), 1);
+        assert_eq!(live_snap[0].0, "node-2");
+        assert!(live_snap[0].1.is_finite() && live_snap[0].1 >= 0.0);
+
+        server.abort();
+        let _ = server.await;
     }
 }
