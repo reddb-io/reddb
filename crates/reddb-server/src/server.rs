@@ -910,6 +910,7 @@ impl RedDBServer {
     #[doc(hidden)]
     pub fn serve_in_background_stoppable_on(&self, listener: TcpListener) -> StoppableHttpServer {
         let server = self.clone();
+        let buffered_pool = Arc::clone(&server.buffered_pool);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let join = thread::spawn(move || {
             let runtime = axum_edge::build_background_edge_runtime()?;
@@ -919,6 +920,24 @@ impl RedDBServer {
                 shutdown_rx,
             ));
             runtime.shutdown_timeout(Duration::from_secs(2));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut pool = buffered_pool;
+            loop {
+                match Arc::try_unwrap(pool) {
+                    Ok(owned) => {
+                        owned.shutdown_timeout(Duration::from_secs(2));
+                        break;
+                    }
+                    Err(shared) if Instant::now() < deadline => {
+                        pool = shared;
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(shared) => {
+                        drop(shared);
+                        break;
+                    }
+                }
+            }
             result
         });
         StoppableHttpServer {

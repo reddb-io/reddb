@@ -343,6 +343,90 @@ pub struct EdgeHttpReply {
     pub body: Vec<u8>,
 }
 
+const MAX_TRANSPORT_EINTR_RETRIES: u8 = 64;
+
+#[derive(Debug, Default)]
+struct EintrRetryConnector {
+    inner: ureq::unversioned::transport::DefaultConnector,
+}
+
+impl ureq::unversioned::transport::Connector<()> for EintrRetryConnector {
+    type Out = EintrRetryTransport;
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        for tries in 0..MAX_TRANSPORT_EINTR_RETRIES {
+            match self.inner.connect(details, chained) {
+                Ok(transport) => return Ok(transport.map(EintrRetryTransport::new)),
+                Err(ureq::Error::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::Interrupted
+                        && tries + 1 < MAX_TRANSPORT_EINTR_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "TCP connect interrupted repeatedly (EINTR)",
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct EintrRetryTransport {
+    inner: Box<dyn ureq::unversioned::transport::Transport>,
+}
+
+impl EintrRetryTransport {
+    fn new(inner: Box<dyn ureq::unversioned::transport::Transport>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ureq::unversioned::transport::Transport for EintrRetryTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.inner.buffers()
+    }
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        for tries in 0..MAX_TRANSPORT_EINTR_RETRIES {
+            match self.inner.await_input(timeout) {
+                Ok(progress) => return Ok(progress),
+                Err(ureq::Error::Io(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::Interrupted
+                        && tries + 1 < MAX_TRANSPORT_EINTR_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "socket read interrupted repeatedly (EINTR)",
+        )))
+    }
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpEdgeClient {
     agent: ureq::Agent,
@@ -352,15 +436,19 @@ impl HttpEdgeClient {
     pub fn new(timeout_ms: u64) -> Self {
         let clamped = timeout_ms.clamp(EDGE_HTTP_TIMEOUT_MS_MIN, EDGE_HTTP_TIMEOUT_MS_MAX);
         let timeout = Duration::from_millis(clamped);
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let config = ureq::Agent::config_builder()
             .timeout_connect(Some(timeout))
             .timeout_send_request(Some(timeout))
             .timeout_recv_response(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
             .max_idle_connections(0)
-            .build()
-            .into();
+            .build();
+        let agent = ureq::Agent::with_parts(
+            config,
+            EintrRetryConnector::default(),
+            ureq::unversioned::resolver::DefaultResolver::default(),
+        );
         Self { agent }
     }
     pub fn get_json(
@@ -369,17 +457,15 @@ impl HttpEdgeClient {
         tenant: &str,
         auth_header: Option<&str>,
     ) -> Result<EdgeHttpReply, String> {
-        let mut response = retry_send_on_eintr(|| {
-            let mut request = self
-                .agent
-                .get(url)
-                .header("X-RedDB-Tenant", tenant)
-                .header("Connection", "close");
-            if let Some(auth) = auth_header {
-                request = request.header("Authorization", auth);
-            }
-            request.call()
-        })?;
+        let mut request = self
+            .agent
+            .get(url)
+            .header("X-RedDB-Tenant", tenant)
+            .header("Connection", "close");
+        if let Some(auth) = auth_header {
+            request = request.header("Authorization", auth);
+        }
+        let mut response = request.call().map_err(|err| err.to_string())?;
         read_bounded_reply_raw(&mut response)
     }
     pub fn post_json(
@@ -389,40 +475,18 @@ impl HttpEdgeClient {
         auth_header: Option<&str>,
         body: &[u8],
     ) -> Result<EdgeHttpReply, String> {
-        let mut response = retry_send_on_eintr(|| {
-            let mut request = self
-                .agent
-                .post(url)
-                .header("Content-Type", "application/json")
-                .header("X-RedDB-Tenant", tenant)
-                .header("Connection", "close");
-            if let Some(auth) = auth_header {
-                request = request.header("Authorization", auth);
-            }
-            request.send(body)
-        })?;
+        let mut request = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("X-RedDB-Tenant", tenant)
+            .header("Connection", "close");
+        if let Some(auth) = auth_header {
+            request = request.header("Authorization", auth);
+        }
+        let mut response = request.send(body).map_err(|err| err.to_string())?;
         read_bounded_reply_raw(&mut response)
     }
-}
-
-fn retry_send_on_eintr<F>(mut attempt: F) -> Result<ureq::http::Response<ureq::Body>, String>
-where
-    F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-{
-    const MAX_EINTR_RETRIES: u8 = 16;
-    for tries in 0..MAX_EINTR_RETRIES {
-        match attempt() {
-            Ok(response) => return Ok(response),
-            Err(ureq::Error::Io(ref io_err))
-                if io_err.kind() == std::io::ErrorKind::Interrupted
-                    && tries + 1 < MAX_EINTR_RETRIES =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    Err("HTTP request interrupted repeatedly (EINTR)".to_string())
 }
 
 fn read_bounded_reply_raw(
@@ -1508,6 +1572,91 @@ mod tests {
         assert!(
             read_bounded_body_retry_eintr(&mut capped, 8).is_err(),
             "body exceeding max_bytes must fail closed"
+        );
+    }
+    #[test]
+    fn eintr_retry_transport_retries_await_input_in_place_without_replaying() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use ureq::unversioned::transport::{Buffers, LazyBuffers, NextTimeout, Transport};
+        #[derive(Debug)]
+        struct InterruptedTransport {
+            buffers: LazyBuffers,
+            remaining_eintr: usize,
+            payload: &'static [u8],
+            delivered: bool,
+            await_calls: Arc<AtomicUsize>,
+        }
+        impl Transport for InterruptedTransport {
+            fn buffers(&mut self) -> &mut dyn Buffers {
+                &mut self.buffers
+            }
+            fn transmit_output(
+                &mut self,
+                _amount: usize,
+                _timeout: NextTimeout,
+            ) -> Result<(), ureq::Error> {
+                Ok(())
+            }
+            fn await_input(&mut self, _timeout: NextTimeout) -> Result<bool, ureq::Error> {
+                self.await_calls.fetch_add(1, Ordering::Relaxed);
+                if self.remaining_eintr > 0 {
+                    self.remaining_eintr -= 1;
+                    return Err(ureq::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated transport EINTR",
+                    )));
+                }
+                if self.delivered {
+                    return Ok(false);
+                }
+                self.delivered = true;
+                let dst = self.buffers.input_append_buf();
+                dst[..self.payload.len()].copy_from_slice(self.payload);
+                self.buffers.input_appended(self.payload.len());
+                Ok(true)
+            }
+            fn is_open(&mut self) -> bool {
+                true
+            }
+        }
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            reason: ureq::Timeout::Global,
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut transport = EintrRetryTransport::new(Box::new(InterruptedTransport {
+            buffers: LazyBuffers::new(128, 128),
+            remaining_eintr: 3,
+            payload: b"HTTP/1.1 200 OK\r\n\r\n",
+            delivered: false,
+            await_calls: Arc::clone(&calls),
+        }));
+        assert!(
+            transport
+                .await_input(timeout)
+                .expect("transient EINTR must retry in-place"),
+            "transport should report input progress once EINTR clears"
+        );
+        assert_eq!(transport.buffers().input(), b"HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        let stuck_calls = Arc::new(AtomicUsize::new(0));
+        let mut stuck = EintrRetryTransport::new(Box::new(InterruptedTransport {
+            buffers: LazyBuffers::new(128, 128),
+            remaining_eintr: usize::from(MAX_TRANSPORT_EINTR_RETRIES) + 5,
+            payload: b"unreachable",
+            delivered: false,
+            await_calls: Arc::clone(&stuck_calls),
+        }));
+        let err = stuck
+            .await_input(timeout)
+            .expect_err("persistent EINTR must stop at bounded retry cap");
+        assert!(matches!(
+            err,
+            ureq::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert_eq!(
+            stuck_calls.load(Ordering::Relaxed),
+            usize::from(MAX_TRANSPORT_EINTR_RETRIES)
         );
     }
 }
