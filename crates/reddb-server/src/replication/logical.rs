@@ -1240,7 +1240,7 @@ impl LogicalChangeApplier {
             let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
             let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
             let mut has_transaction = false;
-            let mut has_plain_insert = false;
+            let mut has_plain_upsert = false;
             for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
                 if let Some(members) = tx_members {
                     has_transaction = true;
@@ -1248,7 +1248,10 @@ impl LogicalChangeApplier {
                         collections.push(member.collection.as_str());
                     }
                 } else {
-                    has_plain_insert |= rec.operation == ChangeOperation::Insert;
+                    has_plain_upsert |= matches!(
+                        rec.operation,
+                        ChangeOperation::Insert | ChangeOperation::Update
+                    );
                     collections.push(rec.collection.as_str());
                 }
             }
@@ -1276,7 +1279,7 @@ impl LogicalChangeApplier {
             let snapshot_manager = store.snapshot_manager.get();
             let mut tx_xids: Vec<u64> = Vec::new();
             let mut undo = ReplayUndo {
-                track_insertions: has_plain_insert
+                track_insertions: has_plain_upsert
                     && (has_transaction || has_op_dedup || publish_progress.is_some()),
                 ..Default::default()
             };
@@ -2912,6 +2915,15 @@ mod tests {
 
     #[test]
     fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
+        check_failed_version_replay(true);
+    }
+
+    #[test]
+    fn failed_update_only_replay_restores_the_predecessor_of_a_new_version() {
+        check_failed_version_replay(false);
+    }
+
+    fn check_failed_version_replay(mixed: bool) {
         let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
         let db = receiver.db();
         let store = db.store();
@@ -2938,11 +2950,15 @@ mod tests {
         applier
             .apply(&db, &change(1, 1), ApplyMode::Replica)
             .expect("original");
-        let wave = [
-            change(2, 2),
-            change(3, 1),
-            ChangeRecord::for_transaction(4, 104, vec![change(4, 4)]),
-        ];
+        let wave = if mixed {
+            vec![
+                change(2, 2),
+                change(3, 1),
+                ChangeRecord::for_transaction(4, 104, vec![change(4, 4)]),
+            ]
+        } else {
+            vec![change(2, 1)]
+        };
         let mut refused = false;
         let mut publish = |_: DeferredStoreWalActions| {
             refused = true;
@@ -2964,6 +2980,16 @@ mod tests {
                 .expect("read")
                 .is_none());
         }
+        let mut publish = |_| Ok(());
+        applier
+            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+            .expect("retry");
+        assert_eq!(applier.last_applied_lsn(), wave.last().unwrap().lsn);
+        let head = store
+            .get_table_row_by_logical_id("users", EntityId::new(1))
+            .unwrap();
+        assert_eq!(head.id.raw(), if mixed { 3 } else { 2 });
+        assert_eq!(head.xmax, 0);
     }
 
     #[test]
