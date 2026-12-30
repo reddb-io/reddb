@@ -13,11 +13,12 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest,
+    ClusterFetchRangeWalTailReply, ClusterFetchRangeWalTailRequest, ClusterForwardReply,
     ClusterForwardRequest, ClusterMetricsWrite, ClusterPeerEndpoint, ClusterRangeBatchReply,
-    ClusterRangeBatchRequest, ClusterRangeStreamAck, ClusterRangeStreamFrame,
-    ClusterTopologyMirror, ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest,
-    RangeWatermark,
+    ClusterRangeBatchRequest, ClusterRangeCursorProbeReply, ClusterRangeCursorProbeRequest,
+    ClusterRangeStreamAck, ClusterRangeStreamFrame, ClusterTopologyMirror, ClusterTopologyRange,
+    ClusterTopologyReply, ClusterTopologyRequest, RangeWatermark,
 };
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection,
@@ -3965,6 +3966,7 @@ impl LiveClusterCoordinator {
                     applied_lsn: lsn,
                     applied_epoch: range.epoch().value(),
                     pending_write: self.batch_waiting(range),
+                    indexed_lsn: 0,
                 })
             })
             .collect()
@@ -4082,6 +4084,7 @@ impl LiveClusterCoordinator {
             .supervisor
             .recently_seen_peers(Duration::from_millis(self.config.failover_unreachable_ms));
 
+        let failure_domains = self.failure_domains.read();
         let peers: Vec<ClusterPeerEndpoint> = peers_map
             .values()
             .map(|p| ClusterPeerEndpoint {
@@ -4090,8 +4093,13 @@ impl LiveClusterCoordinator {
                 http_addr: p.http_addr.clone(),
                 redwire_addr: p.redwire_addr.clone(),
                 is_witness: p.is_witness,
+                region_id: failure_domains
+                    .domain_value(&p.node_id, "region")
+                    .unwrap_or_default()
+                    .to_string(),
             })
             .collect();
+        drop(failure_domains);
 
         let mut ranges = Vec::new();
         for range in snapshot.ranges() {
@@ -4149,6 +4157,21 @@ impl LiveClusterCoordinator {
                 }
                 _ => u32::from(PRODUCTION_HASH_SLOT_COUNT),
             };
+            let effective_bounds = ownership
+                .and_then(RangeOwnership::range_bounds)
+                .unwrap_or_else(|| range.bounds());
+            let (has_lower_bound, lower_bound) = match effective_bounds.lower() {
+                RangeBound::Key(bytes) => (true, bytes.clone()),
+                RangeBound::Min | RangeBound::Max => (false, Vec::new()),
+            };
+            let (has_upper_bound, upper_bound) = match effective_bounds.upper() {
+                RangeBound::Key(bytes) => (true, bytes.clone()),
+                RangeBound::Min | RangeBound::Max => (false, Vec::new()),
+            };
+            let logical_partition_id = ownership
+                .and_then(RangeOwnership::logical_partition_id)
+                .unwrap_or_default()
+                .to_string();
             ranges.push(ClusterTopologyRange {
                 collection: coll_name.to_string(),
                 range_id: range.range_id().value(),
@@ -4170,6 +4193,11 @@ impl LiveClusterCoordinator {
                 shard_column: self.shard_column_for(coll_name),
                 hot_mirror_states,
                 owner_applied_lsn,
+                lower_bound,
+                upper_bound,
+                logical_partition_id,
+                has_lower_bound,
+                has_upper_bound,
             });
         }
 
@@ -14978,6 +15006,7 @@ impl LiveClusterCoordinator {
                 range_applied_lsn: self.local_range_applied_lsn(&req.collection, req.range_id),
                 fenced: false,
                 error,
+                ..Default::default()
             };
         }
         let _write = self.track_write();
@@ -14990,6 +15019,7 @@ impl LiveClusterCoordinator {
                     range_applied_lsn: 0,
                     fenced: false,
                     error: err.to_string(),
+                    ..Default::default()
                 };
             }
         };
@@ -15009,6 +15039,7 @@ impl LiveClusterCoordinator {
                                 "stale ownership epoch {} < catalog epoch {} for {}/{}",
                                 req.ownership_epoch, catalog_epoch, req.collection, req.range_id
                             ),
+                            ..Default::default()
                         };
                     }
                     let wire = WireRangeOwnership::from_range(range);
@@ -15044,6 +15075,7 @@ impl LiveClusterCoordinator {
                             "inbound snapshot concurrency limit reached for {}/{}",
                             req.collection, req.range_id
                         ),
+                        ..Default::default()
                     };
                 }
             }
@@ -15062,6 +15094,7 @@ impl LiveClusterCoordinator {
                             .local_range_applied_lsn(&req.collection, req.range_id),
                         fenced: false,
                         error: format!("decode binary ChangeRecord batch: {err}"),
+                        ..Default::default()
                     };
                 }
             }
@@ -15076,6 +15109,7 @@ impl LiveClusterCoordinator {
                             .local_range_applied_lsn(&req.collection, req.range_id),
                         fenced: false,
                         error: format!("decode ChangeRecord: {err}"),
+                        ..Default::default()
                     };
                 }
             }
@@ -15182,6 +15216,7 @@ impl LiveClusterCoordinator {
                         "stale range snapshot (term={}, epoch={}) fenced by ({}, {})",
                         req.term, req.ownership_epoch, effective_min_term, effective_min_epoch
                     ),
+                    ..Default::default()
                 };
             }
             authority = RangeAuthority {
@@ -15377,6 +15412,7 @@ impl LiveClusterCoordinator {
                         range_applied_lsn: state.applier.last_applied_lsn(),
                         fenced,
                         error: format!("apply snapshot batch failed: {err}"),
+                        ..Default::default()
                     };
                 }
                 for rec in &decoded {
@@ -15450,6 +15486,7 @@ impl LiveClusterCoordinator {
                         range_applied_lsn: state.applier.last_applied_lsn(),
                         fenced: true,
                         error: format!("range authority fence rejected record: {reason:?}"),
+                        ..Default::default()
                     };
                 }
                 target_lsn = target_lsn.max(rec.lsn);
@@ -15517,6 +15554,7 @@ impl LiveClusterCoordinator {
                             range_applied_lsn: applied,
                             fenced,
                             error: err.to_string(),
+                            ..Default::default()
                         };
                     }
                 }
@@ -15541,6 +15579,7 @@ impl LiveClusterCoordinator {
                             "timed out waiting for preceding range LSN before {target_lsn} (applied={})",
                             state.applier.last_applied_lsn()
                         ),
+                        ..Default::default()
                     };
                 }
             }
@@ -15583,6 +15622,7 @@ impl LiveClusterCoordinator {
             range_applied_lsn: applied,
             fenced: false,
             error: String::new(),
+            ..Default::default()
         }
     }
 
@@ -15600,6 +15640,7 @@ impl LiveClusterCoordinator {
                 range_applied_lsn: self.local_range_applied_lsn(&frame.collection, frame.range_id),
                 fenced: false,
                 error: error.clone(),
+                ..Default::default()
             };
             return frames.into_iter().map(refuse).collect();
         }
@@ -15617,6 +15658,7 @@ impl LiveClusterCoordinator {
                         range_applied_lsn: 0,
                         fenced: false,
                         error: msg.clone(),
+                        ..Default::default()
                     })
                     .collect();
             }
@@ -15661,6 +15703,7 @@ impl LiveClusterCoordinator {
                                         frame.collection,
                                         frame.range_id
                                     ),
+                                    ..Default::default()
                                 });
                                 continue;
                             }
@@ -15685,6 +15728,7 @@ impl LiveClusterCoordinator {
                                     .local_range_applied_lsn(&frame.collection, frame.range_id),
                                 fenced: false,
                                 error: format!("decode binary ChangeRecord batch: {err}"),
+                                ..Default::default()
                             });
                             continue;
                         }
@@ -15799,6 +15843,7 @@ impl LiveClusterCoordinator {
                                 range_applied_lsn: applied,
                                 fenced: true,
                                 error: err.clone(),
+                                ..Default::default()
                             });
                         }
                         continue;
@@ -15841,6 +15886,7 @@ impl LiveClusterCoordinator {
                                 range_applied_lsn: applied,
                                 fenced: true,
                                 error: err.clone(),
+                                ..Default::default()
                             });
                         }
                         continue;
@@ -15892,6 +15938,7 @@ impl LiveClusterCoordinator {
                                 range_applied_lsn: applied,
                                 fenced: false,
                                 error: String::new(),
+                                ..Default::default()
                             });
                         }
                         continue;
@@ -15965,6 +16012,7 @@ impl LiveClusterCoordinator {
                                     range_applied_lsn: applied,
                                     fenced,
                                     error: msg.clone(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -16036,6 +16084,7 @@ impl LiveClusterCoordinator {
                                     range_applied_lsn: applied,
                                     fenced: false,
                                     error: "sim: stopped at SyncedBeforePublish".to_string(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -16081,6 +16130,7 @@ impl LiveClusterCoordinator {
                                     range_applied_lsn: applied,
                                     fenced: false,
                                     error: String::new(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -16104,6 +16154,7 @@ impl LiveClusterCoordinator {
                                 range_applied_lsn: applied,
                                 fenced: false,
                                 error: msg.clone(),
+                                ..Default::default()
                             });
                         }
                     }
@@ -16126,6 +16177,7 @@ impl LiveClusterCoordinator {
                 snapshot_watermark_lsn: 0,
                 epoch_first_lsn: frame.epoch_first_lsn,
                 previous_epoch: frame.previous_epoch,
+                ..Default::default()
             });
             acks[idx] = Some(ClusterRangeStreamAck {
                 seq,
@@ -16133,10 +16185,326 @@ impl LiveClusterCoordinator {
                 range_applied_lsn: reply.range_applied_lsn,
                 fenced: reply.fenced,
                 error: reply.error,
+                ..Default::default()
             });
         }
 
         acks.into_iter().flatten().collect()
+    }
+
+    /// Handle inbound `RedDbSupervisor::ProbeRangeCursor` RPC: return a fresh,
+    /// storage-backed cursor probe for `(req.collection, req.range_id)` without
+    /// trusting cached heartbeats (ADR 0089 Step 4/5).
+    pub(crate) fn handle_probe_range_cursor(
+        &self,
+        req: ClusterRangeCursorProbeRequest,
+    ) -> ClusterRangeCursorProbeReply {
+        let region = self
+            .failure_domains
+            .read()
+            .domain_value(&self.config.node_id, "region")
+            .unwrap_or_default()
+            .to_string();
+
+        if req.collection.trim().is_empty() {
+            return ClusterRangeCursorProbeReply {
+                ok: false,
+                node_id: self.config.node_id.clone(),
+                region,
+                error: "collection must not be empty".to_string(),
+                ..Default::default()
+            };
+        }
+        if req.range_id == 0 {
+            return ClusterRangeCursorProbeReply {
+                ok: false,
+                node_id: self.config.node_id.clone(),
+                region,
+                error: "range_id must be > 0".to_string(),
+                ..Default::default()
+            };
+        }
+
+        self.sync_from_supervisor_log();
+        let runtime = match self.runtime_ref() {
+            Ok(rt) => rt,
+            Err(err) => {
+                return ClusterRangeCursorProbeReply {
+                    ok: false,
+                    node_id: self.config.node_id.clone(),
+                    region,
+                    error: err.to_string(),
+                    ..Default::default()
+                };
+            }
+        };
+
+        let db = runtime.db();
+        let store = db.store();
+        let persisted = match store.range_cursor_with_committed_lsn(&req.collection, req.range_id) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return ClusterRangeCursorProbeReply {
+                    ok: false,
+                    node_id: self.config.node_id.clone(),
+                    region,
+                    error: format!("read range cursor failed: {err}"),
+                    ..Default::default()
+                };
+            }
+        };
+
+        let (cursor, known_committed_lsn) = match persisted {
+            Some((cursor, committed_lsn)) => (Some(cursor), committed_lsn),
+            None => (None, 0),
+        };
+
+        let catalog_epoch = CollectionId::new(&req.collection).ok().and_then(|coll_id| {
+            self.catalog
+                .read()
+                .range(&coll_id, RangeId::new(req.range_id))
+                .map(|range| range.epoch().value())
+        });
+
+        let watermark = self
+            .range_watermarks
+            .read()
+            .get(&(req.collection.clone(), req.range_id))
+            .copied();
+
+        let mirror_gap_free = {
+            let mirror = self
+                .range_mirrors
+                .lock()
+                .get(&(req.collection.clone(), req.range_id))
+                .cloned();
+            match mirror {
+                Some(m) => {
+                    let state = m.state.lock();
+                    state.pending.is_empty() && matches!(state.snapshot, SnapshotInstall::Idle)
+                }
+                None => true,
+            }
+        };
+
+        let durable_lsn = cursor.map_or(0, |c| c.lsn);
+        let wm_term = watermark.map(|(t, _, _)| t).filter(|&t| t > 0);
+        let wm_applied_lsn = watermark.map_or(0, |(_, lsn, _)| lsn);
+        let wm_epoch = watermark.map(|(_, _, e)| e).filter(|&e| e > 0);
+
+        let epoch = cursor
+            .map(|c| c.epoch)
+            .filter(|&e| e > 0)
+            .or(catalog_epoch.filter(|&e| e > 0))
+            .or(wm_epoch)
+            .unwrap_or(0);
+        let term = cursor
+            .map(|c| c.term)
+            .filter(|&t| t > 0)
+            .or(wm_term)
+            .unwrap_or(0);
+        let applied_lsn = durable_lsn.max(wm_applied_lsn);
+        let tail_hash_blake3 = cursor
+            .and_then(|c| c.tail)
+            .map(|hash| hash.to_vec())
+            .unwrap_or_default();
+        let gap_free =
+            !self.range_install_incomplete(&req.collection, req.range_id) && mirror_gap_free;
+
+        let opts = db.options();
+        let is_non_durable_mem = !opts.mode.is_persistent()
+            || opts.data_path.is_none()
+            || opts
+                .metadata
+                .get(crate::api::EPHEMERAL_RUNTIME_METADATA_KEY)
+                .is_some_and(|v| v == "true");
+        let durability_class = if is_non_durable_mem {
+            crate::cluster::strict_durability::ReplicaDurabilityClass::InMemory.as_str()
+        } else {
+            match store.effective_durability_mode() {
+                crate::api::DurabilityMode::Strict
+                | crate::api::DurabilityMode::WalDurableGrouped => {
+                    crate::cluster::strict_durability::ReplicaDurabilityClass::FullDurable.as_str()
+                }
+                crate::api::DurabilityMode::Async => {
+                    crate::cluster::strict_durability::ReplicaDurabilityClass::AsyncWal.as_str()
+                }
+            }
+        }
+        .to_string();
+
+        // Keep `ok: true` with this replica's actual `epoch` even when
+        // `req.expected_epoch > 0 && epoch > 0 && epoch != req.expected_epoch`
+        // so recovery/failover callers observe epoch skew without failing the probe.
+        let _ = req.expected_epoch;
+
+        ClusterRangeCursorProbeReply {
+            ok: true,
+            node_id: self.config.node_id.clone(),
+            region,
+            durability_class,
+            epoch,
+            term,
+            durable_lsn,
+            applied_lsn,
+            known_committed_lsn,
+            tail_hash_blake3,
+            gap_free,
+            error: String::new(),
+        }
+    }
+
+    /// Handle inbound `RedDbSupervisor::FetchRangeWalTail` RPC: extract and
+    /// frame a contiguous retained WAL tail `(req.after_lsn..=req.through_lsn]`
+    /// (including `from_replica` batches) for sibling catch-up before promotion
+    /// (ADR 0089 Step 5).
+    pub(crate) fn handle_fetch_range_wal_tail(
+        &self,
+        req: ClusterFetchRangeWalTailRequest,
+    ) -> ClusterFetchRangeWalTailReply {
+        if req.collection.trim().is_empty() {
+            return ClusterFetchRangeWalTailReply {
+                ok: false,
+                error: "collection must not be empty".to_string(),
+                ..Default::default()
+            };
+        }
+        if req.range_id == 0 {
+            return ClusterFetchRangeWalTailReply {
+                ok: false,
+                error: "range_id must be > 0".to_string(),
+                ..Default::default()
+            };
+        }
+        if req.ownership_epoch == 0 {
+            return ClusterFetchRangeWalTailReply {
+                ok: false,
+                error: "ownership_epoch must be > 0".to_string(),
+                ..Default::default()
+            };
+        }
+        if req.through_lsn < req.after_lsn {
+            return ClusterFetchRangeWalTailReply {
+                ok: false,
+                error: format!(
+                    "through_lsn ({}) must be >= after_lsn ({})",
+                    req.through_lsn, req.after_lsn
+                ),
+                ..Default::default()
+            };
+        }
+
+        let expected_tail_hash_blake3 = if req.expected_tail_hash.is_empty() {
+            None
+        } else if let Ok(hash) = <[u8; 32]>::try_from(req.expected_tail_hash.as_slice()) {
+            Some(hash)
+        } else {
+            return ClusterFetchRangeWalTailReply {
+                ok: false,
+                error: "expected_tail_hash must be 0 or 32 bytes".to_string(),
+                ..Default::default()
+            };
+        };
+
+        if req.through_lsn == req.after_lsn {
+            return ClusterFetchRangeWalTailReply {
+                ok: true,
+                first_lsn: req.after_lsn,
+                last_lsn: req.after_lsn,
+                tail_hash_blake3: Vec::new(),
+                wal: Vec::new(),
+                needs_snapshot: false,
+                error: String::new(),
+            };
+        }
+
+        let cursor_term = self
+            .runtime_ref()
+            .ok()
+            .and_then(|rt| {
+                rt.db()
+                    .store()
+                    .range_cursor_with_committed_lsn(&req.collection, req.range_id)
+                    .ok()
+                    .flatten()
+            })
+            .map(|(cursor, _)| cursor.term)
+            .filter(|&t| t > 0);
+        let watermark_term = self
+            .range_watermarks
+            .read()
+            .get(&(req.collection.clone(), req.range_id))
+            .map(|&(term, _, _)| term)
+            .filter(|&t| t > 0);
+        let initial_donor_term = cursor_term
+            .or(watermark_term)
+            .or_else(|| {
+                let t = self.supervisor.current_term();
+                (t > 0).then_some(t)
+            })
+            .unwrap_or(1);
+
+        let build_plan = |donor_term: u64| wal_recovery::SiblingTailFetchPlan::FetchRequired {
+            collection: req.collection.clone(),
+            range_id: req.range_id,
+            candidate_node_id: "sibling-tail-requester".to_string(),
+            donor_node_id: self.config.node_id.clone(),
+            ownership_epoch: req.ownership_epoch,
+            candidate_term: 1,
+            donor_term,
+            from_lsn: req.after_lsn,
+            through_lsn: req.through_lsn,
+            expected_tail_hash_blake3,
+        };
+
+        let delta_result = {
+            let wal = self.recovery_wal.lock();
+            match wal.frame_sibling_tail_delta(&build_plan(initial_donor_term)) {
+                Err(wal_recovery::SiblingTailFetchError::TermRegression {
+                    donor_term: observed_tip_term,
+                    ..
+                }) if observed_tip_term > 0 && observed_tip_term != initial_donor_term => {
+                    wal.frame_sibling_tail_delta(&build_plan(observed_tip_term))
+                }
+                other => other,
+            }
+        };
+
+        match delta_result {
+            Ok(Some(delta)) => ClusterFetchRangeWalTailReply {
+                ok: true,
+                first_lsn: delta.from_lsn.saturating_add(1),
+                last_lsn: delta.through_lsn,
+                tail_hash_blake3: delta.tail_hash_blake3.to_vec(),
+                wal: delta.framed_wal,
+                needs_snapshot: false,
+                error: String::new(),
+            },
+            Ok(None) => ClusterFetchRangeWalTailReply {
+                ok: false,
+                needs_snapshot: true,
+                error: format!(
+                    "sibling WAL delta unavailable for {}/{} ({}..={}]",
+                    req.collection, req.range_id, req.after_lsn, req.through_lsn
+                ),
+                ..Default::default()
+            },
+            Err(
+                err @ (wal_recovery::SiblingTailFetchError::DonorDeltaUnavailable { .. }
+                | wal_recovery::SiblingTailFetchError::TailDeltaExceedsLimit { .. }),
+            ) => ClusterFetchRangeWalTailReply {
+                ok: false,
+                needs_snapshot: true,
+                error: err.to_string(),
+                ..Default::default()
+            },
+            Err(err) => ClusterFetchRangeWalTailReply {
+                ok: false,
+                needs_snapshot: false,
+                error: err.to_string(),
+                ..Default::default()
+            },
+        }
     }
 
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
@@ -16805,6 +17173,7 @@ impl LiveClusterCoordinator {
                 snapshot_watermark_lsn: 0,
                 epoch_first_lsn: batch.epoch_start.first_lsn,
                 previous_epoch: batch.epoch_start.previous,
+                ..Default::default()
             };
             let outcome = match sup
                 .send_replicate_range_batch_rpc(addr, req, MIRROR_DELIVERY_TIMEOUT)
@@ -17086,6 +17455,7 @@ impl LiveClusterCoordinator {
                         change_records_binary: binary,
                         epoch_first_lsn: batch.epoch_start.first_lsn,
                         previous_epoch: batch.epoch_start.previous,
+                        ..Default::default()
                     };
                     stream.inflight.lock().insert(
                         seq,
@@ -25695,6 +26065,7 @@ mod tests {
             change_records_binary: encode_change_batch_binary(&[mirror_row(lsn, 1)]),
             epoch_first_lsn: 0,
             previous_epoch: 0,
+            ..Default::default()
         };
         let first = peer.handle_replicate_range_batch(batch(1));
         assert!(first.accepted, "{}", first.error);
@@ -27925,6 +28296,7 @@ mod tests {
             range_applied_lsn: 2,
             fenced: false,
             error: "sim: pre-sync failure".into(),
+            ..Default::default()
         };
         let err = oracle
             .check_ack_and_watermark(
@@ -27948,6 +28320,7 @@ mod tests {
             range_applied_lsn: 3,
             fenced: false,
             error: String::new(),
+            ..Default::default()
         };
         let err2 = oracle
             .check_ack_and_watermark("m_a", 1, &bogus_pos_ack, Some((2, 2, 2)))
@@ -37066,5 +37439,404 @@ mod tests {
                 }
             })
         });
+    }
+
+    #[tokio::test]
+    async fn probe_range_cursor_and_fetch_wal_tail_survive_crash_reopen_with_exact_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("probe_tail_crash.rdb");
+        let open_fixture = |create_table: bool| {
+            let opts = crate::api::RedDBOptions::persistent(&path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+            let rt = RedDBRuntime::with_options(opts).expect("open persistent runtime");
+            if create_table {
+                rt.execute_query("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)")
+                    .expect("create m_a");
+            }
+            let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "n2",
+                "http://127.0.0.1:19997",
+                vec![crate::replication::supervisor::SupervisorPeer::data(
+                    "n2",
+                    "http://127.0.0.1:19997",
+                )],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let domains = crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(
+                "n2=region=eu-west-1:zone=az-a:host=h2",
+            )
+            .expect("parse failure domains");
+            let coord = LiveClusterCoordinator::new(
+                ClusterConfig::new("test-probe-tail", "n2", "127.0.0.1:19997", "", "", vec![])
+                    .with_failure_domains(domains),
+                Arc::clone(&sup),
+            );
+            assert!(coord.runtime.set(rt.clone()).is_ok());
+            assert!(coord
+                .tokio_handle
+                .set(tokio::runtime::Handle::current())
+                .is_ok());
+            (rt, coord)
+        };
+
+        let (rt, coord) = open_fixture(true);
+        let fmt = rt.db().store().format_version();
+        let r1 = make_b32_record(fmt, "m_a", 1, 2, 3, 1, 1001);
+        let r2 = make_b32_record(fmt, "m_a", 1, 2, 3, 2, 1002);
+        let r3 = make_b32_record(fmt, "m_a", 1, 2, 3, 3, 1003);
+        let expected_tail_hash = crate::replication::logical::range_position_hash(&r3).to_vec();
+
+        let acks = coord.handle_replicate_range_stream_batch(vec![ClusterRangeStreamFrame {
+            seq: 1,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 3,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[r1, r2, r3]),
+            ..Default::default()
+        }]);
+        assert_eq!(acks.len(), 1);
+        assert!(
+            acks[0].accepted,
+            "mirror stream apply must succeed: {:?}",
+            acks[0]
+        );
+        assert_eq!(acks[0].range_applied_lsn, 3);
+
+        // Durably persist v2 committed_lsn watermark below applied_lsn.
+        let persisted_committed = rt
+            .db()
+            .store()
+            .stage_range_committed_lsn("m_a", 1, 2)
+            .expect("stage committed_lsn");
+        assert_eq!(persisted_committed, 2);
+        rt.db()
+            .store()
+            .sync_control_metadata()
+            .expect("sync range cursor v2");
+
+        // 1. Live cursor probe before crash reports exact durable cursor, region,
+        //    durability_class, and tolerates expected_epoch skew without failing.
+        let probe = coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            expected_epoch: 3,
+        });
+        assert!(probe.ok, "probe failed: {}", probe.error);
+        assert_eq!(probe.node_id, "n2");
+        assert_eq!(probe.region, "eu-west-1");
+        assert_eq!(probe.durability_class, "full_durable");
+        assert_eq!(probe.epoch, 3);
+        assert_eq!(probe.term, 2);
+        assert_eq!(probe.durable_lsn, 3);
+        assert_eq!(probe.applied_lsn, 3);
+        assert_eq!(probe.known_committed_lsn, 2);
+        assert_eq!(probe.tail_hash_blake3, expected_tail_hash);
+        assert!(probe.gap_free);
+
+        let skewed_probe = coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            expected_epoch: 99,
+        });
+        assert!(skewed_probe.ok);
+        assert_eq!(skewed_probe.epoch, 3);
+
+        // 2. gap_free drops to false when snapshot install is incomplete or an
+        //    out-of-order pending record is buffered in range_mirror_state.
+        coord
+            .snapshot_installs
+            .begin(None, "m_a", 1, 1)
+            .expect("mark incomplete");
+        assert!(
+            !coord
+                .handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+                    collection: "m_a".into(),
+                    range_id: 1,
+                    expected_epoch: 3,
+                })
+                .gap_free
+        );
+        coord
+            .snapshot_installs
+            .finish(None, "m_a", 1, 1)
+            .expect("finish incomplete");
+        coord
+            .range_mirror_state("m_a", 1)
+            .state
+            .lock()
+            .pending
+            .insert(5, make_b32_record(fmt, "m_a", 1, 2, 3, 5, 1005));
+        assert!(
+            !coord
+                .handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+                    collection: "m_a".into(),
+                    range_id: 1,
+                    expected_epoch: 3,
+                })
+                .gap_free
+        );
+        coord
+            .range_mirror_state("m_a", 1)
+            .state
+            .lock()
+            .pending
+            .remove(&5);
+
+        // 3. FetchRangeWalTail serves exact framed sibling delta from retained
+        //    `from_replica` batches (1..=3], slicing the straddling coalesced batch.
+        let tail = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 1,
+            through_lsn: 3,
+            expected_tail_hash: expected_tail_hash.clone(),
+        });
+        assert!(tail.ok, "fetch tail failed: {}", tail.error);
+        assert!(!tail.needs_snapshot);
+        assert_eq!(tail.first_lsn, 2);
+        assert_eq!(tail.last_lsn, 3);
+        assert_eq!(tail.tail_hash_blake3, expected_tail_hash);
+        let decoded = decode_change_batch_binary(&tail.wal).expect("decode framed tail WAL");
+        let lsns: Vec<u64> = decoded.iter().map(|r| r.lsn).collect();
+        let eids: Vec<u64> = decoded.iter().map(|r| r.entity_id).collect();
+        assert_eq!(lsns, vec![2, 3]);
+        assert_eq!(eids, vec![1002, 1003]);
+
+        // Zero-delta fast path and fail-closed validation checks.
+        let noop = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 3,
+            through_lsn: 3,
+            expected_tail_hash: Vec::new(),
+        });
+        assert!(noop.ok);
+        assert!(!noop.needs_snapshot);
+        assert_eq!(noop.first_lsn, 3);
+        assert_eq!(noop.last_lsn, 3);
+        assert!(noop.wal.is_empty());
+
+        let bad_hash_len = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 1,
+            through_lsn: 3,
+            expected_tail_hash: vec![0xAA; 7],
+        });
+        assert!(!bad_hash_len.ok);
+        assert!(!bad_hash_len.needs_snapshot);
+        assert_eq!(
+            bad_hash_len.error,
+            "expected_tail_hash must be 0 or 32 bytes"
+        );
+
+        let hash_mismatch = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 1,
+            through_lsn: 3,
+            expected_tail_hash: vec![0xFF; 32],
+        });
+        assert!(!hash_mismatch.ok);
+        assert!(!hash_mismatch.needs_snapshot);
+
+        let beyond_tip = coord.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 1,
+            through_lsn: 9,
+            expected_tail_hash: Vec::new(),
+        });
+        assert!(!beyond_tip.ok);
+        assert!(beyond_tip.needs_snapshot);
+
+        // 4. Simulate crash + persistent reopen: durable cursor survives with
+        //    identical digest and committed_lsn, while lost in-memory RecoveryWal
+        //    fails closed with `needs_snapshot = true`.
+        drop(coord);
+        drop(rt);
+
+        let (_rt2, coord2) = open_fixture(false);
+        let reopened_probe = coord2.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            expected_epoch: 3,
+        });
+        assert!(
+            reopened_probe.ok,
+            "reopen probe failed: {}",
+            reopened_probe.error
+        );
+        assert_eq!(reopened_probe.node_id, "n2");
+        assert_eq!(reopened_probe.region, "eu-west-1");
+        assert_eq!(reopened_probe.durability_class, "full_durable");
+        assert_eq!(reopened_probe.epoch, 3);
+        assert_eq!(reopened_probe.term, 2);
+        assert_eq!(reopened_probe.durable_lsn, 3);
+        assert_eq!(reopened_probe.applied_lsn, 3);
+        assert_eq!(reopened_probe.known_committed_lsn, 2);
+        assert_eq!(reopened_probe.tail_hash_blake3, expected_tail_hash);
+        assert!(reopened_probe.gap_free);
+
+        let post_crash_tail = coord2.handle_fetch_range_wal_tail(ClusterFetchRangeWalTailRequest {
+            collection: "m_a".into(),
+            range_id: 1,
+            ownership_epoch: 3,
+            after_lsn: 1,
+            through_lsn: 3,
+            expected_tail_hash: Vec::new(),
+        });
+        assert!(!post_crash_tail.ok);
+        assert!(post_crash_tail.needs_snapshot);
+    }
+
+    #[test]
+    fn probe_durability_classes_validation_and_topology_proto_additive_fields() {
+        let make_coord = |rt: RedDBRuntime, region_spec: &str| {
+            let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "n2",
+                "http://127.0.0.1:19998",
+                vec![crate::replication::supervisor::SupervisorPeer::data(
+                    "n2",
+                    "http://127.0.0.1:19998",
+                )],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let domains =
+                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(region_spec)
+                    .expect("parse failure domains");
+            let coord = LiveClusterCoordinator::new(
+                ClusterConfig::new("test-topo-add", "n2", "127.0.0.1:19998", "", "", vec![])
+                    .with_failure_domains(domains),
+                Arc::clone(&sup),
+            );
+            assert!(coord.runtime.set(rt).is_ok());
+            coord
+        };
+
+        // In-memory runtime reports `in_memory` and rejects empty collection / zero range_id.
+        let mem_rt = RedDBRuntime::in_memory().expect("in_memory runtime");
+        let mem_coord = make_coord(mem_rt, "n2=region=us-east-1:zone=az-1");
+        assert!(
+            !mem_coord
+                .handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+                    collection: "   ".into(),
+                    range_id: 1,
+                    expected_epoch: 0,
+                })
+                .ok
+        );
+        assert!(
+            !mem_coord
+                .handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+                    collection: "orders".into(),
+                    range_id: 0,
+                    expected_epoch: 0,
+                })
+                .ok
+        );
+        let mem_probe = mem_coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+            collection: "orders".into(),
+            range_id: 1,
+            expected_epoch: 0,
+        });
+        assert!(mem_probe.ok);
+        assert_eq!(mem_probe.durability_class, "in_memory");
+        assert_eq!(mem_probe.region, "us-east-1");
+
+        // Persistent Async runtime reports `async_wal`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let async_opts = crate::api::RedDBOptions::persistent(dir.path().join("async.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::Async);
+        let async_rt = RedDBRuntime::with_options(async_opts).expect("async runtime");
+        let async_coord = make_coord(async_rt, "n2=region=ap-south-1");
+        let async_probe = async_coord.handle_probe_range_cursor(ClusterRangeCursorProbeRequest {
+            collection: "orders".into(),
+            range_id: 1,
+            expected_epoch: 0,
+        });
+        assert!(async_probe.ok);
+        assert_eq!(async_probe.durability_class, "async_wal");
+        assert_eq!(async_probe.region, "ap-south-1");
+
+        // Topology proto populates peer `region_id`, range explicit bounds + flags +
+        // `logical_partition_id`, and watermark `indexed_lsn`.
+        let explicit = RangeBounds::new(
+            RangeBound::key(b"a".to_vec()),
+            RangeBound::key(b"m".to_vec()),
+        )
+        .expect("explicit bounds");
+        let bounded_range = RangeOwnership::establish(
+            CollectionId::new("orders").expect("collection"),
+            RangeId::new(1),
+            ShardKeyMode::Ordered,
+            RangeBounds::full(),
+            node_identity_for_id("n2"),
+            Vec::<NodeIdentity>::new(),
+            PlacementMetadata::with_replication_factor(1),
+        )
+        .with_range_bounds(explicit)
+        .with_logical_partition_id("eu:p0");
+        let open_range = RangeOwnership::establish(
+            CollectionId::new("events").expect("collection"),
+            RangeId::new(2),
+            ShardKeyMode::Hash,
+            RangeBounds::full(),
+            node_identity_for_id("n2"),
+            Vec::<NodeIdentity>::new(),
+            PlacementMetadata::with_replication_factor(1),
+        );
+        {
+            let mut catalog = mem_coord.catalog.write();
+            catalog
+                .apply_update(bounded_range)
+                .expect("apply bounded range");
+            catalog.apply_update(open_range).expect("apply open range");
+        }
+
+        let topo = mem_coord.build_topology_reply("");
+        let peer = topo
+            .peers
+            .iter()
+            .find(|p| p.node_id == "n2")
+            .expect("peer n2 present");
+        assert_eq!(peer.region_id, "us-east-1");
+
+        let orders_range = topo
+            .ranges
+            .iter()
+            .find(|r| r.collection == "orders" && r.range_id == 1)
+            .expect("orders range present");
+        assert!(orders_range.has_lower_bound);
+        assert!(orders_range.has_upper_bound);
+        assert_eq!(orders_range.lower_bound, b"a".to_vec());
+        assert_eq!(orders_range.upper_bound, b"m".to_vec());
+        assert_eq!(orders_range.logical_partition_id, "eu:p0");
+
+        let events_range = topo
+            .ranges
+            .iter()
+            .find(|r| r.collection == "events" && r.range_id == 2)
+            .expect("events range present");
+        assert!(!events_range.has_lower_bound);
+        assert!(!events_range.has_upper_bound);
+        assert!(events_range.lower_bound.is_empty());
+        assert!(events_range.upper_bound.is_empty());
+        assert!(events_range.logical_partition_id.is_empty());
+
+        let watermarks = mem_coord.local_range_watermarks_proto();
+        assert!(!watermarks.is_empty());
+        assert!(watermarks.iter().all(|wm| wm.indexed_lsn == 0));
     }
 }

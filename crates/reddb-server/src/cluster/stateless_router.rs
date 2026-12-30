@@ -231,15 +231,21 @@ impl CachedRouterRange {
         } else {
             range.shard_key_mode.trim().to_string()
         };
+        let lower_bound = (range.has_lower_bound || !range.lower_bound.is_empty())
+            .then(|| range.lower_bound.clone());
+        let upper_bound = (range.has_upper_bound || !range.upper_bound.is_empty())
+            .then(|| range.upper_bound.clone());
+        let logical_partition_id = (!range.logical_partition_id.trim().is_empty())
+            .then(|| range.logical_partition_id.clone());
         Self {
             collection: range.collection.clone(),
             range_id: range.range_id,
             shard_key_mode,
             slot_start: range.slot_start,
             slot_end: range.slot_end,
-            lower_bound: None,
-            upper_bound: None,
-            logical_partition_id: None,
+            lower_bound,
+            upper_bound,
+            logical_partition_id,
             owner_id: range.owner_id.clone(),
             owner_grpc_addr: range.owner_grpc_addr.clone(),
             hot_mirror_replicas: range.hot_mirror_replicas.clone(),
@@ -1172,6 +1178,7 @@ impl StatelessRouterNode {
                     .filter(|_| caller.role.is_some())
                     .map(|ip| ip.to_string())
                     .unwrap_or_default(),
+                ..Default::default()
             };
             let reply = match tokio::time::timeout(
                 self.config.rpc_timeout,
@@ -2375,6 +2382,18 @@ mod tests {
         ) -> Result<TonicResponse<Self::ReplicateRangeStreamStream>, Status> {
             Err(Status::unimplemented("mock"))
         }
+        async fn probe_range_cursor(
+            &self,
+            _: Request<ClusterRangeCursorProbeRequest>,
+        ) -> Result<TonicResponse<ClusterRangeCursorProbeReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
+        async fn fetch_range_wal_tail(
+            &self,
+            _: Request<ClusterFetchRangeWalTailRequest>,
+        ) -> Result<TonicResponse<ClusterFetchRangeWalTailReply>, Status> {
+            Err(Status::unimplemented("mock"))
+        }
     }
 
     async fn spawn_killable_mock_data_node(
@@ -2541,6 +2560,7 @@ mod tests {
                     http_addr: "http://192.0.2.1:5000".to_string(),
                     redwire_addr: "192.0.2.1:5050".to_string(),
                     is_witness: false,
+                    ..Default::default()
                 },
                 ClusterPeerEndpoint {
                     node_id: "node-mirror".to_string(),
@@ -2548,6 +2568,7 @@ mod tests {
                     http_addr: "http://192.0.2.2:5000".to_string(),
                     redwire_addr: "192.0.2.2:5050".to_string(),
                     is_witness: false,
+                    ..Default::default()
                 },
             ],
             ranges: vec![ClusterTopologyRange {
@@ -2574,6 +2595,7 @@ mod tests {
                     healthy: true,
                 }],
                 owner_applied_lsn: 100,
+                ..Default::default()
             }],
         };
         let bad_router = StatelessRouterNode::new(StatelessRouterConfig {
@@ -2883,6 +2905,7 @@ mod tests {
                 http_addr: "http://192.0.2.1:5000".to_string(),
                 redwire_addr: "192.0.2.1:5050".to_string(),
                 is_witness: false,
+                ..Default::default()
             }],
             ranges: vec![ClusterTopologyRange {
                 collection: "orders".to_string(),
@@ -2900,6 +2923,7 @@ mod tests {
                 shard_column: "id".to_string(),
                 hot_mirror_states: Vec::new(),
                 owner_applied_lsn: 10,
+                ..Default::default()
             }],
         };
 
@@ -3154,6 +3178,7 @@ mod tests {
                     http_addr: "http://192.0.2.10:5000".to_string(),
                     redwire_addr: "192.0.2.10:5050".to_string(),
                     is_witness: false,
+                    ..Default::default()
                 },
                 ClusterPeerEndpoint {
                     node_id: "node-b".to_string(),
@@ -3161,6 +3186,7 @@ mod tests {
                     http_addr: "http://192.0.2.11:5000".to_string(),
                     redwire_addr: "192.0.2.11:5050".to_string(),
                     is_witness: false,
+                    ..Default::default()
                 },
             ],
             ranges: vec![
@@ -3180,6 +3206,7 @@ mod tests {
                     shard_column: "pk".to_string(),
                     hot_mirror_states: Vec::new(),
                     owner_applied_lsn: 50,
+                    ..Default::default()
                 },
                 ClusterTopologyRange {
                     collection: "metrics".to_string(),
@@ -3197,6 +3224,7 @@ mod tests {
                     shard_column: "pk".to_string(),
                     hot_mirror_states: Vec::new(),
                     owner_applied_lsn: 50,
+                    ..Default::default()
                 },
             ],
         };
@@ -3338,5 +3366,77 @@ mod tests {
         let last_forward = node_b_forwards.lock().last().expect("recorded").clone();
         assert_eq!(last_forward.expected_range_id, 1);
         assert_eq!(last_forward.expected_epoch, 2);
+    }
+
+    #[test]
+    fn cached_router_range_from_proto_maps_ordered_bounds_and_partition_id() {
+        let legacy = CachedRouterRange::from_proto(&ClusterTopologyRange {
+            collection: "legacy".to_string(),
+            range_id: 1,
+            shard_key_mode: String::new(),
+            slot_start: 0,
+            slot_end: u32::from(HASH_SLOT_COUNT),
+            ..Default::default()
+        });
+        assert_eq!(legacy.shard_key_mode, "hash");
+        assert_eq!(legacy.lower_bound, None);
+        assert_eq!(legacy.upper_bound, None);
+        assert_eq!(legacy.logical_partition_id, None);
+
+        let empty_lower = CachedRouterRange::from_proto(&ClusterTopologyRange {
+            collection: "metrics".to_string(),
+            range_id: 10,
+            shard_key_mode: "ordered".to_string(),
+            has_lower_bound: true,
+            lower_bound: Vec::new(),
+            has_upper_bound: true,
+            upper_bound: b"us".to_vec(),
+            logical_partition_id: "eu:h0".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(empty_lower.lower_bound, Some(Vec::new()));
+        assert_eq!(empty_lower.upper_bound, Some(b"us".to_vec()));
+        assert_eq!(empty_lower.logical_partition_id.as_deref(), Some("eu:h0"));
+
+        let topo = CachedTopology::from_reply(
+            ClusterTopologyReply {
+                ranges: vec![
+                    ClusterTopologyRange {
+                        collection: "metrics".to_string(),
+                        range_id: 1,
+                        shard_key_mode: "ordered".to_string(),
+                        has_lower_bound: false,
+                        has_upper_bound: true,
+                        upper_bound: b"m".to_vec(),
+                        logical_partition_id: "low".to_string(),
+                        owner_id: "node-a".to_string(),
+                        ..Default::default()
+                    },
+                    ClusterTopologyRange {
+                        collection: "metrics".to_string(),
+                        range_id: 2,
+                        shard_key_mode: "ordered".to_string(),
+                        has_lower_bound: true,
+                        lower_bound: b"m".to_vec(),
+                        has_upper_bound: false,
+                        logical_partition_id: "high".to_string(),
+                        owner_id: "node-b".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            topo.find_range_for_key("metrics", b"a")
+                .map(|r| (r.range_id, r.logical_partition_id.as_deref())),
+            Some((1, Some("low")))
+        );
+        assert_eq!(
+            topo.find_range_for_key("metrics", b"m")
+                .map(|r| (r.range_id, r.logical_partition_id.as_deref())),
+            Some((2, Some("high")))
+        );
     }
 }

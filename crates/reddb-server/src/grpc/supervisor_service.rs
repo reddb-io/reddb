@@ -8,8 +8,10 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeStreamAck,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest,
+    ClusterFetchRangeWalTailReply, ClusterFetchRangeWalTailRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterRangeCursorProbeReply, ClusterRangeCursorProbeRequest, ClusterRangeStreamAck,
     ClusterRangeStreamFrame, ClusterRangeWalReply, ClusterRangeWalRequest, ClusterTopologyReply,
     ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
@@ -378,6 +380,61 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = tokio::task::spawn_blocking(move || coord.handle_recover_range_wal(req))
             .await
             .map_err(|err| Status::internal(format!("recover_range_wal task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn probe_range_cursor(
+        &self,
+        request: Request<ClusterRangeCursorProbeRequest>,
+    ) -> Result<Response<ClusterRangeCursorProbeReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            if !self.node.boots_data_plane() {
+                return Ok(Response::new(ClusterRangeCursorProbeReply {
+                    ok: true,
+                    node_id: self.node.node_id().to_string(),
+                    region: self
+                        .node
+                        .config()
+                        .failure_domains
+                        .get("region")
+                        .cloned()
+                        .unwrap_or_default(),
+                    durability_class: "witness".to_string(),
+                    ..Default::default()
+                }));
+            }
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_probe_range_cursor(req))
+            .await
+            .map_err(|err| Status::internal(format!("probe_range_cursor task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn fetch_range_wal_tail(
+        &self,
+        request: Request<ClusterFetchRangeWalTailRequest>,
+    ) -> Result<Response<ClusterFetchRangeWalTailReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_fetch_range_wal_tail(req))
+            .await
+            .map_err(|err| Status::internal(format!("fetch_range_wal_tail task failed: {err}")))?;
         Ok(Response::new(reply))
     }
 

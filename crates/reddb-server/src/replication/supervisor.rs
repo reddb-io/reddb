@@ -16,8 +16,10 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeWalReply,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest,
+    ClusterFetchRangeWalTailReply, ClusterFetchRangeWalTailRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterRangeCursorProbeReply, ClusterRangeCursorProbeRequest, ClusterRangeWalReply,
     ClusterRangeWalRequest, ClusterTopologyReply, ClusterTopologyRequest,
     SupervisorControlPlaneEntry, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
@@ -4352,6 +4354,69 @@ impl SupervisorNode {
         }
     }
 
+    /// Probe a peer range replica's durable cursor, tail digest, gap-free state,
+    /// and durability class for strict manual recovery and opt-in regional
+    /// failover (ADR 0089).
+    pub async fn send_probe_range_cursor_rpc(
+        &self,
+        addr: &str,
+        req: ClusterRangeCursorProbeRequest,
+        timeout: Duration,
+    ) -> Result<ClusterRangeCursorProbeReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = supervisor_client(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.probe_range_cursor(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                // Older peers still serve replication on the same channel.
+                if err.code() != tonic::Code::Unimplemented {
+                    self.evict_peer_channel(addr);
+                }
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("probe_range_cursor timeout".to_string())
+            }
+        }
+    }
+
+    /// Fetch a contiguous WAL delta `(after_lsn..=through_lsn]` retained by a
+    /// surviving sibling replica before regional failover promotion (ADR 0089).
+    pub async fn send_fetch_range_wal_tail_rpc(
+        &self,
+        addr: &str,
+        req: ClusterFetchRangeWalTailRequest,
+        timeout: Duration,
+    ) -> Result<ClusterFetchRangeWalTailReply, String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = supervisor_client(channel);
+        match tokio::time::timeout(
+            timeout,
+            client.fetch_range_wal_tail(self.decorate_outbound(req)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(err)) => {
+                // Older peers still serve replication on the same channel.
+                if err.code() != tonic::Code::Unimplemented {
+                    self.evict_peer_channel(addr);
+                }
+                Err(err.to_string())
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err("fetch_range_wal_tail timeout".to_string())
+            }
+        }
+    }
+
     pub async fn send_replicate_range_ddl_rpc(
         &self,
         addr: &str,
@@ -6005,6 +6070,7 @@ mod tests {
                 applied_term: 7,
                 applied_lsn: 20,
                 pending_write: true,
+                indexed_lsn: 0,
             }],
             ..Default::default()
         };
