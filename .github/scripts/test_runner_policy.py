@@ -22,6 +22,14 @@ RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
 
 class RunnerPolicy(unittest.TestCase):
+    def test_release_builds_only_save_rust_caches_on_main(self):
+        for job in ('build', 'build-static', 'build-addon', 'verify-cargo-packages'):
+            with self.subTest(job=job):
+                cache, = (step for step in RELEASE['jobs'][job]['steps']
+                          if step.get('uses', '').startswith('Swatinem/rust-cache@'))
+                self.assertEqual(cache['with'].get('save-if'), "${{ github.ref == 'refs/heads/main' }}")
+                self.assertNotIn('github.ref', cache.get('if', ''))
+
     def test_nightly_clippy_precedes_native_and_feature_tests(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         steps = ci['jobs']['quality']['steps']
