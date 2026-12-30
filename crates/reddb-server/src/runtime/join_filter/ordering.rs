@@ -113,6 +113,130 @@ pub(crate) fn try_sort_or_top_k_records_with_db(
     )
 }
 
+struct RankedRecord<'a> {
+    clauses: &'a [OrderByClause],
+    keys: Vec<Option<Value>>,
+    position: usize,
+    record: UnifiedRecord,
+}
+
+impl Ord for RankedRecord<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for ((left, right), clause) in self.keys.iter().zip(&other.keys).zip(self.clauses) {
+            let order =
+                reddb_engine::query::runtime::ordering::compare_runtime_optional_values_directed(
+                    &crate::runtime::execution_context::secret_query_input,
+                    left.as_ref(),
+                    right.as_ref(),
+                    clause.ascending,
+                    clause.nulls_first,
+                );
+            if order != Ordering::Equal {
+                return order;
+            }
+        }
+        self.position.cmp(&other.position)
+    }
+}
+
+impl PartialOrd for RankedRecord<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedRecord<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedRecord<'_> {}
+
+pub(in crate::runtime) struct FilteredTopK<'a> {
+    host: RuntimeOrderingHost<'a>,
+    clauses: &'a [OrderByClause],
+    window: usize,
+    ceiling: usize,
+    seen: usize,
+    scratch: Vec<Option<Value>>,
+    best: std::collections::BinaryHeap<RankedRecord<'a>>,
+}
+
+impl<'a> FilteredTopK<'a> {
+    pub(in crate::runtime) fn new(
+        db: &'a RedDB,
+        clauses: &'a [OrderByClause],
+        table_name: &'a str,
+        table_alias: &'a str,
+        window: usize,
+    ) -> crate::RedDBResult<Self> {
+        let ceiling = crate::runtime::materialization_limit::max_materialized_rows(db)?;
+        Ok(Self {
+            host: RuntimeOrderingHost {
+                db: Some(db),
+                table_name: Some(table_name),
+                table_alias: Some(table_alias),
+            },
+            clauses,
+            window,
+            ceiling,
+            seen: 0,
+            scratch: Vec::new(),
+            best: std::collections::BinaryHeap::with_capacity(window.min(ceiling)),
+        })
+    }
+
+    pub(in crate::runtime) fn push(&mut self, record: UnifiedRecord) -> crate::RedDBResult<()> {
+        use reddb_engine::query::runtime::ordering::FallibleOrderingHost;
+
+        if self.window == 0 {
+            return Ok(());
+        }
+        if self.best.len() < self.window {
+            crate::runtime::materialization_limit::check(
+                "sort",
+                self.best.len() + 1,
+                self.ceiling,
+            )?;
+        }
+        self.scratch.clear();
+        for clause in self.clauses {
+            self.scratch.push(self.host.try_resolve_field(
+                &record,
+                &clause.field,
+                self.host.table_name,
+                self.host.table_alias,
+            )?);
+        }
+        let candidate = RankedRecord {
+            clauses: self.clauses,
+            keys: std::mem::take(&mut self.scratch),
+            position: self.seen,
+            record,
+        };
+        self.seen += 1;
+        if self.best.len() < self.window {
+            self.best.push(candidate);
+        } else if let Some(mut worst) = self.best.peek_mut() {
+            self.scratch = if candidate < *worst {
+                std::mem::replace(&mut *worst, candidate).keys
+            } else {
+                candidate.keys
+            };
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn finish(self) -> Vec<UnifiedRecord> {
+        self.best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.record)
+            .collect()
+    }
+}
+
 struct RuntimeOrderingHost<'a> {
     db: Option<&'a RedDB>,
     table_name: Option<&'a str>,
