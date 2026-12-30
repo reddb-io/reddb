@@ -1261,6 +1261,14 @@ impl StoreCommitCoordinator {
         count
     }
 
+    // With a millisecond window, ordinary grouped writers wait for a
+    // background flush instead of electing a leader on the calling thread.
+    fn needs_background_flusher(mode: DurabilityMode, window: Duration) -> bool {
+        matches!(mode, DurabilityMode::Async)
+            || (matches!(mode, DurabilityMode::WalDurableGrouped)
+                && window >= Duration::from_millis(1))
+    }
+
     fn open_lane(
         lane_id: usize,
         wal_path: PathBuf,
@@ -1306,9 +1314,7 @@ impl StoreCommitCoordinator {
         // writers and adaptive sub-ms coalescing during bursts. Spawn the
         // timer-driven background flusher immediately only for `Async` mode or
         // explicit millisecond group-commit windows (e.g. microSD/NFS).
-        let has_background_flusher = matches!(mode, DurabilityMode::Async)
-            || (matches!(mode, DurabilityMode::WalDurableGrouped)
-                && window >= Duration::from_millis(1));
+        let has_background_flusher = Self::needs_background_flusher(mode, window);
 
         let lane = WalLane {
             lane_id,
@@ -1413,7 +1419,7 @@ impl StoreCommitCoordinator {
             lane.async_mode_flag.store(is_async, Ordering::Release);
             lane.async_window_ms
                 .store(resolved_async_ms, Ordering::Release);
-            if is_async || resolved_async_ms > 0 {
+            if Self::needs_background_flusher(mode, self.window) || resolved_async_ms > 0 {
                 self.ensure_background_flusher(lane_id);
             }
             lane.state.1.notify_all();
@@ -4312,7 +4318,8 @@ impl StoreCommitCoordinator {
                 let probe = super::commit_bench::probe();
                 #[cfg(test)]
                 let wait_started = probe.map(|_| Instant::now());
-                let direct_leader_eligible = ready || self.window < Duration::from_millis(1);
+                let direct_leader_eligible =
+                    ready || !Self::needs_background_flusher(effective_mode, self.window);
                 let (state_lock, cond) = &*lane.state;
                 let mut state = state_lock.lock();
                 if let Some(err) = state.last_error.clone() {
@@ -7038,6 +7045,41 @@ mod tests {
     use crate::api::{DurabilityMode, GroupCommitOptions};
     use std::sync::{Barrier, Mutex as StdMutex, OnceLock};
     use std::time::SystemTime;
+
+    #[test]
+    fn strict_to_grouped_starts_a_timer_for_each_wal_lane() {
+        let directory = tempfile::tempdir().expect("temporary WAL directory");
+        let mut coordinator = StoreCommitCoordinator::open_with_options(
+            directory.path().join("data.wal"),
+            DurabilityMode::Strict,
+            GroupCommitOptions::default(),
+            2,
+            None,
+        )
+        .expect("open strict WAL");
+        // Fix the resolved window locally, independent of the host and env.
+        coordinator.window = Duration::from_millis(1);
+        coordinator
+            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
+            .expect("switch to grouped");
+        for (id, lane) in coordinator.lanes.iter().enumerate() {
+            // Fail immediately if the writer would have nobody to wake it.
+            assert!(lane.background_flusher_started.load(Ordering::Acquire));
+            let _epoch = lane.queue.epoch.read();
+            let record = WalRecord::Commit {
+                tx_id: id as u64 + 1,
+            }
+            .encode();
+            let end = lane.queue.enqueue_bytes(&record, 0);
+            coordinator
+                .wait_until_durable_on_lane(id, end, 0, false, None)
+                .expect("ordinary grouped commit");
+            assert!(lane.state.0.lock().durable_lsn >= end);
+        }
+        coordinator
+            .set_live_durability(DurabilityMode::Strict, None)
+            .expect("switch back to strict");
+    }
 
     #[test]
     fn strict_flush_covers_only_appends_within_the_durable_end() {
