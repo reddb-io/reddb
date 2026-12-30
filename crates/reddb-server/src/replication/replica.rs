@@ -1,5 +1,6 @@
 use crate::replication::request_auth::ReplicaRequestAuth;
-use reddb_wire::replication::{BaseBackupChunk, ReplicationPayloadError};
+use reddb_wire::replication::BaseBackupChunk;
+use reddb_wire::replication::ReplicationPayloadError;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
