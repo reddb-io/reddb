@@ -3763,10 +3763,7 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         )
         .await;
         let (port, name, kept) = (c.nodes[index].http_port, table.clone(), rids[4]);
-        let (cross_k1, cross_k2) = (
-            keys_owned_by(&c.nodes[index].coordinator, &table, "node-1", 906, 1)[0],
-            keys_owned_by(&c.nodes[index].coordinator, &table, "node-2", 906, 1)[0],
-        );
+        let (cross_k1, cross_k2) = (c.key(&table, "node-1", 906), c.key(&table, "node-2", 906));
         c.on(index, move |rt| {
             for (method, path, body) in direct_http_writes(&name, kept) {
                 let (s, _, txt) = http_request(port, method, &path, Some(body));
