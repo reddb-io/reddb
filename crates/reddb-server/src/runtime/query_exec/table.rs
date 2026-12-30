@@ -1908,9 +1908,7 @@ pub(crate) fn explain_table_index_policy(
         runtime_projections_use_document_path(&effective_projections, query);
     let allows_document_candidate_index = uses_document_projection
         && effective_filter.is_some()
-        && !projections_require_runtime_projection(&effective_projections)
-        && query.expand.is_none()
-        && query.sessionize.is_none();
+        && document_projection_allows_candidates(query, &effective_projections);
     if (requires_runtime_projection || uses_document_projection)
         && !allows_document_candidate_index
         && !has_direct_rid_lookup
@@ -1938,6 +1936,17 @@ pub(crate) fn explain_table_index_policy(
         has_ordered_end,
         has_direct_rid_lookup,
     }
+}
+
+fn document_projection_allows_candidates(query: &TableQuery, projections: &[Projection]) -> bool {
+    // IndexSelectionPass stores its hint in ExpandOptions even without WITH
+    // EXPAND. Only graph and cross-reference expansion change the result.
+    !projections_require_runtime_projection(projections)
+        && query.sessionize.is_none()
+        && query
+            .expand
+            .as_ref()
+            .is_none_or(|expand| !expand.graph && !expand.cross_refs)
 }
 
 fn can_project_filtered_documents(projections: &[Projection], order_by: &[OrderByClause]) -> bool {
@@ -3150,11 +3159,9 @@ fn execute_runtime_canonical_table_query_inner(
     // and pagination stay exact.
     if uses_document_projection
         && !requires_mvcc_index_fallback
-        && !projections_require_runtime_projection(&effective_projections)
+        && document_projection_allows_candidates(query, &effective_projections)
         && effective_group_by.is_empty()
         && effective_having.is_none()
-        && query.expand.is_none()
-        && query.sessionize.is_none()
         && !is_universal_query_source(&query.table)
     {
         if let (Some(idx_store), Some(ref filter)) = (index_store, &effective_filter) {
@@ -6402,6 +6409,31 @@ mod tests {
 
     fn rt() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    }
+
+    #[test]
+    fn document_index_hint_preserves_candidates_without_expanding_rows() {
+        use crate::storage::query::planner::QueryPlanner;
+        let parsed =
+            reddb_rql::modes::parse_multi("SELECT body.name AS name FROM docs WHERE body.n = 10")
+                .expect("document query");
+        let QueryExpr::Table(mut query) = QueryPlanner::new().plan(parsed).optimized else {
+            panic!("expected a table query");
+        };
+        let projections = super::effective_table_projections(&query);
+        assert!(query
+            .expand
+            .as_ref()
+            .is_some_and(|e| e.index_hint.is_some()));
+        for (graph, cross_refs) in [(false, false), (true, false), (false, true)] {
+            let expand = query.expand.as_mut().expect("optimizer hint");
+            expand.graph = graph;
+            expand.cross_refs = cross_refs;
+            assert_eq!(
+                super::document_projection_allows_candidates(&query, &projections),
+                !graph && !cross_refs
+            );
+        }
     }
 
     #[test]
