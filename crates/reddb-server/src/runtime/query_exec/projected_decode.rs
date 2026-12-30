@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+use reddb_engine::query::runtime::field_resolution::legacy_runtime_system_alias;
 use reddb_engine::storage::error::StoreError;
 use reddb_engine::storage::metadata_codec::SealedTimeFilter;
 use reddb_rql::ast::{
@@ -346,6 +347,14 @@ fn add_contract_and_envelope_columns(db: &RedDB, table_name: &str, columns: &mut
         columns.extend(extra_deps);
     }
 
+    // Older rows may lack a newly declared name such as red_kind. Keep
+    // the source field for the same fallback used by runtime field resolution.
+    let fallback_columns: Vec<_> = columns
+        .iter()
+        .filter_map(|name| legacy_runtime_system_alias(name))
+        .collect();
+    columns.extend(fallback_columns.into_iter().map(str::to_owned));
+
     // Public row envelopes always read `tenant_id`/`tenant` when present so
     // `rtenant` / legacy `tenant` match full decode identically.
     columns.insert("tenant_id".to_string());
@@ -591,6 +600,28 @@ mod tests {
             .iter()
             .map(|row| row.get(column).cloned())
             .collect()
+    }
+
+    #[test]
+    fn projected_decode_preserves_legacy_order_by_inputs() {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime");
+        exec(
+            &runtime,
+            r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT, payload TEXT)"#,
+        );
+        exec(&runtime, "ALTER TABLE evolving ADD COLUMN red_kind TEXT");
+        let query = parse_table_query(
+            "SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1",
+        );
+        let cols = compute_required_columns(&runtime.db(), &query).expect("narrow projection");
+        for required in ["seq", "red_kind", "kind"] {
+            assert!(
+                cols.iter().any(|c| c == required),
+                "missing {required} in {cols:?}"
+            );
+        }
+        assert!(!cols.iter().any(|c| c == "payload"));
     }
 
     #[test]
