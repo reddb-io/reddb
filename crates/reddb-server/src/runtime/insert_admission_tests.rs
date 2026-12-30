@@ -633,6 +633,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("log/store.rs", "append_checked"),
     ("log/store.rs", "flush_buffer"),
     ("replication/logical.rs", "apply_member_inner"),
+    ("replication/logical.rs", "try_apply_replica_inserts"),
     ("runtime/batch_insert.rs", "insert_receipt_by_digest"),
     ("runtime/cold_keyed_models.rs", "insert_unrelated_overlay"),
     (

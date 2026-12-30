@@ -418,16 +418,44 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         assert_eq!(result["result"]["records"][0]["values"]["value"], 99);
         replicas.push(replica);
     }
-    for expected in [100, 101] {
+    let wait_for_replay = |write: &serde_json::Value| {
+        let token = write["bookmark"]
+            .as_str()
+            .expect("acknowledged write bookmark");
+        let target = reddb::replication::CausalBookmark::decode(token).expect("commit bookmark");
+        let deadline = Instant::now() + REPLICATION_TIMEOUT;
+        for port in [ports[2], ports[4]] {
+            loop {
+                let (status, body) = http_request(port, "GET", "/replication/status", None);
+                assert_eq!(status, 200, "replica {port}: {body}");
+                let progress: serde_json::Value =
+                    serde_json::from_str(&body).expect("replica status JSON");
+                assert_eq!(progress["current_term"], target.term(), "{body}");
+                let applied = progress["last_applied_lsn"].as_u64().expect("applied LSN");
+                if applied >= target.commit_lsn() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "replica {port} did not apply {target:?}: {body}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let increment = |expected: i64| {
         let result = query(ports[0], "KV INCR counters.hot BY 1", "ack_n=2");
         assert_eq!(result["result"]["records"][0]["values"]["value"], expected);
-    }
+        result
+    };
+    increment(100);
+    wait_for_replay(&increment(101));
     for port in [ports[2], ports[4]] {
         let result = query(port, "KV GET counters.hot", "local");
         assert_eq!(result["result"]["records"][0]["values"]["value"], 101);
     }
     let created = query(ports[0], "CREATE KV late", "ack_n=2");
-    assert!(created["bookmark"].is_string());
+    wait_for_replay(&created);
     for port in [ports[0], ports[2], ports[4]] {
         let catalog = query(port, "SHOW COLLECTIONS WHERE name = 'late'", "local");
         assert_eq!(catalog["result"]["records"][0]["values"]["model"], "kv");
@@ -436,6 +464,7 @@ fn two_replicas_at_one_frontier_recover_a_single_counter() {
         let sql = format!("KV INCR late.hot BY {delta}");
         let reply = query(ports[0], &sql, "ack_n=2");
         assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);
+        wait_for_replay(&reply);
         for port in [ports[0], ports[2], ports[4]] {
             let reply = query(port, "KV GET late.hot", "local");
             assert_eq!(reply["result"]["records"][0]["values"]["value"], expected);

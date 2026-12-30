@@ -839,36 +839,37 @@ impl RedDBRuntime {
             .max(self.config_u64("replication.last_seen_primary_lsn", 0));
         let oldest_available = self.config_u64("replication.last_seen_oldest_lsn", 0);
         let oldest_opt = (oldest_available > 0).then_some(oldest_available);
-        let mut last_lsn = applied_before;
-        for change in &changes {
-            replayed_wal = Some(super::impl_replica_loop::ReplicaReplayWatermark::including(
-                replayed_wal,
-                change,
-            ));
-            last_lsn = last_lsn.max(change.lsn);
-        }
-        let relay_records: Vec<(u64, &[u8])> = staged
-            .iter()
-            .map(|(lsn, raw)| (*lsn, raw.as_slice()))
-            .collect();
         let all_plain = changes.iter().all(|c| {
             matches!(
                 c.operation,
                 ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
             )
         });
-        if all_plain {
-            let mut publish_progress =
-                |actions: crate::storage::unified::DeferredStoreWalActions| {
-                    let cursor = Self::replica_cursor_config(
-                        last_lsn,
-                        replayed_wal,
-                        primary_lsn,
-                        oldest_opt,
-                    )?;
+        let waves = std::iter::once(0..changes.len());
+        #[cfg(not(target_family = "wasm"))]
+        let waves = if all_plain {
+            super::replica_saves::waves(&changes)
+        } else {
+            waves.collect()
+        };
+        let mut last_lsn = applied_before;
+        for wave in waves {
+            let changes = &changes[wave.clone()];
+            let relay_records = &staged[wave];
+            for change in changes {
+                replayed_wal = Some(super::impl_replica_loop::ReplicaReplayWatermark::including(
+                    replayed_wal,
+                    change,
+                ));
+                last_lsn = last_lsn.max(change.lsn);
+            }
+            let cursor =
+                Self::replica_cursor_config(last_lsn, replayed_wal, primary_lsn, oldest_opt)?;
+            if all_plain {
+                let mut publish_progress = |actions: DeferredStoreWalActions| {
                     self.record_replica_relay_batch_with_cursor(
                         replica_id,
-                        &relay_records,
+                        relay_records,
                         last_lsn,
                         Some(&cursor),
                         actions,
@@ -876,56 +877,57 @@ impl RedDBRuntime {
                     )
                     .map(|_| ())
                 };
-            applier
-                .apply_replica_batch_with_progress(
-                    self.inner.db.snapshot().as_ref(),
-                    &changes,
-                    range_authority.as_ref(),
-                    Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
-                )
-                .map_err(|err| crate::err!(Internal, "replay staged replica WAL batch: {err}"))?;
-            for change in &changes {
-                self.sync_replicated_aux_state(
-                    &change.collection,
-                    change.entity_id,
-                    &change.entity_kind,
-                    change.operation,
-                );
-            }
-            self.drop_own_sketch_rows(&changes);
-        } else {
-            for change in &changes {
                 applier
-                    .apply_fenced_with_progress(
+                    .apply_replica_batch_with_progress(
                         self.inner.db.snapshot().as_ref(),
-                        change,
-                        ApplyMode::Replica,
+                        changes,
                         range_authority.as_ref(),
-                        None,
+                        Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
                     )
                     .map_err(|err| {
-                        crate::err!(Internal, "replay staged replica WAL record: {err}")
+                        crate::err!(Internal, "replay staged replica WAL batch: {err}")
                     })?;
-                self.sync_replicated_aux_state(
-                    &change.collection,
-                    change.entity_id,
-                    &change.entity_kind,
-                    change.operation,
-                );
-                self.drop_own_sketch_rows(std::slice::from_ref(change));
+                for change in changes {
+                    self.sync_replicated_aux_state(
+                        &change.collection,
+                        change.entity_id,
+                        &change.entity_kind,
+                        change.operation,
+                    );
+                }
+                self.drop_own_sketch_rows(changes);
+            } else {
+                for change in changes {
+                    applier
+                        .apply_fenced_with_progress(
+                            self.inner.db.snapshot().as_ref(),
+                            change,
+                            ApplyMode::Replica,
+                            range_authority.as_ref(),
+                            None,
+                        )
+                        .map_err(|err| {
+                            crate::err!(Internal, "replay staged replica WAL record: {err}")
+                        })?;
+                    self.sync_replicated_aux_state(
+                        &change.collection,
+                        change.entity_id,
+                        &change.entity_kind,
+                        change.operation,
+                    );
+                    self.drop_own_sketch_rows(std::slice::from_ref(change));
+                }
+                self.record_replica_relay_batch_with_cursor(
+                    replica_id,
+                    relay_records,
+                    last_lsn,
+                    Some(&cursor),
+                    DeferredStoreWalActions::default(),
+                    false,
+                )?;
             }
-            let cursor =
-                Self::replica_cursor_config(last_lsn, replayed_wal, primary_lsn, oldest_opt)?;
-            self.record_replica_relay_batch_with_cursor(
-                replica_id,
-                &relay_records,
-                last_lsn,
-                Some(&cursor),
-                DeferredStoreWalActions::default(),
-                false,
-            )?;
+            self.publish_replica_watermark(replayed_wal.filter(|w| w.last_lsn == last_lsn));
         }
-        self.publish_replica_watermark(replayed_wal.filter(|w| w.last_lsn == last_lsn));
         if let Ok(mut wal) = ReplicaStageWal::open(&stage_path, last_lsn) {
             let _ = wal.truncate_all();
         }
@@ -2867,6 +2869,86 @@ mod tests {
             Some(&Value::Integer(4))
         );
         assert_eq!(std::fs::metadata(&stage_path).expect("").len(), 0);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn staged_recovery_commits_only_complete_waves_before_a_gap_and_resumes_on_reopen() {
+        use crate::replication::cdc::{change_record_from_entity, ChangeOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(dir.path().join("replica.rdb"))
+                    .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+                    .with_replica_loop_enabled(false),
+            )
+            .unwrap()
+        };
+        let replica = open();
+        let id = replica.resolve_replica_id();
+        let path = replica.replica_stage_wal_path(&id).unwrap();
+        let version = replica.db().store().format_version();
+        let records: Vec<_> = (1..=1_026)
+            .map(|lsn| {
+                let row = UnifiedEntity::table_row(
+                    EntityId::new(100_000 + lsn),
+                    "items",
+                    lsn,
+                    vec![Value::UnsignedInteger(lsn)],
+                );
+                let change = change_record_from_entity(
+                    lsn,
+                    lsn,
+                    ChangeOperation::Insert,
+                    "items",
+                    "row",
+                    &row,
+                    version,
+                    None,
+                );
+                (lsn, change.term, change.encode())
+            })
+            .collect();
+        let frames: Vec<_> = records
+            .iter()
+            .map(|(lsn, term, raw)| (*lsn, *term, raw.as_slice()))
+            .collect();
+        let mut with_gap = frames.clone();
+        with_gap.remove(1_024);
+        let mut wal = ReplicaStageWal::open(&path, 0).unwrap();
+        wal.append_batch_and_sync(&with_gap).unwrap();
+        drop(wal);
+        let error = replica.recover_replica_stage_wal(&id).unwrap_err();
+        assert!(error.to_string().contains("LSN gap"), "{error}");
+        assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), 1_024);
+        let watermark = replica.inner.replica_watermark_signal.current().unwrap();
+        assert_eq!((watermark.first_lsn, watermark.last_lsn), (1, 1_024));
+        let relay = replica.replica_relay_manifest(&id).unwrap().unwrap();
+        assert_eq!((relay.applied_lsn, relay.flushed_lsn), (1_024, 1_024));
+        assert_eq!(
+            read_staged_wal_records_after(&path, 1_024).unwrap().len(),
+            1
+        );
+        drop(replica);
+        let mut wal = ReplicaStageWal::open(&path, 1_024).unwrap();
+        wal.truncate_all().unwrap();
+        wal.append_batch_and_sync(&frames[1_024..]).unwrap();
+        drop(wal);
+        let replica = open();
+        replica.validate_replica_relay_history(&id).unwrap();
+        let watermark = replica.replica_replay_watermark().unwrap().unwrap();
+        assert_eq!((watermark.first_lsn, watermark.last_lsn), (1, 1_026));
+        let relay = replica.replica_relay_manifest(&id).unwrap().unwrap();
+        assert_eq!((relay.applied_lsn, relay.flushed_lsn), (1_026, 1_026));
+        assert_eq!(
+            replica
+                .db()
+                .store()
+                .get_collection("items")
+                .unwrap()
+                .count(),
+            1_026
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
     #[test]
     fn a_replica_starts_after_a_staged_change_that_removes_nothing() {
