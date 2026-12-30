@@ -12,7 +12,7 @@ use reddb::application::{
 };
 use reddb::json::Value as JsonValue;
 use reddb::MetadataValue;
-use reddb::{EntityUseCases, NativeUseCases, RedDBRuntime};
+use reddb::{EntityUseCases, NativeUseCases};
 use reddb_types::Value;
 
 #[test]

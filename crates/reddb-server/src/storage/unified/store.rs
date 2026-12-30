@@ -13,7 +13,7 @@ use super::entity::{
     TimeSeriesPointKind, UnifiedEntity,
 };
 use super::manager::{ManagerConfig, ManagerStats, SegmentManager};
-use super::metadata::{Metadata, MetadataFilter};
+use super::metadata::{Metadata, MetadataFilter, MetadataValue};
 use crate::api::{DurabilityMode, GroupCommitOptions};
 use crate::physical::ManifestEvent;
 use crate::storage::engine::pager::PagerError;

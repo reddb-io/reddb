@@ -8,6 +8,7 @@ pub mod parallel_scan;
 pub mod sparql;
 pub mod vector;
 
+pub(crate) use reddb_engine::query::executors::value_compare;
 pub use reddb_engine::query::executors::{aggregation, join, set_ops, subquery, window};
 
 pub use aggregation::{

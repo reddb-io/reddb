@@ -1181,7 +1181,7 @@ pub enum VectorSearchMode {
     Approximate,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VectorQuery {
     pub mode: VectorSearchMode,
     pub alias: Option<String>,
@@ -1239,6 +1239,12 @@ pub enum VectorSource {
     Text(String),
     Reference { collection: String, vector_id: u64 },
     Subquery(Box<QueryExpr>),
+}
+
+impl Default for VectorSource {
+    fn default() -> Self {
+        Self::Literal(Vec::new())
+    }
 }
 
 impl VectorSource {

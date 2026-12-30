@@ -3,14 +3,13 @@ use crate::runtime_ext::{http_request, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-use serde_json::{json, Value as JsonValue};
+use serde_json::json;
 use support::{checkpoint_and_reopen, PersistentDbPath};
 
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {

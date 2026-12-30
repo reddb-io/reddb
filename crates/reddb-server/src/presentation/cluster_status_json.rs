@@ -76,7 +76,7 @@ pub(crate) struct ConnectionSnapshot {
     pub(crate) max: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StorageSnapshot {
     pub(crate) db_size_bytes: Option<u64>,
     pub(crate) volume_bytes: Option<(u64, u64)>,
@@ -636,7 +636,10 @@ mod tests {
             replication: ReplicationSnapshot {
                 role: ProcessRoleView::Standalone,
                 commit_policy: "local".to_string(),
-                ..Default::default()
+                replicas: Vec::new(),
+                apply_health: None,
+                apply_errors: Vec::new(),
+                reconnects_total: 0,
             },
             latency: None,
             load: None,

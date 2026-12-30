@@ -1,8 +1,7 @@
-use crate::runtime_ext::{http_request, rt as runtime};
+use crate::runtime_ext::http_request;
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use reddb::server::RedDBServer;

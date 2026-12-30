@@ -1,18 +1,23 @@
 #[path = "support/ui_bridge_helpers.rs"]
 mod ui_bridge_helpers;
 
+use bytes::Bytes;
+use futures_util::SinkExt;
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::server::ui_auth::{spawn_handoff_server, UiAuthMode};
 use reddb_server::server::ui_bridge::{spawn_ui_bridge, UiBridgeConfig};
 use reddb_server::server::RedDBServer;
 use reddb_server::{RedDBOptions, RedDBRuntime};
-use reddb_wire::redwire::{build_query_frame, Frame, MessageKind};
+use reddb_wire::redwire::{
+    build_client_hello_frame, build_query_frame, Frame, MessageKind, MAX_KNOWN_MINOR_VERSION,
+    REDWIRE_MAGIC,
+};
 use std::sync::Arc;
-use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 use ui_bridge_helpers::{
     file_server as unauthenticated_file_server, handshake_without_token, http_get, next_frame,
-    send_frame, ws_request, WsStream, TIMEOUT,
+    send_frame, ws_request, WsStream,
 };
 
 const TEST_TOKEN_NAME: &str = "ui-handoff";

@@ -5,8 +5,8 @@ use std::net::{Shutdown, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 use stream_helpers::{
-    cursor_token, json_string, post_cancel, post_query, put_config, request_raw, seed_users,
-    split_head_body, start_server, stream_lines_with_count as stream_lines,
+    cursor_token, json_string, post_cancel, post_query, put_config, request_collect, request_raw,
+    seed_users, split_head_body, start_server, stream_lines_with_count as stream_lines,
 };
 
 fn post_stream(

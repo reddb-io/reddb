@@ -251,14 +251,18 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
         session
             .inject_bookmark(&divergent_bookmark)
             .expect("inject old primary's bookmark");
-        let error = session.exec_err("SELECT name FROM promotion_items WHERE id = 3");
+        let error = session
+            .execute_query("SELECT name FROM promotion_items WHERE id = 3")
+            .expect_err("stale bookmark rejected");
         assert!(error.to_string().contains("term"), "{error}");
         session
             .inject_bookmark(&committed.bookmark.expect("new primary bookmark"))
             .expect("inject current bookmark");
-        let row = session.exec(&format!(
-            "SELECT name FROM promotion_items WHERE id = {new_id}"
-        ));
+        let row = session
+            .execute_query(&format!(
+                "SELECT name FROM promotion_items WHERE id = {new_id}"
+            ))
+            .expect("current bookmark read");
         assert_eq!(
             row.result.records[0].get("name").and_then(|v| v.as_text()),
             Some("promoted")
@@ -369,18 +373,28 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
 fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let mut session = runtime.causal_session();
-    session.exec("INSERT INTO causal_items (id, name) VALUES (1, 'committed')");
+    session
+        .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'committed')")
+        .expect("insert");
     assert!(session.bookmark_token().is_some());
 
-    session.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
-    let error = session.exec_err("SELECT name FROM causal_items WHERE id = 1");
+    session
+        .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .expect("begin repeatable read");
+    let error = session
+        .execute_query("SELECT name FROM causal_items WHERE id = 1")
+        .expect_err("pinned snapshot rejected");
     assert!(error.to_string().contains("fresh snapshot"), "{error}");
-    session.exec("ROLLBACK");
+    session.execute_query("ROLLBACK").expect("rollback");
 
-    session.exec("BEGIN ISOLATION LEVEL READ COMMITTED");
-    let rows = session.exec("SELECT name FROM causal_items WHERE id = 1");
+    session
+        .execute_query("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .expect("begin read committed");
+    let rows = session
+        .execute_query("SELECT name FROM causal_items WHERE id = 1")
+        .expect("select");
     assert_eq!(rows.result.len(), 1);
-    session.exec("COMMIT");
+    session.execute_query("COMMIT").expect("commit");
 }
 
 #[test]

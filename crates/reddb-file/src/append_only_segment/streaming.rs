@@ -43,8 +43,10 @@ impl Checksums {
     fn new(expected: Vec<AppendOnlySegmentChunkChecksum>) -> Self {
         Self {
             expected,
+            index: 0,
+            offset: 0,
+            used: 0,
             hash: crc32fast::Hasher::new(),
-            ..Default::default()
         }
     }
 

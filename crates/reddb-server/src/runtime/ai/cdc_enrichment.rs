@@ -63,6 +63,7 @@ pub struct TickStats {
     pub dead_lettered: usize,
 }
 
+#[derive(Default)]
 pub struct CdcEnrichmentConsumer {
     cursor: u64,
     config: EnrichmentConfig,

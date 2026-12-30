@@ -1,5 +1,5 @@
 use reddb::api::RedDBOptions;
-use reddb::application::{CreateRowInput, CreateRowsBatchInput, EntityUseCases, ExecuteQueryInput};
+use reddb::application::{CreateRowInput, CreateRowsBatchInput, EntityUseCases};
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 

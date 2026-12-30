@@ -6710,12 +6710,16 @@ mod citation_wedge_tests {
             cost_usd: 0.000_015,
             answer: "answer",
             citations: &citations,
+            cache_hit: false,
             effective_mode: crate::runtime::ai::strict_validator::Mode::Strict,
             temperature: Some(0.0),
             seed: Some(1),
             validation_ok: true,
+            retry_count: 0,
             errors: &errors,
-            ..Default::default()
+            intent: None,
+            plan_summary: None,
+            executed_query: None,
         };
         let audit_row = crate::runtime::ai::audit_record_builder::build(
             &state,
@@ -6961,12 +6965,16 @@ mod citation_wedge_tests {
                 cost_usd: 0.000_002,
                 answer: "answer",
                 citations: &citations,
+                cache_hit: false,
                 effective_mode: crate::runtime::ai::strict_validator::Mode::Strict,
                 temperature: Some(0.0),
                 seed: Some(1),
                 validation_ok: true,
+                retry_count: 0,
                 errors: &errors,
-                ..Default::default()
+                intent: None,
+                plan_summary: None,
+                executed_query: None,
             };
             let row = crate::runtime::ai::audit_record_builder::build(
                 &state,

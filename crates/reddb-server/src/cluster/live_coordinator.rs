@@ -22858,7 +22858,7 @@ mod tests {
                         RangeBounds::new(lo, hi).expect("bounds"),
                         node_identity_for_id(&self.node_ids[owner]),
                         mirrors,
-                        PlacementMetadata::with_replication_factor(rf as u8),
+                        PlacementMetadata::with_replication_factor(rf),
                     );
                     WireRangeOwnership::from_range(&range)
                 })
@@ -29959,8 +29959,6 @@ mod tests {
         use crate::replication::FailoverProfile;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let n_ranges: u16 = 3;
-        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
         let seed_table = |rt: &RedDBRuntime| {
             let _guard = LocalExecGuard::enter();
             rt.exec("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)");
@@ -30283,6 +30281,7 @@ mod tests {
                     .collect();
                 panic!("timed out waiting for {coll}/r{rid} >= {min_lsn}; got {got:?}");
             };
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
             let anon_slot = hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Null)).value();
             let anon_range_idx = usize::from(anon_slot / stride).min(usize::from(n_ranges) - 1);
             let anon_range_id = (anon_range_idx + 1) as u64;

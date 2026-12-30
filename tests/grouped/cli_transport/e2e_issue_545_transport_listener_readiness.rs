@@ -1,4 +1,3 @@
-use crate::runtime_ext::rt as runtime;
 #[path = "../../support/mod.rs"]
 mod support;
 

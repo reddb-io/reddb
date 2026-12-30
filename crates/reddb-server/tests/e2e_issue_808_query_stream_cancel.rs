@@ -1,7 +1,7 @@
 #[path = "support/stream_helpers.rs"]
 mod stream_helpers;
 use stream_helpers::{
-    cursor_token, json_string, post_cancel, request_raw, seed_users, split_head_body, start_server,
+    cursor_token, json_string, post_cancel, request_collect, request_raw, seed_users, start_server,
     stream_lines,
 };
 

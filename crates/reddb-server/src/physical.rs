@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::api::{CatalogSnapshot, CollectionStats, RedDBOptions, SchemaManifest, StorageMode};
 use crate::index::IndexKind;
-use crate::serde_json::Value as JsonValue;
+use crate::serde_json::{Map, Value as JsonValue};
 
 pub const DEFAULT_GRID_BLOCK_SIZE: usize = 512 * 1024;
 pub const DEFAULT_PAGE_SIZE: usize = 4096;

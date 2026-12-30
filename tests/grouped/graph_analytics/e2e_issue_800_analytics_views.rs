@@ -1,5 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
-use crate::runtime_ext::{graph_node_id, make_edge, make_node};
+use crate::runtime_ext::{make_edge, make_node};
 #[path = "../../support/mod.rs"]
 mod support;
 

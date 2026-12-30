@@ -12,11 +12,8 @@ use reddb_server::wire::WireTlsConfig;
 use reddb_server::RedDBRuntime;
 use reddb_wire::redwire::{build_query_frame, MessageKind};
 use tokio::net::TcpListener;
-use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
-use ui_bridge_helpers::{
-    anonymous_handshake, next_frame, send_frame, ws_request, WsStream, TIMEOUT,
-};
+use ui_bridge_helpers::{anonymous_handshake, next_frame, send_frame, ws_request, WsStream};
 
 fn remote_runtime() -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::in_memory().expect("runtime"))

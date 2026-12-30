@@ -3,8 +3,8 @@ mod stream_helpers;
 use std::thread;
 use std::time::Duration;
 use stream_helpers::{
-    cursor_token, json_string, post_query, put_config, request_raw, seed_users, split_head_body,
-    start_server, stream_lines,
+    cursor_token, json_string, put_config, request_raw, seed_users, split_head_body, start_server,
+    stream_lines,
 };
 
 fn post_stream(addr: std::net::SocketAddr, body: &str, extra_headers: &[(&str, &str)]) -> Vec<u8> {

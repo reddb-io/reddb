@@ -3,12 +3,10 @@ use crate::runtime_ext::{http_request, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
 use std::net::TcpListener;
 
 use reddb::application::{
-    CreateDocumentInput, ExecuteQueryInput, PatchEntityInput, PatchEntityOperation,
-    PatchEntityOperationType,
+    CreateDocumentInput, PatchEntityInput, PatchEntityOperation, PatchEntityOperationType,
 };
 use reddb::json::Value as RedJsonValue;
 use reddb::server::RedDBServer;

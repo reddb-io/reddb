@@ -355,7 +355,8 @@ fn insert_on_conflict_column_target_is_preserved_in_the_ast() {
     let insert = parse_as!(
         "INSERT INTO users (tenant_id, email) VALUES (7, 'a@example.com') \
          ON CONFLICT (tenant_id, email) DO NOTHING",
-    , Insert);
+        Insert
+    );
 
     assert!(matches!(
         insert.on_conflict,
@@ -371,7 +372,8 @@ fn insert_on_conflict_do_update_preserves_excluded_assignments() {
     let insert = parse_as!(
         "INSERT INTO users (email, name) VALUES ('a@example.com', 'Ada') \
          ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name",
-    , Insert);
+        Insert
+    );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -395,7 +397,8 @@ fn insert_on_conflict_do_update_accepts_a_bound_parameter() {
     let insert = parse_as!(
         "INSERT INTO messages (id, payload) VALUES (?, ?) \
          ON CONFLICT (id) DO UPDATE SET payload = ?",
-    , Insert);
+        Insert
+    );
     let Some(crate::ast::OnConflictClause {
         target: Some(target),
         action: crate::ast::OnConflictAction::DoUpdate { assignments, .. },
@@ -1231,7 +1234,8 @@ fn test_parse_select_led_multiple_table_joins() {
         "SELECT u.name, o.total, r.name \
          FROM users u JOIN orders o ON u.id = o.user_id \
          JOIN regions r ON o.region_id = r.id",
-    , Join);
+        Join
+    );
     assert_eq!(join.return_items.len(), 3);
     assert!(matches!(join.left.as_ref(), QueryExpr::Join(_)));
 }
@@ -1343,7 +1347,8 @@ fn test_parse_vector_search_join_graph() {
     let join = parse_as!(
         "FROM (VECTOR SEARCH embeddings SIMILAR TO [1, 0] LIMIT 5) AS sim \
          JOIN GRAPH (n:Person) ON sim.content = n.id RETURN sim.score, n.name",
-    , Join);
+        Join
+    );
     let QueryExpr::Vector(vector) = join.left.as_ref() else {
         panic!("expected vector source");
     };
@@ -1853,7 +1858,7 @@ fn test_parse_insert_with_secret_literal_constructor() {
 fn quoted_gateway_providers_preserve_identity_in_ai_clauses() {
     let insert = parse_as!(
         "INSERT INTO docs (body) VALUES ('hello') WITH AUTO EMBED (body) USING 'red-router' MODEL 'Provider/Embedding'",
-    , Insert);
+        Insert);
     let auto_embed = insert.auto_embed.expect("auto embed");
     assert_eq!(auto_embed.provider, "red-router");
     assert_eq!(auto_embed.model.as_deref(), Some("Provider/Embedding"));
@@ -1872,7 +1877,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
 
     let insert = parse_as!(
         "INSERT INTO docs (id, body) VALUES (1, 'hello') WITH AUTO EMBED (body) USING ollama MODEL 'nomic-embed-text'",
-    , Insert);
+        Insert);
     let auto_embed = insert.auto_embed.expect("auto embed config");
     assert_eq!(auto_embed.fields, vec!["body"]);
     assert_eq!(auto_embed.provider, "ollama");
@@ -1888,7 +1893,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
 
     let insert = parse_as!(
         "INSERT INTO payloads (tags, body) VALUES (['a', true, null], {'kind' = 'event', count: 2})",
-    , Insert);
+        Insert);
     assert!(matches!(insert.values[0][0], Value::Array(_)));
     assert!(matches!(insert.values[0][1], Value::Json(_)));
 
@@ -1900,7 +1905,7 @@ fn test_parse_dml_extended_literals_auto_embed_and_ask_forms() {
 
     let insert = parse_as!(
         "INSERT INTO events (name) VALUES ('login') WITH TTL 42 WITH METADATA (empty = [], mixed = ['a', true, null, 3, 1.5], nested = {kind: 'event', attrs: {ok: true}}, raw = {\"x\":1})",
-    , Insert);
+        Insert);
     assert_eq!(insert.ttl_ms, Some(42_000));
     assert_eq!(insert.with_metadata.len(), 4);
     assert!(insert
@@ -2799,7 +2804,7 @@ fn test_parse_create_table_with_events_default_queue() {
 fn test_parse_create_table_with_events_options() {
     let ct = parse_as!(
         "CREATE TABLE users (id INT, email TEXT, phone TEXT, status TEXT) WITH EVENTS (INSERT, UPDATE) TO audit_log REDACT (email, phone) WHERE status = 'active'",
-    , CreateTable);
+        CreateTable);
     let subscription = &ct.subscriptions[0];
     assert_eq!(subscription.target_queue, "audit_log");
     assert_eq!(
@@ -2889,7 +2894,7 @@ fn test_parse_create_graph_with_analytics_full_grammar() {
 
     let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (communities (using = louvain, resolution = 1.5), components, centrality (using = pagerank, max_iterations = 100))",
-    , CreateTable);
+        CreateTable);
     assert_eq!(ct.collection_model, CollectionModel::GRAPH);
     assert_eq!(ct.analytics_config.len(), 3);
 
@@ -2913,7 +2918,8 @@ fn test_parse_create_graph_with_analytics_full_grammar() {
 fn test_parse_create_graph_with_analytics_centrality_tolerance() {
     let ct = parse_as!(
         "CREATE GRAPH g WITH ANALYTICS (centrality (using = eigenvector, tolerance = 0.0001))",
-    , CreateTable);
+        CreateTable
+    );
     assert_eq!(ct.analytics_config.len(), 1);
     let centrality = &ct.analytics_config[0];
     assert_eq!(centrality.algorithm.as_deref(), Some("eigenvector"));
@@ -2960,7 +2966,8 @@ fn test_parse_alter_graph_add_analytics() {
 
     let alter = parse_as!(
         "ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5), centrality)",
-    , AlterTable);
+        AlterTable
+    );
     assert_eq!(alter.name, "g");
     assert_eq!(alter.operations.len(), 1);
     match &alter.operations[0] {
@@ -3229,7 +3236,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
          score FLOAT DEFAULT = 1.5, \
          deleted_at TEXT DEFAULT = null\
          ) WITH (tenant_by = 'tenant_id', append_only = true, timestamps = true, context_index = false)",
-    , CreateTable);
+        CreateTable);
     assert_eq!(table.name, "audit");
     assert!(table.if_not_exists);
     assert_eq!(table.tenant_by.as_deref(), Some("tenant_id"));
@@ -3261,7 +3268,7 @@ fn test_parse_ddl_table_options_types_and_alter_forms() {
 
     let alter = parse_as!(
         "ALTER TABLE users ADD nickname TEXT DEFAULT = 'n/a', DROP old_name, RENAME nickname TO display_name",
-    , AlterTable);
+        AlterTable);
     assert_eq!(alter.operations.len(), 3);
     assert!(matches!(alter.operations[0], AlterOperation::AddColumn(_)));
     assert!(matches!(alter.operations[1], AlterOperation::DropColumn(_)));
@@ -4412,7 +4419,8 @@ fn test_parse_timeseries_duration_downsample_and_hypertable_forms() {
 
     let ts = parse_as!(
         "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '2h' RETENTION 7 day",
-    , CreateTimeSeries);
+        CreateTimeSeries
+    );
     let hypertable = ts.hypertable.expect("hypertable ddl");
     assert_eq!(hypertable.time_column, "ts");
     assert_eq!(hypertable.chunk_interval_ns, 86_400_000_000_000);
@@ -5145,7 +5153,7 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
 
     let stmt = parse_as!(
         "ALTER USER tenant1.alice VALID UNTIL '2030-01-01' CONNECTION LIMIT 5 DISABLE SET search_path = 'public,analytics' ADD GROUP analysts DROP GROUP temp PASSWORD 'newpw'",
-    , AlterUser);
+        AlterUser);
     assert_eq!(stmt.tenant.as_deref(), Some("tenant1"));
     assert_eq!(stmt.username, "alice");
     assert!(
@@ -5165,7 +5173,7 @@ fn test_parse_auth_grant_revoke_and_alter_user_forms() {
 
     let grant = parse_as!(
         "GRANT INSERT, DELETE, TRUNCATE, REFERENCES, EXECUTE ON FUNCTION public.recalc TO GROUP analysts, bob",
-    , Grant);
+        Grant);
     assert_eq!(
         grant.actions,
         vec!["INSERT", "DELETE", "TRUNCATE", "REFERENCES", "EXECUTE"]
@@ -5340,7 +5348,7 @@ fn test_parse_migration_forms() {
 
     let migration = parse_as!(
         "CREATE MIGRATION m2 DEPENDS ON m0, m1 BATCH 500 ROWS NO ROLLBACK AS CREATE TABLE accounts (id INTEGER)",
-    , CreateMigration);
+        CreateMigration);
     assert_eq!(migration.name, "m2");
     assert_eq!(migration.depends_on, vec!["m0", "m1"]);
     assert_eq!(migration.batch_size, Some(500));
@@ -7641,7 +7649,8 @@ fn hash_is_a_column_in_dex_migrations_and_queries() {
     let table = parse_as!(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
          hash BYTEA NOT NULL, username TEXT NOT NULL, user_id TEXT NOT NULL)",
-    , CreateTable);
+        CreateTable
+    );
     assert_eq!(table.columns[1].name, "hash");
     assert!(table.columns[1].not_null);
 
@@ -7700,7 +7709,8 @@ fn dex_refresh_column_and_statement_do_not_conflict() {
 fn dex_utf8_bytea_default_is_a_literal() {
     let alter = parse_as!(
         "ALTER TABLE password ADD COLUMN groups BYTEA NOT NULL DEFAULT convert_to('[]','UTF8')",
-    , AlterTable);
+        AlterTable
+    );
     let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
         panic!("expected column")
     };

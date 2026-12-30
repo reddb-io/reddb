@@ -1,5 +1,5 @@
 use crate::runtime_ext::RuntimeTestExt;
-use crate::runtime_ext::{author, commit, rt};
+use crate::runtime_ext::{commit, rt};
 use reddb::application::{CheckoutInput, CheckoutTarget, CreateBranchInput, VcsUseCases};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;

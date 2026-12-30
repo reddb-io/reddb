@@ -1,4 +1,4 @@
-use crate::serde_json::Value as JsonValue;
+use crate::serde_json::{self, Value as JsonValue};
 pub use reddb_wire::redwire::queue::{
     QueueWaitOpenRequest, QueueWaitParseError, WAIT_CANCELLED_CODE, WAIT_EXCEEDS_CAP_CODE,
     WAIT_FAILED_CODE,

@@ -1842,6 +1842,7 @@ fn render_group_by_function_arg(arg: &Projection) -> Option<String> {
 mod tests {
     use super::*;
     use crate::ast::{AsOfClause, BinOp, CompareOp, ExpandOptions, TableSource};
+    use crate::parser::expr::is_duration_unit;
 
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;

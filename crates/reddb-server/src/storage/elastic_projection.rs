@@ -80,8 +80,11 @@ impl CompactProjRow {
     pub const fn absent(entity_id: u64) -> Self {
         Self {
             entity_id,
+            xmin: 0,
+            xmax: 0,
+            group_raw: 0,
             val_bits: [0; MAX_ELASTIC_AGG_SLOTS],
-            ..Default::default()
+            flags: 0,
         }
     }
     #[inline]

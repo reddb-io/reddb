@@ -128,7 +128,7 @@ use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
     CreateTableColumnInput, CreateTableInput, CreateTimeSeriesInput, CreateTimeSeriesPointInput,
-    CreateVectorInput, EntityUseCases, ExecuteQueryInput, NativeUseCases, SchemaUseCases,
+    CreateVectorInput, EntityUseCases, NativeUseCases, SchemaUseCases,
 };
 use reddb::json::{from_slice as json_from_slice, json, Value as JsonValue};
 use reddb::replication::cdc::{change_record_from_entity, ChangeOperation, ChangeRecord};

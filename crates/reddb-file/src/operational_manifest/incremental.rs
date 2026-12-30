@@ -42,7 +42,11 @@ impl<V: Vfs> OperationalManifest<V> {
             owner: self.clone(),
             file,
             source_len,
-            ..Default::default()
+            bytes: Vec::new(),
+            manifest: None,
+            invalidated: false,
+            head: None,
+            replay: None,
         }))
     }
 }

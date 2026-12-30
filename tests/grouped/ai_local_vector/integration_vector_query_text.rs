@@ -1,5 +1,5 @@
 use crate::runtime_ext::{exec, rt};
-use reddb::application::{CreateVectorInput, EntityUseCases, ExecuteQueryInput};
+use reddb::application::{CreateVectorInput, EntityUseCases};
 use reddb::runtime::ai::cdc_enrichment::CdcEnrichmentConsumer;
 use reddb::runtime::ai::local_embedding::{
     clear_local_embedding_backend_for_tests, install_local_embedding_backend,

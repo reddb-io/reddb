@@ -3,10 +3,9 @@ mod ui_bridge_helpers;
 
 use reddb_server::server::ui_bridge::{spawn_ui_bridge, UiBridgeConfig};
 use reddb_wire::redwire::{build_query_frame, MessageKind};
-use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use ui_bridge_helpers::{
-    anonymous_handshake, file_server, http_get, next_frame, send_frame, ws_request, TIMEOUT,
+    anonymous_handshake, file_server, http_get, next_frame, send_frame, ws_request,
 };
 
 #[tokio::test]

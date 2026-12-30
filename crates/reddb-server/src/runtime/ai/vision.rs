@@ -17,7 +17,7 @@ pub struct VisionResult {
     pub embedding: Option<Vec<f32>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VisionRequest {
     pub model: String,
     pub image_bytes: Vec<u8>,

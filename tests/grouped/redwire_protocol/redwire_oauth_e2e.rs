@@ -17,7 +17,7 @@ use reddb::wire::redwire::{
 };
 use reddb::RedDBRuntime;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 const AUDIENCE: &str = "reddb-redwire-test";

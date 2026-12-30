@@ -414,9 +414,94 @@ fn server_flags() -> Vec<FlagSchema> {
         bflag("no-log-file", "Disable rotating file logs (stderr only)"),
     ];
     flags.extend(http_limit_flags());
-    flags;
+    flags
+}
+
+fn replica_flags() -> Vec<FlagSchema> {
+    let mut flags =
+        vec![
+        flag(
+            "primary-addr",
+            "Primary gRPC address (e.g. http://primary:55055)",
+        )
+        .with_short('p'),
+        flag("path", "Local replica database file path")
+            .with_short('d')
+            .with_default("./data/reddb.rdb"),
+        flag(
+            "bind",
+            "Bind address (host:port) for the routed front-door or legacy single-transport mode",
+        )
+        .with_short('b'),
+        bflag("grpc", "Enable the gRPC API"),
+        bflag("http", "Serve the HTTP API"),
+        flag("grpc-bind", "Explicit gRPC bind address (host:port)"),
+        flag("http-bind", "Explicit HTTP bind address (host:port)"),
+        flag(
+            "wire-bind",
+            "Explicit wire bind address (host:port or unix:///path/to/socket)",
+        ),
+        storage_profile_flag(),
+        storage_packaging_flag(),
+        storage_preset_flag(),
+        flag(
+            "replica-count",
+            "Expected replica count for storage profile validation",
+        ),
+        bflag(
+            "managed-backup",
+            "Declare managed backup for storage profile validation",
+        ),
+        bflag(
+            "wal-retention",
+            "Declare WAL retention for storage profile validation",
+        ),
+        bflag("auth", "Enable authentication for this boot"),
+        bflag("require-auth", "Reject anonymous requests; implies --auth"),
+        bflag(
+            "vault",
+            "Enable encrypted auth vault (reserved pages in main .rdb file)",
+        ),
+        bflag("no-auth", "Hard-disable auth: anonymous access, ignores vault"),
+        flag("workers", "Worker thread count (default: auto-detect from CPUs)").with_short('w'),
+    ];
     flags.extend(http_limit_flags());
     flags
+}
+
+fn ui_flags() -> Vec<FlagSchema> {
+    vec![
+        bflag(
+            "server",
+            "Force the browser-served bridge path (skip the desktop deep link)",
+        ),
+        bflag(
+            "desktop",
+            "Force the desktop app via the redui:// deep link (no browser fallback)",
+        ),
+        flag(
+            "ui-dir",
+            "Directory to serve the UI bundle from (defaults to the built-in fixture)",
+        ),
+        flag(
+            "port",
+            "Loopback port for the bridge (0 / omit picks an ephemeral port)",
+        ),
+        flag(
+            "tls-ca",
+            "PEM CA bundle to trust for a reds:// target (on top of system roots)",
+        ),
+        flag(
+            "token",
+            "Bearer token (session/API key). Held by red and injected into the \
+             RedWire handshake — the UI never sees it (env: RED_UI_TOKEN)",
+        )
+        .with_short('t'),
+        bflag(
+            "no-browser",
+            "Do not open the default browser (also honoured via RED_UI_NO_BROWSER)",
+        ),
+    ]
 }
 
 fn vcs_flags() -> Vec<FlagSchema> {

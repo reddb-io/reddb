@@ -1,7 +1,7 @@
 use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
-    CreateVectorInput, ExecuteQueryInput, ExplainQueryInput, SearchSimilarInput,
+    CreateVectorInput, ExplainQueryInput, SearchSimilarInput,
 };
 use reddb::json::Value as JsonValue;
 use reddb::{

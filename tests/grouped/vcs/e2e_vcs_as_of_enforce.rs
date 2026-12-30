@@ -1,5 +1,5 @@
+use crate::runtime_ext::commit;
 use crate::runtime_ext::RuntimeTestExt;
-use crate::runtime_ext::{author, commit};
 use std::sync::Arc;
 
 use reddb::application::{AsOfSpec, CheckoutInput, CheckoutTarget, CreateBranchInput, VcsUseCases};

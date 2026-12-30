@@ -95,7 +95,7 @@ pub struct LogRoutingOverrides {
     pub slow_log: Option<LogDestination>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutToggles {
     pub dedicated_wal_dir: bool,
     pub dedicated_index_dir: bool,

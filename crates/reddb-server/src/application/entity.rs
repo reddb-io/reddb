@@ -203,13 +203,25 @@ pub struct CreateVectorInput {
     pub link_node: Option<NodeRef>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CreateDocumentInput {
     pub collection: String,
     pub body: JsonValue,
     pub metadata: Vec<(String, MetadataValue)>,
     pub node_links: Vec<NodeRef>,
     pub vector_links: Vec<VectorRef>,
+}
+
+impl Default for CreateDocumentInput {
+    fn default() -> Self {
+        Self {
+            collection: String::new(),
+            body: JsonValue::Null,
+            metadata: Vec::new(),
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

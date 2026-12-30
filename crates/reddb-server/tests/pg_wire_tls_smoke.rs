@@ -1,7 +1,6 @@
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::tls::generate_self_signed_cert;

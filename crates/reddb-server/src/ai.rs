@@ -4382,7 +4382,7 @@ pub struct OpenAiCompatUsage {
     pub total_tokens: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpenAiCompatChatRequest {
     pub api_base: String,
     pub api_key: String,

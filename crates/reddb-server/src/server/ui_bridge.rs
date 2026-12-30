@@ -25,7 +25,7 @@ pub struct UiBridgeConfig {
     pub auth_mode: super::ui_auth::UiAuthMode,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RemoteRedwireTarget {
     pub host: String,
     pub port: u16,
