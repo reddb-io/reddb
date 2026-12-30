@@ -197,7 +197,7 @@ fn query_execute(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRes
         req.headers,
         req.query,
     );
-    Some(server.handle_query_with_format(req.body.to_vec(), format))
+    Some(server.handle_query_with_http_context(req.body.to_vec(), format, req.headers, req.query))
 }
 
 fn query_explain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

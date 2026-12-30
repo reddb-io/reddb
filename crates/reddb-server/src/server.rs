@@ -433,6 +433,20 @@ struct ParsedQueryRequest {
     /// Optional positional `$N` bind parameters (#358), decoded into the
     /// Request module's transport-neutral vocabulary.
     params: Option<Vec<crate::runtime::query_request::ParamValue>>,
+    /// Additive ADR 0089 Step 4 client idempotency operation identifier.
+    pub operation_id: Option<String>,
+    /// Additive ADR 0089 Step 4 client-supplied operation creation timestamp (Unix ms).
+    pub operation_created_at_ms: Option<u64>,
+    /// Additive ADR 0089 Step 6 opt-in partial-region scatter posture.
+    pub allow_partial_regions: bool,
+    /// Additive ADR 0089 Step 3 opt-in physical range trace metadata.
+    pub range_trace: bool,
+    /// Additive ADR 0089 Step 6 minimum causal bookmark token.
+    pub min_bookmark: Option<String>,
+    /// Additive ADR 0089 Step 6 causal bookmark wait timeout in ms (clamped <= 30_000).
+    pub bookmark_wait_timeout_ms: Option<u64>,
+    /// Additive ADR 0089 Step 6 causal wait fallback ("wait_then_forward" | "fail_closed").
+    pub causal_fallback: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -208,7 +208,19 @@ impl RedDBServer {
         body: Vec<u8>,
         format: crate::presentation::query_result_toon::QueryResponseFormat,
     ) -> HttpResponse {
-        let request = match extract_query_request(&body) {
+        let empty_headers = BTreeMap::new();
+        let empty_query = BTreeMap::new();
+        self.handle_query_with_http_context(body, format, &empty_headers, &empty_query)
+    }
+
+    pub(crate) fn handle_query_with_http_context(
+        &self,
+        body: Vec<u8>,
+        format: crate::presentation::query_result_toon::QueryResponseFormat,
+        headers: &BTreeMap<String, String>,
+        query_params: &BTreeMap<String, String>,
+    ) -> HttpResponse {
+        let request = match extract_query_request_with_http_context(&body, headers, query_params) {
             Ok(request) => request,
             Err(response) => return response,
         };
@@ -218,12 +230,30 @@ impl RedDBServer {
             capabilities,
             commit_policy,
             params,
+            operation_id,
+            operation_created_at_ms,
+            allow_partial_regions,
+            range_trace,
+            min_bookmark,
+            bookmark_wait_timeout_ms,
+            causal_fallback,
         } = request;
+        let request_options = crate::runtime::QueryRequestOptions {
+            operation_id,
+            operation_created_at_ms,
+            allow_partial_regions,
+            range_trace,
+            min_bookmark,
+            bookmark_wait_timeout_ms,
+            causal_fallback,
+        };
         let stream_ask = is_stream_ask_query(&query);
         let params = params.unwrap_or_default();
 
         let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
             .then(std::time::Instant::now);
+        let metadata_scope =
+            crate::runtime::QueryExecutionMetadataScope::enter(request_options.clone());
         let executor =
             QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
 
@@ -287,12 +317,20 @@ impl RedDBServer {
                 executor.execute(sql_req)
             };
         if let Some(started) = started {
+            let active_operation_id = crate::runtime::current_query_request_options()
+                .and_then(|options| options.operation_id);
             tracing::trace!(
                 target: "reddb::http::query",
                 engine_us = started.elapsed().as_micros() as u64,
+                operation_id = active_operation_id.as_deref().unwrap_or(""),
                 "query execution finished"
             );
         }
+        let mut envelope_metadata = metadata_scope.finish();
+        if !request_options.range_trace {
+            envelope_metadata.range_trace = None;
+        }
+        let envelope_metadata_ref = (!envelope_metadata.is_empty()).then_some(&envelope_metadata);
 
         match exec_result {
             Ok(result) => {
@@ -309,6 +347,7 @@ impl RedDBServer {
                     return response;
                 }
                 if result.statement_type == "select" {
+                    use crate::presentation::query_result_json::write_http_query_json_with_metadata;
                     use crate::presentation::query_result_toon::{
                         write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
                     };
@@ -323,14 +362,13 @@ impl RedDBServer {
                         Vec::new()
                     };
                     return match self.runtime.serialize_query_json_with(|out| match format {
-                        QueryResponseFormat::Json => {
-                            crate::presentation::query_result_json::write_http_query_json(
-                                &result,
-                                &entity_types,
-                                &capabilities,
-                                out,
-                            )
-                        }
+                        QueryResponseFormat::Json => write_http_query_json_with_metadata(
+                            &result,
+                            &entity_types,
+                            &capabilities,
+                            envelope_metadata_ref,
+                            out,
+                        ),
                         QueryResponseFormat::Toon => {
                             write_runtime_query_toon(&result, &entity_types, &capabilities, out)
                         }
@@ -359,6 +397,7 @@ impl RedDBServer {
                 }
                 // Acknowledgements follow committed DML/DDL. Do not turn a
                 // successful write into a late memory-admission failure.
+                use crate::presentation::query_result_json::write_runtime_query_json_with_metadata;
                 use crate::presentation::query_result_toon::{
                     write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
                 };
@@ -367,14 +406,13 @@ impl RedDBServer {
                     QueryResponseFormat::Toon | QueryResponseFormat::Toonl => 128,
                 });
                 match format {
-                    QueryResponseFormat::Json => {
-                        crate::presentation::query_result_json::write_runtime_query_json(
-                            &result,
-                            &entity_types,
-                            &capabilities,
-                            &mut body,
-                        )
-                    }
+                    QueryResponseFormat::Json => write_runtime_query_json_with_metadata(
+                        &result,
+                        &entity_types,
+                        &capabilities,
+                        envelope_metadata_ref,
+                        &mut body,
+                    ),
                     QueryResponseFormat::Toon => {
                         write_runtime_query_toon(&result, &entity_types, &capabilities, &mut body)
                     }
@@ -5174,5 +5212,101 @@ mod tests {
         assert_eq!(json_resp.status, 200);
         assert_eq!(json_resp.content_type, "application/json");
         assert!(body_str(&json_resp).starts_with('{'));
+    }
+
+    #[test]
+    fn http_query_route_accepts_additive_headers_query_and_fails_closed_on_invalid_inputs() {
+        let server = make_server();
+        let json_headers = || {
+            let mut h = BTreeMap::new();
+            h.insert("content-type".to_string(), "application/json".to_string());
+            h
+        };
+
+        // 1. Default request emits neither range_trace nor freshness.
+        let default_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/query".to_string(),
+            query: BTreeMap::new(),
+            headers: json_headers(),
+            body: br#"{"query":"SELECT 1 AS n"}"#.to_vec(),
+        });
+        assert_eq!(default_resp.status, 200, "{}", body_str(&default_resp));
+        let default_body = body_str(&default_resp);
+        assert!(!default_body.contains("\"range_trace\""));
+        assert!(!default_body.contains("\"freshness\""));
+        assert!(crate::runtime::current_query_request_options().is_none());
+
+        // 2. Additive JSON fields + headers + ?range_trace=true route cleanly on both paths.
+        let mut headers = json_headers();
+        headers.insert("x-reddb-operation-id".to_string(), "op-http-1".to_string());
+        headers.insert(
+            "x-reddb-allow-partial-regions".to_string(),
+            "true".to_string(),
+        );
+        headers.insert("x-reddb-range-trace".to_string(), "true".to_string());
+        headers.insert("x-reddb-min-bookmark".to_string(), "rbm2:hdr".to_string());
+        let mut query = BTreeMap::new();
+        query.insert("range_trace".to_string(), "true".to_string());
+
+        for path in ["/query", "/v1/query"] {
+            let ok_resp = server.route(HttpRequest {
+                method: "POST".to_string(),
+                path: path.to_string(),
+                query: query.clone(),
+                headers: headers.clone(),
+                body: br#"{
+                    "query": "SELECT 1 AS n",
+                    "operation_created_at_ms": 1700000000000,
+                    "bookmark_wait_timeout_ms": 90000,
+                    "causal_fallback": "fail_closed"
+                }"#
+                .to_vec(),
+            });
+            assert_eq!(ok_resp.status, 200, "{path}: {}", body_str(&ok_resp));
+            assert!(crate::runtime::current_query_request_options().is_none());
+        }
+
+        // 3. Invalid headers, query params, and JSON additive fields return 400 fail-closed.
+        let mut bad_headers = json_headers();
+        bad_headers.insert("x-reddb-range-trace".to_string(), "not-a-bool".to_string());
+        let bad_header_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/query".to_string(),
+            query: BTreeMap::new(),
+            headers: bad_headers,
+            body: br#"{"query":"SELECT 1"}"#.to_vec(),
+        });
+        assert_eq!(
+            bad_header_resp.status,
+            400,
+            "{}",
+            body_str(&bad_header_resp)
+        );
+
+        let mut bad_query = BTreeMap::new();
+        bad_query.insert("range_trace".to_string(), "maybe".to_string());
+        let bad_query_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/query".to_string(),
+            query: bad_query,
+            headers: json_headers(),
+            body: br#"{"query":"SELECT 1"}"#.to_vec(),
+        });
+        assert_eq!(bad_query_resp.status, 400, "{}", body_str(&bad_query_resp));
+
+        let bad_fallback_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/query".to_string(),
+            query: BTreeMap::new(),
+            headers: json_headers(),
+            body: br#"{"query":"SELECT 1","causal_fallback":"silently_ignore"}"#.to_vec(),
+        });
+        assert_eq!(
+            bad_fallback_resp.status,
+            400,
+            "{}",
+            body_str(&bad_fallback_resp)
+        );
     }
 }
