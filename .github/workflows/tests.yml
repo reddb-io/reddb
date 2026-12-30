@@ -30,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - &node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         if: runner.environment == 'self-hosted'
         with:
           node-version: '22'
@@ -46,7 +46,7 @@ jobs:
         with:
           version: '28.3'
       - &mold
-        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36
+        uses: rui314/setup-mold@994fdadcbca47d3bda98b229de2e82f050bd4bdf
       - &sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
@@ -54,7 +54,7 @@ jobs:
           shared-key: ubuntu-tests-nodebug-v2
           save-if: false
       - &nextest
-        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786
         with:
           tool: nextest@0.9.150
       - name: Archive library and binary tests
