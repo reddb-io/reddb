@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::memory_buffers::QueryBufferError;
 use hmac::{Hmac, KeyInit, Mac};
 use reddb_types::encoding::base64::Base64;
 use sha2::Sha256;
@@ -427,12 +428,8 @@ pub(super) fn get(
         JsonValue::Array(rows.into_iter().map(JsonValue::Object).collect())
     };
     let body = rt.serialize_query_json(&value).map_err(|err| match err {
-        crate::runtime::memory_buffers::QueryBufferError::ResultLimit => {
-            json_error(413, "REST result too large")
-        }
-        crate::runtime::memory_buffers::QueryBufferError::MemoryBudget => {
-            json_error(507, "REST memory budget exceeded")
-        }
+        QueryBufferError::ResultLimit => json_error(413, "REST result too large"),
+        QueryBufferError::MemoryBudget => json_error(507, "REST memory budget exceeded"),
     })?;
     let response = HttpResponse { body, ..empty(200) };
     if let Some(cursor) = next {

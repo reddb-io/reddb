@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::engine::{Page, PageType};
 
 impl UnifiedStore {
     pub fn update_physical_file_header(
@@ -31,17 +32,14 @@ impl UnifiedStore {
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
 
         let data = reddb_file::encode_native_collection_roots_page(roots);
         let checksum = reddb_file::native_store_page_checksum(&data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);
@@ -85,17 +83,14 @@ impl UnifiedStore {
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
 
         let data = reddb_file::encode_native_manifest_summary_page(sequence, events);
         let checksum = reddb_file::native_store_page_checksum(&data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);
@@ -141,17 +136,14 @@ impl UnifiedStore {
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
 
         let data = reddb_file::encode_native_registry_summary_page(summary);
         let checksum = reddb_file::native_store_page_checksum(&data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);

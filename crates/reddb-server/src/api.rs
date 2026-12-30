@@ -1,3 +1,9 @@
+use crate::storage::backend::{AtomicRemoteBackend, RemoteBackend};
+use crate::storage::layout::TieredLayoutPaths;
+use crate::storage::unified::devx::DevXError;
+use crate::storage::StoreError;
+use reddb_engine::catalog::enforcement::ContractError;
+use reddb_engine::catalog::schema::ContractExpressionError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -189,8 +195,8 @@ pub struct RedDBOptions {
     pub feature_gates: CapabilitySet,
     pub force_create: bool,
     pub metadata: BTreeMap<String, String>,
-    pub remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
-    pub remote_backend_atomic: Option<Arc<dyn crate::storage::backend::AtomicRemoteBackend>>,
+    pub remote_backend: Option<Arc<dyn RemoteBackend>>,
+    pub remote_backend_atomic: Option<Arc<dyn AtomicRemoteBackend>>,
     pub remote_key: Option<String>,
     #[doc(hidden)]
     pub remote_bootstrap_key: Option<String>,
@@ -517,7 +523,7 @@ impl RedDBOptions {
 
     pub fn with_remote_backend(
         mut self,
-        backend: Arc<dyn crate::storage::backend::RemoteBackend>,
+        backend: Arc<dyn RemoteBackend>,
         key: impl Into<String>,
     ) -> Self {
         self.remote_backend = Some(backend);
@@ -525,10 +531,7 @@ impl RedDBOptions {
         self
     }
 
-    pub fn with_atomic_remote_backend(
-        mut self,
-        backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
-    ) -> Self {
+    pub fn with_atomic_remote_backend(mut self, backend: Arc<dyn AtomicRemoteBackend>) -> Self {
         self.remote_backend_atomic = Some(backend);
         self
     }
@@ -684,15 +687,9 @@ impl RedDBOptions {
         Ok(self)
     }
 
-    pub fn resolve_tiered_layout(
-        &self,
-    ) -> Option<(PathBuf, crate::storage::layout::TieredLayoutPaths)> {
+    pub fn resolve_tiered_layout(&self) -> Option<(PathBuf, TieredLayoutPaths)> {
         let data_path = self.data_path.clone()?;
-        let paths = crate::storage::layout::TieredLayoutPaths::new(
-            &data_path,
-            self.layout,
-            self.layout_overrides.clone(),
-        );
+        let paths = TieredLayoutPaths::new(&data_path, self.layout, self.layout_overrides.clone());
         Some((data_path, paths))
     }
 
@@ -957,43 +954,37 @@ impl From<crate::storage::wal::TxError> for RedDBError {
     }
 }
 
-impl From<reddb_engine::catalog::enforcement::ContractError> for RedDBError {
+impl From<ContractError> for RedDBError {
     fn from(error: reddb_engine::catalog::enforcement::ContractError) -> Self {
         match error {
-            reddb_engine::catalog::enforcement::ContractError::Query(message) => {
-                Self::Query(message)
-            }
-            reddb_engine::catalog::enforcement::ContractError::InvalidOperation(message) => {
-                Self::InvalidOperation(message)
-            }
+            ContractError::Query(message) => Self::Query(message),
+            ContractError::InvalidOperation(message) => Self::InvalidOperation(message),
         }
     }
 }
 
-impl From<reddb_engine::catalog::schema::ContractExpressionError> for RedDBError {
+impl From<ContractExpressionError> for RedDBError {
     fn from(error: reddb_engine::catalog::schema::ContractExpressionError) -> Self {
         Self::Query(error.message)
     }
 }
 
-impl From<crate::storage::StoreError> for RedDBError {
+impl From<StoreError> for RedDBError {
     fn from(err: crate::storage::StoreError) -> Self {
         match err {
-            crate::storage::StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
-            err @ crate::storage::StoreError::TooLargeToReplicate { .. } => {
-                Self::InvalidOperation(err.to_string())
-            }
+            StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
+            err @ StoreError::TooLargeToReplicate { .. } => Self::InvalidOperation(err.to_string()),
             other => Self::Catalog(other.to_string()),
         }
     }
 }
 
-impl From<crate::storage::unified::devx::DevXError> for RedDBError {
+impl From<DevXError> for RedDBError {
     fn from(err: crate::storage::unified::devx::DevXError) -> Self {
         match err {
-            crate::storage::unified::devx::DevXError::Validation(msg) => Self::InvalidConfig(msg),
-            crate::storage::unified::devx::DevXError::Storage(msg) => Self::Engine(msg),
-            crate::storage::unified::devx::DevXError::NotFound(msg) => Self::NotFound(msg),
+            DevXError::Validation(msg) => Self::InvalidConfig(msg),
+            DevXError::Storage(msg) => Self::Engine(msg),
+            DevXError::NotFound(msg) => Self::NotFound(msg),
         }
     }
 }

@@ -1,15 +1,14 @@
 use super::*;
 use crate::api::RedDBOptions;
 use crate::runtime::index_store::hash_index_key;
+use crate::storage::profile::StorageDeployPreset;
 use reddb_types::Value;
 use std::path::Path;
 
 fn open(path: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     crate::storage::RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options)

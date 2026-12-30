@@ -2,7 +2,23 @@ use super::execution_context::current_connection_id;
 use super::memory_admission::CheckpointBoundary;
 use super::tree_writer::TreeWriter;
 use super::*;
+use crate::application::collection_contract_enforcer::RowConstraintGuard;
+use crate::application::entity::{AppliedEntityMutation, AutocommitUpdate};
+use crate::catalog::{CollectionModel, SubscriptionOperation};
+use crate::replication::cdc::ChangeOperation;
 use crate::replication::cdc::ChangeRecord;
+use crate::runtime::lock_order::CollectionLocks;
+use crate::runtime::lock_order::CollectionTopology;
+use crate::runtime::lock_order::{HeldCollectionLocks, LocksBeforeKeys, TopologyRead};
+use crate::runtime::queue_wait_registry::QueueWaitRegistry;
+use crate::storage::transaction::snapshot::ClosedVersion;
+use crate::storage::transaction::snapshot::Snapshot;
+use crate::storage::transaction::snapshot::SnapshotManager;
+use crate::storage::transaction::snapshot::{SnapshotRetentionGuard, TxnContext, Xid};
+use crate::storage::transaction::IsolationLevel;
+use crate::storage::unified::DeferredStoreWalActions;
+use crate::storage::EntityKind;
+use std::collections::BTreeMap;
 
 thread_local! {
     #[cfg(test)]
@@ -96,7 +112,7 @@ impl RedDBRuntime {
 }
 
 struct GraphInsertWriter {
-    manager: std::sync::Arc<crate::storage::transaction::snapshot::SnapshotManager>,
+    manager: std::sync::Arc<SnapshotManager>,
     xid: u64,
     finished: bool,
 }
@@ -145,7 +161,7 @@ struct DeferredUpdate {
     old_id: EntityId,
     new_id: EntityId,
     previous_xmax: u64,
-    update: Arc<crate::application::entity::AutocommitUpdate>,
+    update: Arc<AutocommitUpdate>,
     committed: bool,
 }
 
@@ -171,16 +187,13 @@ impl Drop for DeferredUpdate {
 }
 
 enum LocksOfDelete {
-    All(crate::runtime::lock_order::CollectionLocks),
-    Rows(crate::runtime::lock_order::LocksBeforeKeys),
+    All(CollectionLocks),
+    Rows(LocksBeforeKeys),
 }
 
 struct HeldLocksOfDelete<'a> {
-    _all: Option<crate::runtime::lock_order::HeldCollectionLocks<'a>>,
-    _rows: Option<(
-        Option<crate::application::collection_contract_enforcer::RowConstraintGuard<'a>>,
-        crate::runtime::lock_order::TopologyRead<'a>,
-    )>,
+    _all: Option<HeldCollectionLocks<'a>>,
+    _rows: Option<(Option<RowConstraintGuard<'a>>, TopologyRead<'a>)>,
 }
 
 impl LocksOfDelete {
@@ -283,7 +296,7 @@ impl DeferredUpdates {
         Self
     }
 
-    fn note_logged(&self, snapshots: &crate::storage::transaction::snapshot::SnapshotManager) {
+    fn note_logged(&self, snapshots: &SnapshotManager) {
         DEFERRED_UPDATES.with(|slot| {
             for pending in slot.borrow().as_ref().expect("update WAL scope") {
                 snapshots.note_logged(pending.update.xid);
@@ -364,8 +377,8 @@ pub(crate) fn autocommit_update_capture_available() -> bool {
 
 pub(crate) fn publish_autocommit_update(
     runtime: &RedDBRuntime,
-    item: &crate::application::entity::AppliedEntityMutation,
-    update: &Arc<crate::application::entity::AutocommitUpdate>,
+    item: &AppliedEntityMutation,
+    update: &Arc<AutocommitUpdate>,
 ) {
     if UnifiedStore::deferred_store_wal_capture_active() {
         DEFERRED_UPDATES.with(|slot| {
@@ -443,10 +456,10 @@ impl Drop for DmlWalCapture {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OpenXid(crate::storage::transaction::snapshot::Xid);
+pub struct OpenXid(Xid);
 
 impl OpenXid {
-    pub(crate) fn for_bookkeeping(self) -> crate::storage::transaction::snapshot::Xid {
+    pub(crate) fn for_bookkeeping(self) -> Xid {
         self.0
     }
 }
@@ -470,7 +483,7 @@ impl RedDBRuntime {
         collection: &str,
     ) -> RedDBResult<(
         super::execution_context::SnapshotContext,
-        crate::storage::transaction::snapshot::SnapshotRetentionGuard,
+        SnapshotRetentionGuard,
     )> {
         self.vcs_writer_epoch(collection)?;
         let (mut context, retention) = self.native_read_snapshot()?;
@@ -508,11 +521,11 @@ impl RedDBRuntime {
             let row = old.logical_id();
             entity.set_logical_id(row);
             if let (
-                crate::storage::EntityKind::TableRow {
+                EntityKind::TableRow {
                     row_id: destination,
                     ..
                 },
-                crate::storage::EntityKind::TableRow { row_id: source, .. },
+                EntityKind::TableRow { row_id: source, .. },
             ) = (&mut entity.kind, &old.kind)
             {
                 *destination = *source;
@@ -755,9 +768,7 @@ impl RedDBRuntime {
                     .db
                     .snapshot()
                     .collection_contract_arc(&query.table)
-                    .is_some_and(|c| {
-                        c.declared_model == crate::catalog::CollectionModel::Document
-                    }));
+                    .is_some_and(|c| c.declared_model == CollectionModel::Document));
         if is_document_insert {
             self.with_insert_writer(Some(query), None, f)
         } else if Self::is_vector_batch(query)
@@ -798,7 +809,7 @@ impl RedDBRuntime {
     pub(crate) fn rollback_connection(
         &self,
         connection_id: u64,
-    ) -> RedDBResult<Option<crate::storage::transaction::snapshot::TxnContext>> {
+    ) -> RedDBResult<Option<TxnContext>> {
         let undo = self.revive_pending_versioned_updates(connection_id);
         self.revive_pending_tombstones(connection_id);
         let context = self.inner.transaction_state.rollback(connection_id);
@@ -1134,7 +1145,7 @@ impl RedDBRuntime {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
                 &query.table,
-                crate::catalog::SubscriptionOperation::Insert,
+                SubscriptionOperation::Insert,
             )
     }
 
@@ -1142,7 +1153,7 @@ impl RedDBRuntime {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
                 &query.table,
-                crate::catalog::SubscriptionOperation::Update,
+                SubscriptionOperation::Update,
             )
     }
 
@@ -1150,7 +1161,7 @@ impl RedDBRuntime {
         !query.suppress_events
             && self.collection_has_event_subscriptions_for_operation(
                 &query.table,
-                crate::catalog::SubscriptionOperation::Delete,
+                SubscriptionOperation::Delete,
             )
     }
 
@@ -1206,7 +1217,7 @@ impl RedDBRuntime {
             .write()
             .remove(&conn_id)
             .unwrap_or_default();
-        let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+        let mut actions = DeferredStoreWalActions::default();
         for (xid, group) in groups {
             if !self.snapshot_manager().is_aborted(xid) {
                 actions.extend(group);
@@ -1229,8 +1240,8 @@ impl RedDBRuntime {
     fn xid_conflicts_with_snapshot(
         &self,
         xid: crate::storage::transaction::snapshot::Xid,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+        snapshot: &Snapshot,
+        own_xids: &std::collections::HashSet<Xid>,
     ) -> bool {
         !own_xids.contains(&xid)
             && (xid > snapshot.xid || snapshot.in_progress.contains(&xid))
@@ -1270,17 +1281,12 @@ impl RedDBRuntime {
     fn closed_in_table_since(
         &self,
         collection: &str,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
-    ) -> Option<
-        Vec<(
-            crate::storage::transaction::snapshot::Xid,
-            crate::storage::transaction::snapshot::ClosedVersion,
-        )>,
-    > {
+        snapshot: &Snapshot,
+        own_xids: &HashSet<Xid>,
+    ) -> Option<Vec<(Xid, ClosedVersion)>> {
         self.db()
             .collection_contract_arc(collection)
-            .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TABLE)?;
+            .filter(|contract| contract.declared_model == CollectionModel::TABLE)?;
         self.snapshot_manager().closed_by_others_since(
             snapshot,
             own_xids,
@@ -1292,13 +1298,7 @@ impl RedDBRuntime {
     fn marks_found_by_open_writers(
         &self,
         collection: &str,
-    ) -> HashMap<
-        (
-            crate::storage::EntityId,
-            crate::storage::transaction::snapshot::Xid,
-        ),
-        crate::storage::transaction::snapshot::Xid,
-    > {
+    ) -> HashMap<(crate::storage::EntityId, Xid), Xid> {
         let mut found = HashMap::new();
         for updates in self.inner.pending_versioned_updates.read().values() {
             for (name, old_id, _, xid, previous, _) in updates {
@@ -1321,8 +1321,8 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         written: &[&WrittenRow],
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &HashSet<crate::storage::transaction::snapshot::Xid>,
+        snapshot: &Snapshot,
+        own_xids: &HashSet<Xid>,
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
@@ -1463,8 +1463,8 @@ impl RedDBRuntime {
     pub(crate) fn check_table_row_write_conflicts(
         &self,
         conn_id: u64,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+        snapshot: &Snapshot,
+        own_xids: &std::collections::HashSet<Xid>,
         isolation: crate::storage::transaction::IsolationLevel,
     ) -> RedDBResult<()> {
         let mut written = Vec::new();
@@ -1500,7 +1500,7 @@ impl RedDBRuntime {
                 });
             }
         }
-        let mut by_collection = std::collections::BTreeMap::<&str, Vec<&WrittenRow>>::new();
+        let mut by_collection = BTreeMap::<&str, Vec<&WrittenRow>>::new();
         for row in &written {
             by_collection.entry(&row.collection).or_default().push(row);
         }
@@ -1509,7 +1509,7 @@ impl RedDBRuntime {
             self.check_rows_written_by_others(collection, rows, snapshot, own_xids)?;
         }
 
-        let serializable = isolation == crate::storage::transaction::IsolationLevel::Serializable;
+        let serializable = isolation == IsolationLevel::Serializable;
         let serializable_write_set: HashSet<_> = written
             .iter()
             .filter(|_| serializable)
@@ -1545,7 +1545,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn lock_written_keys(&self, conn_id: u64) -> WrittenKeys {
-        let mut keys = std::collections::BTreeMap::<_, Vec<_>>::new();
+        let mut keys = BTreeMap::<_, Vec<_>>::new();
         if let Some(pending) = self.inner.pending_kv_keys.read().get(&conn_id) {
             for (_, collection, key) in pending {
                 keys.entry(collection.clone())
@@ -1572,8 +1572,8 @@ impl RedDBRuntime {
     pub(super) fn check_key_write_conflicts(
         &self,
         written: &WrittenKeys,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+        snapshot: &Snapshot,
+        own_xids: &std::collections::HashSet<Xid>,
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         for (collection, keys) in &written.keys {
@@ -1609,8 +1609,8 @@ impl RedDBRuntime {
     pub(crate) fn check_queue_dedup_write_conflicts(
         &self,
         conn_id: u64,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-        own_xids: &std::collections::HashSet<crate::storage::transaction::snapshot::Xid>,
+        snapshot: &Snapshot,
+        own_xids: &std::collections::HashSet<Xid>,
     ) -> RedDBResult<()> {
         let pending = self.inner.pending_queue_dedup.read();
         for pushed in pending.get(&conn_id).into_iter().flatten() {
@@ -1718,10 +1718,7 @@ impl RedDBRuntime {
         }
     }
 
-    pub(crate) fn topologies_of_updates(
-        &self,
-        conn_id: u64,
-    ) -> Vec<crate::runtime::lock_order::CollectionTopology> {
+    pub(crate) fn topologies_of_updates(&self, conn_id: u64) -> Vec<CollectionTopology> {
         let updates = self.inner.pending_versioned_updates.read();
         let collections: std::collections::BTreeSet<&String> = updates
             .get(&conn_id)
@@ -1857,7 +1854,7 @@ impl RedDBRuntime {
             store.context_index().remove_entity(id);
             self.invalidate_result_cache_for_table(&collection);
             if self.primary_replication().is_none() {
-                let delete = crate::replication::cdc::ChangeOperation::Delete;
+                let delete = ChangeOperation::Delete;
                 self.note_deleted_tenants(delete, &collection, &[id]);
                 self.inner.cdc.emit(delete, &collection, id.raw(), "entity");
             }
@@ -1898,9 +1895,7 @@ impl RedDBRuntime {
         }
     }
 
-    pub fn queue_wait_registry(
-        &self,
-    ) -> std::sync::Arc<crate::runtime::queue_wait_registry::QueueWaitRegistry> {
+    pub fn queue_wait_registry(&self) -> std::sync::Arc<QueueWaitRegistry> {
         self.inner.queue_wait_registry.clone()
     }
 
@@ -2028,7 +2023,7 @@ impl RedDBRuntime {
         revived
     }
 
-    pub fn current_snapshot(&self) -> crate::storage::transaction::snapshot::Snapshot {
+    pub fn current_snapshot(&self) -> Snapshot {
         self.inner
             .transaction_state
             .current_snapshot(current_connection_id())
@@ -2041,10 +2036,7 @@ impl RedDBRuntime {
             .map(OpenXid)
     }
 
-    pub(crate) fn write_xid(
-        &self,
-        collection: &str,
-    ) -> Option<crate::storage::transaction::snapshot::Xid> {
+    pub(crate) fn write_xid(&self, collection: &str) -> Option<Xid> {
         let xid = self
             .inner
             .transaction_state
@@ -2053,13 +2045,9 @@ impl RedDBRuntime {
         Some(xid)
     }
 
-    pub(crate) fn write_xid_closing<I>(
-        &self,
-        collection: &str,
-        closes: I,
-    ) -> Option<crate::storage::transaction::snapshot::Xid>
+    pub(crate) fn write_xid_closing<I>(&self, collection: &str, closes: I) -> Option<Xid>
     where
-        I: IntoIterator<Item = crate::storage::transaction::snapshot::ClosedVersion>,
+        I: IntoIterator<Item = ClosedVersion>,
         I::IntoIter: ExactSizeIterator,
     {
         let xid = self
@@ -2080,9 +2068,7 @@ impl RedDBRuntime {
         if self
             .db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::TABLE
-            })
+            .is_some_and(|contract| contract.declared_model == CollectionModel::TABLE)
         {
             indexes.begin_listed_mutation(collection)
         } else {
@@ -2093,7 +2079,7 @@ impl RedDBRuntime {
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
-        applied: &[crate::application::entity::AppliedEntityMutation],
+        applied: &[AppliedEntityMutation],
     ) -> Option<super::index_store::IndexedMutationGuard<'_>> {
         let first = applied
             .iter()
@@ -2119,18 +2105,15 @@ impl RedDBRuntime {
         self.inner.transaction_state.in_transaction(conn_id)
     }
 
-    pub fn snapshot_manager(&self) -> Arc<crate::storage::transaction::snapshot::SnapshotManager> {
+    pub fn snapshot_manager(&self) -> Arc<SnapshotManager> {
         self.inner.transaction_state.snapshot_manager()
     }
 
-    pub(crate) fn mvcc_vacuum_cutoff_xid(&self) -> crate::storage::transaction::snapshot::Xid {
+    pub(crate) fn mvcc_vacuum_cutoff_xid(&self) -> Xid {
         self.mvcc_cutoff_xid(true)
     }
 
-    pub(crate) fn mvcc_vacuum_cutoff_xid_for(
-        &self,
-        collection: &str,
-    ) -> RedDBResult<crate::storage::transaction::snapshot::Xid> {
+    pub(crate) fn mvcc_vacuum_cutoff_xid_for(&self, collection: &str) -> RedDBResult<Xid> {
         let addressable_by_as_of = collection != super::control_events::CONTROL_EVENTS_COLLECTION
             && (collection.starts_with("red_")
                 || collection.starts_with("red.")
@@ -2138,10 +2121,7 @@ impl RedDBRuntime {
         Ok(self.mvcc_cutoff_xid(addressable_by_as_of))
     }
 
-    fn mvcc_cutoff_xid(
-        &self,
-        honor_commit_pins: bool,
-    ) -> crate::storage::transaction::snapshot::Xid {
+    fn mvcc_cutoff_xid(&self, honor_commit_pins: bool) -> Xid {
         let manager = self.inner.transaction_state.snapshot_manager();
         let next_xid = manager.peek_next_xid();
         let mut cutoff = next_xid;
@@ -2160,9 +2140,7 @@ impl RedDBRuntime {
         cutoff
     }
 
-    pub fn current_txn_own_xids(
-        &self,
-    ) -> std::collections::HashSet<crate::storage::transaction::snapshot::Xid> {
+    pub fn current_txn_own_xids(&self) -> std::collections::HashSet<Xid> {
         self.inner
             .transaction_state
             .own_xids(current_connection_id())

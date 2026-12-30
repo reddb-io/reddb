@@ -1,4 +1,6 @@
 use super::*;
+use crate::replication::ReplicationRole;
+use reddb_wire::replication::{RejoinRewindConfirmation, RejoinRewindConfirmationReply};
 
 impl RedDBServer {
     pub(crate) fn handle_replication_status(&self) -> HttpResponse {
@@ -22,10 +24,10 @@ impl RedDBServer {
             }),
         );
         match self.runtime.replication_role() {
-            crate::replication::ReplicationRole::Standalone => {
+            ReplicationRole::Standalone => {
                 object.insert("role".to_string(), JsonValue::String("standalone".into()));
             }
-            crate::replication::ReplicationRole::Primary => {
+            ReplicationRole::Primary => {
                 object.insert("role".to_string(), JsonValue::String("primary".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(true));
                 object.insert(
@@ -161,7 +163,7 @@ impl RedDBServer {
                     object.insert("slots".to_string(), JsonValue::Array(slots));
                 }
             }
-            crate::replication::ReplicationRole::Replica { primary_addr } => {
+            ReplicationRole::Replica { primary_addr } => {
                 object.insert("role".to_string(), JsonValue::String("replica".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(false));
                 object.insert(
@@ -243,7 +245,7 @@ impl RedDBServer {
     pub(crate) fn handle_admin_replication_confirm_rewind(&self, body: Vec<u8>) -> HttpResponse {
         if !matches!(
             self.runtime.write_gate().role(),
-            crate::replication::ReplicationRole::Replica { .. }
+            ReplicationRole::Replica { .. }
         ) {
             return json_error(409, "rejoin rewind confirmation only allowed on a replica");
         }
@@ -252,11 +254,10 @@ impl RedDBServer {
             return json_error(409, "replica is not waiting for a confirmed rejoin rewind");
         }
 
-        let confirmation =
-            match reddb_wire::replication::RejoinRewindConfirmation::decode_json(&body) {
-                Ok(confirmation) => confirmation,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+        let confirmation = match RejoinRewindConfirmation::decode_json(&body) {
+            Ok(confirmation) => confirmation,
+            Err(err) => return json_error(400, err.to_string()),
+        };
         let target_timeline = confirmation.target_timeline;
         let rewind_to_lsn = confirmation.rewind_to_lsn;
         if target_timeline == 0 {
@@ -288,10 +289,7 @@ impl RedDBServer {
             return json_error(500, error.to_string());
         }
 
-        let reply = reddb_wire::replication::RejoinRewindConfirmationReply::confirmed(
-            target_timeline,
-            rewind_to_lsn,
-        );
+        let reply = RejoinRewindConfirmationReply::confirmed(target_timeline, rewind_to_lsn);
         let value: JsonValue = crate::json::from_slice(&reply.encode_json())
             .unwrap_or_else(|_| crate::json!({ "ok": true }));
         json_response(200, value)

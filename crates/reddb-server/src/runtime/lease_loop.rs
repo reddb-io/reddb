@@ -1,3 +1,5 @@
+use crate::storage::backend::AtomicRemoteBackend;
+use crate::storage::DeployProfile;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -18,7 +20,7 @@ use crate::storage::unified::store::WalArchiveTap;
 
 pub struct LeaseBootPlan {
     store: Arc<LeaseStore>,
-    backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
+    backend: Arc<dyn AtomicRemoteBackend>,
     snapshot_publication: Option<Arc<SnapshotPublicationStore>>,
     restored: Option<RestoredStream>,
     holder_id: String,
@@ -65,15 +67,10 @@ fn prepare_lease_loop(
         })?;
     let store = Arc::new(LeaseStore::from_env(backend.clone()));
     let snapshot_publication = match options.storage_profile.deploy_profile {
-        crate::storage::DeployProfile::Embedded | crate::storage::DeployProfile::Serverless => {
-            Some(Arc::new(SnapshotPublicationStore::new(
-                backend.clone(),
-                database_key.clone(),
-            )))
-        }
-        crate::storage::DeployProfile::PrimaryReplica | crate::storage::DeployProfile::Cluster => {
-            None
-        }
+        DeployProfile::Embedded | DeployProfile::Serverless => Some(Arc::new(
+            SnapshotPublicationStore::new(backend.clone(), database_key.clone()),
+        )),
+        DeployProfile::PrimaryReplica | DeployProfile::Cluster => None,
     };
     if snapshot_publication.is_some() {
         verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
@@ -142,8 +139,7 @@ fn use_data_folder(
     head: &reddb_file::ServerlessSnapshotHead,
     local: &std::path::Path,
 ) -> RedDBResult<(bool, Option<RestoredStream>)> {
-    let single_file = options.storage_profile.deploy_profile
-        == crate::storage::DeployProfile::Embedded
+    let single_file = options.storage_profile.deploy_profile == DeployProfile::Embedded
         && matches!(copy, lease_files::RemoteCopy::Snapshot(_));
     match lease_files::prepare_data_folder(copy, head, local, single_file, single_file) {
         Ok(stream) => {
@@ -465,7 +461,7 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
 }
 
 pub fn verify_conditional_writes(
-    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
+    backend: &dyn AtomicRemoteBackend,
     probe_key: &str,
 ) -> RedDBResult<()> {
     let mut result = probe_conditional_writes(backend, probe_key);
@@ -482,10 +478,7 @@ pub fn verify_conditional_writes(
     result
 }
 
-fn probe_conditional_writes(
-    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
-    probe_key: &str,
-) -> RedDBResult<()> {
+fn probe_conditional_writes(backend: &dyn AtomicRemoteBackend, probe_key: &str) -> RedDBResult<()> {
     use crate::storage::backend::{BackendError, ConditionalPut};
     let internal = |err: BackendError| {
         crate::err!(

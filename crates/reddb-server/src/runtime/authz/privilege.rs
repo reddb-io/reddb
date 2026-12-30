@@ -4,6 +4,11 @@ use super::super::execution_context::{
 use super::super::spatial_read::spatial_target;
 use super::super::*;
 use super::policy_columns::*;
+use crate::auth::managed_config::{ManagedConfigDecision, ManagedConfigGate};
+use crate::auth::policies::EvalContext;
+use crate::runtime::execution_context::{SqlInsertScope, VisitorInsert};
+use crate::runtime::within_clause::ScopeOverride;
+use crate::storage::unified::entity::UnifiedEntity;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CollectionVerdict {
@@ -101,7 +106,7 @@ pub(in crate::runtime) fn keyed_read_permitted(
     key: &str,
     is_config: bool,
 ) -> bool {
-    if crate::runtime::execution_context::VisitorInsert::active() {
+    if VisitorInsert::active() {
         return false;
     }
     if auth_store.iam_authorization_enabled() {
@@ -473,10 +478,7 @@ pub(in crate::runtime) struct UniversalCollectionReader {
 }
 
 impl UniversalCollectionReader {
-    pub(in crate::runtime) fn admits_entity(
-        &self,
-        entity: &mut crate::storage::unified::entity::UnifiedEntity,
-    ) -> bool {
+    pub(in crate::runtime) fn admits_entity(&self, entity: &mut UnifiedEntity) -> bool {
         if let crate::storage::unified::entity::EntityData::Row(row) = &mut entity.data {
             if row.named.is_none() && row.schema.is_none() && !row.columns.is_empty() {
                 row.schema.clone_from(&self.schema);
@@ -806,7 +808,7 @@ fn allowed_for_every_tenant(
     policies: &[std::sync::Arc<crate::auth::policies::Policy>],
     action: &str,
     resource: &crate::auth::policies::ResourceRef,
-    context: &crate::auth::policies::EvalContext,
+    context: &EvalContext,
 ) -> bool {
     use crate::auth::policies::{evaluate, Decision, Policy};
     let policies: Vec<Policy> = policies
@@ -1004,7 +1006,7 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, collection)?;
         self.check_legacy_uuid_writable(collection)?;
-        if crate::runtime::execution_context::SqlInsertScope::covers(collection) {
+        if SqlInsertScope::covers(collection) {
             return Ok(());
         }
         let db = self.db();
@@ -1018,7 +1020,7 @@ impl RedDBRuntime {
         collection: &str,
         columns: impl Iterator<Item = &'a str>,
     ) -> RedDBResult<()> {
-        if crate::runtime::execution_context::SqlInsertScope::covers(collection) {
+        if SqlInsertScope::covers(collection) {
             return Ok(());
         }
         if current_auth_identity().is_some() {
@@ -1099,9 +1101,9 @@ impl RedDBRuntime {
         let collection =
             reddb_engine::storage::system_collection_names::canonical_or_self(collection);
         crate::bail_if!(
-            crate::runtime::execution_context::VisitorInsert::active()
+            VisitorInsert::active()
                 && (action != reddb_rql::ast::PolicyAction::Insert
-                    || !crate::runtime::execution_context::VisitorInsert::permits(collection)),
+                    || !VisitorInsert::permits(collection)),
             RedDBError::query("visitor operation denied by IAM policy")
         );
         if !crate::runtime::impl_kv::is_red_config_name(collection) {
@@ -1894,13 +1896,13 @@ impl RedDBRuntime {
             self.check_config_entries(&reads)?;
         }
         crate::bail_if!(
-            crate::runtime::execution_context::VisitorInsert::active()
+            VisitorInsert::active()
                 && (identity.is_none()
                     || !auth_store
                         .as_ref()
                         .is_some_and(|s| s.iam_authorization_enabled())
                     || !matches!(expr, QueryExpr::Insert(q)
-                    if crate::runtime::execution_context::VisitorInsert::permits(&q.table)
+                    if VisitorInsert::permits(&q.table)
                     && q.returning.is_none())),
             "visitor operation denied by IAM policy".into()
         );
@@ -3290,7 +3292,7 @@ impl RedDBRuntime {
         &self,
         auth_store: &Arc<crate::auth::store::AuthStore>,
         principal: &crate::auth::UserId,
-        ctx: &crate::auth::policies::EvalContext,
+        ctx: &EvalContext,
         table: &reddb_rql::ast::TableQuery,
     ) -> Result<(), String> {
         use crate::auth::{ColumnAccessRequest, ColumnDecisionEffect};
@@ -3455,18 +3457,15 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         let principal = caller_account(&username);
         let ctx = runtime_iam_context(role, &principal, tenant.as_deref());
-        let gate = crate::auth::managed_config::ManagedConfigGate::new(
-            self.inner.config_registry.as_ref(),
-        );
+        let gate = ManagedConfigGate::new(self.inner.config_registry.as_ref());
         match gate.check_red_config_write(&auth_store, &principal, &ctx, key) {
-            crate::auth::managed_config::ManagedConfigDecision::PassThrough { .. }
-            | crate::auth::managed_config::ManagedConfigDecision::Allow { .. } => Ok(()),
-            crate::auth::managed_config::ManagedConfigDecision::Deny { reason, .. } => {
-                Err(crate::err!(
-                    Query,
-                    "permission denied: managed config mutation blocked for `{key}`: {reason}"
-                ))
+            ManagedConfigDecision::PassThrough { .. } | ManagedConfigDecision::Allow { .. } => {
+                Ok(())
             }
+            ManagedConfigDecision::Deny { reason, .. } => Err(crate::err!(
+                Query,
+                "permission denied: managed config mutation blocked for `{key}`: {reason}"
+            )),
         }
     }
 
@@ -3671,10 +3670,7 @@ impl RedDBRuntime {
         self.check_scope_tenant_privilege(target)
     }
 
-    pub(crate) fn check_scope_override_privilege(
-        &self,
-        scope: &crate::runtime::within_clause::ScopeOverride,
-    ) -> RedDBResult<()> {
+    pub(crate) fn check_scope_override_privilege(&self, scope: &ScopeOverride) -> RedDBResult<()> {
         use crate::runtime::within_clause::FieldOverride;
 
         if let FieldOverride::Set(target) = &scope.tenant {

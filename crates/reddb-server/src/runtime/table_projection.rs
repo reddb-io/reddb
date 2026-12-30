@@ -1,5 +1,6 @@
 use super::*;
 use crate::physical::CollectionContract;
+use crate::replication::ReplicationRole;
 use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
 use crate::storage::query::batch::{column_batch_from_block, ColumnVector, BATCH_SIZE};
 use crate::storage::unified::column_block::{write_column_block, ColumnInput};
@@ -120,13 +121,11 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
         && options.supports_sql_projection()
         && matches!(
             (rt.replication_role(), &options.replication.role),
-            (
-                crate::replication::ReplicationRole::Standalone,
-                crate::replication::ReplicationRole::Standalone
-            ) | (
-                crate::replication::ReplicationRole::Replica { .. },
-                crate::replication::ReplicationRole::Replica { .. }
-            )
+            (ReplicationRole::Standalone, ReplicationRole::Standalone)
+                | (
+                    ReplicationRole::Replica { .. },
+                    ReplicationRole::Replica { .. }
+                )
         )
         && c.declared_model == crate::catalog::CollectionModel::TABLE
         && !c.declared_columns.is_empty()

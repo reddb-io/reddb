@@ -1,4 +1,6 @@
 use super::*;
+use crate::replication::CommitPolicy;
+use crate::runtime::query_request::ParamValue;
 use crate::runtime::{
     MAX_BOOKMARK_WAIT_TIMEOUT_MS, MAX_QUERY_MIN_BOOKMARK_BYTES, MAX_QUERY_OPERATION_ID_BYTES,
 };
@@ -7,8 +9,8 @@ struct RawBodyQueryRequest {
     query: String,
     entity_types: Option<Vec<String>>,
     capabilities: Option<Vec<String>>,
-    commit_policy: Option<crate::replication::CommitPolicy>,
-    params: Option<Vec<crate::runtime::query_request::ParamValue>>,
+    commit_policy: Option<CommitPolicy>,
+    params: Option<Vec<ParamValue>>,
     operation_id: Option<String>,
     operation_created_at_ms: Option<u64>,
     allow_partial_regions: Option<bool>,
@@ -403,20 +405,18 @@ fn parse_query_bool(
     parse_strict_http_bool(raw, code, name).map(Some)
 }
 
-fn parse_commit_policy_field(
-    json: &JsonValue,
-) -> Result<Option<crate::replication::CommitPolicy>, HttpResponse> {
+fn parse_commit_policy_field(json: &JsonValue) -> Result<Option<CommitPolicy>, HttpResponse> {
     match json.get("commit_policy") {
         None => Ok(None),
-        Some(JsonValue::String(value)) => crate::replication::CommitPolicy::parse_strict(value)
-            .map(Some)
-            .ok_or_else(|| {
+        Some(JsonValue::String(value)) => {
+            CommitPolicy::parse_strict(value).map(Some).ok_or_else(|| {
                 json_error_code(
                     400,
                     "INVALID_COMMIT_POLICY",
                     format!("invalid commit_policy value '{value}'"),
                 )
-            }),
+            })
+        }
         Some(_) => Err(json_error_code(
             400,
             "INVALID_COMMIT_POLICY",
@@ -425,14 +425,12 @@ fn parse_commit_policy_field(
     }
 }
 
-fn parse_params_field(
-    json: &JsonValue,
-) -> Result<Option<Vec<crate::runtime::query_request::ParamValue>>, HttpResponse> {
+fn parse_params_field(json: &JsonValue) -> Result<Option<Vec<ParamValue>>, HttpResponse> {
     match json.get("params") {
         None => Ok(None),
         Some(JsonValue::Array(items)) => items
             .iter()
-            .map(crate::runtime::query_request::ParamValue::decode_json)
+            .map(ParamValue::decode_json)
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
             .map_err(|message| json_error_code(400, "INVALID_PARAMS", message)),

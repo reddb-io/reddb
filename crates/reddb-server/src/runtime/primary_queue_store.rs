@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use crate::replication::cdc::ChangeOperation;
+use crate::storage::unified::MetadataValue;
+use crate::storage::StoreError;
+use reddb_rql::ast::QueueLeaseDurability;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -80,8 +84,8 @@ fn taken_in_this_write(
     previous: &[crate::storage::unified::store::RowPublication],
     queue: &str,
     fanout_group: Option<&str>,
-) -> std::collections::HashSet<MessageId> {
-    let mut taken = std::collections::HashSet::new();
+) -> HashSet<MessageId> {
+    let mut taken = HashSet::new();
     for plan in previous {
         for (collection, id) in &plan.deletes {
             if collection == queue {
@@ -172,7 +176,7 @@ impl PrimaryQueueStore {
         let mut sent = Ok(());
         if !changes.deleted.is_empty() {
             sent = recorded(self.runtime.cdc_emit_batch_no_cache_invalidate(
-                crate::replication::cdc::ChangeOperation::Delete,
+                ChangeOperation::Delete,
                 QUEUE_META_COLLECTION,
                 &changes.deleted,
                 "queue_meta",
@@ -181,7 +185,7 @@ impl PrimaryQueueStore {
         if !changes.inserted.is_empty() {
             sent = sent.and(recorded(
                 self.runtime.cdc_emit_prebuilt_batch(
-                    crate::replication::cdc::ChangeOperation::Insert,
+                    ChangeOperation::Insert,
                     "queue_meta",
                     changes
                         .inserted
@@ -249,7 +253,7 @@ impl PrimaryQueueStore {
         }
         self.runtime
             .cdc_emit_batch_no_cache_invalidate(
-                crate::replication::cdc::ChangeOperation::Delete,
+                ChangeOperation::Delete,
                 QUEUE_META_COLLECTION,
                 deleted,
                 "queue_meta",
@@ -335,7 +339,7 @@ impl PrimaryQueueStore {
                 for (_, row) in &pending {
                     if records.is_none() {
                         sent = sent.and(recorded(self.runtime.cdc_emit(
-                            crate::replication::cdc::ChangeOperation::Delete,
+                            ChangeOperation::Delete,
                             &row.queue,
                             row.message_id,
                             "queue_message",
@@ -418,7 +422,7 @@ impl PrimaryQueueStore {
             for message_id in acked {
                 if records.is_none() {
                     sent = sent.and(recorded(self.runtime.cdc_emit(
-                        crate::replication::cdc::ChangeOperation::Delete,
+                        ChangeOperation::Delete,
                         queue,
                         message_id,
                         "queue_message",
@@ -448,7 +452,7 @@ impl PrimaryQueueStore {
     )> {
         let hot = self.runtime.queue_hot_index();
         self.ensure_pending_seeded(queue);
-        let mut seen = std::collections::HashSet::with_capacity(message_ids.len());
+        let mut seen = HashSet::with_capacity(message_ids.len());
         let mut targets = Vec::with_capacity(message_ids.len());
         for &message_id in message_ids {
             crate::bail_if!(
@@ -562,12 +566,9 @@ impl PrimaryQueueStore {
 
     fn collect_previous_meta_eids(
         previous: &[crate::storage::unified::store::RowPublication],
-    ) -> (
-        std::collections::HashSet<EntityId>,
-        std::collections::HashSet<EntityId>,
-    ) {
-        let mut inserted = std::collections::HashSet::new();
-        let mut deleted = std::collections::HashSet::new();
+    ) -> (HashSet<EntityId>, HashSet<EntityId>) {
+        let mut inserted = HashSet::new();
+        let mut deleted = HashSet::new();
         for plan in previous {
             for (col, entity, _) in &plan.inserts {
                 if col == QUEUE_META_COLLECTION {
@@ -715,7 +716,7 @@ impl PrimaryQueueStore {
         if previous.is_empty() || deletes.is_empty() {
             return false;
         }
-        let mut prior_deletes = std::collections::HashSet::new();
+        let mut prior_deletes = HashSet::new();
         for plan in previous {
             for item in &plan.deletes {
                 prior_deletes.insert((item.0.as_str(), item.1));
@@ -737,7 +738,7 @@ impl PrimaryQueueStore {
     )> {
         let store = self.store();
         let hot = self.runtime.queue_hot_index();
-        let mut seen = std::collections::HashSet::with_capacity(delivery_ids.len());
+        let mut seen = HashSet::with_capacity(delivery_ids.len());
         let mut rows = crate::storage::unified::store::RowPublication::default();
         let mut pending = Vec::with_capacity(delivery_ids.len());
         let mut hot_updates: HashMap<
@@ -1200,7 +1201,7 @@ impl PrimaryQueueStore {
         for &mid in message_ids {
             if records.is_none() {
                 sent = sent.and(recorded(self.runtime.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Delete,
+                    ChangeOperation::Delete,
                     queue,
                     mid,
                     "queue_message",
@@ -1238,7 +1239,7 @@ impl PrimaryQueueStore {
         let sent = match &records {
             Some(records) => recorded(records.send()),
             None => recorded(self.runtime.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Delete,
+                ChangeOperation::Delete,
                 queue,
                 lease.message_id,
                 "queue_message",
@@ -1580,7 +1581,7 @@ impl PrimaryQueueStore {
                 if self.sends_meta_rows() {
                     self.runtime
                         .cdc_emit_no_cache_invalidate(
-                            crate::replication::cdc::ChangeOperation::Insert,
+                            ChangeOperation::Insert,
                             QUEUE_META_COLLECTION,
                             eid.raw(),
                             "queue_meta",
@@ -1812,7 +1813,7 @@ impl PrimaryQueueStore {
             .get_or_load_config(queue, || {
                 super::impl_queue::load_queue_config(store.as_ref(), queue)
             });
-        if cfg.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile {
+        if cfg.lease_durability == QueueLeaseDurability::Volatile {
             match cfg.mode {
                 crate::storage::queue::QueueMode::Work => {
                     if let Some(delivered) =
@@ -1852,9 +1853,7 @@ impl PrimaryQueueStore {
                 let meta_cdc = adapter.capture_meta_cdc(&rows);
                 (rows, (delivered, meta_cdc))
             })
-            .map_err(|error| {
-                crate::storage::StoreError::Io(std::io::Error::other(error.to_string()))
-            })
+            .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))
         });
         let (delivered, meta_cdc) = match published {
             Ok(result) => result,
@@ -1999,12 +1998,8 @@ impl PrimaryQueueStore {
                     if let Some(md) = store.get_metadata(queue, entity_id) {
                         if batch.has_delayed {
                             let available_at = match md.get("_available_at_ns") {
-                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
-                                    Some(*t)
-                                }
-                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                    Some(*i as u64)
-                                }
+                                Some(MetadataValue::Timestamp(t)) => Some(*t),
+                                Some(MetadataValue::Int(i)) if *i >= 0 => Some(*i as u64),
                                 _ => None,
                             };
                             if available_at.is_some_and(|at| at > wall_now_ns) {
@@ -2172,12 +2167,8 @@ impl PrimaryQueueStore {
                     if let Some(md) = store.get_metadata(queue, entity_id) {
                         if has_delayed {
                             let available_at = match md.get("_available_at_ns") {
-                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
-                                    Some(*t)
-                                }
-                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                    Some(*i as u64)
-                                }
+                                Some(MetadataValue::Timestamp(t)) => Some(*t),
+                                Some(MetadataValue::Int(i)) if *i >= 0 => Some(*i as u64),
                                 _ => None,
                             };
                             if available_at.is_some_and(|at| at > wall_now_ns) {
@@ -2330,12 +2321,8 @@ impl PrimaryQueueStore {
                     if let Some(md) = store.get_metadata(queue, entity_id) {
                         if selection.has_delayed {
                             let available_at = match md.get("_available_at_ns") {
-                                Some(crate::storage::unified::MetadataValue::Timestamp(t)) => {
-                                    Some(*t)
-                                }
-                                Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
-                                    Some(*i as u64)
-                                }
+                                Some(MetadataValue::Timestamp(t)) => Some(*t),
+                                Some(MetadataValue::Int(i)) if *i >= 0 => Some(*i as u64),
                                 _ => None,
                             };
                             if available_at.is_some_and(|at| at > wall_now_ns) {
@@ -2477,7 +2464,7 @@ impl PrimaryQueueStore {
             super::impl_queue::load_queue_config(store.as_ref(), queue)
         });
         if config.mode == crate::storage::queue::QueueMode::Fanout
-            || config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
+            || config.lease_durability == QueueLeaseDurability::Volatile
         {
             return Ok((Vec::new(), false));
         }
@@ -2489,7 +2476,7 @@ impl PrimaryQueueStore {
 
         let snapshot = super::execution_context::capture_current_snapshot();
         let now_ns = now_unix_ns();
-        let nothing_reserved = std::collections::HashSet::new();
+        let nothing_reserved = HashSet::new();
         let mut popped: Vec<(MessageId, Value)> = Vec::new();
         let mut page = count.min(READ_PAGE_MAX);
         let mut after = None;
@@ -2580,11 +2567,7 @@ impl PrimaryQueueStore {
         Ok((popped, enough))
     }
 
-    fn take_messages(
-        &self,
-        queue: &str,
-        ids: Vec<MessageId>,
-    ) -> Result<std::collections::HashSet<MessageId>> {
+    fn take_messages(&self, queue: &str, ids: Vec<MessageId>) -> Result<HashSet<MessageId>> {
         #[cfg(test)]
         before_take();
         let adapter = Self::new(self.runtime.clone());
@@ -2610,7 +2593,7 @@ impl PrimaryQueueStore {
         for &id in &taken {
             if records.is_none() {
                 let _ = recorded(self.runtime.cdc_emit(
-                    crate::replication::cdc::ChangeOperation::Delete,
+                    ChangeOperation::Delete,
                     queue,
                     id,
                     "queue_message",
@@ -2632,7 +2615,7 @@ impl PrimaryQueueStore {
             crate::storage::unified::store::RowPublication,
             Vec<MessageId>,
         ),
-        crate::storage::StoreError,
+        StoreError,
     > {
         self.ensure_pending_seeded(queue);
         let hot = self.runtime.queue_hot_index();
@@ -2772,7 +2755,7 @@ impl PrimaryQueueStore {
         }
         let eid = self.insert_meta_row_raw(fields)?;
         self.runtime
-            .send_queue_meta(crate::replication::cdc::ChangeOperation::Insert, &[eid])
+            .send_queue_meta(ChangeOperation::Insert, &[eid])
             .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))
     }
 
@@ -3204,14 +3187,14 @@ fn delete_message_with_state(
     if let Some(runtime) = runtime {
         if runtime.primary_replication().is_some() && !deleted_meta.is_empty() {
             let _ = runtime.cdc_emit_batch_no_cache_invalidate(
-                crate::replication::cdc::ChangeOperation::Delete,
+                ChangeOperation::Delete,
                 QUEUE_META_COLLECTION,
                 &deleted_meta,
                 "queue_meta",
             );
         }
         let _ = runtime.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Delete,
+            ChangeOperation::Delete,
             queue,
             entity_id.raw(),
             "queue_message",
@@ -3807,7 +3790,7 @@ impl QueueStore for PrimaryQueueStore {
         if self.sends_meta_rows() {
             self.runtime
                 .cdc_emit_no_cache_invalidate(
-                    crate::replication::cdc::ChangeOperation::Insert,
+                    ChangeOperation::Insert,
                     QUEUE_META_COLLECTION,
                     new_eid.raw(),
                     "queue_meta",
@@ -4299,10 +4282,7 @@ impl QueueStore for PrimaryQueueStore {
             );
         }
         self.runtime
-            .send_queue_meta(
-                crate::replication::cdc::ChangeOperation::Insert,
-                &[metadata_id],
-            )
+            .send_queue_meta(ChangeOperation::Insert, &[metadata_id])
             .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))
     }
 }

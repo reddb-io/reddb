@@ -1,3 +1,4 @@
+use crate::storage::query::evaluator::EvalError;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -352,15 +353,9 @@ fn eval_typed_expr(case: &Case) -> String {
     let row = |field: &FieldRef| resolve_runtime_field(&record, field, None, None);
     match crate::storage::query::evaluator::evaluate(&expr, &row) {
         Ok(value) => render_value(&value),
-        Err(crate::storage::query::evaluator::EvalError::ArithmeticOverflow { .. }) => {
-            "error:overflow".to_string()
-        }
-        Err(crate::storage::query::evaluator::EvalError::DivisionByZero) => {
-            "error:division-by-zero".to_string()
-        }
-        Err(crate::storage::query::evaluator::EvalError::UnknownColumn(_)) => {
-            "error:missing-column".to_string()
-        }
+        Err(EvalError::ArithmeticOverflow { .. }) => "error:overflow".to_string(),
+        Err(EvalError::DivisionByZero) => "error:division-by-zero".to_string(),
+        Err(EvalError::UnknownColumn(_)) => "error:missing-column".to_string(),
         Err(error) => format!("error:{error}"),
     }
 }

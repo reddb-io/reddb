@@ -1,10 +1,15 @@
 use super::continuous_materialized_view::{self as materialized_view, MaterializedViewDescriptor};
 use super::*;
 use crate::auth::vault::SealedVault;
+use crate::catalog::CollectionModel;
 use crate::physical::CollectionContract;
 use crate::replication::cdc::{
     server_json_to_wire_json, wire_json_to_server_json, ChangeOperation, ChangeRecord,
 };
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::storage::timeseries::HypertableSpec;
+use crate::storage::unified::store::StoreWalCaptureGuard;
+use crate::storage::{Metadata, UnifiedEntity, UnifiedStore};
 use reddb_wire::replication::ChangeRecordJsonValue;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +82,7 @@ struct TableRules {
 }
 
 impl TableRules {
-    fn stored(store: &crate::storage::UnifiedStore, table: &str) -> RedDBResult<Self> {
+    fn stored(store: &UnifiedStore, table: &str) -> RedDBResult<Self> {
         let config = |key: String| store.try_get_config(&key);
         Ok(Self {
             rls_enabled: config(enabled_key(table))? == Some(Value::Boolean(true)),
@@ -90,7 +95,7 @@ impl TableRules {
         })
     }
 
-    fn save(&self, store: &crate::storage::UnifiedStore, table: &str) -> RedDBResult<Self> {
+    fn save(&self, store: &UnifiedStore, table: &str) -> RedDBResult<Self> {
         let old = Self::stored(store, table)?;
         let set = |key: String, value| store.try_set_config_tree(&key, &value).map(|_| ());
         if self.rls_required != old.rls_required {
@@ -239,7 +244,7 @@ impl RedDBRuntime {
         Ok(Definition {
             metrics_generation: if db
                 .collection_contract(name)
-                .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::METRICS)
+                .is_some_and(|c| c.declared_model == CollectionModel::METRICS)
             {
                 Some(metrics_sums::generation(&store, name)?).filter(|n| *n != 0)
             } else {
@@ -365,7 +370,7 @@ impl RedDBRuntime {
                 .declared_columns
                 .iter()
                 .any(|column| column.masking.is_some());
-            let vault = contract.declared_model == crate::catalog::CollectionModel::VAULT;
+            let vault = contract.declared_model == CollectionModel::VAULT;
             if has_definition(&table) && (masked || vault || !rules.is_empty()) {
                 let definition = self.definition(&settings, &table)?;
                 records.push(self.definition_record(&table, Some(contract), &definition)?);
@@ -439,9 +444,7 @@ impl RedDBRuntime {
     fn delete_and_publish(
         &self,
         records: Vec<ChangeRecord>,
-        delete: impl FnOnce(
-            &crate::storage::UnifiedStore,
-        ) -> Result<Vec<EntityId>, crate::storage::StoreError>,
+        delete: impl FnOnce(&UnifiedStore) -> Result<Vec<EntityId>, crate::storage::StoreError>,
     ) -> RedDBResult<Vec<EntityId>> {
         let store = self.db().store();
         let delete = || delete(&store).map_err(RedDBError::internal);
@@ -474,7 +477,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<T> {
         let store = self.db().store();
         let (changed, flush) = store.with_deferred_paged_registry_flush(|| {
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            let capture = StoreWalCaptureGuard::begin(None);
             let changed = change()?;
             self.persist_logical_outbox(records, 0, capture.finish())?;
             Ok::<_, RedDBError>(changed)
@@ -490,8 +493,8 @@ impl RedDBRuntime {
     pub(super) fn vault_value_record(
         &self,
         vault: &str,
-        entity: &crate::storage::UnifiedEntity,
-        metadata: &crate::storage::Metadata,
+        entity: &UnifiedEntity,
+        metadata: &Metadata,
     ) -> Option<ChangeRecord> {
         self.primary_replication()?;
         Some(self.row_record(ChangeOperation::Insert, "vault", vault, entity, metadata))
@@ -502,11 +505,11 @@ impl RedDBRuntime {
         operation: ChangeOperation,
         kind: &str,
         collection: &str,
-        row: &crate::storage::UnifiedEntity,
-        metadata: &crate::storage::Metadata,
+        row: &UnifiedEntity,
+        metadata: &Metadata,
     ) -> ChangeRecord {
         let version = self.db().store().format_version();
-        let bytes = crate::storage::UnifiedStore::serialize_entity(row, version);
+        let bytes = UnifiedStore::serialize_entity(row, version);
         let metadata = (!metadata.fields.is_empty()).then(|| {
             server_json_to_wire_json(crate::application::entity::metadata_to_json(metadata))
         });
@@ -562,11 +565,9 @@ impl RedDBRuntime {
         if hypertable {
             db.persist_metadata().map_err(RedDBError::internal)?;
         }
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
-                collection: name.into(),
-            },
-        );
+        self.schema_vocabulary_apply(DdlEvent::DropCollection {
+            collection: name.into(),
+        });
         Ok(())
     }
 
@@ -795,7 +796,7 @@ fn each_setting(
     }
 }
 
-fn stored_settings(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
+fn stored_settings(store: &UnifiedStore) -> RedDBResult<BTreeMap<String, Value>> {
     let mut settings = BTreeMap::<String, (u64, Value)>::new();
     if let Some(rows) = store.get_collection("red.config") {
         rows.try_scan_for_each(None, usize::MAX, |entity| {
@@ -990,7 +991,7 @@ fn apply_definition(
         let _publication = store.vault_publication_lock.lock();
         if let Some(metrics) = contract
             .as_ref()
-            .filter(|c| c.declared_model == crate::catalog::CollectionModel::METRICS)
+            .filter(|c| c.declared_model == CollectionModel::METRICS)
         {
             let next = definition.metrics_generation.unwrap_or(0);
             let current = metrics_sums::generation(&store, table)?;
@@ -1027,9 +1028,10 @@ fn apply_definition(
         }
         if store.get_collection(table).is_none() && (definition.exists || contract.is_some()) {
             store.create_collection(table)?;
-            if contract.as_ref().is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::Queue
-            }) {
+            if contract
+                .as_ref()
+                .is_some_and(|contract| contract.declared_model == CollectionModel::Queue)
+            {
                 queue_storage_index::prepare_queue_store(&store, table)?;
             }
         }
@@ -1042,11 +1044,7 @@ fn apply_definition(
         }
         if let Some((column, chunk_ns, ttl_ns)) = &definition.time_axis {
             if db.hypertables().get(table).is_none() {
-                let mut spec = crate::storage::timeseries::HypertableSpec::new(
-                    table.clone(),
-                    column.clone(),
-                    *chunk_ns,
-                );
+                let mut spec = HypertableSpec::new(table.clone(), column.clone(), *chunk_ns);
                 spec.default_ttl_ns = *ttl_ns;
                 spec.chunks_complete = store
                     .get_collection(table)

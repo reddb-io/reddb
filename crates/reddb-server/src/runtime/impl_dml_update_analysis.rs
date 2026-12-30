@@ -1,6 +1,10 @@
 use super::ask_pipeline::partial_top_k;
 use super::record_search::runtime_any_record_from_entity_ref;
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::runtime::impl_core::SnapshotContext;
+use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::storage::unified::UnifiedStore;
 use reddb_rql::ast::Expr;
 
 pub(super) fn expr_references_update_column(
@@ -83,8 +87,8 @@ pub(super) fn field_ref_matches_update_column(
 pub(super) struct UpdatePreImages<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
-    store: Arc<crate::storage::unified::UnifiedStore>,
-    shared: Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>,
+    store: Arc<UnifiedStore>,
+    shared: Option<TableRowMvccReadResolver>,
 }
 
 #[cfg(test)]
@@ -102,17 +106,14 @@ impl<'a> UpdatePreImages<'a> {
         })
     }
 
-    fn latest_committed(
-        runtime: &RedDBRuntime,
-    ) -> RedDBResult<Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>>
-    {
+    fn latest_committed(runtime: &RedDBRuntime) -> RedDBResult<Option<TableRowMvccReadResolver>> {
         let Some(base) = crate::runtime::impl_core::capture_current_snapshot() else {
             return Ok(None);
         };
         #[cfg(test)]
         PRE_IMAGE_SNAPSHOTS.with(|count| count.set(count.get() + 1));
         let snapshot = base.manager.fresh_read_snapshot();
-        let ctx = crate::runtime::impl_core::SnapshotContext {
+        let ctx = SnapshotContext {
             branch: runtime.vcs_branch_read_view(&snapshot, None)?,
             snapshot,
             manager: Arc::clone(&base.manager),
@@ -121,9 +122,7 @@ impl<'a> UpdatePreImages<'a> {
             hidden_writers_only: false,
             serializable_reader: base.serializable_reader,
         };
-        Ok(Some(
-            crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(Some(ctx)),
-        ))
+        Ok(Some(TableRowMvccReadResolver::captured(Some(ctx))))
     }
 
     pub(super) fn read(
@@ -160,7 +159,7 @@ impl<'a> UpdatePreImages<'a> {
 
 pub(super) struct RowsOfTransaction<'a> {
     table: &'a str,
-    store: Arc<crate::storage::unified::UnifiedStore>,
+    store: Arc<UnifiedStore>,
     seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver,
 }
 
@@ -214,9 +213,8 @@ pub(super) fn update_cdc_item_kind(
         .collection_contract_arc(collection)
         .map(|contract| contract.declared_model)
     {
-        Some(crate::catalog::CollectionModel::Document) => "document",
-        Some(crate::catalog::CollectionModel::KV)
-        | Some(crate::catalog::CollectionModel::VAULT) => "kv",
+        Some(CollectionModel::Document) => "document",
+        Some(CollectionModel::KV) | Some(CollectionModel::VAULT) => "kv",
         _ => "row",
     }
 }

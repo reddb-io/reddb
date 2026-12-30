@@ -1,3 +1,4 @@
+use reddb_engine::storage::resident_store::ResidentStore;
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 #[allow(unused_imports)]
@@ -92,11 +93,8 @@ fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     assert!(output.status.success());
     assert_eq!(data_artifact_names(dir.path()), vec!["data.rdb"]);
     let artifact = EmbeddedRdbArtifact::open(&path).expect("");
-    let empty = reddb_engine::storage::resident_store::ResidentStore::new().snapshot_bytes(
-        &Default::default(),
-        &Default::default(),
-        || {},
-    );
+    let empty =
+        ResidentStore::new().snapshot_bytes(&Default::default(), &Default::default(), || {});
     assert_eq!(
         EmbeddedRdbArtifact::read_snapshot(&artifact).unwrap(),
         Some(empty)

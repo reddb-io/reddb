@@ -1,27 +1,35 @@
 use super::aggregate::NativeAggregateHost;
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::physical::CollectionContract;
+use crate::runtime::fast_hash::{FastHashMap, SeededFastBuildHasher};
 use crate::runtime::join_filter::refuse_unnamed_variant;
 use crate::runtime::join_own_columns;
+use crate::runtime::query_budget::QueryCancellationHandle;
 use crate::runtime::record_search::{
     JOIN_ABSENT_RELATION, JOIN_LEFT_AGGREGATE_INPUTS, JOIN_RIGHT_AGGREGATE_INPUTS,
 };
 use crate::runtime::text_comparison::bind_join_filter;
 use crate::runtime::virtual_columns::add_to_join_side;
 use crate::runtime::where_subquery::join_may_read;
+use crate::storage::query::planner::CanonicalLogicalNode;
 use reddb_engine::query::evaluator::{EvalError, Row};
 use reddb_engine::query::labels::projection_name;
 use reddb_engine::query::parameters::visit_expr;
+use reddb_engine::query::runtime::aggregation::AggregateGroupKey;
 use reddb_engine::query::runtime::aggregation::{
     aggregate_projection_result_with_host, aggregate_value_to_f64, base_function_name,
     build_aggregate_group_key, CompiledAggPlan, ProjSlot, SlottedAggState,
 };
 use reddb_engine::query::runtime::text::RegexCache;
+use reddb_rql::ast::TableSource;
 use reddb_rql::ast::{BinOp, UnaryOp};
 use reddb_rql::sql_lowering::{
     aggregate_filter_projection, case_condition_projection, effective_join_filter,
     effective_join_projections, filter_to_expr, projection_to_expr, select_item_to_projection,
 };
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 
 #[path = "join_having.rs"]
 mod having;
@@ -133,8 +141,8 @@ fn join_using_layout(db: &RedDB, join: &JoinQuery) -> RedDBResult<Option<Vec<(St
     for (side, input) in [left, right].into_iter().enumerate() {
         let name = input.alias.as_deref().unwrap_or(&input.table);
         let declared = match &input.source {
-            Some(reddb_rql::ast::TableSource::Values { columns, .. }) => columns.clone(),
-            None | Some(reddb_rql::ast::TableSource::Name(_)) => db
+            Some(TableSource::Values { columns, .. }) => columns.clone(),
+            None | Some(TableSource::Name(_)) => db
                 .collection_contract_arc(&input.table)
                 .ok_or_else(|| RedDBError::NotFound(input.table.clone()))?
                 .declared_columns
@@ -200,10 +208,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
             let QueryExpr::Table(source) = relation else {
                 continue;
             };
-            if !matches!(
-                source.source,
-                None | Some(reddb_rql::ast::TableSource::Name(_))
-            ) {
+            if !matches!(source.source, None | Some(TableSource::Name(_))) {
                 continue;
             }
             let Some(contract) = db.collection_contract_arc(&source.table) else {
@@ -246,7 +251,7 @@ pub(crate) fn execute_runtime_canonical_join_query(
 
 pub(crate) fn execute_runtime_canonical_join_node(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db_guard = runtime.inner.db.snapshot();
@@ -330,7 +335,7 @@ pub(crate) fn execute_runtime_canonical_join_node(
 
 fn stream_runtime_canonical_join_node(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &JoinQuery,
     output: &mut dyn JoinOutput,
 ) -> RedDBResult<()> {
@@ -971,8 +976,8 @@ fn aggregate_join_records(
             let key = build_aggregate_group_key(&values);
             let next = groups.len() + 1;
             let group = match groups.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
                     crate::runtime::materialization_limit::check("aggregation", next, group_limit)?;
                     entry.insert(JoinAggregateGroup::new(&plan, values, &sensitive))
                 }
@@ -1297,14 +1302,11 @@ fn declared_table_columns(db: &RedDB, expr: &QueryExpr) -> Option<Vec<String>> {
     let QueryExpr::Table(table) = expr else {
         return None;
     };
-    if !matches!(
-        table.source,
-        None | Some(reddb_rql::ast::TableSource::Name(_))
-    ) {
+    if !matches!(table.source, None | Some(TableSource::Name(_))) {
         return None;
     }
     let contract = db.collection_contract_arc(&table.table)?;
-    if contract.declared_model != crate::catalog::CollectionModel::TABLE {
+    if contract.declared_model != CollectionModel::TABLE {
         return None;
     }
     Some(
@@ -1643,7 +1645,7 @@ fn extract_expression_equi_join_plan(
 fn try_execute_expression_equi_join(
     runtime: &RedDBRuntime,
     db: &RedDB,
-    join_node: &crate::storage::query::planner::CanonicalLogicalNode,
+    join_node: &CanonicalLogicalNode,
     query: &JoinQuery,
     filter: &Filter,
     output: &mut dyn JoinOutput,
@@ -1785,7 +1787,7 @@ fn try_execute_expression_equi_join(
 
 pub(crate) fn execute_runtime_canonical_join_base(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &JoinQuery,
     output: &mut dyn JoinOutput,
 ) -> RedDBResult<()> {
@@ -1999,15 +2001,13 @@ pub(crate) fn execute_runtime_canonical_join_base(
 
 pub(crate) fn execute_runtime_canonical_join_child(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &JoinQuery,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     execute_runtime_canonical_join_node(runtime, canonical_join_child(node)?, query)
 }
 
-fn canonical_join_child(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
-) -> RedDBResult<&crate::storage::query::planner::CanonicalLogicalNode> {
+fn canonical_join_child(node: &CanonicalLogicalNode) -> RedDBResult<&CanonicalLogicalNode> {
     node.children.first().ok_or_else(|| {
         crate::err!(
             Query,
@@ -2245,7 +2245,7 @@ fn try_execute_direct_table_radix_join(
     };
 
     let is_plain_table = |t: &TableQuery| -> bool {
-        matches!(t.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+        matches!(t.source, None | Some(TableSource::Name(_)))
             && !t.table.is_empty()
             && !t.table.starts_with("red.")
             && t.filter.is_none()
@@ -2290,8 +2290,8 @@ fn try_execute_direct_table_radix_join(
     let Some(right_contract) = db.collection_contract_arc(&right_tq.table) else {
         return Ok(None);
     };
-    let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
-        c.declared_model == crate::catalog::CollectionModel::TABLE
+    let contract_clean = |c: &CollectionContract| -> bool {
+        c.declared_model == CollectionModel::TABLE
             && !c.declared_columns.is_empty()
             && !c
                 .declared_columns
@@ -2434,10 +2434,10 @@ fn try_execute_direct_table_radix_join(
         }
     }
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    let hasher = SeededFastBuildHasher::new();
 
     const RADIX_BITS: u32 = 7;
     const PARTITIONS: usize = 1 << RADIX_BITS;
@@ -2614,10 +2614,7 @@ fn try_execute_direct_table_radix_join(
         {
             let handle = scope.spawn(move || {
                 let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-                    crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        r_part_cap * 2,
-                        hasher,
-                    );
+                    FastHashMap::with_capacity_and_hasher(r_part_cap * 2, hasher);
                 let mut next: Vec<u32> = Vec::with_capacity(r_part_cap * 2);
                 let est: usize = l_chunk.iter().map(Vec::len).sum();
                 let mut out = Vec::with_capacity(est);
@@ -2767,7 +2764,7 @@ fn try_execute_direct_table_join_aggregate(
     };
 
     let is_plain_table = |t: &TableQuery| -> bool {
-        matches!(t.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+        matches!(t.source, None | Some(TableSource::Name(_)))
             && !t.table.is_empty()
             && !t.table.starts_with("red.")
             && t.filter.is_none()
@@ -2812,8 +2809,8 @@ fn try_execute_direct_table_join_aggregate(
     let Some(right_contract) = db.collection_contract_arc(&right_tq.table) else {
         return Ok(None);
     };
-    let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
-        c.declared_model == crate::catalog::CollectionModel::TABLE
+    let contract_clean = |c: &CollectionContract| -> bool {
+        c.declared_model == CollectionModel::TABLE
             && !c.declared_columns.is_empty()
             && !c
                 .declared_columns
@@ -3191,10 +3188,10 @@ fn try_execute_direct_table_join_aggregate(
         ));
     }
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    let hasher = SeededFastBuildHasher::new();
     let group_limit = if !group_cols.is_empty() {
         crate::runtime::materialization_limit::max_materialized_rows(db)?
     } else {
@@ -3271,7 +3268,7 @@ fn try_execute_direct_table_join_aggregate(
         return Ok(None);
     }
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-        crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
+        FastHashMap::with_capacity_and_hasher(right_keys.len(), hasher);
     let mut next: Vec<u32> = vec![CHAIN_END; right_keys.len()];
     for (pos, &k) in right_keys.iter().enumerate().rev() {
         let pos_u32 = pos as u32;
@@ -3414,7 +3411,7 @@ fn try_execute_direct_table_join_aggregate(
         SingleUInt(u64),
         SingleUuid([u8; 16]),
         SingleText(std::sync::Arc<str>),
-        Multi(reddb_engine::query::runtime::aggregation::AggregateGroupKey),
+        Multi(AggregateGroupKey),
     }
 
     impl FastGroupKey {
@@ -3448,7 +3445,7 @@ fn try_execute_direct_table_join_aggregate(
     };
     let mut scalar_accs = make_accs();
     let mut groups: crate::runtime::fast_hash::FastHashMap<FastGroupKey, FastGroupState> =
-        crate::runtime::fast_hash::FastHashMap::with_hasher(hasher);
+        FastHashMap::with_hasher(hasher);
     let mut limit_err: Option<RedDBError> = None;
     let mut scanned_l = 0u32;
     let l_schema_len = left_schema.len();

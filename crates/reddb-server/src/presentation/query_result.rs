@@ -1,3 +1,8 @@
+use crate::runtime::ai::ask_response_envelope::AskResult;
+use crate::runtime::ai::ask_response_envelope::Citation;
+use crate::runtime::ai::ask_response_envelope::Mode;
+use crate::runtime::ai::ask_response_envelope::SourceRow;
+use crate::runtime::ai::ask_response_envelope::{Validation, ValidationError, ValidationWarning};
 use reddb_types::encoding::hex;
 use std::fmt::Write;
 
@@ -458,21 +463,17 @@ fn format_uuid(bytes: &[u8; 16]) -> String {
     )
 }
 
-pub(crate) fn ask_result_from_unified_result(
-    result: &UnifiedResult,
-) -> Option<crate::runtime::ai::ask_response_envelope::AskResult> {
+pub(crate) fn ask_result_from_unified_result(result: &UnifiedResult) -> Option<AskResult> {
     ask_result_from_records(&result.records)
 }
 
-fn ask_result_from_records(
-    records: &[UnifiedRecord],
-) -> Option<crate::runtime::ai::ask_response_envelope::AskResult> {
+fn ask_result_from_records(records: &[UnifiedRecord]) -> Option<AskResult> {
     let row = records.first()?;
     let answer = text_field(row, "answer")?;
     let sources = json_field(row, "sources_flat").unwrap_or(JsonValue::Array(Vec::new()));
     let citations = json_field(row, "citations").unwrap_or(JsonValue::Array(Vec::new()));
     let validation = json_field(row, "validation").unwrap_or(JsonValue::Object(Map::new()));
-    Some(crate::runtime::ai::ask_response_envelope::AskResult {
+    Some(AskResult {
         answer,
         reasoning: json_field(row, "reasoning").unwrap_or(JsonValue::Null),
         exploratory_queries: json_field(row, "exploratory_queries")
@@ -490,8 +491,8 @@ fn ask_result_from_records(
         completion_tokens: u32_field(row, "completion_tokens").unwrap_or(0),
         cost_usd: f64_field(row, "cost_usd").unwrap_or(0.0),
         effective_mode: match text_field(row, "mode").as_deref() {
-            Some("lenient") => crate::runtime::ai::ask_response_envelope::Mode::Lenient,
-            _ => crate::runtime::ai::ask_response_envelope::Mode::Strict,
+            Some("lenient") => Mode::Lenient,
+            _ => Mode::Strict,
         },
         retry_count: u32_field(row, "retry_count").unwrap_or(0),
     })
@@ -539,9 +540,7 @@ pub(super) fn ask_json(records: &[UnifiedRecord]) -> Option<JsonValue> {
 }
 
 fn empty_ask_json() -> JsonValue {
-    crate::runtime::ai::ask_response_envelope::build(
-        &crate::runtime::ai::ask_response_envelope::AskResult::default(),
-    )
+    crate::runtime::ai::ask_response_envelope::build(&AskResult::default())
 }
 
 fn field<'a>(record: &'a UnifiedRecord, name: &str) -> Option<&'a Value> {
@@ -604,13 +603,13 @@ fn json_field(record: &UnifiedRecord, name: &str) -> Option<JsonValue> {
     }
 }
 
-fn ask_sources(value: &JsonValue) -> Vec<crate::runtime::ai::ask_response_envelope::SourceRow> {
+fn ask_sources(value: &JsonValue) -> Vec<SourceRow> {
     value
         .as_array()
         .unwrap_or(&[])
         .iter()
         .filter_map(|source| {
-            Some(crate::runtime::ai::ask_response_envelope::SourceRow {
+            Some(SourceRow {
                 urn: source.get("urn")?.as_str()?.to_string(),
                 payload: source
                     .get("payload")
@@ -622,13 +621,13 @@ fn ask_sources(value: &JsonValue) -> Vec<crate::runtime::ai::ask_response_envelo
         .collect()
 }
 
-fn ask_citations(value: &JsonValue) -> Vec<crate::runtime::ai::ask_response_envelope::Citation> {
+fn ask_citations(value: &JsonValue) -> Vec<Citation> {
     value
         .as_array()
         .unwrap_or(&[])
         .iter()
         .filter_map(|citation| {
-            Some(crate::runtime::ai::ask_response_envelope::Citation {
+            Some(Citation {
                 marker: citation.get("marker")?.as_u64()?.min(u32::MAX as u64) as u32,
                 urn: citation.get("urn")?.as_str()?.to_string(),
             })
@@ -636,26 +635,16 @@ fn ask_citations(value: &JsonValue) -> Vec<crate::runtime::ai::ask_response_enve
         .collect()
 }
 
-fn ask_validation(value: &JsonValue) -> crate::runtime::ai::ask_response_envelope::Validation {
-    crate::runtime::ai::ask_response_envelope::Validation {
+fn ask_validation(value: &JsonValue) -> Validation {
+    Validation {
         ok: value.get("ok").and_then(JsonValue::as_bool).unwrap_or(true),
         warnings: validation_items(value, "warnings")
             .into_iter()
-            .map(
-                |(kind, detail)| crate::runtime::ai::ask_response_envelope::ValidationWarning {
-                    kind,
-                    detail,
-                },
-            )
+            .map(|(kind, detail)| ValidationWarning { kind, detail })
             .collect(),
         errors: validation_items(value, "errors")
             .into_iter()
-            .map(
-                |(kind, detail)| crate::runtime::ai::ask_response_envelope::ValidationError {
-                    kind,
-                    detail,
-                },
-            )
+            .map(|(kind, detail)| ValidationError { kind, detail })
             .collect(),
     }
 }

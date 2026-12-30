@@ -1,5 +1,46 @@
 use super::impl_config_secret::seed_storage_deploy_config;
 use super::*;
+use crate::auth::browser_token::BrowserTokenAuthority;
+use crate::auth::credential_registry::CredentialRegistry;
+use crate::auth::oauth::OAuthValidator;
+use crate::auth::registry::ConfigRegistry;
+use crate::auth::store::AuthStore;
+use crate::catalog::CollectionModel;
+use crate::physical::CollectionContract;
+use crate::replication::logical::ReplicaApplyMetrics;
+use crate::replication::lsn_wait::LsnWaitRegistry;
+use crate::replication::reconnect::ReplicaLinkMetrics;
+use crate::replication::ReplicationRole;
+use crate::runtime::audit_log::AuditLogger;
+use crate::runtime::claim_telemetry::ClaimTelemetryCounters;
+use crate::runtime::control_events::{ControlEventConfig, ControlEventLedger, RuntimeLedger};
+use crate::runtime::lock_manager::{LockConfig, LockManager};
+use crate::runtime::node_load_telemetry::NodeLoadTelemetry;
+use crate::runtime::occupancy_sampler::OccupancySampler;
+use crate::runtime::query_audit::QueryAuditStream;
+use crate::runtime::query_latency_telemetry::QueryLatencyTelemetry;
+use crate::runtime::queue_hot_index::QueueHotIndex;
+use crate::runtime::queue_telemetry::QueueTelemetryCounters;
+use crate::runtime::queue_wait_registry::QueueWaitRegistry;
+use crate::runtime::retention_sweeper::RetentionSweeperState;
+use crate::runtime::schema_vocabulary::{SchemaVocabulary, VocabHit};
+use crate::runtime::stream_coordinator::StreamCoordinator;
+use crate::storage::cache::result::MaterializedViewCache;
+use crate::storage::cache::sweeper::{BlobCacheSweeper, SweepLimit};
+use crate::storage::cache::BlobCacheConfig;
+use crate::storage::fdw::ForeignTableRegistry;
+use crate::storage::layout::LogDestination;
+use crate::storage::memory_budget::MemoryBudget;
+use crate::storage::memory_pools::MemoryAccounting;
+use crate::storage::query::planner::cache::PlanCache;
+use crate::storage::query::unified::UnifiedRecord;
+use crate::storage::queue::presence::ConsumerPresenceRegistry;
+use crate::storage::vector::introspection::VectorIntrospectionRegistry;
+use crate::storage::{DeployProfile, EntityData};
+use crate::telemetry::slow_query_logger::SlowQueryLogger;
+use crate::utils::{HardwareEnvelope, HardwareGovernor};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
 fn scratch_limit_bytes(dir: &std::path::Path) -> Option<u64> {
     if let Some(bytes) = std::env::var("REDDB_TEMP_MAX_BYTES")
@@ -39,7 +80,7 @@ fn boot_cache_u64(
 
 pub(crate) fn view_records_to_entities(
     table: &str,
-    records: &[crate::storage::query::unified::UnifiedRecord],
+    records: &[UnifiedRecord],
 ) -> Vec<crate::storage::UnifiedEntity> {
     use std::collections::HashMap;
     let table_arc: std::sync::Arc<str> = std::sync::Arc::from(table);
@@ -55,7 +96,7 @@ pub(crate) fn view_records_to_entities(
                 table: std::sync::Arc::clone(&table_arc),
                 row_id: 0,
             },
-            crate::storage::EntityData::Row(crate::storage::RowData {
+            EntityData::Row(crate::storage::RowData {
                 named: Some(Box::new(named)),
                 ..Default::default()
             }),
@@ -68,9 +109,9 @@ pub(crate) fn view_records_to_entities(
 pub(super) fn system_keyed_collection_contract(
     name: &str,
     model: crate::catalog::CollectionModel,
-) -> crate::physical::CollectionContract {
+) -> CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: name.to_string(),
         declared_model: model,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
@@ -87,7 +128,7 @@ pub(super) fn system_keyed_collection_contract(
 pub(crate) fn table_row_index_fields(
     entity: &crate::storage::unified::entity::UnifiedEntity,
 ) -> Vec<(String, reddb_types::Value)> {
-    let crate::storage::EntityData::Row(row) = &entity.data else {
+    let EntityData::Row(row) = &entity.data else {
         return Vec::new();
     };
     if let Some(named) = &row.named {
@@ -154,15 +195,15 @@ impl RedDBRuntime {
         self.publish_remote_snapshot()
     }
 
-    pub fn lock_manager(&self) -> std::sync::Arc<crate::runtime::lock_manager::LockManager> {
+    pub fn lock_manager(&self) -> std::sync::Arc<LockManager> {
         self.inner.lock_manager.clone()
     }
 
-    pub fn config_registry(&self) -> std::sync::Arc<crate::auth::registry::ConfigRegistry> {
+    pub fn config_registry(&self) -> std::sync::Arc<ConfigRegistry> {
         self.inner.config_registry.clone()
     }
 
-    pub fn query_audit(&self) -> std::sync::Arc<crate::runtime::query_audit::QueryAuditStream> {
+    pub fn query_audit(&self) -> std::sync::Arc<QueryAuditStream> {
         self.inner.query_audit.clone()
     }
 
@@ -170,21 +211,16 @@ impl RedDBRuntime {
         self.inner.control_event_config.require_persistence()
     }
 
-    pub fn control_event_config(&self) -> crate::runtime::control_events::ControlEventConfig {
+    pub fn control_event_config(&self) -> ControlEventConfig {
         self.inner.control_event_config
     }
 
-    pub fn control_event_ledger(
-        &self,
-    ) -> Arc<dyn crate::runtime::control_events::ControlEventLedger> {
+    pub fn control_event_ledger(&self) -> Arc<dyn ControlEventLedger> {
         self.inner.control_event_ledger.read().clone()
     }
 
     #[doc(hidden)]
-    pub fn replace_control_event_ledger_for_tests(
-        &self,
-        ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger>,
-    ) {
+    pub fn replace_control_event_ledger_for_tests(&self, ledger: Arc<dyn ControlEventLedger>) {
         *self.inner.control_event_ledger.write() = ledger;
     }
 
@@ -193,11 +229,11 @@ impl RedDBRuntime {
         Self::with_pool(options, ConnectionPoolConfig::default())
     }
 
-    pub fn memory_budget(&self) -> crate::storage::memory_budget::MemoryBudget {
+    pub fn memory_budget(&self) -> MemoryBudget {
         self.inner.memory_budget
     }
 
-    pub fn hardware_envelope(&self) -> &crate::utils::HardwareEnvelope {
+    pub fn hardware_envelope(&self) -> &HardwareEnvelope {
         &self.inner.hardware_envelope
     }
 
@@ -205,15 +241,15 @@ impl RedDBRuntime {
         self.inner.auto_tuning_plan
     }
 
-    pub fn hardware_governor(&self) -> &crate::utils::HardwareGovernor {
+    pub fn hardware_governor(&self) -> &HardwareGovernor {
         &self.inner.hardware_governor
     }
 
-    pub(crate) fn queue_hot_index(&self) -> &crate::runtime::queue_hot_index::QueueHotIndex {
+    pub(crate) fn queue_hot_index(&self) -> &QueueHotIndex {
         &self.inner.queue_hot_index
     }
 
-    pub fn memory_accounting(&self) -> &crate::storage::memory_pools::MemoryAccounting {
+    pub fn memory_accounting(&self) -> &MemoryAccounting {
         &self.inner.memory_accounting
     }
 
@@ -276,10 +312,10 @@ impl RedDBRuntime {
         );
         memory_shares.log_once();
         let embedded_single_file = options.storage_profile.deploy_profile
-            == crate::storage::DeployProfile::Embedded
+            == DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
         let embedded_local_open = embedded_single_file
-            && options.replication.role == crate::replication::ReplicationRole::Standalone
+            && options.replication.role == ReplicationRole::Standalone
             && options.scratch_dir.is_none();
         let force_fsync_probe = std::env::var("REDDB_ENABLE_EMBEDDED_FSYNC_PROBE")
             .ok()
@@ -299,7 +335,7 @@ impl RedDBRuntime {
             .data_path
             .is_some()
             .then(|| storage_probe.fs.clone());
-        let hardware_envelope = crate::utils::HardwareEnvelope::from_parts(
+        let hardware_envelope = HardwareEnvelope::from_parts(
             effective_vcpus,
             cpu_quota_source,
             physical_cpus,
@@ -420,7 +456,7 @@ impl RedDBRuntime {
             configured_namespace_bytes == 0,
             RedDBError::invalid_config("cache.blob.namespace_bytes_max must be greater than zero")
         );
-        let result_blob_cache_config = crate::storage::cache::BlobCacheConfig::default()
+        let result_blob_cache_config = BlobCacheConfig::default()
             .with_l1_bytes_max(configured_l1.min(cache_l1_share))
             .with_namespace_bytes_max(
                 configured_namespace_bytes
@@ -454,22 +490,16 @@ impl RedDBRuntime {
             &options,
         ));
         write_gate.sync_primary_replica_term(replication_state.term_store.cached_term());
-        let runtime_ledger = Arc::new(crate::runtime::control_events::RuntimeLedger::new(
-            db.store(),
-        ));
-        let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
-            Arc::clone(&runtime_ledger)
-                as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
+        let runtime_ledger = Arc::new(RuntimeLedger::new(db.store()));
+        let control_event_ledger: Arc<dyn ControlEventLedger> =
+            Arc::clone(&runtime_ledger) as Arc<dyn ControlEventLedger>;
         let (audit_dest, slow_dest) = options
             .resolve_tiered_layout()
             .filter(|_| options.mode.is_persistent() && !options.read_only)
             .map(|(_, paths)| (paths.audit_log_destination, paths.slow_log_destination))
-            .unwrap_or((
-                crate::storage::layout::LogDestination::Stderr,
-                crate::storage::layout::LogDestination::Stderr,
-            ));
+            .unwrap_or((LogDestination::Stderr, LogDestination::Stderr));
         let effective_vcpus = hardware_envelope.effective_vcpus;
-        let hardware_governor = Arc::new(crate::utils::HardwareGovernor::new(
+        let hardware_governor = Arc::new(HardwareGovernor::new(
             &hardware_envelope,
             &auto_tuning_plan,
             options.storage_profile.deploy_profile,
@@ -503,12 +533,10 @@ impl RedDBRuntime {
                 hardware_envelope,
                 auto_tuning_plan,
                 hardware_governor,
-                memory_accounting: Arc::new(
-                    crate::storage::memory_pools::MemoryAccounting::from_shares(
-                        memory_budget,
-                        memory_shares,
-                    ),
-                ),
+                memory_accounting: Arc::new(MemoryAccounting::from_shares(
+                    memory_budget,
+                    memory_shares,
+                )),
                 memory_reservations: parking_lot::Mutex::new(
                     super::memory_admission::MemoryReservations::default(),
                 ),
@@ -547,10 +575,8 @@ impl RedDBRuntime {
                                 .and_then(|raw| raw.trim().parse::<usize>().ok())
                         })
                         .unwrap_or(match options.storage_profile.deploy_profile {
-                            crate::storage::DeployProfile::Embedded
-                            | crate::storage::DeployProfile::Serverless => 16_384,
-                            crate::storage::DeployProfile::PrimaryReplica
-                            | crate::storage::DeployProfile::Cluster => 100_000,
+                            DeployProfile::Embedded | DeployProfile::Serverless => 16_384,
+                            DeployProfile::PrimaryReplica | DeployProfile::Cluster => 100_000,
                         }),
                 ),
                 checkpoint_projection_stats: super::CheckpointProjectionStats::default(),
@@ -560,9 +586,7 @@ impl RedDBRuntime {
                 columnar_projection_size_floor_rows: options.columnar_projection_size_floor_rows,
                 sealed_series: Default::default(),
                 backup_scheduler: crate::replication::scheduler::BackupScheduler::new(3600),
-                query_cache: parking_lot::RwLock::new(
-                    crate::storage::query::planner::cache::PlanCache::new(1000),
-                ),
+                query_cache: parking_lot::RwLock::new(PlanCache::new(1000)),
                 fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
                 fast_range_limit_cache: parking_lot::RwLock::new(HashMap::new()),
                 fast_param_insert_cache: parking_lot::RwLock::new(HashMap::new()),
@@ -570,14 +594,14 @@ impl RedDBRuntime {
                 runtime_cache_id: {
                     static NEXT_RUNTIME_CACHE_ID: std::sync::atomic::AtomicU64 =
                         std::sync::atomic::AtomicU64::new(1);
-                    NEXT_RUNTIME_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    NEXT_RUNTIME_CACHE_ID.fetch_add(1, Ordering::Relaxed)
                 },
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),
                 result_blob_entries: parking_lot::RwLock::new((
                     HashMap::new(),
-                    std::collections::VecDeque::new(),
+                    VecDeque::new(),
                     has_persisted_result_cache,
                     0,
                     HashSet::new(),
@@ -587,7 +611,7 @@ impl RedDBRuntime {
                 ask_threads: Default::default(),
                 ask_answer_cache_entries: parking_lot::RwLock::new((
                     HashSet::new(),
-                    std::collections::VecDeque::new(),
+                    VecDeque::new(),
                 )),
                 result_cache_hits: std::sync::atomic::AtomicU64::new(0),
                 result_cache_misses: std::sync::atomic::AtomicU64::new(0),
@@ -603,7 +627,7 @@ impl RedDBRuntime {
                 planner_dirty_tables: parking_lot::RwLock::new(HashSet::new()),
                 ec_registry: Arc::new(crate::ec::config::EcRegistry::new()),
                 ec_pending_sizes: Default::default(),
-                config_registry: Arc::new(crate::auth::registry::ConfigRegistry::new()),
+                config_registry: Arc::new(ConfigRegistry::new()),
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
                 auth_store_present: std::sync::atomic::AtomicBool::new(false),
@@ -612,12 +636,8 @@ impl RedDBRuntime {
                 browser_token_authority: parking_lot::RwLock::new(None),
                 views: Default::default(),
                 altered_views: parking_lot::Mutex::new(HashSet::new()),
-                materialized_views: parking_lot::RwLock::new(
-                    crate::storage::cache::result::MaterializedViewCache::new(),
-                ),
-                retention_sweeper: parking_lot::RwLock::new(
-                    crate::runtime::retention_sweeper::RetentionSweeperState::new(),
-                ),
+                materialized_views: parking_lot::RwLock::new(MaterializedViewCache::new()),
+                retention_sweeper: parking_lot::RwLock::new(RetentionSweeperState::new()),
                 transaction_state: crate::runtime::transaction_state::TransactionState::new(),
                 env_config_overrides,
                 lock_manager: Arc::new({
@@ -633,11 +653,11 @@ impl RedDBRuntime {
                                 _ => 5000,
                             }
                         });
-                    let cfg = crate::runtime::lock_manager::LockConfig {
+                    let cfg = LockConfig {
                         default_timeout: std::time::Duration::from_millis(timeout_ms),
                         ..Default::default()
                     };
-                    crate::runtime::lock_manager::LockManager::new(cfg)
+                    LockManager::new(cfg)
                 }),
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
@@ -646,7 +666,7 @@ impl RedDBRuntime {
                 rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 masked_tables: parking_lot::RwLock::new(HashMap::new()),
                 masked_tables_count: std::sync::atomic::AtomicUsize::new(0),
-                foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
+                foreign_tables: Arc::new(ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
                 pending_queue_dedup: parking_lot::RwLock::new(HashMap::new()),
@@ -668,19 +688,13 @@ impl RedDBRuntime {
                     transactional_replication::PrimaryOutboxTracker::default(),
                 ),
                 pending_claim_locks: parking_lot::RwLock::new(HashMap::new()),
-                queue_wait_registry: std::sync::Arc::new(
-                    crate::runtime::queue_wait_registry::QueueWaitRegistry::new(),
-                ),
-                stream_coordinator: std::sync::Arc::new(
-                    crate::runtime::stream_coordinator::StreamCoordinator::new(),
-                ),
-                queue_hot_index: std::sync::Arc::new(
-                    crate::runtime::queue_hot_index::QueueHotIndex::new(
-                        memory_budget.resolved_bytes,
-                        effective_vcpus,
-                        options.storage_profile.deploy_profile,
-                    ),
-                ),
+                queue_wait_registry: std::sync::Arc::new(QueueWaitRegistry::new()),
+                stream_coordinator: std::sync::Arc::new(StreamCoordinator::new()),
+                queue_hot_index: std::sync::Arc::new(QueueHotIndex::new(
+                    memory_budget.resolved_bytes,
+                    effective_vcpus,
+                    options.storage_profile.deploy_profile,
+                )),
                 pending_queue_wakes: parking_lot::RwLock::new(HashMap::new()),
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),
                 ddl_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -690,7 +704,7 @@ impl RedDBRuntime {
                 resource_limits,
                 query_budget_slots: AtomicU64::new(0),
                 audit_log: if !options.mode.is_persistent() {
-                    Arc::new(crate::runtime::audit_log::AuditLogger::stderr())
+                    Arc::new(AuditLogger::stderr())
                 } else {
                     let data_path = if embedded_single_file || options.read_only {
                         reddb_file::host::temp_dir()
@@ -702,7 +716,7 @@ impl RedDBRuntime {
                             .clone()
                             .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
                     };
-                    if !matches!(audit_dest, crate::storage::layout::LogDestination::File(_))
+                    if !matches!(audit_dest, LogDestination::File(_))
                         && (embedded_single_file
                             || options.read_only
                             || options
@@ -713,20 +727,15 @@ impl RedDBRuntime {
                             &data_path,
                             &reddb_file::layout::sidecar_file_name(&data_path, "audit.log"),
                         );
-                        Arc::new(crate::runtime::audit_log::AuditLogger::with_path(
-                            audit_path,
-                        ))
+                        Arc::new(AuditLogger::with_path(audit_path))
                     } else {
-                        Arc::new(crate::runtime::audit_log::AuditLogger::for_destination(
-                            &audit_dest,
-                            &data_path,
-                        ))
+                        Arc::new(AuditLogger::for_destination(&audit_dest, &data_path))
                     }
                 },
                 control_event_ledger: parking_lot::RwLock::new(control_event_ledger),
                 runtime_ledger,
                 control_event_config: options.control_events,
-                query_audit: Arc::new(crate::runtime::query_audit::QueryAuditStream::new(
+                query_audit: Arc::new(QueryAuditStream::new(
                     db.store(),
                     options.query_audit.clone(),
                 )),
@@ -735,21 +744,13 @@ impl RedDBRuntime {
                 routing_primary_endpoints: parking_lot::RwLock::new(Default::default()),
                 #[cfg(not(target_family = "wasm"))]
                 volume_observations: Default::default(),
-                replica_apply_metrics: std::sync::Arc::new(
-                    crate::replication::logical::ReplicaApplyMetrics::default(),
-                ),
+                replica_apply_metrics: std::sync::Arc::new(ReplicaApplyMetrics::default()),
                 replica_relay_materialization: parking_lot::ReentrantMutex::new(()),
-                replica_link_metrics: std::sync::Arc::new(
-                    crate::replication::reconnect::ReplicaLinkMetrics::default(),
-                ),
-                replica_watermark_signal: std::sync::Arc::new(
-                    crate::replication::lsn_wait::LsnWaitRegistry::new(),
-                ),
+                replica_link_metrics: std::sync::Arc::new(ReplicaLinkMetrics::default()),
+                replica_watermark_signal: std::sync::Arc::new(LsnWaitRegistry::new()),
                 replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
-                schema_vocabulary: parking_lot::RwLock::new(
-                    crate::runtime::schema_vocabulary::SchemaVocabulary::new(),
-                ),
+                schema_vocabulary: parking_lot::RwLock::new(SchemaVocabulary::new()),
                 description_enrichment: parking_lot::Mutex::new(Default::default()),
                 slow_query_logger: {
                     let server_logs = options
@@ -784,7 +785,7 @@ impl RedDBRuntime {
                         .ok()
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(100);
-                    crate::telemetry::slow_query_logger::SlowQueryLogger::for_destination(
+                    SlowQueryLogger::for_destination(
                         &slow_dest,
                         &fallback_dir,
                         threshold_ms,
@@ -800,27 +801,13 @@ impl RedDBRuntime {
                 reconciled_rollups: parking_lot::Mutex::new(std::collections::HashMap::new()),
                 metrics_tenant_activity_stats:
                     crate::runtime::MetricsTenantActivityCounters::default(),
-                claim_telemetry: Arc::new(
-                    crate::runtime::claim_telemetry::ClaimTelemetryCounters::default(),
-                ),
-                queue_telemetry: Arc::new(
-                    crate::runtime::queue_telemetry::QueueTelemetryCounters::default(),
-                ),
-                query_latency_telemetry: Arc::new(
-                    crate::runtime::query_latency_telemetry::QueryLatencyTelemetry::default(),
-                ),
-                occupancy_sampler: Arc::new(
-                    crate::runtime::occupancy_sampler::OccupancySampler::new(),
-                ),
-                node_load_telemetry: Arc::new(
-                    crate::runtime::node_load_telemetry::NodeLoadTelemetry::default(),
-                ),
-                queue_presence: Arc::new(
-                    crate::storage::queue::presence::ConsumerPresenceRegistry::new(),
-                ),
-                vector_introspection: Arc::new(
-                    crate::storage::vector::introspection::VectorIntrospectionRegistry::new(),
-                ),
+                claim_telemetry: Arc::new(ClaimTelemetryCounters::default()),
+                queue_telemetry: Arc::new(QueueTelemetryCounters::default()),
+                query_latency_telemetry: Arc::new(QueryLatencyTelemetry::default()),
+                occupancy_sampler: Arc::new(OccupancySampler::new()),
+                node_load_telemetry: Arc::new(NodeLoadTelemetry::default()),
+                queue_presence: Arc::new(ConsumerPresenceRegistry::new()),
+                vector_introspection: Arc::new(VectorIntrospectionRegistry::new()),
                 kv_tag_index: crate::runtime::KvTagIndex::default(),
                 chain_tip_cache: parking_lot::Mutex::new(HashMap::new()),
                 chain_integrity_broken: parking_lot::Mutex::new(HashMap::new()),
@@ -909,7 +896,7 @@ impl RedDBRuntime {
         runtime
             .inner
             .logical_allocated_lsn
-            .store(restored_cdc_lsn, std::sync::atomic::Ordering::Release);
+            .store(restored_cdc_lsn, Ordering::Release);
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
         runtime.hydrate_table_masking_from_contracts();
@@ -978,10 +965,7 @@ impl RedDBRuntime {
             runtime.move_old_sketches()?;
             runtime.repair_keyword_indexes();
         }
-        if matches!(
-            options.replication.role,
-            crate::replication::ReplicationRole::Replica { .. }
-        ) {
+        if matches!(options.replication.role, ReplicationRole::Replica { .. }) {
             let replica_id = runtime.replication_replica_id();
             if !replica_id.is_empty() {
                 runtime.validate_replica_relay_history(&replica_id)?;
@@ -1410,9 +1394,9 @@ impl RedDBRuntime {
                             let Some(inner) = weak.upgrade() else {
                                 break;
                             };
-                            let _ = crate::storage::cache::sweeper::BlobCacheSweeper::sweep_expired(
+                            let _ = BlobCacheSweeper::sweep_expired(
                                 &inner.result_blob_cache,
-                                crate::storage::cache::sweeper::SweepLimit::Either {
+                                SweepLimit::Either {
                                     entries: 512,
                                     millis: 5,
                                 },
@@ -1454,7 +1438,7 @@ impl RedDBRuntime {
                         rt.stop_replica_loop();
                     }
                 });
-            if let (true, crate::replication::ReplicationRole::Replica { primary_addr }) = (
+            if let (true, ReplicationRole::Replica { primary_addr }) = (
                 runtime.db().options().replica_loop_enabled
                     && runtime.db().options().background_work
                     && !runtime.db().options().read_only,
@@ -1594,7 +1578,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
-                    crate::catalog::CollectionModel::TABLE,
+                    CollectionModel::TABLE,
                 ))
                 .map_err(RedDBError::internal)?;
             changed = true;
@@ -1638,11 +1622,11 @@ impl RedDBRuntime {
         let mut collections_created = false;
         let mut missing_contracts = Vec::new();
         for (name, model) in [
-            ("red.config", crate::catalog::CollectionModel::CONFIG),
-            ("red.vault", crate::catalog::CollectionModel::VAULT),
+            ("red.config", CollectionModel::CONFIG),
+            ("red.vault", CollectionModel::VAULT),
             (
                 crate::runtime::continuous_materialized_view::CATALOG_COLLECTION,
-                crate::catalog::CollectionModel::CONFIG,
+                CollectionModel::CONFIG,
             ),
         ] {
             if self
@@ -1734,22 +1718,17 @@ impl RedDBRuntime {
         );
     }
 
-    pub fn schema_vocabulary_lookup(
-        &self,
-        token: &str,
-    ) -> Vec<crate::runtime::schema_vocabulary::VocabHit> {
+    pub fn schema_vocabulary_lookup(&self, token: &str) -> Vec<VocabHit> {
         self.inner.schema_vocabulary.read().lookup(token).to_vec()
     }
 
-    pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
+    pub fn set_auth_store(&self, store: Arc<AuthStore>) {
         *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(Arc::clone(&store));
         if store.attach_runtime(WeakRuntime(Arc::downgrade(&self.inner))) {
             self.start_access_rules(&store);
         }
-        self.inner
-            .auth_store_present
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.inner.auth_store_present.store(true, Ordering::Release);
         self.reload_login_settings();
     }
 
@@ -1818,33 +1797,28 @@ impl RedDBRuntime {
         self.execution_admission().attach_dashboard_dedupe(coord);
     }
 
-    fn persistent_credential_registry(
-        &self,
-    ) -> Option<Arc<crate::auth::credential_registry::CredentialRegistry>> {
-        crate::auth::credential_registry::CredentialRegistry::persistent(
+    fn persistent_credential_registry(&self) -> Option<Arc<CredentialRegistry>> {
+        CredentialRegistry::persistent(
             self.inner.db.snapshot().options(),
             self.inner.db.snapshot().path(),
         )
         .map(Arc::new)
     }
 
-    pub fn auth_store(&self) -> Option<Arc<crate::auth::store::AuthStore>> {
+    pub fn auth_store(&self) -> Option<Arc<AuthStore>> {
         self.inner.auth_store.read().clone()
     }
 
-    pub fn set_oauth_validator(&self, validator: Option<Arc<crate::auth::oauth::OAuthValidator>>) {
+    pub fn set_oauth_validator(&self, validator: Option<Arc<OAuthValidator>>) {
         *self.inner.oauth_validator.write() = validator;
     }
 
-    pub fn oauth_validator(&self) -> Option<Arc<crate::auth::oauth::OAuthValidator>> {
+    pub fn oauth_validator(&self) -> Option<Arc<OAuthValidator>> {
         self.inner.oauth_validator.read().clone()
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn set_browser_token_authority(
-        &self,
-        authority: Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>,
-    ) {
+    pub fn set_browser_token_authority(&self, authority: Option<Arc<BrowserTokenAuthority>>) {
         if let (Some(authority), Some(registry)) =
             (&authority, self.persistent_credential_registry())
         {
@@ -1854,9 +1828,7 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn browser_token_authority(
-        &self,
-    ) -> Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>> {
+    pub fn browser_token_authority(&self) -> Option<Arc<BrowserTokenAuthority>> {
         self.inner.browser_token_authority.read().clone()
     }
 }

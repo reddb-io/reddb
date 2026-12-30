@@ -1,12 +1,29 @@
 pub(crate) use super::authz::policy_columns::*;
 use super::*;
+use crate::application::vcs::AsOfSpec;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
+use crate::cluster::live_coordinator::ClusterBloomShadowMode;
+use crate::replication::cdc::ChangeOperation;
 use crate::replication::cdc::ChangeRecord;
+use crate::replication::swap_db::RebootstrapInProgress;
+use crate::replication::CausalBookmark;
+use crate::runtime::continuous_materialized_view::MaterializedViewDescriptor;
+use crate::runtime::control_events::Outcome;
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::runtime::write_gate::WriteKind;
+use crate::runtime::CausalSession;
 use crate::storage::query::nesting;
+use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::query::unified::UnifiedExecutor;
 use crate::storage::unified::store::publication_fence;
+use crate::storage::unified::store::MvccVacuumStats;
+use crate::telemetry::slow_query_logger::QueryKind;
 use crate::utils::contains_ascii_ci;
+use reddb_engine::storage::scan_metrics::DocumentScan;
+use reddb_rql::ast::AsOfClause;
 use reddb_rql::ast::TableSource;
+use reddb_rql::parser::VectorBindings;
 
 pub(crate) use super::graph_tvf::{abstract_degree_centrality, is_graph_tvf_name};
 pub(crate) use super::rls_injection::{
@@ -89,9 +106,7 @@ fn recursive_cte_values(
 
 pub(super) use reddb_rql::modes::detect::has_with_prefix;
 
-pub(super) fn parse_for_binding(
-    sql: &str,
-) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
+pub(super) fn parse_for_binding(sql: &str) -> RedDBResult<(QueryExpr, VectorBindings)> {
     if has_with_prefix(sql) {
         let (parsed, vectors) =
             reddb_rql::parser::parse_for_binding(sql).map_err(RedDBError::query)?;
@@ -139,9 +154,7 @@ pub(super) fn refuse_nested_as_of(sql: &str) -> RedDBResult<()> {
     nesting::check_versions(&parsed).map_err(RedDBError::Query)
 }
 
-pub(super) fn peek_top_level_as_of_with_table(
-    sql: &str,
-) -> Option<(crate::application::vcs::AsOfSpec, Option<String>)> {
+pub(super) fn peek_top_level_as_of_with_table(sql: &str) -> Option<(AsOfSpec, Option<String>)> {
     if !may_have_as_of(sql) {
         return None;
     }
@@ -156,13 +169,11 @@ pub(super) fn peek_top_level_as_of_with_table(
         Some(table.table.clone())
     };
     let spec = match clause {
-        reddb_rql::ast::AsOfClause::Commit(h) => crate::application::vcs::AsOfSpec::Commit(h),
-        reddb_rql::ast::AsOfClause::Branch(b) => crate::application::vcs::AsOfSpec::Branch(b),
-        reddb_rql::ast::AsOfClause::Tag(t) => crate::application::vcs::AsOfSpec::Tag(t),
-        reddb_rql::ast::AsOfClause::TimestampMs(ts) => {
-            crate::application::vcs::AsOfSpec::TimestampMs(ts)
-        }
-        reddb_rql::ast::AsOfClause::Snapshot(x) => crate::application::vcs::AsOfSpec::Snapshot(x),
+        AsOfClause::Commit(h) => AsOfSpec::Commit(h),
+        AsOfClause::Branch(b) => AsOfSpec::Branch(b),
+        AsOfClause::Tag(t) => AsOfSpec::Tag(t),
+        AsOfClause::TimestampMs(ts) => AsOfSpec::TimestampMs(ts),
+        AsOfClause::Snapshot(x) => AsOfSpec::Snapshot(x),
     };
     Some((spec, table_name))
 }
@@ -528,11 +539,11 @@ impl RedDBRuntime {
         let elapsed = started.elapsed();
 
         let kind = match result.as_ref().map(|r| r.statement_type) {
-            Ok("select") => crate::telemetry::slow_query_logger::QueryKind::Select,
-            Ok("insert") => crate::telemetry::slow_query_logger::QueryKind::Insert,
-            Ok("update") => crate::telemetry::slow_query_logger::QueryKind::Update,
-            Ok("delete") => crate::telemetry::slow_query_logger::QueryKind::Delete,
-            _ => crate::telemetry::slow_query_logger::QueryKind::Internal,
+            Ok("select") => QueryKind::Select,
+            Ok("insert") => QueryKind::Insert,
+            Ok("update") => QueryKind::Update,
+            Ok("delete") => QueryKind::Delete,
+            _ => QueryKind::Internal,
         };
         self.inner
             .slow_query_logger
@@ -560,10 +571,8 @@ impl RedDBRuntime {
                 } else {
                     None
                 };
-                query_result.bookmark = lsn.map(|lsn| {
-                    crate::replication::CausalBookmark::new(self.current_replication_term(), lsn)
-                        .encode()
-                });
+                query_result.bookmark = lsn
+                    .map(|lsn| CausalBookmark::new(self.current_replication_term(), lsn).encode());
             }
         }
 
@@ -615,10 +624,7 @@ impl RedDBRuntime {
         self.execute_bound_query_expr_in_frame(query, bound)
     }
 
-    fn parameterized_query_ast(
-        &self,
-        query: &str,
-    ) -> RedDBResult<(QueryExpr, reddb_rql::parser::VectorBindings)> {
+    fn parameterized_query_ast(&self, query: &str) -> RedDBResult<(QueryExpr, VectorBindings)> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
         let first_word = reddb_rql::modes::detect::split_command_word(query).0;
         let is_keyed_dsl =
@@ -690,8 +696,8 @@ impl RedDBRuntime {
         self.dispatch_expr(expr, query, mode)
     }
 
-    pub fn causal_session(&self) -> crate::runtime::CausalSession {
-        crate::runtime::CausalSession {
+    pub fn causal_session(&self) -> CausalSession {
+        CausalSession {
             runtime: self.clone(),
             bookmark: None,
             wait_timeout: std::time::Duration::from_secs(5),
@@ -700,7 +706,7 @@ impl RedDBRuntime {
 
     pub fn wait_for_bookmark(
         &self,
-        bookmark: &crate::replication::CausalBookmark,
+        bookmark: &CausalBookmark,
         timeout: std::time::Duration,
     ) -> RedDBResult<()> {
         self.wait_for_causal_replay(bookmark, timeout)?
@@ -712,14 +718,13 @@ impl RedDBRuntime {
         target_lsn: u64,
         timeout: std::time::Duration,
     ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
-        let bookmark =
-            crate::replication::CausalBookmark::new(self.current_replication_term(), target_lsn);
+        let bookmark = CausalBookmark::new(self.current_replication_term(), target_lsn);
         self.wait_for_causal_replay(&bookmark, timeout)
     }
 
     pub(crate) fn wait_for_causal_replay(
         &self,
-        bookmark: &crate::replication::CausalBookmark,
+        bookmark: &CausalBookmark,
         timeout: std::time::Duration,
     ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
         use super::impl_replica_loop::ReplicaReplayWatermark;
@@ -728,9 +733,7 @@ impl RedDBRuntime {
 
         crate::bail_if!(
             self.is_rebootstrapping(),
-            RedDBError::InvalidOperation(
-                crate::replication::swap_db::RebootstrapInProgress.to_string(),
-            )
+            RedDBError::InvalidOperation(RebootstrapInProgress.to_string(),)
         );
 
         let from_lsn_wm = |wm: LsnWatermark| ReplicaReplayWatermark {
@@ -769,9 +772,7 @@ impl RedDBRuntime {
         loop {
             crate::bail_if!(
                 self.is_rebootstrapping(),
-                RedDBError::InvalidOperation(
-                    crate::replication::swap_db::RebootstrapInProgress.to_string(),
-                )
+                RedDBError::InvalidOperation(RebootstrapInProgress.to_string(),)
             );
             let replica = self.is_replica();
             if !replica {
@@ -821,9 +822,7 @@ impl RedDBRuntime {
             let registration = registry.register(bookmark.commit_lsn());
             crate::bail_if!(
                 self.is_rebootstrapping(),
-                RedDBError::InvalidOperation(
-                    crate::replication::swap_db::RebootstrapInProgress.to_string(),
-                )
+                RedDBError::InvalidOperation(RebootstrapInProgress.to_string(),)
             );
             if !self.is_replica() {
                 continue;
@@ -1424,17 +1423,14 @@ impl RedDBRuntime {
                     None
                 };
                 #[cfg(not(target_family = "wasm"))]
-                let parsed_cluster_bloom_shadow_mode = if key
-                    == crate::cluster::live_coordinator::CLUSTER_BLOOM_SHADOW_CONFIG_KEY
-                {
-                    let mode = crate::cluster::live_coordinator::ClusterBloomShadowMode::parse_config_value(
-                        key, value,
-                    )
-                    .map_err(RedDBError::Query)?;
-                    Some(mode)
-                } else {
-                    None
-                };
+                let parsed_cluster_bloom_shadow_mode =
+                    if key == crate::cluster::live_coordinator::CLUSTER_BLOOM_SHADOW_CONFIG_KEY {
+                        let mode = ClusterBloomShadowMode::parse_config_value(key, value)
+                            .map_err(RedDBError::Query)?;
+                        Some(mode)
+                    } else {
+                        None
+                    };
                 match self.check_managed_config_write_for_set_config(key) {
                     Err(err) => Err(err),
                     Ok(()) => {
@@ -2022,7 +2018,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::CreateSchema(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 let stored = store.try_get_config(&key)?;
@@ -2044,7 +2040,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSchema(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+                self.check_write(WriteKind::Drop)?;
                 let store = self.inner.db.snapshot().store();
                 let key = format!("schema.{}", q.name);
                 let stored = store.try_get_config(&key)?;
@@ -2068,7 +2064,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::CreateSequence(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(WriteKind::Ddl)?;
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let start_key = format!("{base}.start");
@@ -2101,7 +2097,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropSequence(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+                self.check_write(WriteKind::Drop)?;
                 let store = self.inner.db.snapshot().store();
                 let base = format!("sequence.{}", q.name);
                 let existed = store.get_config(&format!("{base}.start")).is_some();
@@ -2121,7 +2117,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::CreateView(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+                self.check_write(WriteKind::Ddl)?;
                 let owner = if q.materialized {
                     self.materialized_view_owner()?
                 } else {
@@ -2156,15 +2152,14 @@ impl RedDBRuntime {
                     };
                     if q.materialized {
                         self.prepare_materialized_view_backing(&q.name, query, owner.as_ref())?;
-                        let descriptor =
-                            crate::runtime::continuous_materialized_view::MaterializedViewDescriptor {
-                                name: q.name.clone(),
-                                source_sql: query.to_string(),
-                                source_collections: dependencies.clone(),
-                                refresh_every_ms: q.refresh_every_ms,
-                                retention_duration_ms: q.retention_duration_ms,
-                                owner,
-                            };
+                        let descriptor = MaterializedViewDescriptor {
+                            name: q.name.clone(),
+                            source_sql: query.to_string(),
+                            source_collections: dependencies.clone(),
+                            refresh_every_ms: q.refresh_every_ms,
+                            retention_duration_ms: q.retention_duration_ms,
+                            owner,
+                        };
                         crate::runtime::continuous_materialized_view::persist_descriptor(
                             store.as_ref(),
                             &descriptor,
@@ -2216,7 +2211,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::DropView(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+                self.check_write(WriteKind::Drop)?;
                 let existed = self.with_locks_of(&q.name, || -> RedDBResult<bool> {
                     let saved = self.forget_saved_view(&q.name)?;
                     let existed = self.inner.views.write().remove(&q.name).is_some() || saved;
@@ -2241,7 +2236,7 @@ impl RedDBRuntime {
                 ))
             }
             QueryExpr::RefreshMaterializedView(ref q) => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Maintenance)?;
+                self.check_write(WriteKind::Maintenance)?;
                 let (view, owner) = self.materialized_view_to_refresh(&q.name)?;
                 let view = match view {
                     Some(v) => v,
@@ -2316,7 +2311,7 @@ impl RedDBRuntime {
                         };
                         if self.primary_replication().is_some() {
                             let lsn = self.inner.cdc.emit(
-                                crate::replication::cdc::ChangeOperation::Refresh,
+                                ChangeOperation::Refresh,
                                 &q.name,
                                 0,
                                 "refresh",
@@ -2378,12 +2373,10 @@ impl RedDBRuntime {
                 }
                 let _answers = self.forget_answers_after();
                 self.store_rls_policy(q)?;
-                self.schema_vocabulary_apply(
-                    crate::runtime::schema_vocabulary::DdlEvent::CreatePolicy {
-                        collection: q.table.clone(),
-                        policy: q.name.clone(),
-                    },
-                );
+                self.schema_vocabulary_apply(DdlEvent::CreatePolicy {
+                    collection: q.table.clone(),
+                    policy: q.name.clone(),
+                });
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("policy {} on {} created", q.name, q.table),
@@ -2404,12 +2397,10 @@ impl RedDBRuntime {
                     q.name,
                     q.table
                 );
-                self.schema_vocabulary_apply(
-                    crate::runtime::schema_vocabulary::DdlEvent::DropPolicy {
-                        collection: q.table.clone(),
-                        policy: q.name.clone(),
-                    },
-                );
+                self.schema_vocabulary_apply(DdlEvent::DropPolicy {
+                    collection: q.table.clone(),
+                    policy: q.name.clone(),
+                });
                 Ok(RuntimeQueryResult::ok_message(
                     query.to_string(),
                     &format!("policy {} on {} dropped", q.name, q.table),
@@ -2543,8 +2534,7 @@ impl RedDBRuntime {
                             Some(t) => vec![t.clone()],
                             None => store.list_collections(),
                         };
-                        let mut vacuum_stats =
-                            crate::storage::unified::store::MvccVacuumStats::default();
+                        let mut vacuum_stats = MvccVacuumStats::default();
                         let mut segments_left = 0;
                         for t in &targets {
                             let cutoff_xid = self.mvcc_vacuum_cutoff_xid_for(t)?;
@@ -2721,7 +2711,7 @@ impl RedDBRuntime {
         }
         if !control_event_specs.is_empty() {
             let (outcome, reason) = match &query_result {
-                Ok(_) => (crate::runtime::control_events::Outcome::Allowed, None),
+                Ok(_) => (Outcome::Allowed, None),
                 Err(err) => (control_event_outcome_for_error(err), Some(err.to_string())),
             };
             for spec in &control_event_specs {
@@ -3609,15 +3599,14 @@ impl RedDBRuntime {
             );
         }
         let (graph, node_properties, edge_properties) = self.materialize_graph_with_rls()?;
-        let result =
-            crate::storage::query::unified::UnifiedExecutor::execute_on_with_graph_properties_checked(
-                &graph,
-                expr,
-                node_properties,
-                edge_properties,
-                super::function_budget::graph_work_check(),
-            )
-            .map_err(RedDBError::query)?;
+        let result = UnifiedExecutor::execute_on_with_graph_properties_checked(
+            &graph,
+            expr,
+            node_properties,
+            edge_properties,
+            super::function_budget::graph_work_check(),
+        )
+        .map_err(RedDBError::query)?;
 
         Ok(RuntimeQueryResult::select(
             query.to_string(),
@@ -4611,21 +4600,19 @@ fn estimate_value(estimate: f64) -> Value {
     Value::Float(estimate)
 }
 
-fn plan_node_index_name(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
-) -> Option<&str> {
+fn plan_node_index_name(node: &CanonicalLogicalNode) -> Option<&str> {
     node.details
         .get("index")
         .or_else(|| node.details.get("index_hint"))
         .map(String::as_str)
 }
 
-fn plan_node_has_index(node: &crate::storage::query::planner::CanonicalLogicalNode) -> bool {
+fn plan_node_has_index(node: &CanonicalLogicalNode) -> bool {
     plan_node_index_name(node).is_some() || node.children.iter().any(plan_node_has_index)
 }
 
 fn walk_plan_node(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     depth: usize,
     out: &mut Vec<crate::storage::query::unified::UnifiedRecord>,
     vector_details: bool,
@@ -4675,7 +4662,7 @@ fn walk_plan_node(
 fn append_document_scan_metrics(
     columns: &mut Vec<String>,
     records: &mut [crate::storage::query::unified::UnifiedRecord],
-    scan: Option<reddb_engine::storage::scan_metrics::DocumentScan>,
+    scan: Option<DocumentScan>,
 ) {
     let fields = [
         (
@@ -4709,7 +4696,7 @@ fn append_document_scan_metrics(
 }
 
 fn walk_analyze_plan_node(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     depth: usize,
     affected_rows: u64,
     elapsed_ms: f64,

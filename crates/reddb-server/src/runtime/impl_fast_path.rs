@@ -5,12 +5,28 @@ use super::impl_core::has_scope_override_active;
 use super::insert_table_lock::{InsertTableLock, TableLockReason};
 use super::mvcc::current_connection_id;
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::cluster::live_coordinator::deterministic_sim::{Decision, Point};
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
+use crate::runtime::index_store::{CollectionMutationState, IndexMethodKind};
+use crate::runtime::locking::LockerGuard;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+use crate::storage::transaction::snapshot::ClosedVersion;
+use crate::storage::unified::hash_index::{HashCandidates, ShardedHashIndex};
+use crate::storage::unified::EntityId;
+use crate::storage::{Metadata, SegmentManager, UnifiedEntity};
+use reddb_engine::catalog::enforcement::InsertNormalizer;
 use reddb_engine::query::records::{projected_row_schema, projected_table_row};
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
 };
+use reddb_rql::ast::{InsertQuery, SelectItem};
+use reddb_rql::modes::QueryMode;
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::{DataType, Value};
+use std::sync::atomic::Ordering;
 
 const FAST_POINT_LOOKUP_CACHE_MAX: usize = 512;
 const FAST_IN_LITERAL_MAX: usize = 256;
@@ -92,10 +108,10 @@ pub(crate) struct FastParamUpdatePlan {
     expected_param_count: usize,
     assignments: Vec<FastUpdateAssignment>,
     expected_row_schema: Arc<Vec<String>>,
-    manager: Arc<crate::storage::SegmentManager>,
+    manager: Arc<SegmentManager>,
     schema_epoch: u64,
     pk_index_name: String,
-    pk_hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+    pk_hash_index: Arc<ShardedHashIndex>,
     pk_hash_index_gen: u64,
     unmodified_secondary_cols: Vec<(String, usize)>,
     statement: QueryExpr,
@@ -105,7 +121,7 @@ impl FastParamUpdatePlan {
     fn is_still_current(
         &self,
         id: crate::storage::unified::EntityId,
-        cold: &Option<(Option<crate::storage::Metadata>, u64)>,
+        cold: &Option<(Option<Metadata>, u64)>,
     ) -> bool {
         match cold {
             Some((_, revision)) => {
@@ -117,7 +133,7 @@ impl FastParamUpdatePlan {
     }
 }
 
-fn is_plain_row_insert(insert: &reddb_rql::ast::InsertQuery) -> bool {
+fn is_plain_row_insert(insert: &InsertQuery) -> bool {
     insert.entity_type == reddb_rql::ast::InsertEntityType::Row
         && insert.source.is_none()
         && insert.on_conflict.is_none()
@@ -250,11 +266,11 @@ pub(super) struct FastPointLookupPlan {
     out_schema: Arc<Vec<Arc<str>>>,
     out_has_rid_column: bool,
     limit: Option<usize>,
-    manager: Arc<crate::storage::SegmentManager>,
-    hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+    manager: Arc<SegmentManager>,
+    hash_index: Arc<ShardedHashIndex>,
     hash_index_gen: u64,
-    collection_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
-    unscoped_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
+    collection_mutation: Arc<CollectionMutationState>,
+    unscoped_mutation: Arc<CollectionMutationState>,
     has_explicit_retention: bool,
 }
 
@@ -1098,12 +1114,12 @@ fn fast_projected_row_schema_without_dup_rid(schema: &[String]) -> Arc<Vec<Arc<s
 }
 
 fn fast_projected_table_row(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     row: &crate::storage::RowData,
     sys_schema: Arc<Vec<Arc<str>>>,
     mut values: Vec<Value>,
     out_has_rid_column: bool,
-) -> crate::storage::query::unified::UnifiedRecord {
+) -> UnifiedRecord {
     if !out_has_rid_column {
         return projected_table_row(entity, row, sys_schema, values);
     }
@@ -1143,7 +1159,7 @@ fn fast_projected_table_row(
         sys_schema.len(),
         "invariant: fast projected row values must match schema width"
     );
-    crate::storage::query::unified::UnifiedRecord::from_columnar(sys_schema, values)
+    UnifiedRecord::from_columnar(sys_schema, values)
 }
 
 #[inline]
@@ -1159,7 +1175,7 @@ fn resolve_fast_table_out_column(
 
 #[inline]
 fn read_fast_table_out_column(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     row: &crate::storage::RowData,
     expected_row_schema: &Arc<Vec<String>>,
     col: FastTableOutColumn,
@@ -1323,7 +1339,7 @@ enum FastDocBody<'a> {
 
 #[inline]
 fn borrow_fast_doc_body<'a>(
-    entity: &'a crate::storage::UnifiedEntity,
+    entity: &'a UnifiedEntity,
     row: &'a crate::storage::RowData,
 ) -> FastDocBody<'a> {
     use reddb_engine::storage::entity::EntityKind;
@@ -1418,7 +1434,7 @@ fn borrow_fast_doc_body<'a>(
 #[inline]
 fn fast_doc_fallback_value(
     fallback: FastDocFallback,
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     table_name: &str,
 ) -> Option<Value> {
     match fallback {
@@ -1547,7 +1563,7 @@ fn borrowed_doc_value_eq(
 fn fast_doc_field_equals(
     spec: &FastDocFieldSpec,
     body: &[u8],
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     table_name: &str,
     offsets: &[Option<u32>],
     expected: &Value,
@@ -1614,7 +1630,7 @@ fn fast_doc_field_equals(
 fn resolve_fast_doc_field_owned(
     spec: &FastDocFieldSpec,
     body: &[u8],
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     table_name: &str,
     offsets: &[Option<u32>],
 ) -> Result<Value, ()> {
@@ -2186,12 +2202,11 @@ impl RedDBRuntime {
             && self.fast_param_insert_context_eligible()
     }
     #[inline]
-    fn try_fast_write_lock(&self) -> Option<Option<crate::runtime::locking::LockerGuard>> {
+    fn try_fast_write_lock(&self) -> Option<Option<LockerGuard>> {
         if !self.config_bool("concurrency.locking.enabled", true) {
             return Some(None);
         }
-        crate::runtime::locking::LockerGuard::try_fast_intent(self.inner.lock_manager.clone(), 2)
-            .map(Some)
+        LockerGuard::try_fast_intent(self.inner.lock_manager.clone(), 2).map(Some)
     }
     #[inline]
     fn runtime_cache_id(&self) -> u64 {
@@ -2439,7 +2454,7 @@ impl RedDBRuntime {
         if tq
             .select_items
             .iter()
-            .any(|item| matches!(item, reddb_rql::ast::SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
         {
             return None;
         }
@@ -2460,7 +2475,7 @@ impl RedDBRuntime {
         let idx_store = self.index_store_ref();
         let has_explicit_retention = contract.retention_column.is_some();
 
-        if contract.declared_model == crate::catalog::CollectionModel::Document {
+        if contract.declared_model == CollectionModel::Document {
             if contract
                 .declared_columns
                 .iter()
@@ -2597,7 +2612,7 @@ impl RedDBRuntime {
             })));
         }
 
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        if contract.declared_model != CollectionModel::TABLE
             || contract.declared_columns.is_empty()
             || contract.declared_columns.iter().any(|c| {
                 c.data_type.eq_ignore_ascii_case("secret")
@@ -2762,10 +2777,10 @@ impl RedDBRuntime {
 
         Some(Ok(RuntimeQueryResult::select(
             query.to_string(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "runtime-table",
-            crate::storage::query::unified::UnifiedResult {
+            UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -2785,7 +2800,7 @@ impl RedDBRuntime {
         mut build_row: F,
     ) -> Option<(Vec<T>, u64)>
     where
-        F: FnMut(&crate::storage::UnifiedEntity, &crate::storage::RowData, Vec<Value>) -> T,
+        F: FnMut(&UnifiedEntity, &crate::storage::RowData, Vec<Value>) -> T,
     {
         if self.is_rls_enabled(&plan.table)
             || self.has_active_masking_for(&plan.table)
@@ -2827,7 +2842,7 @@ impl RedDBRuntime {
 
         let snap_mgr = self.snapshot_manager();
         let row_limit = plan.limit.unwrap_or(usize::MAX);
-        let mut project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<Option<T>, ()> {
+        let mut project_entity = |entity: &UnifiedEntity| -> Result<Option<T>, ()> {
             let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
             else {
                 return Err(());
@@ -2945,11 +2960,10 @@ impl RedDBRuntime {
             } else {
                 0
             };
-            let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
+            let mut stack_ids = [EntityId::new(0); 4];
             let mut stack_len = 0usize;
-            let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
-            let mut owned_candidates: Option<crate::storage::unified::hash_index::HashCandidates> =
-                None;
+            let mut spill_ids: Option<Vec<EntityId>> = None;
+            let mut owned_candidates: Option<HashCandidates> = None;
             let resident_ok = if use_cached_hash {
                 plan.hash_index
                     .lookup_resident_with(key.as_bytes(), |slice| {
@@ -3042,14 +3056,13 @@ impl RedDBRuntime {
             }
 
             if !handled_direct_paged {
-                let candidates: &[crate::storage::unified::EntityId] =
-                    if let Some(owned) = owned_candidates.as_deref() {
-                        owned
-                    } else if let Some(v) = spill_ids.as_deref() {
-                        v
-                    } else {
-                        &stack_ids[..stack_len]
-                    };
+                let candidates: &[EntityId] = if let Some(owned) = owned_candidates.as_deref() {
+                    owned
+                } else if let Some(v) = spill_ids.as_deref() {
+                    v
+                } else {
+                    &stack_ids[..stack_len]
+                };
 
                 records.reserve(candidates.len().min(row_limit).min(4));
                 #[cfg(all(test, not(target_family = "wasm")))]
@@ -3060,9 +3073,7 @@ impl RedDBRuntime {
                         break;
                     }
                     #[cfg(all(test, not(target_family = "wasm")))]
-                    let _ = self.fast_lookup_sim_arrive(
-                        crate::cluster::live_coordinator::deterministic_sim::Point::CandidateReady,
-                    );
+                    let _ = self.fast_lookup_sim_arrive(Point::CandidateReady);
                     let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
                         scanned += 1;
                         project_entity(entity)
@@ -3071,14 +3082,10 @@ impl RedDBRuntime {
                     } else {
                         #[cfg(all(test, not(target_family = "wasm")))]
                         {
-                            let _ = self.fast_lookup_sim_arrive(
-                                crate::cluster::live_coordinator::deterministic_sim::Point::ResidentMiss,
-                            );
-                            let retry_decision = self.fast_lookup_sim_arrive(
-                                crate::cluster::live_coordinator::deterministic_sim::Point::BeforeBackingRetry,
-                            );
-                            if retry_decision
-                                == crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage
+                            let _ = self.fast_lookup_sim_arrive(Point::ResidentMiss);
+                            let retry_decision =
+                                self.fast_lookup_sim_arrive(Point::BeforeBackingRetry);
+                            if retry_decision == Decision::StopBeforeNextStage
                                 && !stale_has_backing_before_loop
                             {
                                 continue;
@@ -3138,7 +3145,7 @@ impl RedDBRuntime {
         {
             FAST_POINT_LOOKUP_HITS.with(|c| c.set(c.get() + 1));
             let reads = &self.inner.short_ways.reads;
-            reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            reads.fetch_add(1, Ordering::Relaxed);
             if plan.is_document() {
                 FAST_POINT_LOOKUP_DOC_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -3204,8 +3211,7 @@ impl RedDBRuntime {
         let snap_mgr = self.snapshot_manager();
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
         let encoded_keys: Vec<[u8; 8]> = sorted_ints.iter().map(|n| n.to_le_bytes()).collect();
-        let mut candidates: Vec<crate::storage::unified::EntityId> =
-            Vec::with_capacity(sorted_ints.len());
+        let mut candidates: Vec<EntityId> = Vec::with_capacity(sorted_ints.len());
         let resident_ok = idx_store
             .hash
             .lookup_resident_many_with(
@@ -3222,10 +3228,8 @@ impl RedDBRuntime {
         }
 
         let row_limit = plan.limit.unwrap_or(usize::MAX);
-        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
-            Vec::with_capacity(candidates.len().min(row_limit));
-        let mut seen_logical: Vec<crate::storage::unified::EntityId> =
-            Vec::with_capacity(candidates.len().min(row_limit));
+        let mut records: Vec<UnifiedRecord> = Vec::with_capacity(candidates.len().min(row_limit));
+        let mut seen_logical: Vec<EntityId> = Vec::with_capacity(candidates.len().min(row_limit));
         let mut fallback = false;
         let mut scanned = 0u64;
 
@@ -3305,10 +3309,10 @@ impl RedDBRuntime {
 
         Some(Ok(RuntimeQueryResult::select(
             query.to_string(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "runtime-table",
-            crate::storage::query::unified::UnifiedResult {
+            UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -3583,7 +3587,7 @@ impl RedDBRuntime {
         if tq
             .select_items
             .iter()
-            .any(|item| matches!(item, reddb_rql::ast::SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
+            .any(|item| matches!(item, SelectItem::Expr { expr, .. } if reddb_rql::sql_lowering::expr_contains_parameter(expr)))
         {
             return None;
         }
@@ -3593,7 +3597,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract_arc(&tq.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        if contract.declared_model != CollectionModel::TABLE
             || contract.declared_columns.is_empty()
             || contract.declared_columns.iter().any(|c| {
                 c.data_type.eq_ignore_ascii_case("secret")
@@ -3781,10 +3785,10 @@ impl RedDBRuntime {
         {
             return Some(Ok(RuntimeQueryResult::select(
                 query.to_string(),
-                reddb_rql::modes::QueryMode::Sql,
+                QueryMode::Sql,
                 "select",
                 "runtime-table",
-                crate::storage::query::unified::UnifiedResult {
+                UnifiedResult {
                     columns: plan.out_columns.clone(),
                     stats: crate::storage::query::unified::QueryStats::default(),
                     ..Default::default()
@@ -3795,8 +3799,7 @@ impl RedDBRuntime {
         let need = plan.offset.saturating_add(plan.limit);
         let mut scanned = 0u64;
         let mut fallback = false;
-        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
-            Vec::with_capacity(plan.limit);
+        let mut records: Vec<UnifiedRecord> = Vec::with_capacity(plan.limit);
 
         match &plan.access {
             RangeAccessPlan::CompositeBTree {
@@ -3807,20 +3810,14 @@ impl RedDBRuntime {
                 let lo_key = crate::runtime::index_store::value_to_sorted_key(lo_val.as_ref())?;
                 let hi_key = crate::runtime::index_store::value_to_sorted_key(hi_val.as_ref())?;
                 let prefix = [eq_key];
-                let mut winners: Vec<(Value, Option<Value>, crate::storage::unified::EntityId)> =
+                let mut winners: Vec<(Value, Option<Value>, EntityId)> =
                     Vec::with_capacity(need.min(64) + 8);
-                let mut seen_logical: Vec<crate::storage::unified::EntityId> =
-                    Vec::with_capacity(need.min(64) + 8);
+                let mut seen_logical: Vec<EntityId> = Vec::with_capacity(need.min(64) + 8);
                 let mut boundary_val: Option<Value> = None;
                 let mut skip = 0usize;
-                let mut batch = [crate::storage::unified::EntityId::new(0); 64];
-                let mut batch_hits: Vec<(
-                    usize,
-                    Value,
-                    Option<Value>,
-                    crate::storage::unified::EntityId,
-                    crate::storage::unified::EntityId,
-                )> = Vec::with_capacity(64);
+                let mut batch = [EntityId::new(0); 64];
+                let mut batch_hits: Vec<(usize, Value, Option<Value>, EntityId, EntityId)> =
+                    Vec::with_capacity(64);
 
                 'scan: loop {
                     let window_len = if boundary_val.is_some() {
@@ -3973,9 +3970,9 @@ impl RedDBRuntime {
 
                 let start = plan.offset.min(winners.len());
                 let end = need.min(winners.len());
-                let chosen_ids: Vec<crate::storage::unified::EntityId> =
+                let chosen_ids: Vec<EntityId> =
                     winners[start..end].iter().map(|(_, _, id)| *id).collect();
-                let mut materialized: Vec<(usize, crate::storage::query::unified::UnifiedRecord)> =
+                let mut materialized: Vec<(usize, UnifiedRecord)> =
                     Vec::with_capacity(chosen_ids.len());
                 manager.for_each_id(&chosen_ids, |pos, entity| {
                     if fallback {
@@ -4038,9 +4035,9 @@ impl RedDBRuntime {
                     .ok()?;
                 resident_ok?;
 
-                let mut matched: Vec<(Value, Option<Value>, crate::storage::unified::EntityId)> =
+                let mut matched: Vec<(Value, Option<Value>, EntityId)> =
                     Vec::with_capacity(candidates.len().min(need * 2));
-                let mut seen_logical: Vec<crate::storage::unified::EntityId> =
+                let mut seen_logical: Vec<EntityId> =
                     Vec::with_capacity(candidates.len().min(need * 2));
                 manager.for_each_id(&candidates, |_, entity| {
                     if fallback {
@@ -4117,8 +4114,8 @@ impl RedDBRuntime {
                 }
                 let desc = *descending;
                 let tie_asc = plan.tie_break.map(|(_, asc)| asc).unwrap_or(true);
-                let cmp = |a: &(Value, Option<Value>, crate::storage::unified::EntityId),
-                           b: &(Value, Option<Value>, crate::storage::unified::EntityId)| {
+                let cmp = |a: &(Value, Option<Value>, EntityId),
+                           b: &(Value, Option<Value>, EntityId)| {
                     let primary = compare_values_ordering(&a.0, &b.0);
                     let primary = if desc { primary.reverse() } else { primary };
                     if primary != std::cmp::Ordering::Equal {
@@ -4127,7 +4124,11 @@ impl RedDBRuntime {
                     match (&a.1, &b.1) {
                         (Some(ta), Some(tb)) => {
                             let ord = compare_values_ordering(ta, tb);
-                            if tie_asc { ord } else { ord.reverse() }
+                            if tie_asc {
+                                ord
+                            } else {
+                                ord.reverse()
+                            }
                         }
                         _ => std::cmp::Ordering::Equal,
                     }
@@ -4140,9 +4141,9 @@ impl RedDBRuntime {
 
                 let start = plan.offset.min(matched.len());
                 let end = need.min(matched.len());
-                let chosen_ids: Vec<crate::storage::unified::EntityId> =
+                let chosen_ids: Vec<EntityId> =
                     matched[start..end].iter().map(|(_, _, id)| *id).collect();
-                let mut materialized: Vec<(usize, crate::storage::query::unified::UnifiedRecord)> =
+                let mut materialized: Vec<(usize, UnifiedRecord)> =
                     Vec::with_capacity(chosen_ids.len());
                 manager.for_each_id(&chosen_ids, |pos, entity| {
                     if fallback {
@@ -4201,10 +4202,10 @@ impl RedDBRuntime {
 
         Some(Ok(RuntimeQueryResult::select(
             query.to_string(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "runtime-table",
-            crate::storage::query::unified::UnifiedResult {
+            UnifiedResult {
                 columns: plan.out_columns.clone(),
                 records,
                 stats: crate::storage::query::unified::QueryStats {
@@ -4226,10 +4227,7 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let entity = store
-            .get(
-                table_name,
-                crate::storage::unified::EntityId::new(entity_id),
-            )
+            .get(table_name, EntityId::new(entity_id))
             .filter(entity_visible_under_current_snapshot)
             .filter(|entity| {
                 self.inner
@@ -4244,17 +4242,17 @@ impl RedDBRuntime {
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
-        let records: Vec<crate::storage::query::unified::UnifiedRecord> = entity
+        let records: Vec<UnifiedRecord> = entity
             .and_then(runtime_table_record_from_entity)
             .into_iter()
             .collect();
 
         Some(Ok(RuntimeQueryResult::select(
             query.to_string(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "fast-entity-lookup",
-            crate::storage::query::unified::UnifiedResult {
+            UnifiedResult {
                 records,
                 stats: crate::storage::query::unified::QueryStats {
                     rows_scanned: count,
@@ -4465,7 +4463,7 @@ impl RedDBRuntime {
             return None;
         }
         let contract = db.collection_contract_arc(&uq.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        if contract.declared_model != CollectionModel::TABLE
             || !contract.subscriptions.is_empty()
             || contract.retention_column.is_some()
             || contract.declared_columns.is_empty()
@@ -4548,11 +4546,7 @@ impl RedDBRuntime {
             }
             if idx.unique
                 || idx.columns.len() != 1
-                || !matches!(
-                    idx.method,
-                    crate::runtime::index_store::IndexMethodKind::Hash
-                        | crate::runtime::index_store::IndexMethodKind::BTree
-                )
+                || !matches!(idx.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
             {
                 return None;
             }
@@ -4709,14 +4703,10 @@ impl RedDBRuntime {
         {
             return None;
         }
-        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        if let Err(err) = self.check_write(WriteKind::Dml) {
             return Some(Err(err));
         }
-        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &plan.table,
-            crate::runtime::collection_contract::MutationKind::Update,
-        ) {
+        if let Err(err) = CollectionContractGate::check(self, &plan.table, MutationKind::Update) {
             return Some(Err(err));
         }
         if let Err(err) = self.checkpoint_before_statement_for(
@@ -4742,12 +4732,12 @@ impl RedDBRuntime {
         }
 
         enum PkCandidates {
-            Stack([crate::storage::unified::EntityId; 4], usize),
-            Owned(crate::storage::unified::hash_index::HashCandidates),
+            Stack([EntityId; 4], usize),
+            Owned(HashCandidates),
         }
         impl PkCandidates {
             #[inline]
-            fn as_slice(&self) -> &[crate::storage::unified::EntityId] {
+            fn as_slice(&self) -> &[EntityId] {
                 match self {
                     Self::Stack(arr, len) => &arr[..*len],
                     Self::Owned(c) => c,
@@ -4755,7 +4745,7 @@ impl RedDBRuntime {
             }
         }
         let probe_pk = || -> Option<PkCandidates> {
-            let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
+            let mut stack_ids = [EntityId::new(0); 4];
             let mut stack_len = 0usize;
             let mut overflowed = false;
             if plan
@@ -4786,16 +4776,11 @@ impl RedDBRuntime {
         if first_cands.as_slice().is_empty() {
             return None;
         }
-        let mut target_logical: Option<crate::storage::unified::EntityId> = None;
-        let mut cached_cold: Option<(
-            crate::storage::unified::EntityId,
-            crate::storage::UnifiedEntity,
-            Option<crate::storage::Metadata>,
-            u64,
-        )> = None;
+        let mut target_logical: Option<EntityId> = None;
+        let mut cached_cold: Option<(EntityId, UnifiedEntity, Option<Metadata>, u64)> = None;
         let snap_mgr = self.snapshot_manager();
         for &cand_id in first_cands.as_slice() {
-            let check = |e: &crate::storage::UnifiedEntity| {
+            let check = |e: &UnifiedEntity| {
                 if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(true) {
                     Some(e.logical_id())
                 } else {
@@ -4846,7 +4831,7 @@ impl RedDBRuntime {
         }
         let mut live_id = None;
         for &id in live_cands.as_slice() {
-            let is_live = |e: &crate::storage::UnifiedEntity| {
+            let is_live = |e: &UnifiedEntity| {
                 e.logical_id() == logical_id && e.xmax == 0 && e.branch_version().is_none()
             };
             let matched = match plan.manager.get_with(id, is_live) {
@@ -4905,90 +4890,89 @@ impl RedDBRuntime {
         let old_id = live_id?;
         let store = self.inner.db.snapshot().store();
 
-        let build_next =
-            |entity: &crate::storage::UnifiedEntity| -> Option<crate::storage::UnifiedEntity> {
-                if entity.xmax != 0 || entity.branch_version().is_some() {
-                    return None;
-                }
-                let row = entity.data.as_row()?;
-                let filter_val = row_col_val(row, &plan.expected_row_schema, plan.pk_col_idx)?;
-                if !crate::runtime::join_filter::compare_runtime_values(
-                    filter_val,
-                    coerced_pk.as_ref(),
-                    CompareOp::Eq,
-                ) {
-                    return None;
-                }
-                let mut next = entity.clone();
-                let next_row = match &mut next.data {
-                    EntityData::Row(r) => r,
-                    _ => return None,
-                };
-                if let Some(mut named) = next_row.named.take() {
-                    if named.len() != plan.expected_row_schema.len()
-                        || plan
-                            .expected_row_schema
-                            .iter()
-                            .any(|c| !named.contains_key(c))
-                    {
-                        return None;
-                    }
-                    next_row.columns = plan
+        let build_next = |entity: &UnifiedEntity| -> Option<UnifiedEntity> {
+            if entity.xmax != 0 || entity.branch_version().is_some() {
+                return None;
+            }
+            let row = entity.data.as_row()?;
+            let filter_val = row_col_val(row, &plan.expected_row_schema, plan.pk_col_idx)?;
+            if !crate::runtime::join_filter::compare_runtime_values(
+                filter_val,
+                coerced_pk.as_ref(),
+                CompareOp::Eq,
+            ) {
+                return None;
+            }
+            let mut next = entity.clone();
+            let next_row = match &mut next.data {
+                EntityData::Row(r) => r,
+                _ => return None,
+            };
+            if let Some(mut named) = next_row.named.take() {
+                if named.len() != plan.expected_row_schema.len()
+                    || plan
                         .expected_row_schema
                         .iter()
-                        .map(|c| named.remove(c).expect("validated schema column"))
-                        .collect();
-                    next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
-                } else if next_row.columns.len() != plan.expected_row_schema.len()
-                    || !next_row.schema.as_ref().is_none_or(|s| {
-                        Arc::ptr_eq(s, &plan.expected_row_schema)
-                            || s.as_slice() == plan.expected_row_schema.as_slice()
-                    })
+                        .any(|c| !named.contains_key(c))
                 {
                     return None;
                 }
-                for assign in &plan.assignments {
-                    let computed = match &assign.rhs {
-                        FastUpdateRhs::Param(pi) => {
-                            let raw = params.get(*pi)?;
-                            coerce_point_param(raw, assign.col_type)?.into_owned()
-                        }
-                        FastUpdateRhs::Literal(v) => {
-                            coerce_point_param(v, assign.col_type)?.into_owned()
-                        }
-                        FastUpdateRhs::ColAddDelta {
-                            col_slot,
-                            delta_param,
-                            delta_lit,
-                            subtract,
-                        } => {
-                            let delta: i64 = match delta_param {
-                                Some(pi) => match params.get(*pi)? {
-                                    Value::Integer(d) => *d,
-                                    Value::BigInt(d) => *d,
-                                    _ => return None,
-                                },
-                                None => *delta_lit,
-                            };
-                            let signed_delta = if *subtract {
-                                delta.checked_neg()?
-                            } else {
-                                delta
-                            };
-                            match row_col_val(row, &plan.expected_row_schema, *col_slot)? {
-                                Value::BigInt(v) => Value::BigInt(v.checked_add(signed_delta)?),
-                                Value::Integer(v) => Value::Integer(v.checked_add(signed_delta)?),
-                                _ => return None,
-                            }
-                        }
-                    };
-                    if matches!(computed, Value::Null) && !assign.nullable {
-                        return None;
+                next_row.columns = plan
+                    .expected_row_schema
+                    .iter()
+                    .map(|c| named.remove(c).expect("validated schema column"))
+                    .collect();
+                next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
+            } else if next_row.columns.len() != plan.expected_row_schema.len()
+                || !next_row.schema.as_ref().is_none_or(|s| {
+                    Arc::ptr_eq(s, &plan.expected_row_schema)
+                        || s.as_slice() == plan.expected_row_schema.as_slice()
+                })
+            {
+                return None;
+            }
+            for assign in &plan.assignments {
+                let computed = match &assign.rhs {
+                    FastUpdateRhs::Param(pi) => {
+                        let raw = params.get(*pi)?;
+                        coerce_point_param(raw, assign.col_type)?.into_owned()
                     }
-                    *next_row.columns.get_mut(assign.col_slot)? = computed;
+                    FastUpdateRhs::Literal(v) => {
+                        coerce_point_param(v, assign.col_type)?.into_owned()
+                    }
+                    FastUpdateRhs::ColAddDelta {
+                        col_slot,
+                        delta_param,
+                        delta_lit,
+                        subtract,
+                    } => {
+                        let delta: i64 = match delta_param {
+                            Some(pi) => match params.get(*pi)? {
+                                Value::Integer(d) => *d,
+                                Value::BigInt(d) => *d,
+                                _ => return None,
+                            },
+                            None => *delta_lit,
+                        };
+                        let signed_delta = if *subtract {
+                            delta.checked_neg()?
+                        } else {
+                            delta
+                        };
+                        match row_col_val(row, &plan.expected_row_schema, *col_slot)? {
+                            Value::BigInt(v) => Value::BigInt(v.checked_add(signed_delta)?),
+                            Value::Integer(v) => Value::Integer(v.checked_add(signed_delta)?),
+                            _ => return None,
+                        }
+                    }
+                };
+                if matches!(computed, Value::Null) && !assign.nullable {
+                    return None;
                 }
-                Some(next)
-            };
+                *next_row.columns.get_mut(assign.col_slot)? = computed;
+            }
+            Some(next)
+        };
         let (mut old_version, mut new_version, cold_old_hint) =
             match plan.manager.get_with(old_id, |entity| {
                 build_next(entity).map(|next| (entity.clone(), next))
@@ -5025,7 +5009,7 @@ impl RedDBRuntime {
         };
 
         let xid = snap_mgr.begin_listed_in(&plan.table);
-        let closes = crate::storage::transaction::snapshot::ClosedVersion {
+        let closes = ClosedVersion {
             id: old_id,
             row: Some(logical_id),
         };
@@ -5148,7 +5132,7 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
         self.inner.cdc.emit_with_columns(
-            crate::replication::cdc::ChangeOperation::Update,
+            ChangeOperation::Update,
             &plan.table,
             logical_id.raw(),
             "row",
@@ -5167,7 +5151,7 @@ impl RedDBRuntime {
         self.inner
             .short_ways
             .updates
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(1, Ordering::Relaxed);
         Some(Ok(RuntimeQueryResult::dml_result(
             query.to_string(),
             1,
@@ -5181,7 +5165,7 @@ impl RedDBRuntime {
         plan: &FastParamUpdatePlan,
         old_version: crate::storage::UnifiedEntity,
         new_version: crate::storage::UnifiedEntity,
-        cold_old_hint: Option<(Option<crate::storage::Metadata>, u64)>,
+        cold_old_hint: Option<(Option<Metadata>, u64)>,
         key: &Value,
         xid: u64,
     ) -> Option<RedDBResult<u64>> {
@@ -5215,7 +5199,7 @@ impl RedDBRuntime {
             )];
             let mut record = self.prebuilt_record(
                 0,
-                crate::replication::cdc::ChangeOperation::Update,
+                ChangeOperation::Update,
                 &plan.table,
                 &row,
                 "row",
@@ -5312,14 +5296,10 @@ impl RedDBRuntime {
         if let Err(err) = self.check_transaction_write() {
             return Some(Err(err));
         }
-        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        if let Err(err) = self.check_write(WriteKind::Dml) {
             return Some(Err(err));
         }
-        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &plan.table,
-            crate::runtime::collection_contract::MutationKind::Insert,
-        ) {
+        if let Err(err) = CollectionContractGate::check(self, &plan.table, MutationKind::Insert) {
             return Some(Err(err));
         }
 
@@ -5397,7 +5377,7 @@ impl RedDBRuntime {
         {
             FAST_PARAM_INSERT_HITS.with(|c| c.set(c.get() + 1));
             let inserts = &self.inner.short_ways.inserts;
-            inserts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            inserts.fetch_add(1, Ordering::Relaxed);
             if in_tx {
                 FAST_PARAM_INSERT_TX_HITS.with(|c| c.set(c.get() + 1));
             }
@@ -5478,7 +5458,7 @@ impl RedDBRuntime {
         let _statement_lock = self.try_fast_write_lock()?;
         let db = self.inner.db.snapshot();
         let contract = db.collection_contract_arc(&table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        if contract.declared_model != CollectionModel::TABLE
             || contract.is_ledger()
             || contract.timestamps_enabled
             || contract.default_ttl_ms.is_some()
@@ -5516,14 +5496,10 @@ impl RedDBRuntime {
             return None;
         }
 
-        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+        if let Err(err) = self.check_write(WriteKind::Dml) {
             return Some(Err(err));
         }
-        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &table,
-            crate::runtime::collection_contract::MutationKind::Insert,
-        ) {
+        if let Err(err) = CollectionContractGate::check(self, &table, MutationKind::Insert) {
             return Some(Err(err));
         }
 
@@ -5559,7 +5535,7 @@ impl RedDBRuntime {
                 self.inner
                     .short_ways
                     .inserts
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(1, Ordering::Relaxed);
                 if inserted > 0 {
                     self.note_table_write(&table);
                 }
@@ -5702,7 +5678,7 @@ impl RedDBRuntime {
 
     pub(super) fn bound_row_insert_plan(
         &self,
-        insert: &reddb_rql::ast::InsertQuery,
+        insert: &InsertQuery,
     ) -> Result<FastParamInsertPlan, TableLockReason> {
         crate::bail_if!(insert.on_conflict.is_some(), TableLockReason::OnConflict);
         crate::bail_if!(!is_plain_row_insert(insert), TableLockReason::Other);
@@ -5764,7 +5740,7 @@ impl RedDBRuntime {
             Some(TableLockReason::Identity)
         );
         crate::bail_if!(
-            contract.declared_model != crate::catalog::CollectionModel::TABLE
+            contract.declared_model != CollectionModel::TABLE
                 || contract.is_ledger()
                 || contract.timestamps_enabled
                 || contract.default_ttl_ms.is_some()
@@ -5786,12 +5762,11 @@ impl RedDBRuntime {
         {
             Arc::clone(&given_columns)
         } else {
-            let stored =
-                reddb_engine::catalog::enforcement::InsertNormalizer::new(&contract, table, 0, 0)
-                    .ok()
-                    .flatten()
-                    .and_then(|normalizer| normalizer.stored_column_names(&given_columns))
-                    .ok_or(Some(TableLockReason::Other))?;
+            let stored = InsertNormalizer::new(&contract, table, 0, 0)
+                .ok()
+                .flatten()
+                .and_then(|normalizer| normalizer.stored_column_names(&given_columns))
+                .ok_or(Some(TableLockReason::Other))?;
             if stored == *given_columns {
                 Arc::clone(&given_columns)
             } else {
@@ -5877,15 +5852,11 @@ impl RedDBRuntime {
 
     pub(crate) fn invalidate_plan_cache(&self) {
         self.clear_cached_query_plans();
-        self.inner
-            .ddl_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.inner.ddl_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn ddl_epoch(&self) -> u64 {
-        self.inner
-            .ddl_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.inner.ddl_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn clear_table_planner_stats(&self, table: &str) {

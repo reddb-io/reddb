@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::engine::{Page, PageType};
 
 impl UnifiedStore {
     pub fn read_native_physical_state(&self) -> Result<NativePhysicalState, StoreError> {
@@ -106,7 +107,7 @@ impl UnifiedStore {
         while page_ids.len() < page_count as usize {
             page_ids.push(
                 pager
-                    .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                    .allocate_page(PageType::NativeMeta)
                     .map_err(|err| StoreError::Serialization(err.to_string()))?
                     .page_id(),
             );
@@ -121,10 +122,7 @@ impl UnifiedStore {
             };
             let data = reddb_file::encode_native_blob_page(next_page, chunk);
 
-            let mut page = crate::storage::engine::Page::new(
-                crate::storage::engine::PageType::NativeMeta,
-                page_id,
-            );
+            let mut page = Page::new(PageType::NativeMeta, page_id);
             let bytes = page.as_bytes_mut();
             let content_start = crate::storage::engine::HEADER_SIZE;
             let copy_len = data.len().min(bytes.len() - content_start);
@@ -202,7 +200,7 @@ impl UnifiedStore {
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
@@ -240,10 +238,7 @@ impl UnifiedStore {
 
         let data = reddb_file::encode_native_vector_artifact_store_page(&summaries);
         let checksum = reddb_file::native_store_page_checksum(&data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);

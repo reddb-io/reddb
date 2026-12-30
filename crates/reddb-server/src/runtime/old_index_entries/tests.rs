@@ -1,4 +1,5 @@
 use super::{OldIndexCheck, Progress};
+use crate::storage::profile::StorageDeployPreset;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::Value;
@@ -33,9 +34,7 @@ impl Store {
         let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("rows.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("");
         Self {
             _directory: directory,

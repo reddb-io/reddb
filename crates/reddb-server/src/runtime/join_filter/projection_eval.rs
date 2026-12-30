@@ -1,5 +1,8 @@
 use super::*;
 use crate::runtime::authz::privilege::semantic_cache_scope;
+use crate::storage::ml::classifier::{LogisticRegression, MultinomialNaiveBayes};
+use crate::storage::query::evaluator::EvalError;
+use reddb_engine::query::runtime::projection_value::ProjectionValueHost;
 
 pub(in crate::runtime) fn eval_projection_value(
     proj: &Projection,
@@ -13,9 +16,7 @@ pub(in crate::runtime) fn eval_projection_value(
 }
 
 struct RuntimeProjectionValueHost;
-impl reddb_engine::query::runtime::projection_value::ProjectionValueHost
-    for RuntimeProjectionValueHost
-{
+impl ProjectionValueHost for RuntimeProjectionValueHost {
     fn try_expression(
         &self,
         expression: &reddb_rql::ast::Expr,
@@ -92,10 +93,7 @@ pub(in crate::runtime) fn try_eval_projection_value_with_db(
                     &row,
                 ) {
                     Ok(value) => Some(value),
-                    Err(crate::storage::query::evaluator::EvalError::UnknownFunction {
-                        ..
-                    })
-                    | Err(crate::storage::query::evaluator::EvalError::UnknownColumn(_)) => {
+                    Err(EvalError::UnknownFunction { .. }) | Err(EvalError::UnknownColumn(_)) => {
                         crate::runtime::expr_eval::try_evaluate_runtime_expr_with_db(
                             db,
                             &expression,
@@ -107,12 +105,7 @@ pub(in crate::runtime) fn try_eval_projection_value_with_db(
                     Err(error) => {
                         let sensitive = projection_uses_secret(projection, source, None, None);
                         return Err(crate::RedDBError::Query(
-                            if sensitive
-                                && !matches!(
-                                    &error,
-                                    crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }
-                                )
-                            {
+                            if sensitive && !matches!(&error, EvalError::ReadLimitExceeded { .. }) {
                                 "secret expression evaluation failed".into()
                             } else {
                                 error.to_string()
@@ -213,11 +206,11 @@ pub(in crate::runtime::join_filter) fn ml_classify(
     use crate::storage::ml::classifier::IncrementalClassifier;
     let (class, probs) = match kind.as_str() {
         "nb" | "naive_bayes" => {
-            let m = crate::storage::ml::classifier::MultinomialNaiveBayes::from_json(weights_json)?;
+            let m = MultinomialNaiveBayes::from_json(weights_json)?;
             (m.predict(&features), m.predict_proba(&features))
         }
         _ => {
-            let m = crate::storage::ml::classifier::LogisticRegression::from_json(weights_json)?;
+            let m = LogisticRegression::from_json(weights_json)?;
             (m.predict(&features), m.predict_proba(&features))
         }
     };

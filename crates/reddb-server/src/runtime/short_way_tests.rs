@@ -1,3 +1,4 @@
+use crate::storage::profile::StorageDeployPreset;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -442,9 +443,7 @@ async fn every_client_reaches_the_short_ways_of_a_single_server() {
 async fn every_client_reaches_the_short_ways_of_a_primary() {
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
         .unwrap()
         .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
         .with_replication(crate::replication::ReplicationConfig::primary());

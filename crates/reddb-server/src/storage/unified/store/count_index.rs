@@ -6,6 +6,8 @@ use rayon::prelude::*;
 use reddb_engine::storage::collection_read::{
     CollectionCursor, EncodedRecord, PagedCollection, PagedCursor,
 };
+use reddb_engine::storage::scan_metrics::CountScan;
+use reddb_engine::storage::secondary_index_read::SecondaryRangeCursor;
 use reddb_engine::storage::visibility::entity_moderation_hidden;
 use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
 use sha2::{Digest, Sha256};
@@ -536,10 +538,7 @@ impl UnifiedStore {
         collection: &str,
         manager: &SegmentManager,
         after: Option<&[u8]>,
-    ) -> Result<
-        Option<reddb_engine::storage::secondary_index_read::SecondaryRangeCursor<Pager>>,
-        StoreError,
-    > {
+    ) -> Result<Option<SecondaryRangeCursor<Pager>>, StoreError> {
         let Some(root) = manager.backing_root_page() else {
             return Ok(None);
         };
@@ -592,7 +591,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         snapshot: Option<&SnapshotContext>,
-    ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
+    ) -> Option<CountScan> {
         let manager = self.get_collection(collection)?;
         if manager.has_backing() {
             return None;

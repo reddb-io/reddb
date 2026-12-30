@@ -1,5 +1,8 @@
 use super::commit::StoreWalAction;
 use super::*;
+use crate::storage::unified::hash_index::DeferredRowsByCollection;
+use reddb_engine::storage::collection_read::{CollectionRead, PagedCollection};
+use std::collections::{BTreeSet, HashSet};
 
 enum SparseCheckpointValue {
     Cached,
@@ -2494,7 +2497,7 @@ impl DurableRows {
 
 fn without_excluded_deletions(
     entity: &UnifiedEntity,
-    excluded: &std::collections::HashSet<u64>,
+    excluded: &HashSet<u64>,
 ) -> Option<UnifiedEntity> {
     let on_branch = entity.branch_version().is_some_and(|branch| {
         branch
@@ -2519,8 +2522,8 @@ impl UnifiedStore {
         collection: &str,
         manager: &SegmentManager,
         changed: &[EntityId],
-        excluded: &std::collections::HashSet<u64>,
-        pending: &std::collections::HashSet<EntityId>,
+        excluded: &HashSet<u64>,
+        pending: &HashSet<EntityId>,
         has_deferred: bool,
     ) -> Option<&'static str> {
         let indexes = self
@@ -2562,7 +2565,7 @@ impl UnifiedStore {
             }
         }
         let mut key = (collection.to_owned(), EntityId::new(0));
-        let mut without_proof = |rows: &[EntityId], excluded: &std::collections::HashSet<u64>| {
+        let mut without_proof = |rows: &[EntityId], excluded: &HashSet<u64>| {
             let retained = self.checkpoint_durable_rows.read();
             rows.iter()
                 .copied()
@@ -2595,7 +2598,7 @@ impl UnifiedStore {
         collection: &str,
         manager: &SegmentManager,
         rows: &[EntityId],
-        excluded: &std::collections::HashSet<u64>,
+        excluded: &HashSet<u64>,
     ) -> bool {
         if rows.is_empty() {
             return true;
@@ -2785,9 +2788,7 @@ impl UnifiedStore {
         }
     }
 
-    pub(crate) fn checkpoint_deferred_rows(
-        &self,
-    ) -> crate::storage::unified::hash_index::DeferredRowsByCollection {
+    pub(crate) fn checkpoint_deferred_rows(&self) -> DeferredRowsByCollection {
         self.checkpoint_versions
             .read()
             .iter()
@@ -2899,7 +2900,7 @@ impl UnifiedStore {
         }
     }
 
-    pub(super) fn keep_checkpoint_rows_of(&self, kept: &std::collections::HashSet<&str>) {
+    pub(super) fn keep_checkpoint_rows_of(&self, kept: &HashSet<&str>) {
         let mut retained = self.checkpoint_durable_rows.write();
         let published: Vec<String> = retained
             .collection_rows
@@ -2937,7 +2938,7 @@ impl UnifiedStore {
         &self,
         collection: &str,
         manager: &SegmentManager,
-    ) -> Option<Arc<dyn reddb_engine::storage::collection_read::CollectionRead + Send + Sync>> {
+    ) -> Option<Arc<dyn CollectionRead + Send + Sync>> {
         let trees = self.btree_indices.read();
         let versions = self.checkpoint_versions.read();
         let version = versions.get(collection)?;
@@ -2955,9 +2956,7 @@ impl UnifiedStore {
             return None;
         }
         let tree = trees.get(collection)?;
-        Some(Arc::new(
-            reddb_engine::storage::collection_read::PagedCollection::new(Arc::clone(tree)),
-        ))
+        Some(Arc::new(PagedCollection::new(Arc::clone(tree))))
     }
 
     pub(crate) fn take_primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
@@ -2977,7 +2976,7 @@ impl UnifiedStore {
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
         prepared_delta: Option<&super::checkpoint_cold_append::PreparedSparseDelta>,
-        adopted_prewrite: Option<(u64, &mut std::collections::HashSet<u32>)>,
+        adopted_prewrite: Option<(u64, &mut HashSet<u32>)>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if manager.has_backing() {
             return self.sparse_cold_row_tree(
@@ -3014,7 +3013,7 @@ impl UnifiedStore {
         tree: &Arc<BTree>,
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
-        logged_removals: &std::collections::HashSet<EntityId>,
+        logged_removals: &HashSet<EntityId>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         self.apply_sparse_checkpoint_tree_with(
             collection,
@@ -3037,11 +3036,11 @@ impl UnifiedStore {
         tree: &Arc<BTree>,
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
-        logged_removals: &std::collections::HashSet<EntityId>,
+        logged_removals: &HashSet<EntityId>,
         base_max_id: Option<u64>,
-        precomputed_ids: Option<&std::collections::BTreeSet<EntityId>>,
+        precomputed_ids: Option<&BTreeSet<EntityId>>,
         mut preverified_rows: Option<&mut HashMap<EntityId, PreverifiedSparseRow>>,
-        mut remaining_prewritten_pages: Option<&mut std::collections::HashSet<u32>>,
+        mut remaining_prewritten_pages: Option<&mut HashSet<u32>>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if previous.untracked_visibility_revision != current.untracked_visibility_revision {
             return declined("untracked visibility changed");
@@ -3050,7 +3049,7 @@ impl UnifiedStore {
             return declined("the previous checkpoint recorded no deferred rows");
         };
         let owned_ids;
-        let ids: &std::collections::BTreeSet<EntityId> = if let Some(pre) = precomputed_ids {
+        let ids: &BTreeSet<EntityId> = if let Some(pre) = precomputed_ids {
             pre
         } else {
             let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
@@ -3348,7 +3347,7 @@ impl UnifiedStore {
         };
         let apply_preencoded_raw = |items: &[(Vec<u8>, Vec<u8>)],
                                     proofs: &[(u32, [u8; 32])],
-                                    remaining: Option<&mut std::collections::HashSet<u32>>|
+                                    remaining: Option<&mut HashSet<u32>>|
          -> Result<(), StoreError> {
             if !proofs.is_empty() {
                 tree.attach_prewritten_page_proofs(proofs)
@@ -3384,7 +3383,7 @@ impl UnifiedStore {
         let apply_preencoded =
             |items: &[(Vec<u8>, Vec<u8>)],
              proofs: &[(u32, [u8; 32])],
-             remaining: Option<&mut std::collections::HashSet<u32>>| {
+             remaining: Option<&mut HashSet<u32>>| {
                 BATCH_PAGE_READS.with(|reads| {
                     let Some(before) = reads.get() else {
                         return apply_preencoded_raw(items, proofs, remaining);

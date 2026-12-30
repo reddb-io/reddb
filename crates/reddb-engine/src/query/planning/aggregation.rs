@@ -13,6 +13,7 @@ use reddb_rql::sql_lowering::{
     function_args_to_projections, postgres_text_argument, projection_to_expr, sum_distinct_input,
 };
 use reddb_types::Value;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct AggregateRuntimePlan {
@@ -86,11 +87,8 @@ pub fn prepare_aggregate_runtime_plan(
     let visible_outputs = effective_projections
         .iter()
         .filter_map(visible_aggregate_output_name_unchecked)
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut reserved_outputs = visible_outputs
-        .values()
-        .cloned()
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashMap<_, _>>();
+    let mut reserved_outputs = visible_outputs.values().cloned().collect::<HashSet<_>>();
     for projection in &effective_projections {
         reserved_outputs.insert(projection_name(projection));
         match projection {
@@ -146,7 +144,7 @@ pub fn prepare_aggregate_runtime_plan(
         .filter(|projection| matches!(projection, Projection::Function(name, _) if is_aggregate_function(base_function_name(name))))
         .collect::<Vec<_>>();
     aggregate_projections.extend(hidden.projections.iter().cloned());
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     aggregate_projections.retain(|projection| {
         let Projection::Function(name, arguments) = projection else {
             return false;
@@ -186,7 +184,7 @@ fn visible_aggregate_output_name_unchecked(projection: &Projection) -> Option<(S
 
 fn rewrite_aggregate_order_by_refs(
     clause: &OrderByClause,
-    visible_outputs: &std::collections::HashMap<String, String>,
+    visible_outputs: &HashMap<String, String>,
     hidden: &mut HiddenAggregateRegistry,
 ) -> OrderByClause {
     OrderByClause {
@@ -202,7 +200,7 @@ fn rewrite_aggregate_order_by_refs(
 
 fn rewrite_aggregate_filter_refs(
     filter: &Filter,
-    visible_outputs: &std::collections::HashMap<String, String>,
+    visible_outputs: &HashMap<String, String>,
     hidden: &mut HiddenAggregateRegistry,
 ) -> Filter {
     match filter {
@@ -238,7 +236,7 @@ fn rewrite_aggregate_filter_refs(
 
 fn rewrite_aggregate_expr_refs(
     expr: &Expr,
-    visible_outputs: &std::collections::HashMap<String, String>,
+    visible_outputs: &HashMap<String, String>,
     hidden: &mut HiddenAggregateRegistry,
 ) -> Expr {
     if !hidden.group_outputs.is_empty()

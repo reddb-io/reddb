@@ -1,9 +1,12 @@
 use super::*;
+use crate::auth::policies::Policy;
 use crate::replication::cdc::ChangeOperation;
+use crate::replication::CausalBookmark;
 use crate::runtime::batch_insert::{
     insert_receipt_by_digest, lookup_receipt_by_digest, unix_time_ms, BatchTransaction,
     RECEIPT_COLLECTION,
 };
+use crate::runtime::execution_context::VisitorInsert;
 use crate::runtime::metrics_sums::{
     collection as metrics_rollup_collection, policies as metrics_rollup_policies,
 };
@@ -217,7 +220,7 @@ impl MetricsRequestScope {
 
 fn evaluate_metrics_collection_access(
     auth_store: &crate::auth::AuthStore,
-    policy_refs: &[&crate::auth::policies::Policy],
+    policy_refs: &[&Policy],
     action: &str,
     scope_decision: &crate::auth::policies::Decision,
     tenant: &str,
@@ -349,7 +352,7 @@ impl RedDBServer {
         use crate::auth::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
         use crate::auth::policies::{evaluate, Decision, ResourceRef};
 
-        if crate::runtime::execution_context::VisitorInsert::active() {
+        if VisitorInsert::active() {
             return Err(RedDBError::ReadOnly(
                 "visitor operation denied by IAM policy".to_string(),
             ));
@@ -374,8 +377,7 @@ impl RedDBServer {
         }
 
         let policies = auth_store.effective_policies(&caller.id);
-        let policy_refs: Vec<&crate::auth::policies::Policy> =
-            policies.iter().map(AsRef::as_ref).collect();
+        let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
             &caller.id,
             caller.role,
@@ -452,7 +454,7 @@ impl RedDBServer {
     ) -> RedDBResult<()> {
         use crate::auth::policies::{evaluate, Decision, ResourceRef};
 
-        if crate::runtime::execution_context::VisitorInsert::active() {
+        if VisitorInsert::active() {
             return Err(RedDBError::ReadOnly(
                 "visitor operation denied by IAM policy".to_string(),
             ));
@@ -477,8 +479,7 @@ impl RedDBServer {
         }
 
         let policies = auth_store.effective_policies(&caller.id);
-        let policy_refs: Vec<&crate::auth::policies::Policy> =
-            policies.iter().map(AsRef::as_ref).collect();
+        let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
             &caller.id,
             caller.role,
@@ -525,8 +526,7 @@ impl RedDBServer {
         }
 
         let policies = auth_store.effective_policies(&caller.id);
-        let policy_refs: Vec<&crate::auth::policies::Policy> =
-            policies.iter().map(AsRef::as_ref).collect();
+        let policy_refs: Vec<&Policy> = policies.iter().map(AsRef::as_ref).collect();
         let ctx = auth_store.eval_context_for_principal(
             &caller.id,
             caller.role,
@@ -820,7 +820,7 @@ impl RedDBServer {
             if let Some(receipt) = lookup_receipt_by_digest(&self.runtime, key, unix_time_ms())? {
                 let bookmark = std::str::from_utf8(&receipt.body)
                     .ok()
-                    .and_then(|body| crate::replication::CausalBookmark::decode(body).ok())
+                    .and_then(|body| CausalBookmark::decode(body).ok())
                     .ok_or_else(|| RedDBError::Internal("invalid metrics receipt".into()))?;
                 let lsn = bookmark.commit_lsn();
                 if bookmark.term() != self.runtime.current_replication_term() {
@@ -877,11 +877,8 @@ impl RedDBServer {
                 self.runtime.with_deferred_store_wal_if_transaction(|| {
                     self.runtime
                         .insert_prepared_metrics_samples(&collection, batch.entities)?;
-                    let receipt = crate::replication::CausalBookmark::new(
-                        self.runtime.current_replication_term(),
-                        lsn,
-                    )
-                    .encode();
+                    let receipt =
+                        CausalBookmark::new(self.runtime.current_replication_term(), lsn).encode();
                     let id = insert_receipt_by_digest(
                         &self.runtime,
                         &collection,
@@ -902,7 +899,7 @@ impl RedDBServer {
                 let actual_lsn = result
                     .bookmark
                     .as_deref()
-                    .and_then(|bookmark| crate::replication::CausalBookmark::decode(bookmark).ok())
+                    .and_then(|bookmark| CausalBookmark::decode(bookmark).ok())
                     .map(|bookmark| bookmark.commit_lsn());
                 if actual_lsn != Some(lsn) {
                     return Err(RedDBError::Internal(

@@ -1,4 +1,11 @@
 use super::*;
+use crate::catalog::CatalogConsistencyReport;
+use crate::runtime::write_gate::LeaseGateState;
+use crate::storage::transaction::snapshot::SnapshotRetentionGuard;
+use crate::storage::transaction::IsolationLevel;
+use crate::storage::unified::store::ReaderDeferral;
+use crate::telemetry::operator_event::OperatorEvent;
+use std::collections::HashSet;
 
 pub(crate) type EventSources = std::collections::HashMap<String, Vec<String>>;
 
@@ -125,10 +132,7 @@ impl RedDBRuntime {
             self.checkpoint()?;
             return Ok(None);
         }
-        self.checkpoint_local_with(
-            crate::storage::unified::store::ReaderDeferral::Allowed,
-            None,
-        )?;
+        self.checkpoint_local_with(ReaderDeferral::Allowed, None)?;
         Ok(Some(
             self.inner
                 .db
@@ -148,7 +152,7 @@ impl RedDBRuntime {
     pub(super) fn flush_local_for_shutdown(&self) -> Result<(), Box<dyn std::error::Error>> {
         let (deferral, patience) = if self.reader_deferral_available() {
             (
-                crate::storage::unified::store::ReaderDeferral::Allowed,
+                ReaderDeferral::Allowed,
                 crate::storage::unified::store::DEFERRING_READER_PATIENCE,
             )
         } else {
@@ -244,7 +248,7 @@ impl RedDBRuntime {
                 });
             if store.checkpoint_may_defer_without_waiting(deferral) {
                 patience = patience.min(crate::storage::unified::store::DEFERRING_READER_PATIENCE);
-            } else if deferral == crate::storage::unified::store::ReaderDeferral::Allowed {
+            } else if deferral == ReaderDeferral::Allowed {
                 patience = patience.min(DEFERRING_READER_PATIENCE_DUE);
             }
             checkpoint_phase(started, "wait_for_readers");
@@ -297,12 +301,12 @@ impl RedDBRuntime {
             )
             .map_err(|err| {
                 let msg = err.to_string();
-                crate::telemetry::operator_event::OperatorEvent::CheckpointFailed {
+                OperatorEvent::CheckpointFailed {
                     lsn: 0,
                     error: msg.clone(),
                 }
                 .emit_global();
-                crate::telemetry::operator_event::OperatorEvent::WalFsyncFailed {
+                OperatorEvent::WalFsyncFailed {
                     path: "<flush_local_only>".into(),
                     error: msg.clone(),
                 }
@@ -353,7 +357,7 @@ impl RedDBRuntime {
             "replica cannot publish remote data — {action} blocked"
         );
         match self.inner.write_gate.lease_state() {
-            crate::runtime::write_gate::LeaseGateState::NotHeld => {
+            LeaseGateState::NotHeld => {
                 self.inner.audit_log.record(
                     action,
                     "system",
@@ -597,10 +601,7 @@ impl RedDBRuntime {
 
     pub(crate) fn native_read_snapshot(
         &self,
-    ) -> RedDBResult<(
-        super::impl_core::SnapshotContext,
-        crate::storage::transaction::snapshot::SnapshotRetentionGuard,
-    )> {
+    ) -> RedDBResult<(super::impl_core::SnapshotContext, SnapshotRetentionGuard)> {
         let state = &self.inner.transaction_state;
         let manager = state.snapshot_manager();
         if let Some(context) = super::impl_core::capture_current_snapshot()
@@ -629,10 +630,7 @@ impl RedDBRuntime {
                 requires_index_fallback: true,
                 hidden_writers_only: false,
                 serializable_reader: context
-                    .filter(|context| {
-                        context.isolation
-                            == crate::storage::transaction::IsolationLevel::Serializable
-                    })
+                    .filter(|context| context.isolation == IsolationLevel::Serializable)
                     .map(|context| context.xid),
             },
             retention,
@@ -677,10 +675,7 @@ impl RedDBRuntime {
         })
     }
 
-    pub(crate) fn hidden_collections(
-        &self,
-        tenant: Option<&str>,
-    ) -> std::collections::HashSet<String> {
+    pub(crate) fn hidden_collections(&self, tenant: Option<&str>) -> HashSet<String> {
         let sources = self.event_sources();
         let mut names = self.inner.db.snapshot().store().list_collections();
         names.retain(|name| {
@@ -690,7 +685,7 @@ impl RedDBRuntime {
         names.into_iter().collect()
     }
 
-    pub(crate) fn hidden_collections_for_caller(&self) -> std::collections::HashSet<String> {
+    pub(crate) fn hidden_collections_for_caller(&self) -> HashSet<String> {
         self.hidden_collections(super::execution_context::current_tenant().as_deref())
     }
 
@@ -763,7 +758,7 @@ impl RedDBRuntime {
             .collections
             .iter()
             .map(|item| item.name.clone())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         let shown =
             |collection: Option<&str>| collection.is_some_and(|name| visible.contains(name));
 
@@ -801,7 +796,7 @@ impl RedDBRuntime {
             .graph_projection_statuses
             .iter()
             .map(|status| status.name.clone())
-            .collect::<std::collections::HashSet<_>>();
+            .collect::<HashSet<_>>();
         let runs_on_shown =
             |projection: Option<&str>| projection.is_some_and(|name| projections.contains(name));
         for jobs in [
@@ -878,7 +873,7 @@ impl RedDBRuntime {
 
     pub(crate) fn try_catalog_for_collections(
         &self,
-        collection_names: Option<&std::collections::HashSet<String>>,
+        collection_names: Option<&HashSet<String>>,
         observe_legacy_payloads: bool,
     ) -> RedDBResult<CatalogModelSnapshot> {
         if self
@@ -927,7 +922,7 @@ impl RedDBRuntime {
             )?)
     }
 
-    pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {
+    pub fn catalog_consistency_report(&self) -> CatalogConsistencyReport {
         crate::catalog::consistency_report(&self.catalog_for_caller())
     }
 

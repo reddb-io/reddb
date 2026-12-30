@@ -1,3 +1,4 @@
+use crate::storage::unified::entity::EntityId;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone)]
@@ -22,11 +23,9 @@ pub fn follow_chain<F>(
     start_id: crate::storage::unified::entity::EntityId,
     max_hops: usize,
     mut resolve: F,
-) -> crate::storage::unified::entity::EntityId
+) -> EntityId
 where
-    F: FnMut(
-        crate::storage::unified::entity::EntityId,
-    ) -> Option<crate::storage::unified::entity::EntityId>,
+    F: FnMut(EntityId) -> Option<EntityId>,
 {
     let hops_cap = max_hops.max(1);
     let mut current = start_id;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 
@@ -89,12 +89,11 @@ impl IntoIterator for HashCandidates {
 #[derive(Clone, Copy)]
 pub(crate) enum DeferredRows<'a> {
     None,
-    Rows(&'a std::collections::HashSet<EntityId>),
+    Rows(&'a HashSet<EntityId>),
     Unknown,
 }
 
-pub(crate) type DeferredRowsByCollection =
-    HashMap<String, Option<std::collections::HashSet<EntityId>>>;
+pub(crate) type DeferredRowsByCollection = HashMap<String, Option<HashSet<EntityId>>>;
 
 pub(crate) fn deferred_rows_of<'a>(
     deferred: &'a DeferredRowsByCollection,

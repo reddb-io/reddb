@@ -1,3 +1,5 @@
+use crate::storage::query::unified::ExecutionError;
+use crate::storage::StoreError;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -92,12 +94,8 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
     })
 }
 
-pub(crate) fn graph_work_check(
-) -> Option<fn(u64) -> Result<(), crate::storage::query::unified::ExecutionError>> {
-    active().then_some(|work| {
-        charge(work)
-            .map_err(|cause| crate::storage::query::unified::ExecutionError::new(cause.to_string()))
-    })
+pub(crate) fn graph_work_check() -> Option<fn(u64) -> Result<(), ExecutionError>> {
+    active().then_some(|work| charge(work).map_err(|cause| ExecutionError::new(cause.to_string())))
 }
 
 pub(crate) fn scan<T>(
@@ -124,14 +122,14 @@ pub(crate) fn scan<T>(
 }
 
 pub(crate) fn try_scan<T>(
-    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
+    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> bool,
 ) -> RedDBResult<T> {
     scan(visit, consume)?.map_err(RedDBError::from)
 }
 
 pub(crate) fn try_scan_result<T>(
-    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
+    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<T> {
     visit_result(|consume| try_scan(visit, consume), consume)

@@ -1,8 +1,11 @@
 use super::*;
+use crate::catalog::SchemaMode;
+use reddb_engine::query::runtime::field_resolution::DocumentSource;
 use reddb_engine::query::runtime::text::RegexCache;
+use reddb_rql::ast::{Expr, QueryExpr};
 
 pub(in crate::runtime) type ExistsEvaluator<'a> =
-    dyn Fn(&reddb_rql::ast::QueryExpr, &[Value]) -> crate::RedDBResult<bool> + 'a;
+    dyn Fn(&QueryExpr, &[Value]) -> crate::RedDBResult<bool> + 'a;
 
 pub(in crate::runtime) fn evaluate_runtime_filter(
     record: &UnifiedRecord,
@@ -28,9 +31,9 @@ pub(in crate::runtime) fn may_have_undeclared_field(
     column: &str,
 ) -> bool {
     match contract.schema_mode {
-        crate::catalog::SchemaMode::Strict => false,
-        crate::catalog::SchemaMode::Dynamic => true,
-        crate::catalog::SchemaMode::SemiStructured => {
+        SchemaMode::Strict => false,
+        SchemaMode::Dynamic => true,
+        SchemaMode::SemiStructured => {
             let store = db.store();
             let Some(manager) = store.get_collection(&contract.name) else {
                 return false;
@@ -62,16 +65,12 @@ pub(in crate::runtime) fn may_have_undeclared_field(
 }
 
 impl crate::storage::query::evaluator::Row for RecordRow<'_> {
-    fn document_source(
-        &self,
-    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
-        Some(
-            reddb_engine::query::runtime::field_resolution::DocumentSource {
-                record: self.record,
-                table_name: self.table_name,
-                table_alias: self.table_alias,
-            },
-        )
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
+        Some(DocumentSource {
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+        })
     }
 
     fn get(&self, field: &FieldRef) -> Option<Value> {
@@ -103,7 +102,7 @@ impl crate::storage::query::evaluator::Row for RecordRow<'_> {
 
     fn evaluate_exists(
         &self,
-        query: &reddb_rql::ast::QueryExpr,
+        query: &QueryExpr,
         parameters: &[Value],
     ) -> Result<bool, crate::storage::query::evaluator::EvalError> {
         use crate::storage::query::evaluator::EvalError;
@@ -204,7 +203,7 @@ pub(in crate::runtime) fn evaluate_runtime_filter_with_exists(
 pub(in crate::runtime) fn evaluate_aggregate_filter_with_db(
     db: &RedDB,
     record: &UnifiedRecord,
-    predicate: &reddb_rql::ast::Expr,
+    predicate: &Expr,
     table_name: &str,
     table_alias: &str,
     regex_cache: &RegexCache,
@@ -264,10 +263,7 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
     ) -> crate::RedDBResult<bool> {
         try_compare_runtime_values(left, right, op)
     }
-    fn evaluate_expression(
-        &self,
-        expr: &reddb_rql::ast::Expr,
-    ) -> crate::RedDBResult<Option<Value>> {
+    fn evaluate_expression(&self, expr: &Expr) -> crate::RedDBResult<Option<Value>> {
         if let Some((part, only_boolean)) = crate::runtime::rule_columns::guarded_part(expr) {
             return self.evaluate_guarded(part, only_boolean);
         }
@@ -337,7 +333,7 @@ impl reddb_engine::query::runtime::filter::FilterHost for RuntimeFilterHost<'_> 
 impl RuntimeFilterHost<'_> {
     fn evaluate_guarded(
         &self,
-        part: &reddb_rql::ast::Expr,
+        part: &Expr,
         only_boolean: bool,
     ) -> crate::RedDBResult<Option<Value>> {
         use crate::storage::query::evaluator::EvalError;

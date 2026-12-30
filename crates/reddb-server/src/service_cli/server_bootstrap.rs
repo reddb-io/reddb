@@ -1,3 +1,6 @@
+use crate::cluster::failure_domain::FailureDomainMap;
+use crate::cluster::{ClusterConfig, LiveClusterCoordinator, StatelessRouterNode};
+use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -686,7 +689,7 @@ fn attach_env_supervisor(
         || std::env::var_os("REDDB_CLUSTER_FAILURE_DOMAINS").is_some();
     let default_advertise = format!("http://{bind_addr}");
     let profile = runtime.db().options().replication.failover_profile;
-    match crate::cluster::ClusterConfig::from_env(
+    match ClusterConfig::from_env(
         &default_node_id,
         &default_advertise,
         http_addr,
@@ -698,15 +701,14 @@ fn attach_env_supervisor(
                 .iter()
                 .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
                 .collect();
-            let mut sup_cfg =
-                crate::replication::supervisor::SupervisorConfig::from_failover_profile(
-                    cluster_cfg.node_id.clone(),
-                    cluster_cfg.grpc_advertise_addr.clone(),
-                    sup_peers,
-                    profile,
-                )
-                .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
-            let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
+            let mut sup_cfg = SupervisorConfig::from_failover_profile(
+                cluster_cfg.node_id.clone(),
+                cluster_cfg.grpc_advertise_addr.clone(),
+                sup_peers,
+                profile,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let env_sup = SupervisorConfig::from_env(
                 &cluster_cfg.node_id,
                 &cluster_cfg.grpc_advertise_addr,
                 profile,
@@ -757,13 +759,8 @@ fn attach_env_supervisor(
             };
             require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
             let supervisor =
-                crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
-                    runtime.clone(),
-                    sup_cfg,
-                    inventory,
-                );
-            let coordinator =
-                crate::cluster::LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
+                SupervisorNode::new_data_with_inventory(runtime.clone(), sup_cfg, inventory);
+            let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
             coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current())?;
             tracing::info!(
                 target: "reddb::cluster",
@@ -791,18 +788,10 @@ fn attach_env_supervisor(
     }
 
     Ok(
-        match crate::replication::supervisor::SupervisorConfig::from_env(
-            &default_node_id,
-            &default_advertise,
-            profile,
-            false,
-        ) {
+        match SupervisorConfig::from_env(&default_node_id, &default_advertise, profile, false) {
             Ok(Some(sup_cfg)) => {
                 require_supervisor_secret(runtime.db().options().auth.enabled, &sup_cfg)?;
-                let supervisor = crate::replication::supervisor::SupervisorNode::new_data(
-                    runtime.clone(),
-                    sup_cfg,
-                );
+                let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
                 grpc.with_supervisor(supervisor)
             }
             Ok(None) => grpc,
@@ -857,7 +846,7 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         "{}://{bind_addr}",
         if tls.is_some() { "https" } else { "http" }
     );
-    let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
+    let mut sup_cfg = SupervisorConfig::from_env(
         &default_node_id,
         &default_advertise,
         crate::replication::FailoverProfile::BALANCED,
@@ -867,9 +856,8 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
     if let Ok(raw_domains) = std::env::var("REDDB_CLUSTER_FAILURE_DOMAINS") {
         let trimmed = raw_domains.trim();
         if !trimmed.is_empty() {
-            let domains =
-                crate::cluster::failure_domain::FailureDomainMap::parse_cluster_env(trimmed)
-                    .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
+            let domains = FailureDomainMap::parse_cluster_env(trimmed)
+                .map_err(|err| format!("REDDB_CLUSTER_FAILURE_DOMAINS: {err}"))?;
             if let Some(local_fd) = domains.get(&sup_cfg.node_id) {
                 sup_cfg.failure_domains = local_fd.as_map().clone();
             }
@@ -888,8 +876,7 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
             || env_truthy("REDDB_REQUIRE_AUTH")
             || matches!(preset.as_str(), PRESET_PRODUCTION | PRESET_CLOUD));
     require_supervisor_secret(auth_enabled, &sup_cfg)?;
-    let supervisor =
-        crate::replication::supervisor::SupervisorNode::new_witness(&state_dir, sup_cfg)?;
+    let supervisor = SupervisorNode::new_witness(&state_dir, sup_cfg)?;
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|err| format!("bind witness gRPC listener {bind_addr}: {err}"))?;
     let bound_addr = bound_addr(&bind_addr, listener.local_addr());
@@ -934,7 +921,7 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         http_bind_addr.clone(),
         wire_bind_addr.clone(),
     )?;
-    let router = crate::cluster::StatelessRouterNode::new(router_cfg)?;
+    let router = StatelessRouterNode::new(router_cfg)?;
 
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -987,7 +974,7 @@ fn router_shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Res
 }
 
 async fn serve_stateless_router(
-    router: Arc<crate::cluster::StatelessRouterNode>,
+    router: Arc<StatelessRouterNode>,
     http_listener: tokio::net::TcpListener,
     wire_listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = std::io::Result<()>>,
@@ -1003,10 +990,7 @@ async fn serve_stateless_router(
     result
 }
 
-fn require_supervisor_secret(
-    auth_enabled: bool,
-    config: &crate::replication::supervisor::SupervisorConfig,
-) -> Result<(), String> {
+fn require_supervisor_secret(auth_enabled: bool, config: &SupervisorConfig) -> Result<(), String> {
     crate::bail_if!(
         auth_enabled
             && config
@@ -1279,8 +1263,8 @@ fn plaintext_listener_needs_warning(
 }
 
 fn apply_managed_cluster_default_timings(
-    cluster_cfg: &mut crate::cluster::ClusterConfig,
-    sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
+    cluster_cfg: &mut ClusterConfig,
+    sup_cfg: &mut SupervisorConfig,
     explicit_failover_ms: bool,
     explicit_election_timeout_ms: bool,
 ) {
@@ -1292,15 +1276,13 @@ fn apply_managed_cluster_default_timings(
     }
 }
 
-fn failover_after_lease_ms(sup_cfg: &crate::replication::supervisor::SupervisorConfig) -> u64 {
+fn failover_after_lease_ms(sup_cfg: &SupervisorConfig) -> u64 {
     sup_cfg
         .lease_window_ms
         .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000))
 }
 
-fn end_lease_with_the_election_timeout(
-    sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
-) {
+fn end_lease_with_the_election_timeout(sup_cfg: &mut SupervisorConfig) {
     let lease_ms = sup_cfg
         .election_timeout_base_ms
         .max(sup_cfg.heartbeat_interval_ms.saturating_mul(5));
@@ -1310,10 +1292,7 @@ fn end_lease_with_the_election_timeout(
         .min(sup_cfg.lease_window_ms / 2);
 }
 
-fn keep_owners_for_their_lease(
-    cluster_cfg: &mut crate::cluster::ClusterConfig,
-    sup_cfg: &crate::replication::supervisor::SupervisorConfig,
-) {
+fn keep_owners_for_their_lease(cluster_cfg: &mut ClusterConfig, sup_cfg: &SupervisorConfig) {
     let configured_ms = cluster_cfg.failover_unreachable_ms;
     if configured_ms > sup_cfg.lease_window_ms {
         return;

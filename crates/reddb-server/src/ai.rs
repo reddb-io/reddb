@@ -1,3 +1,6 @@
+use crate::runtime::ai::provider_capabilities::Modalities;
+use crate::runtime::ai::transport::{AiHttpRequest, AiTransport};
+use crate::runtime::RedDBRuntime;
 use std::io::BufRead;
 use std::time::Duration;
 
@@ -287,7 +290,7 @@ pub fn anthropic_prompt(request: AnthropicPromptRequest) -> RedDBResult<AiPrompt
 }
 
 pub async fn openai_embeddings_async(
-    transport: &crate::runtime::ai::transport::AiTransport,
+    transport: &AiTransport,
     request: OpenAiEmbeddingRequest,
 ) -> RedDBResult<OpenAiEmbeddingResponse> {
     crate::bail_if!(
@@ -302,8 +305,7 @@ pub async fn openai_embeddings_async(
     let url = format!("{}/embeddings", request.api_base.trim_end_matches('/'));
     let payload =
         build_openai_embedding_payload(&request.model, &request.inputs, request.dimensions);
-    let mut http_req =
-        crate::runtime::ai::transport::AiHttpRequest::post_json("openai-compatible", url, payload);
+    let mut http_req = AiHttpRequest::post_json("openai-compatible", url, payload);
     let trimmed_key = request.api_key.trim();
     if !trimmed_key.is_empty() {
         http_req = http_req.header("authorization", format!("Bearer {}", trimmed_key));
@@ -318,7 +320,7 @@ pub async fn openai_embeddings_async(
 }
 
 pub async fn openai_prompt_async(
-    transport: &crate::runtime::ai::transport::AiTransport,
+    transport: &AiTransport,
     request: OpenAiPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
     crate::bail_if!(
@@ -342,7 +344,7 @@ pub async fn openai_prompt_async(
         request.max_output_tokens,
         request.stream,
     );
-    let http_req = crate::runtime::ai::transport::AiHttpRequest::post_json("openai", url, payload)
+    let http_req = AiHttpRequest::post_json("openai", url, payload)
         .model(request.model.clone())
         .header("authorization", format!("Bearer {}", request.api_key));
 
@@ -359,7 +361,7 @@ pub async fn openai_prompt_async(
 }
 
 pub async fn openai_chat_async(
-    transport: &crate::runtime::ai::transport::AiTransport,
+    transport: &AiTransport,
     request: OpenAiChatRequest,
 ) -> RedDBResult<AiChatResponse> {
     validate_chat_request(&request.model, &request.chat)?;
@@ -368,7 +370,7 @@ pub async fn openai_chat_async(
         request.api_base.trim_end_matches('/')
     );
     let payload = build_openai_chat_payload(&request.model, &request.chat);
-    let http_req = crate::runtime::ai::transport::AiHttpRequest::post_json("openai", url, payload)
+    let http_req = AiHttpRequest::post_json("openai", url, payload)
         .model(request.model.clone())
         .header("authorization", format!("Bearer {}", request.api_key));
 
@@ -547,7 +549,7 @@ pub fn openai_prompt_streaming(
 }
 
 pub async fn anthropic_prompt_async(
-    transport: &crate::runtime::ai::transport::AiTransport,
+    transport: &AiTransport,
     request: AnthropicPromptRequest,
 ) -> RedDBResult<AiPromptResponse> {
     crate::bail_if!(
@@ -570,11 +572,10 @@ pub async fn anthropic_prompt_async(
         request.temperature,
         request.max_output_tokens,
     );
-    let http_req =
-        crate::runtime::ai::transport::AiHttpRequest::post_json("anthropic", url, payload)
-            .model(request.model.clone())
-            .header("x-api-key", request.api_key)
-            .header("anthropic-version", request.anthropic_version);
+    let http_req = AiHttpRequest::post_json("anthropic", url, payload)
+        .model(request.model.clone())
+        .header("x-api-key", request.api_key)
+        .header("anthropic-version", request.anthropic_version);
 
     let response = transport
         .request(http_req)
@@ -585,7 +586,7 @@ pub async fn anthropic_prompt_async(
 }
 
 pub async fn anthropic_chat_async(
-    transport: &crate::runtime::ai::transport::AiTransport,
+    transport: &AiTransport,
     request: AnthropicChatRequest,
 ) -> RedDBResult<AiChatResponse> {
     crate::bail_if!(
@@ -595,11 +596,10 @@ pub async fn anthropic_chat_async(
     validate_chat_request(&request.model, &request.chat)?;
     let url = format!("{}/messages", request.api_base.trim_end_matches('/'));
     let payload = build_anthropic_chat_payload(&request.model, &request.chat);
-    let http_req =
-        crate::runtime::ai::transport::AiHttpRequest::post_json("anthropic", url, payload)
-            .model(request.model.clone())
-            .header("x-api-key", request.api_key)
-            .header("anthropic-version", request.anthropic_version);
+    let http_req = AiHttpRequest::post_json("anthropic", url, payload)
+        .model(request.model.clone())
+        .header("x-api-key", request.api_key)
+        .header("anthropic-version", request.anthropic_version);
 
     let response = transport
         .request(http_req)
@@ -3222,7 +3222,7 @@ impl AiProvider {
     }
 
     pub fn supports_embeddings(&self) -> bool {
-        crate::runtime::ai::provider_capabilities::Modalities::for_provider(self.token()).embed
+        Modalities::for_provider(self.token()).embed
     }
 }
 
@@ -3429,7 +3429,7 @@ where
 }
 
 pub fn resolve_defaults_from_runtime(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
 ) -> crate::RedDBResult<(AiProvider, String)> {
     use crate::application::ports::RuntimeEntityPort;
     let kv_getter = |key: &str| -> crate::RedDBResult<Option<String>> {
@@ -3444,7 +3444,7 @@ pub fn resolve_defaults_from_runtime(
 }
 
 pub fn resolve_prompt_model_from_runtime(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     provider: &AiProvider,
     explicit: Option<&str>,
 ) -> String {
@@ -3459,7 +3459,7 @@ pub fn resolve_prompt_model_from_runtime(
 }
 
 pub fn resolve_ask_planner_model_from_runtime(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     fallback_model: &str,
 ) -> String {
     use crate::application::ports::RuntimeEntityPort;
@@ -3728,7 +3728,7 @@ where
 pub fn resolve_connection_from_runtime(
     provider: &AiProvider,
     credential_alias: Option<&str>,
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
 ) -> crate::RedDBResult<AiConnection> {
     use crate::application::ports::RuntimeEntityPort;
     let api_base =
@@ -3743,7 +3743,7 @@ pub fn resolve_connection_from_runtime(
 pub fn resolve_api_key_from_runtime(
     provider: &AiProvider,
     credential_alias: Option<&str>,
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
 ) -> crate::RedDBResult<String> {
     use crate::application::ports::RuntimeEntityPort;
     let configured_alias = if credential_alias.is_none() {
@@ -3949,7 +3949,7 @@ pub fn local_prompt(_model_id: &str, _prompt: &str) -> crate::RedDBResult<AiProm
 }
 
 fn grpc_collect_embedding_inputs(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     payload: &JsonValue,
 ) -> crate::RedDBResult<Vec<String>> {
     if let Some(source_query) = payload
@@ -3996,7 +3996,7 @@ fn grpc_collect_embedding_inputs(
 }
 
 fn grpc_collect_inputs_from_source_query(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     payload: &JsonValue,
     source_query: &str,
 ) -> crate::RedDBResult<Vec<String>> {
@@ -4066,7 +4066,7 @@ fn grpc_collect_inputs_from_source_query(
 }
 
 pub fn grpc_embeddings(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     payload: &JsonValue,
 ) -> crate::RedDBResult<JsonValue> {
     let provider = match payload
@@ -4119,7 +4119,7 @@ pub fn grpc_embeddings(
     let response = match &provider {
         AiProvider::HuggingFace => huggingface_embeddings(&api_key, &model, &inputs, &api_base)?,
         _ => {
-            let transport = crate::runtime::ai::transport::AiTransport::from_runtime(runtime);
+            let transport = AiTransport::from_runtime(runtime);
             let request = OpenAiEmbeddingRequest {
                 api_key,
                 model,
@@ -4161,7 +4161,7 @@ pub fn grpc_embeddings(
 }
 
 fn grpc_embeddings_local(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     payload: &JsonValue,
 ) -> crate::RedDBResult<JsonValue> {
     crate::runtime::ai::local_embedding::ensure_local_embedding_available()?;
@@ -4205,17 +4205,14 @@ fn grpc_embeddings_local(
     }))
 }
 
-pub fn grpc_prompt(
-    _runtime: &crate::runtime::RedDBRuntime,
-    _payload: &JsonValue,
-) -> crate::RedDBResult<JsonValue> {
+pub fn grpc_prompt(_runtime: &RedDBRuntime, _payload: &JsonValue) -> crate::RedDBResult<JsonValue> {
     Err(crate::RedDBError::FeatureNotEnabled(
         "AI prompt via gRPC requires HTTP endpoint; use POST /ai/prompt".to_string(),
     ))
 }
 
 pub fn grpc_credentials(
-    _runtime: &crate::runtime::RedDBRuntime,
+    _runtime: &RedDBRuntime,
     _payload: &JsonValue,
 ) -> crate::RedDBResult<JsonValue> {
     Err(crate::RedDBError::FeatureNotEnabled(

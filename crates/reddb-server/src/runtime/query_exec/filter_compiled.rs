@@ -1,3 +1,5 @@
+use crate::storage::primitives::split_block_bloom::SplitBlockBloom;
+use crate::storage::unified::entity::RowData;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -306,17 +308,14 @@ fn equals_unhashed(candidate: &Value, set: &HashSet<Value>, hashed: Option<DataT
             .any(|value| crate::runtime::join_filter::runtime_values_equal(candidate, value))
 }
 
-fn row_has_document_body(row: &crate::storage::unified::entity::RowData) -> bool {
+fn row_has_document_body(row: &RowData) -> bool {
     matches!(
         row.get_field("body"),
         Some(Value::Json(_)) | Some(Value::Blob(_))
     )
 }
 
-fn document_body_field(
-    row: &crate::storage::unified::entity::RowData,
-    name: &str,
-) -> Option<Value> {
+fn document_body_field(row: &RowData, name: &str) -> Option<Value> {
     match row.get_field("body") {
         Some(Value::Json(bytes)) => crate::document_body::read_body_field(bytes, name),
         _ => None,
@@ -348,7 +347,7 @@ pub enum CompiledEntityOp {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
         hashed: Option<DataType>,
-        bloom: Arc<crate::storage::primitives::split_block_bloom::SplitBlockBloom>,
+        bloom: Arc<SplitBlockBloom>,
     },
     Like {
         kind: EntityFieldKind,
@@ -981,10 +980,7 @@ fn compile_into(
                 });
             } else {
                 let set: HashSet<Value> = values.iter().cloned().collect();
-                let mut bloom =
-                    crate::storage::primitives::split_block_bloom::SplitBlockBloom::with_capacity(
-                        values.len(),
-                    );
+                let mut bloom = SplitBlockBloom::with_capacity(values.len());
                 for v in values {
                     bloom.insert(crate::storage::primitives::split_block_bloom::hash_value_u32(v));
                 }

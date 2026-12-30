@@ -1,3 +1,4 @@
+use crate::runtime::turbo_crash_inject::InjectionPoint;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
@@ -145,9 +146,7 @@ impl Checkpointer {
                     result_observe_tx_id(&mut max_transaction_id, tx_id);
                 }
                 WalRecord::VectorInsert { .. } => {
-                    crate::runtime::turbo_crash_inject::fire(
-                        crate::runtime::turbo_crash_inject::InjectionPoint::MidCheckpoint,
-                    );
+                    crate::runtime::turbo_crash_inject::fire(InjectionPoint::MidCheckpoint);
                 }
                 WalRecord::ProbabilisticDelta { .. } => {}
                 WalRecord::FullPageImage { tx_id, .. } => {

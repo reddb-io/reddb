@@ -1,3 +1,11 @@
+use crate::runtime::impl_core::SnapshotContext;
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::storage::query::planner::stats_catalog::PersistedTableStats;
+use crate::storage::transaction::snapshot::SnapshotManager;
+use crate::storage::unified::hash_index::DeferredRowsByCollection;
+use crate::storage::unified::store::secondary_index::SecondaryIndexRead;
+use crate::storage::unified::{SegmentManager, UnifiedStore};
+use reddb_engine::storage::collection_read::CollectionRead;
 #[path = "subtree_summary.rs"]
 pub(crate) mod subtree_summary;
 
@@ -859,7 +867,7 @@ fn bounds_below_typed(
 }
 
 fn has_mixed_non_null_family_under(
-    index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+    index: &SecondaryIndexRead,
     overlay: &OverlayBtree,
     prefix: &[u8],
     family: u8,
@@ -960,7 +968,7 @@ fn admits_a_key(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> bool {
 }
 
 fn for_each_merged_posting(
-    index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+    index: &SecondaryIndexRead,
     overlay: &OverlayBtree,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
@@ -1726,10 +1734,10 @@ impl RuntimeBtreeIndex {
 
     fn postings(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
         fenced: bool,
-    ) -> Option<crate::storage::unified::store::secondary_index::SecondaryIndexRead> {
+    ) -> Option<SecondaryIndexRead> {
         let identity = self.published_identity();
         let published = if fenced {
             store.secondary_index(&self.collection, &self.name, &identity)
@@ -1746,7 +1754,7 @@ impl RuntimeBtreeIndex {
     }
 
     fn has_unfiled_row(
-        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+        index: &SecondaryIndexRead,
         scratch: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<bool, StoreError> {
         Ok(index
@@ -1831,8 +1839,8 @@ impl RuntimeBtreeIndex {
     #[allow(clippy::too_many_arguments)]
     fn distinct_walk(
         &self,
-        manager: &crate::storage::unified::SegmentManager,
-        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+        manager: &SegmentManager,
+        index: &SecondaryIndexRead,
         overlay: &OverlayBtree,
         range: &Range,
         walk: &DistinctWalk<'_>,
@@ -1969,8 +1977,8 @@ impl RuntimeBtreeIndex {
     #[allow(clippy::too_many_arguments)]
     fn unfenced_range(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
         range: &Range,
         read_bytes_max: usize,
         ids_max: usize,
@@ -2909,7 +2917,7 @@ fn btree_stats_column_value(value: &Value) -> Option<crate::storage::query::plan
 }
 
 fn estimate_eq_selectivity_from_stats(
-    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    persisted: &PersistedTableStats,
     column: &str,
     value: &Value,
 ) -> Option<f64> {
@@ -2955,7 +2963,7 @@ fn filter_eq_literal_for_column<'a>(leaves: &[&'a Filter], column: &str) -> Opti
 }
 
 fn estimate_range_rows_from_stats(
-    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    persisted: &PersistedTableStats,
     columns: &[String],
     range: &Range,
     leaves: &[&Filter],
@@ -3025,7 +3033,7 @@ fn estimate_range_rows_from_stats(
 }
 
 fn estimate_in_rows_from_stats(
-    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    persisted: &PersistedTableStats,
     column: &str,
     values: &[Value],
 ) -> Option<f64> {
@@ -3079,8 +3087,8 @@ impl RuntimeBtreeIndex {
 
     fn probe_posting_count(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
         range: &Range,
         postings_max: usize,
     ) -> Option<usize> {
@@ -3121,8 +3129,8 @@ impl RuntimeBtreeIndex {
 
     fn probe_in_posting_count(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
-        manager: &crate::storage::unified::SegmentManager,
+        store: &UnifiedStore,
+        manager: &SegmentManager,
         ranges: &[Range],
         postings_max: usize,
     ) -> Option<usize> {
@@ -3157,10 +3165,7 @@ pub(crate) struct DistinctGroups {
 pub(super) struct BtreeCheckpoint(Vec<(Arc<RuntimeBtreeIndex>, u64)>);
 
 impl BtreeCheckpoint {
-    pub(super) fn publish(
-        self,
-        deferred: &crate::storage::unified::hash_index::DeferredRowsByCollection,
-    ) -> impl Drop {
+    pub(super) fn publish(self, deferred: &DeferredRowsByCollection) -> impl Drop {
         self.0
             .into_iter()
             .filter_map(|(provider, cut)| {
@@ -4217,14 +4222,14 @@ impl RuntimeBtreeIndex {
     #[allow(clippy::too_many_arguments)]
     fn ensure_base_certified_complete(
         &self,
-        index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
-        backing_source: &dyn reddb_engine::storage::collection_read::CollectionRead,
+        index: &SecondaryIndexRead,
+        backing_source: &dyn CollectionRead,
         format_version: u32,
         read_limit: usize,
-        snapshot_manager: &crate::storage::transaction::snapshot::SnapshotManager,
+        snapshot_manager: &SnapshotManager,
         data_root: u32,
         expected_base_rows: u64,
-        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+        cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<bool> {
         let index_root = index.root_page_id();
         if let Some((cached_idx, cached_data, complete)) = *self.certified_complete_root.read() {
@@ -4331,8 +4336,8 @@ impl CountVisibility {
 
     fn certify(
         runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
-        source: &dyn reddb_engine::storage::collection_read::CollectionRead,
+        manager: &SegmentManager,
+        source: &dyn CollectionRead,
         total: u64,
         limit: usize,
     ) -> crate::RedDBResult<Option<Self>> {
@@ -4386,7 +4391,7 @@ struct EqualityProof {
     generation: u64,
     index_root: u32,
     family: u8,
-    manager: Weak<crate::storage::unified::SegmentManager>,
+    manager: Weak<SegmentManager>,
     revision: u64,
     schema_epoch: u64,
     postings: u64,
@@ -4397,11 +4402,11 @@ impl IndexStore {
     pub(super) fn covering_btree_eq_count(
         &self,
         runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
         table: &str,
         column: &str,
         value: &Value,
-        snapshot: &crate::runtime::impl_core::SnapshotContext,
+        snapshot: &SnapshotContext,
     ) -> crate::RedDBResult<CoveringCount> {
         use crate::runtime::query_budget::charge;
         if covering_btree_agg_disabled()
@@ -4624,9 +4629,9 @@ impl IndexStore {
     pub(crate) fn try_covering_btree_ordered_agg(
         &self,
         runtime: &RedDBRuntime,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
         req: &CoveringBtreeAggRequest<'_>,
-        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+        cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<Option<Vec<CoveringBtreeGroupAgg>>> {
         if covering_btree_agg_disabled() {
             record_covering_btree_skip(CoveringBtreeSkipReason::Disabled);
@@ -5326,17 +5331,10 @@ impl IndexStore {
         provider: &Arc<RuntimeBtreeIndex>,
         agg_col_pos: usize,
         config: subtree_summary::SubtreeSummaryConfig,
-        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+        cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<
         Result<
-            (
-                crate::storage::unified::store::secondary_index::SecondaryIndexRead,
-                u64,
-                u64,
-                u32,
-                u64,
-                usize,
-            ),
+            (SecondaryIndexRead, u64, u64, u32, u64, usize),
             subtree_summary::SubtreeFallbackReason,
         >,
     > {
@@ -5553,7 +5551,7 @@ impl IndexStore {
         &self,
         runtime: &RedDBRuntime,
         req: &SubtreeRangeAggRequest<'_>,
-        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+        cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<
         Result<subtree_summary::SubtreeAggResult, subtree_summary::SubtreeFallbackReason>,
     > {
@@ -5686,7 +5684,7 @@ impl IndexStore {
         &self,
         runtime: &RedDBRuntime,
         req: &SubtreeGroupedAggRequest<'_>,
-        cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+        cancel: &QueryCancellationHandle,
     ) -> crate::RedDBResult<
         Result<subtree_summary::SubtreeGroupedResult, subtree_summary::SubtreeFallbackReason>,
     > {
@@ -5915,7 +5913,7 @@ impl RedDBRuntime {
             need_sum,
             config,
         };
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let cancel = QueryCancellationHandle::capture();
         match self
             .index_store_ref()
             .paged_btree_subtree_range_agg(self, &req, &cancel)?

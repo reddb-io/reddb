@@ -1,5 +1,6 @@
 use super::graph_tvf::is_graph_tvf_name;
 use super::*;
+use reddb_rql::ast::{MaintenanceCommand, NodeSelector, StreamCommand, TableSource, VectorSource};
 
 const UNIVERSAL_SOURCE_MARK: &str = "\0universal";
 
@@ -21,15 +22,15 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
         scopes.insert(ANY_COLLECTION.to_string());
     }
     match query.source.as_ref() {
-        Some(reddb_rql::ast::TableSource::Name(name)) => cache_scope_insert(scopes, name),
-        Some(reddb_rql::ast::TableSource::Subquery(subquery)) => {
+        Some(TableSource::Name(name)) => cache_scope_insert(scopes, name),
+        Some(TableSource::Subquery(subquery)) => {
             collect_query_expr_result_cache_scopes(scopes, subquery);
         }
-        Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+        Some(TableSource::SetOperation { left, right, .. }) => {
             collect_query_expr_result_cache_scopes(scopes, left);
             collect_query_expr_result_cache_scopes(scopes, right);
         }
-        Some(reddb_rql::ast::TableSource::Function { name, args, .. }) => {
+        Some(TableSource::Function { name, args, .. }) => {
             scopes.insert(ANY_COLLECTION.to_string());
             if is_graph_tvf_name(name) || name.eq_ignore_ascii_case("directed_path_edges") {
                 if let Some(graph) = args.first() {
@@ -37,42 +38,34 @@ fn collect_table_source_scopes(scopes: &mut HashSet<String>, query: &TableQuery)
                 }
             }
         }
-        Some(reddb_rql::ast::TableSource::InlineGraphFunction { nodes, edges, .. }) => {
+        Some(TableSource::InlineGraphFunction { nodes, edges, .. }) => {
             collect_query_expr_result_cache_scopes(scopes, nodes);
             collect_query_expr_result_cache_scopes(scopes, edges);
         }
-        Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
+        Some(TableSource::Recursive { anchor, term, .. }) => {
             collect_query_expr_result_cache_scopes(scopes, anchor);
             collect_query_expr_result_cache_scopes(scopes, term);
         }
-        Some(
-            reddb_rql::ast::TableSource::Values { .. } | reddb_rql::ast::TableSource::Unnest { .. },
-        ) => {}
+        Some(TableSource::Values { .. } | TableSource::Unnest { .. }) => {}
         None if super::query_exec::table_query_is_storage_free(query) => {}
         None => cache_scope_insert(scopes, &query.table),
     }
 }
 
-fn collect_vector_source_scopes(
-    scopes: &mut HashSet<String>,
-    source: &reddb_rql::ast::VectorSource,
-) {
+fn collect_vector_source_scopes(scopes: &mut HashSet<String>, source: &VectorSource) {
     match source {
-        reddb_rql::ast::VectorSource::Reference { collection, .. } => {
+        VectorSource::Reference { collection, .. } => {
             cache_scope_insert(scopes, collection);
         }
-        reddb_rql::ast::VectorSource::Subquery(subquery) => {
+        VectorSource::Subquery(subquery) => {
             collect_query_expr_result_cache_scopes(scopes, subquery);
         }
-        reddb_rql::ast::VectorSource::Literal(_) | reddb_rql::ast::VectorSource::Text(_) => {}
+        VectorSource::Literal(_) | VectorSource::Text(_) => {}
     }
 }
 
-fn collect_path_selector_scopes(
-    scopes: &mut HashSet<String>,
-    selector: &reddb_rql::ast::NodeSelector,
-) {
-    if let reddb_rql::ast::NodeSelector::ByRow { table, .. } = selector {
+fn collect_path_selector_scopes(scopes: &mut HashSet<String>, selector: &NodeSelector) {
+    if let NodeSelector::ByRow { table, .. } = selector {
         cache_scope_insert(scopes, table);
     }
 }
@@ -143,18 +136,16 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::AlterStream(query) => cache_scope_insert(scopes, &query.name),
         QueryExpr::DropStream(query) => cache_scope_insert(scopes, &query.name),
         QueryExpr::StreamCommand(query) => match query {
-            reddb_rql::ast::StreamCommand::Append { stream, .. }
-            | reddb_rql::ast::StreamCommand::AppendBatch { stream, .. }
-            | reddb_rql::ast::StreamCommand::Read { stream, .. }
-            | reddb_rql::ast::StreamCommand::CommitOffset { stream, .. }
-            | reddb_rql::ast::StreamCommand::GetOffset { stream, .. }
-            | reddb_rql::ast::StreamCommand::Seek { stream, .. }
-            | reddb_rql::ast::StreamCommand::GroupCreate { stream, .. }
-            | reddb_rql::ast::StreamCommand::GroupDrop { stream, .. }
-            | reddb_rql::ast::StreamCommand::Trim { stream, .. }
-            | reddb_rql::ast::StreamCommand::Len { stream, .. } => {
-                cache_scope_insert(scopes, stream)
-            }
+            StreamCommand::Append { stream, .. }
+            | StreamCommand::AppendBatch { stream, .. }
+            | StreamCommand::Read { stream, .. }
+            | StreamCommand::CommitOffset { stream, .. }
+            | StreamCommand::GetOffset { stream, .. }
+            | StreamCommand::Seek { stream, .. }
+            | StreamCommand::GroupCreate { stream, .. }
+            | StreamCommand::GroupDrop { stream, .. }
+            | StreamCommand::Trim { stream, .. }
+            | StreamCommand::Len { stream, .. } => cache_scope_insert(scopes, stream),
         },
         QueryExpr::QueueSelect(query) => cache_scope_insert(scopes, &query.queue),
         QueryExpr::QueueCommand(query) => match query {
@@ -223,8 +214,7 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         }
         QueryExpr::ExplainAlter(query) => cache_scope_insert(scopes, &query.target.name),
         QueryExpr::MaintenanceCommand(cmd) => match cmd {
-            reddb_rql::ast::MaintenanceCommand::Vacuum { target, .. }
-            | reddb_rql::ast::MaintenanceCommand::Analyze { target } => {
+            MaintenanceCommand::Vacuum { target, .. } | MaintenanceCommand::Analyze { target } => {
                 if let Some(t) = target {
                     cache_scope_insert(scopes, t);
                 }

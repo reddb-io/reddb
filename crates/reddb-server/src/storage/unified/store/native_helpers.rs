@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::engine::PageType;
 
 impl UnifiedStore {
     pub(super) fn write_native_meta_page(
@@ -13,16 +14,13 @@ impl UnifiedStore {
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
 
         let checksum = reddb_file::native_store_page_checksum(data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = crate::storage::engine::Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);

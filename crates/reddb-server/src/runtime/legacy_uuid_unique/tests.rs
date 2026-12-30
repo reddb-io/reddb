@@ -1,5 +1,7 @@
 use super::*;
+use crate::storage::RedDB;
 use crate::{RedDBOptions, StorageDeployPreset};
+use reddb_engine::storage::metadata::{Metadata, MetadataValue};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
@@ -29,9 +31,7 @@ fn options(path: &Path, paged: bool) -> RedDBOptions {
 fn open(path: &Path, paged: bool) -> RedDBRuntime {
     let options = options(path, paged);
     if paged {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
-        })
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options))
     } else {
         RedDBRuntime::with_options(options)
     }
@@ -70,11 +70,8 @@ fn seed(path: &Path, paged: bool, tokens: &[Value], standalone: bool) {
         entity.created_at = 100 + id;
         entity.updated_at = 200 + id;
         rt.db().store().insert(TABLE, entity).expect("");
-        let mut metadata = reddb_engine::storage::metadata::Metadata::new();
-        metadata.set(
-            "original",
-            reddb_engine::storage::metadata::MetadataValue::Int(id as i64),
-        );
+        let mut metadata = Metadata::new();
+        metadata.set("original", MetadataValue::Int(id as i64));
         rt.db()
             .store()
             .set_metadata(TABLE, EntityId::new(id), metadata)
@@ -108,9 +105,7 @@ fn token(rt: &RedDBRuntime, id: u64) -> Value {
         .expect("");
     assert_eq!(
         metadata.get("original"),
-        Some(&reddb_engine::storage::metadata::MetadataValue::Int(
-            id as i64
-        ))
+        Some(&MetadataValue::Int(id as i64))
     );
     let row = entity.data.as_row().expect("");
     assert_eq!(
@@ -368,10 +363,8 @@ fn crash_during_repair_and_after_wal_commit() {
             assert_eq!(status.code(), Some(216));
         }
         {
-            let snapshot = crate::storage::RedDB::open_with_options(
-                &options(&path, paged).with_read_only(true),
-            )
-            .expect("");
+            let snapshot =
+                RedDB::open_with_options(&options(&path, paged).with_read_only(true)).expect("");
             for (id, original) in [(1001, ALT), (1002, SECOND)] {
                 let entity = snapshot
                     .store()

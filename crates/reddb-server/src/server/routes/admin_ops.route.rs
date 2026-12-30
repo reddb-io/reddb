@@ -1,3 +1,6 @@
+use crate::auth::middleware::AuthResult;
+use crate::cluster::failure_domain::FailureDomainMap;
+use crate::cluster::ClusterPeerInfo;
 use crate::server::route_catalog::{
     RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMiddleware, RouteRegistry,
     RouteRequest, RouteStability,
@@ -7,6 +10,8 @@ use crate::server::routes::common::{
     PUBLIC_MIDDLEWARE, PUBLIC_NO_QUOTA_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
 };
 use crate::server::*;
+use reddb_rql::ast::PolicyAction;
+use std::collections::BTreeMap;
 
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::CorsPreflight,
@@ -207,10 +212,8 @@ fn client_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpR
         return Some(json_error(400, "unsupported topology transport"));
     }
     let auth = match crate::server::handlers_auth::resolve_auth_caller(server, req.headers) {
-        Some(caller) => {
-            crate::auth::middleware::AuthResult::password_principal(caller.id, caller.role)
-        }
-        None => crate::auth::middleware::AuthResult::Anonymous,
+        Some(caller) => AuthResult::password_principal(caller.id, caller.role),
+        None => AuthResult::Anonymous,
     };
     let topology = server.runtime.client_topology(protocol, &auth);
     let value = reddb_wire::routing::topology_json(&topology);
@@ -290,9 +293,9 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         ));
     }
     let failure_domains = match body.get("failure_domains") {
-        None | Some(serde_json::Value::Null) => std::collections::BTreeMap::new(),
+        None | Some(serde_json::Value::Null) => BTreeMap::new(),
         Some(serde_json::Value::Object(map)) => {
-            let mut raw = std::collections::BTreeMap::new();
+            let mut raw = BTreeMap::new();
             for (key, value) in map {
                 let Some(val_str) = value.as_str() else {
                     return Some(json_error(
@@ -302,7 +305,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
                 };
                 raw.insert(key.clone(), val_str.to_string());
             }
-            match crate::cluster::failure_domain::FailureDomainMap::from_map(raw) {
+            match FailureDomainMap::from_map(raw) {
                 Ok(valid) => valid.into_map(),
                 Err(err) => {
                     return Some(json_error(400, format!("invalid failure_domains: {err}")));
@@ -317,10 +320,9 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         }
     };
     let peer = if is_witness {
-        crate::cluster::ClusterPeerInfo::witness(node_id, grpc_addr)
-            .with_failure_domains(failure_domains)
+        ClusterPeerInfo::witness(node_id, grpc_addr).with_failure_domains(failure_domains)
     } else {
-        crate::cluster::ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
+        ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
             .with_failure_domains(failure_domains)
     };
     match coord.join_member_for_http(peer, auto_rebalance) {
@@ -803,7 +805,7 @@ fn ec_collection_deny(
     action: reddb_rql::ast::PolicyAction,
 ) -> Option<HttpResponse> {
     let action_name = match action {
-        reddb_rql::ast::PolicyAction::Select => "select",
+        PolicyAction::Select => "select",
         _ => "update",
     };
     if let Some(deny) = server.check_collection_http_policy(req.headers, action_name, collection) {
@@ -828,12 +830,7 @@ fn ec_collection_deny(
 fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(
-        server,
-        req,
-        collection,
-        reddb_rql::ast::PolicyAction::Update,
-    ) {
+    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Update) {
         return Some(deny);
     }
     let operation = match req.matched.spec.id {
@@ -853,12 +850,7 @@ fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespon
 fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(
-        server,
-        req,
-        collection,
-        reddb_rql::ast::PolicyAction::Update,
-    ) {
+    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Update) {
         return Some(deny);
     }
     Some(handlers_ec::handle_ec_consolidate(
@@ -871,12 +863,7 @@ fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(
-        server,
-        req,
-        collection,
-        reddb_rql::ast::PolicyAction::Select,
-    ) {
+    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Select) {
         return Some(deny);
     }
     Some(handlers_ec::handle_ec_status(

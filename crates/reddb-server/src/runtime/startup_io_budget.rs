@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", windows))]
 
 use crate::storage::engine::pager::measure_pager_read_bytes;
+use crate::storage::StorageDeployPreset;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 #[cfg(target_os = "linux")]
@@ -103,7 +104,7 @@ fn resident_paged_startup_io_is_independent_of_sparse_logical_size() {
     let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("startup.rdb");
     let options = RedDBOptions::persistent(&path)
-        .with_storage_profile(crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection())
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     compare_sparse_startup(&path, options, "resident");
 }
@@ -220,9 +221,7 @@ fn paged_startup_child() {
     let options = match profile.as_str() {
         "disk-resident" => options(&path),
         "resident" => RedDBOptions::persistent(&path)
-            .with_storage_profile(
-                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .unwrap(),
         _ => panic!(),
     };

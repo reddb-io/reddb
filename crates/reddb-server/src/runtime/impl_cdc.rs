@@ -1,7 +1,12 @@
 use super::*;
 use crate::application::entity::metadata_to_json;
 use crate::replication::cdc::{server_json_to_wire_json, ChangeRecord};
+use crate::replication::cdc::{ChangeEvent, ChangeOperation, KvWatchEvent};
 use crate::runtime::impl_core::current_connection_id;
+use crate::runtime::kv_watch::KvWatchStream;
+use crate::storage::Metadata;
+use reddb_rql::ast::PolicyAction;
+use reddb_wire::replication::ChangeRecordJsonValue;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
@@ -56,7 +61,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         entity_id: u64,
-    ) -> Option<reddb_wire::replication::ChangeRecordJsonValue> {
+    ) -> Option<ChangeRecordJsonValue> {
         self.inner
             .db
             .snapshot()
@@ -84,7 +89,7 @@ impl RedDBRuntime {
                 record.metadata = self.latest_metadata_for(&record.collection, record.entity_id);
             }
             Ok(None) => {
-                record.operation = crate::replication::cdc::ChangeOperation::Delete;
+                record.operation = ChangeOperation::Delete;
                 record.metadata = None;
             }
             Err(error) => tracing::warn!(
@@ -113,7 +118,7 @@ impl RedDBRuntime {
         collection: &str,
         ids: &[EntityId],
     ) {
-        if operation != crate::replication::cdc::ChangeOperation::Delete
+        if operation != ChangeOperation::Delete
             || !super::rls_injection::rls_is_enabled(self, collection)
         {
             return;
@@ -143,10 +148,7 @@ impl RedDBRuntime {
         self.inner.cdc.note_deleted_tenants(collection, rows);
     }
 
-    pub(crate) fn retain_readable_changes(
-        &self,
-        events: &mut Vec<crate::replication::cdc::ChangeEvent>,
-    ) -> RedDBResult<()> {
+    pub(crate) fn retain_readable_changes(&self, events: &mut Vec<ChangeEvent>) -> RedDBResult<()> {
         self.retain_listable(events, |event| Some(event.collection.as_str()));
         let mut limited: Vec<&str> = events
             .iter()
@@ -161,7 +163,7 @@ impl RedDBRuntime {
         let _policies = self.row_policy_scope();
         for collection in limited {
             super::rls_injection::admitted(
-                self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])
+                self.prepare_entity_policies(collection, &[PolicyAction::Select])
                     .map(|_| ()),
             );
         }
@@ -175,7 +177,7 @@ impl RedDBRuntime {
                 super::rls_injection::admitted(super::rls_injection::kv_watch_event_passes_rls(
                     self, kv,
                 ))
-            } else if event.operation == crate::replication::cdc::ChangeOperation::Delete {
+            } else if event.operation == ChangeOperation::Delete {
                 event.tenant.is_some()
                     && event.tenant.as_deref()
                         == super::execution_context::current_tenant().as_deref()
@@ -226,7 +228,7 @@ impl RedDBRuntime {
                 super::rls_injection::entity_passes_rls_action(
                     self,
                     collection,
-                    reddb_rql::ast::PolicyAction::Select,
+                    PolicyAction::Select,
                     &entity,
                 ),
             )),
@@ -245,7 +247,7 @@ impl RedDBRuntime {
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
-            let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
+            let entity = if operation == ChangeOperation::Delete {
                 None
             } else {
                 store.get(collection, EntityId::new(entity_id))
@@ -284,7 +286,7 @@ impl RedDBRuntime {
         entity_kind: &str,
     ) -> RedDBResult<Vec<u64>> {
         self.cdc_emit_batch_no_cache_invalidate(
-            crate::replication::cdc::ChangeOperation::Insert,
+            ChangeOperation::Insert,
             collection,
             ids,
             entity_kind,
@@ -319,7 +321,7 @@ impl RedDBRuntime {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let is_delete = operation == crate::replication::cdc::ChangeOperation::Delete;
+        let is_delete = operation == ChangeOperation::Delete;
         let mut records = Vec::with_capacity(ids.len());
         for (&id, &lsn) in ids.iter().zip(lsns.iter()) {
             let entity_id = id.raw();
@@ -395,7 +397,7 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
-            let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
+            let entity = if operation == ChangeOperation::Delete {
                 None
             } else {
                 store.get(collection, EntityId::new(entity_id))
@@ -491,7 +493,7 @@ impl RedDBRuntime {
     ) {
         if let Some(writer_xid) = self.current_xid().map(OpenXid::for_bookkeeping) {
             let conn_id = current_connection_id();
-            let event = crate::replication::cdc::KvWatchEvent {
+            let event = KvWatchEvent {
                 collection: collection.to_string(),
                 key: key.to_string(),
                 op: operation,
@@ -519,7 +521,7 @@ impl RedDBRuntime {
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         invalidate_cache: bool,
     ) -> RedDBResult<u64> {
         self.cdc_emit_prebuilt_with_columns(
@@ -540,7 +542,7 @@ impl RedDBRuntime {
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         invalidate_cache: bool,
         changed_columns: Option<Vec<String>>,
         previous_fields: &[(String, reddb_types::Value)],
@@ -581,7 +583,7 @@ impl RedDBRuntime {
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         previous_fields: &[(String, reddb_types::Value)],
     ) -> RedDBResult<ChangeRecord> {
         let store = self.inner.db.snapshot().store();
@@ -605,7 +607,7 @@ impl RedDBRuntime {
                 .map(server_json_to_wire_json)
                 .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
             publication: None,
-            old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+            old_key: if operation == ChangeOperation::Update {
                 self.published_old_key(collection, previous_fields)?
             } else {
                 None
@@ -652,16 +654,9 @@ impl RedDBRuntime {
         invalidate_cache: bool,
     ) -> RedDBResult<()>
     where
-        I: IntoIterator<
-            Item = (
-                &'a str,
-                &'a UnifiedEntity,
-                Option<&'a crate::storage::Metadata>,
-            ),
-        >,
+        I: IntoIterator<Item = (&'a str, &'a UnifiedEntity, Option<&'a Metadata>)>,
     {
-        let items: Vec<(&str, &UnifiedEntity, Option<&crate::storage::Metadata>)> =
-            items.into_iter().collect();
+        let items: Vec<(&str, &UnifiedEntity, Option<&Metadata>)> = items.into_iter().collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -718,11 +713,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub fn cdc_poll(
-        &self,
-        since_lsn: u64,
-        max_count: usize,
-    ) -> Vec<crate::replication::cdc::ChangeEvent> {
+    pub fn cdc_poll(&self, since_lsn: u64, max_count: usize) -> Vec<ChangeEvent> {
         self.inner.cdc.poll(since_lsn, max_count)
     }
 
@@ -755,7 +746,7 @@ impl RedDBRuntime {
         key: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<Vec<crate::replication::cdc::KvWatchEvent>> {
+    ) -> RedDBResult<Vec<KvWatchEvent>> {
         self.kv_watch_batch_since(collection, key, since_lsn, max_count)
             .map(|(events, _)| events)
     }
@@ -766,9 +757,8 @@ impl RedDBRuntime {
         key: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<(Vec<crate::replication::cdc::KvWatchEvent>, u64)> {
-        let _row_policies =
-            self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
+    ) -> RedDBResult<(Vec<KvWatchEvent>, u64)> {
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let events = self.inner.cdc.poll(since_lsn, max_count);
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
@@ -790,7 +780,7 @@ impl RedDBRuntime {
         prefix: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<Vec<crate::replication::cdc::KvWatchEvent>> {
+    ) -> RedDBResult<Vec<KvWatchEvent>> {
         self.kv_watch_batch_since_prefix(collection, prefix, since_lsn, max_count)
             .map(|(events, _)| events)
     }
@@ -801,9 +791,8 @@ impl RedDBRuntime {
         prefix: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<(Vec<crate::replication::cdc::KvWatchEvent>, u64)> {
-        let _row_policies =
-            self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
+    ) -> RedDBResult<(Vec<KvWatchEvent>, u64)> {
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let events = self.inner.cdc.poll(since_lsn, max_count);
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
@@ -824,8 +813,8 @@ impl RedDBRuntime {
         collection: impl Into<String>,
         key: impl Into<String>,
         from_lsn: Option<u64>,
-    ) -> crate::runtime::kv_watch::KvWatchStream<'a> {
-        crate::runtime::kv_watch::KvWatchStream::subscribe(
+    ) -> KvWatchStream<'a> {
+        KvWatchStream::subscribe(
             &self.inner.cdc,
             &self.inner.kv_stats,
             collection,
@@ -840,8 +829,8 @@ impl RedDBRuntime {
         collection: impl Into<String>,
         prefix: impl Into<String>,
         from_lsn: Option<u64>,
-    ) -> crate::runtime::kv_watch::KvWatchStream<'a> {
-        crate::runtime::kv_watch::KvWatchStream::subscribe_prefix(
+    ) -> KvWatchStream<'a> {
+        KvWatchStream::subscribe_prefix(
             &self.inner.cdc,
             &self.inner.kv_stats,
             collection,

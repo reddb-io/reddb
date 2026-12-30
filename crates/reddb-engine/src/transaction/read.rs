@@ -1,3 +1,4 @@
+use crate::storage::entity::UnifiedEntity;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -52,10 +53,7 @@ pub struct BranchReadView {
     pub epochs: std::collections::BTreeMap<u64, super::snapshot::Snapshot>,
 }
 
-pub fn entity_reserves_unique_key(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_reserves_unique_key(ctx: &SnapshotContext, entity: &UnifiedEntity) -> bool {
     let (Some(view), Some(version)) = (&ctx.branch, entity.branch_version()) else {
         return ctx
             .manager
@@ -91,10 +89,7 @@ pub fn entity_reserves_unique_key(
             .any(|&(epoch, xid)| deleted(epoch, xid))
 }
 
-pub fn entity_visibility_check(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_visibility_check(ctx: &SnapshotContext, entity: &UnifiedEntity) -> bool {
     if (entity.xmax != 0 || entity.branch_version().is_some())
         && ctx.hides_contested_predecessor(entity.id)
     {
@@ -118,10 +113,7 @@ pub fn entity_visibility_check(
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
 }
 
-pub fn record_serializable_read(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) {
+pub fn record_serializable_read(ctx: &SnapshotContext, entity: &UnifiedEntity) {
     let Some(reader) = ctx.serializable_reader else {
         return;
     };
@@ -161,13 +153,13 @@ pub trait TableRowVersionStore {
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Vec<crate::storage::entity::UnifiedEntity>;
+    ) -> Vec<UnifiedEntity>;
 
     fn get_table_row_by_logical_id(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Option<crate::storage::entity::UnifiedEntity>;
+    ) -> Option<UnifiedEntity>;
 }
 
 pub fn resolve_logical_id(
@@ -175,8 +167,8 @@ pub fn resolve_logical_id(
     collection: &str,
     logical_id: crate::storage::entity::EntityId,
     select_versions: bool,
-    mut visible: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
-) -> Option<crate::storage::entity::UnifiedEntity> {
+    mut visible: impl FnMut(&UnifiedEntity) -> bool,
+) -> Option<UnifiedEntity> {
     if select_versions {
         return store
             .table_row_versions_by_logical_id(collection, logical_id)
@@ -196,20 +188,20 @@ pub trait FallibleTableRowVersionStore {
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Result<Option<crate::storage::entity::UnifiedEntity>, Self::Error>;
+    ) -> Result<Option<UnifiedEntity>, Self::Error>;
 
     fn try_for_each_table_row_version(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-        visit: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), Self::Error>;
 
     fn try_live_table_row_head(
         &self,
         _collection: &str,
         _logical_id: crate::storage::entity::EntityId,
-    ) -> Result<Option<crate::storage::entity::UnifiedEntity>, Self::Error> {
+    ) -> Result<Option<UnifiedEntity>, Self::Error> {
         Ok(None)
     }
 }
@@ -219,8 +211,8 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
     collection: &str,
     logical_id: crate::storage::entity::EntityId,
     select_versions: bool,
-    mut visible: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
-) -> Result<Option<crate::storage::entity::UnifiedEntity>, S::Error> {
+    mut visible: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<Option<UnifiedEntity>, S::Error> {
     if !select_versions {
         return store
             .try_get_table_row_by_logical_id(collection, logical_id)
@@ -231,7 +223,7 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
             return Ok(Some(head));
         }
     }
-    let mut selected: Option<crate::storage::entity::UnifiedEntity> = None;
+    let mut selected: Option<UnifiedEntity> = None;
     store.try_for_each_table_row_version(collection, logical_id, |entity| {
         if visible(entity) && selected.as_ref().is_none_or(|old| entity.xmin >= old.xmin) {
             selected = Some(entity.clone());

@@ -1,10 +1,9 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub(super) fn batch_active(&self) -> Result<bool, PagerError> {
-        Ok(self
-            .staged_pages_active
-            .load(std::sync::atomic::Ordering::Acquire))
+        Ok(self.staged_pages_active.load(Ordering::Acquire))
     }
 
     pub(super) fn bounded_writeback(&self) -> Result<bool, PagerError> {
@@ -30,8 +29,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .staged_pages
             .lock()
             .map_err(|_| PagerError::LockPoisoned)? = Some(pager_io::StagedPageBatch::default());
-        self.staged_pages_active
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.staged_pages_active.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -53,8 +51,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .map_err(|_| PagerError::LockPoisoned)?
                 .take()
                 .expect("active batch under exclusive mutation fence");
-            self.staged_pages_active
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.staged_pages_active.store(false, Ordering::Release);
             batch.publish(&mut *file)?;
             drop(file);
             if *self.header_dirty_lock()? {
@@ -63,14 +60,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             Ok(())
         })();
         if result.is_err() {
-            self.writeback_failed
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.writeback_failed.store(true, Ordering::Release);
         }
         result
     }
 
     pub fn fence_write_batch(&self) {
-        self.writeback_failed
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.writeback_failed.store(true, Ordering::Release);
     }
 }

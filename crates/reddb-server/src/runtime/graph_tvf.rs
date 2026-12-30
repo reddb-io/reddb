@@ -2,7 +2,13 @@ use super::authz::policy_columns::parse_positive_iterations;
 use super::execution_context::{capture_current_snapshot, current_auth_identity};
 use super::rls_injection::{edge_passes_rls, node_passes_rls};
 use super::*;
+use crate::catalog::AnalyticsViewDescriptor;
+use crate::storage::engine::graph_algorithms::Weight;
+use crate::storage::query::unified::EdgeProperties;
+use crate::storage::unified::manager::SegmentManager;
 use crate::storage::unified::segment::GraphEntityKind;
+use crate::storage::unified::GraphNodeKind;
+use reddb_rql::ast::Filter;
 
 pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("components")
@@ -16,7 +22,7 @@ pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
 
 fn analytics_view_algorithm(
     graph: &str,
-    view: &crate::catalog::AnalyticsViewDescriptor,
+    view: &AnalyticsViewDescriptor,
 ) -> RedDBResult<(String, Vec<(String, f64)>)> {
     use crate::catalog::AnalyticsOutput;
 
@@ -100,11 +106,7 @@ fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
 
 pub(crate) fn abstract_degree_centrality(
     nodes: &[String],
-    edges: &[(
-        String,
-        String,
-        crate::storage::engine::graph_algorithms::Weight,
-    )],
+    edges: &[(String, String, Weight)],
 ) -> Vec<(String, usize)> {
     let mut degree: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for n in nodes {
@@ -179,13 +181,7 @@ fn inline_node_ids(
 fn inline_edges(
     name: &str,
     result: &crate::storage::query::unified::UnifiedResult,
-) -> RedDBResult<
-    Vec<(
-        String,
-        String,
-        crate::storage::engine::graph_algorithms::Weight,
-    )>,
-> {
+) -> RedDBResult<Vec<(String, String, Weight)>> {
     if result.records.is_empty() {
         return Ok(Vec::new());
     }
@@ -242,14 +238,7 @@ impl RedDBRuntime {
 
     pub(crate) fn materialize_whole_graph_abstract(
         &self,
-    ) -> RedDBResult<(
-        Vec<String>,
-        Vec<(
-            String,
-            String,
-            crate::storage::engine::graph_algorithms::Weight,
-        )>,
-    )> {
+    ) -> RedDBResult<(Vec<String>, Vec<(String, String, Weight)>)> {
         use crate::storage::engine::graph_algorithms;
 
         let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
@@ -316,11 +305,7 @@ impl RedDBRuntime {
         &self,
         name: &str,
         nodes: Vec<String>,
-        edges: Vec<(
-            String,
-            String,
-            crate::storage::engine::graph_algorithms::Weight,
-        )>,
+        edges: Vec<(String, String, Weight)>,
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
         use crate::storage::engine::graph_algorithms;
@@ -489,7 +474,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<(
         crate::storage::engine::GraphStore,
         std::collections::HashMap<String, std::collections::HashMap<String, reddb_types::Value>>,
-        crate::storage::query::unified::EdgeProperties,
+        EdgeProperties,
     )> {
         self.materialize_graph_filtered(None, true)
     }
@@ -501,7 +486,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<(
         crate::storage::engine::GraphStore,
         std::collections::HashMap<String, std::collections::HashMap<String, reddb_types::Value>>,
-        crate::storage::query::unified::EdgeProperties,
+        EdgeProperties,
     )> {
         use crate::storage::engine::GraphStore;
         use crate::storage::unified::entity::{EntityData, EntityKind};
@@ -518,8 +503,8 @@ impl RedDBRuntime {
         let mut edge_properties: crate::storage::query::unified::EdgeProperties = HashMap::new();
         let mut allowed_nodes: HashSet<String> = HashSet::new();
         let mut endpoint_aliases: HashMap<String, Option<String>> = HashMap::new();
-        let mut node_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-        let mut edge_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
+        let mut node_rls: HashMap<String, Option<Filter>> = HashMap::new();
+        let mut edge_rls: HashMap<String, Option<Filter>> = HashMap::new();
 
         let mut collections = store.list_collections();
         self.retain_graph_readable(&mut collections);
@@ -556,7 +541,7 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
-                    let selected = |node: &crate::storage::unified::GraphNodeKind| {
+                    let selected = |node: &GraphNodeKind| {
                         matches_graph_node_projection(
                             &node.label,
                             &node.node_type,
@@ -720,7 +705,7 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
 
 pub(super) fn visit_graph_materialization_entities(
     store: &UnifiedStore,
-    manager: &crate::storage::unified::manager::SegmentManager,
+    manager: &SegmentManager,
     snapshot: Option<&super::impl_core::SnapshotContext>,
     kind: GraphEntityKind,
     mut visit: impl FnMut(UnifiedEntity) -> RedDBResult<()>,
@@ -743,7 +728,7 @@ pub(super) fn visit_graph_materialization_entities(
 }
 
 fn visit_resident_graph_materialization_entities(
-    manager: &crate::storage::unified::manager::SegmentManager,
+    manager: &SegmentManager,
     snapshot: Option<&super::impl_core::SnapshotContext>,
     kind: GraphEntityKind,
     mut visit: impl FnMut(crate::storage::unified::entity::UnifiedEntity) -> RedDBResult<()>,

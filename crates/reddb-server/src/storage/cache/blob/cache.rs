@@ -4,6 +4,8 @@ use super::l2::BlobCacheL2;
 use super::l2_backend::BlobCacheL2Backend;
 use super::l2_store::StoreBlobCacheL2;
 use super::shard::{InsertOutcome, Lookup, Shard, ShardSweep};
+use crate::storage::UnifiedStore;
+use std::collections::hash_map::DefaultHasher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -541,7 +543,7 @@ impl AtomicStats {
 
 pub struct BlobCache {
     config: BlobCacheConfig,
-    internal_store: RwLock<Option<Arc<crate::storage::UnifiedStore>>>,
+    internal_store: RwLock<Option<Arc<UnifiedStore>>>,
     shards: Vec<RwLock<Shard>>,
     namespaces: RwLock<HashSet<String>>,
     namespace_generations: RwLock<HashMap<String, u64>>,
@@ -575,7 +577,7 @@ impl BlobCache {
 
     pub fn open_with_internal_l2(
         config: BlobCacheConfig,
-        store: Arc<crate::storage::UnifiedStore>,
+        store: Arc<UnifiedStore>,
     ) -> Result<Self, CacheError> {
         let l2 = (config.l2_bytes_max > 0)
             .then(|| StoreBlobCacheL2::open(Arc::clone(&store), config.l2_bytes_max))
@@ -598,7 +600,7 @@ impl BlobCache {
     fn with_backend(
         config: BlobCacheConfig,
         l2: Option<Arc<dyn BlobCacheL2Backend>>,
-        internal_store: Option<Arc<crate::storage::UnifiedStore>>,
+        internal_store: Option<Arc<UnifiedStore>>,
     ) -> Result<Self, CacheError> {
         let config = BlobCacheConfig {
             shard_count: config.shard_count.max(1),
@@ -642,7 +644,7 @@ impl BlobCache {
     }
 
     #[inline]
-    fn internal_store_handle(&self) -> Option<Arc<crate::storage::UnifiedStore>> {
+    fn internal_store_handle(&self) -> Option<Arc<UnifiedStore>> {
         self.internal_store.read().as_ref().map(Arc::clone)
     }
 
@@ -661,10 +663,7 @@ impl BlobCache {
         self.namespace_bytes_in_use.write().clear();
     }
 
-    pub(crate) fn rebind_internal_l2(
-        &self,
-        store: Arc<crate::storage::UnifiedStore>,
-    ) -> Result<(), CacheError> {
+    pub(crate) fn rebind_internal_l2(&self, store: Arc<UnifiedStore>) -> Result<(), CacheError> {
         let l2 = (self.config.l2_bytes_max > 0)
             .then(|| StoreBlobCacheL2::open(Arc::clone(&store), self.config.l2_bytes_max))
             .transpose()?
@@ -1776,7 +1775,7 @@ impl BlobCache {
     }
 
     fn shard_index_parts(&self, namespace: &str, key: &str) -> usize {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = DefaultHasher::new();
         namespace.hash(&mut hasher);
         key.hash(&mut hasher);
         (hasher.finish() as usize) % self.shards.len()

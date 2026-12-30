@@ -2,6 +2,7 @@ use crate::query::planning::shape::bind_user_param_query;
 use reddb_rql::ast::{
     Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
 };
+use reddb_rql::ast::{OnConflictClause, SelectItem, TableSource};
 use reddb_rql::parser::{VectorBindings, VectorParameters};
 use reddb_rql::sql_lowering::{constant_value, expr_to_filter};
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
@@ -1055,7 +1056,7 @@ fn bind_validated_parameters(
                 .collect::<Result<Vec<_>, _>>()?;
             new_values.push(folded);
         }
-        if let Some(reddb_rql::ast::OnConflictClause {
+        if let Some(OnConflictClause {
             action:
                 reddb_rql::ast::OnConflictAction::DoUpdate {
                     assignments,
@@ -1493,7 +1494,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
         }
         QueryExpr::Table(q) => {
             for item in &q.select_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                if let SelectItem::Expr { expr, .. } = item {
                     visit_expr(expr, visit);
                 }
             }
@@ -1515,23 +1516,21 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 }
             }
             match &q.source {
-                Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
-                    visit_query_expr(inner, visit)
-                }
-                Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+                Some(TableSource::Subquery(inner)) => visit_query_expr(inner, visit),
+                Some(TableSource::SetOperation { left, right, .. }) => {
                     visit_query_expr(left, visit);
                     visit_query_expr(right, visit);
                 }
-                Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
+                Some(TableSource::Recursive { anchor, term, .. }) => {
                     visit_query_expr(anchor, visit);
                     visit_query_expr(term, visit);
                 }
-                Some(reddb_rql::ast::TableSource::Values { rows, .. }) => {
+                Some(TableSource::Values { rows, .. }) => {
                     for expr in rows.iter().flatten() {
                         visit_expr(expr, visit);
                     }
                 }
-                Some(reddb_rql::ast::TableSource::Unnest { array, .. }) => visit_expr(array, visit),
+                Some(TableSource::Unnest { array, .. }) => visit_expr(array, visit),
                 _ => {}
             }
         }
@@ -1550,7 +1549,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 visit_expr(having, visit);
             }
             for item in &q.return_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                if let SelectItem::Expr { expr, .. } = item {
                     visit_expr(expr, visit);
                 }
             }
@@ -1578,7 +1577,7 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                     visit_expr(e, visit);
                 }
             }
-            if let Some(reddb_rql::ast::OnConflictClause {
+            if let Some(OnConflictClause {
                 action:
                     reddb_rql::ast::OnConflictAction::DoUpdate {
                         assignments,

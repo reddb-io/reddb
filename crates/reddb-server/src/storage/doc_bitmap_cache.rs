@@ -1,3 +1,7 @@
+use crate::catalog::CollectionModel;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::unified::{RedDB, SegmentManager};
+use reddb_engine::storage::collection_read::EncodedRecord;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -2170,8 +2174,7 @@ fn visit_sorted_candidate_ids(
             if let Some(ref mut counters) = observed {
                 counters.resident += 1;
             }
-            !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
-                || visit(entity)
+            !SegmentManager::scan_entity_visible(snapshot, entity) || visit(entity)
         })? {
             if !keep {
                 break;
@@ -2192,9 +2195,7 @@ fn visit_sorted_candidate_ids(
         if let Some(ref mut counters) = observed {
             counters.decoded += 1;
         }
-        if crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, &entity)
-            && !visit(&entity)
-        {
+        if SegmentManager::scan_entity_visible(snapshot, &entity) && !visit(&entity) {
             break;
         }
     }
@@ -2203,8 +2204,8 @@ fn visit_sorted_candidate_ids(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_scan_document_collection_with_geo_region(
-    db: &crate::storage::unified::RedDB,
-    manager: &crate::storage::unified::SegmentManager,
+    db: &RedDB,
+    manager: &SegmentManager,
     table_name: &str,
     column: &str,
     region: GeoQueryRegion,
@@ -2224,7 +2225,7 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
     }
     let is_document = db
         .collection_contract(table_name)
-        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        .is_some_and(|c| c.declared_model == CollectionModel::Document);
     if !is_document {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     }
@@ -2232,10 +2233,7 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
         if rt.has_rls_enabled(table_name) {
             return Ok(DocBitmapScanOutcome::FallbackToRowScan);
         }
-        default_doc_bitmap_budget_bytes(
-            rt.memory_accounting()
-                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
-        )
+        default_doc_bitmap_budget_bytes(rt.memory_accounting().share_bytes(MemoryPool::IndexMemory))
     } else {
         DEFAULT_GLOBAL_BUDGET_BYTES
     };
@@ -2253,18 +2251,15 @@ pub(crate) fn try_scan_document_collection_with_geo_region(
             allow_learn,
             global_budget,
             None,
-            |entity| {
-                !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
-                    || visit(entity)
-            },
+            |entity| !SegmentManager::scan_entity_visible(snapshot, entity) || visit(entity),
         )
     })?;
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
 }
 
 pub(crate) fn try_count_document_ge(
-    db: &crate::storage::unified::RedDB,
-    manager: &crate::storage::unified::SegmentManager,
+    db: &RedDB,
+    manager: &SegmentManager,
     table: &str,
     alias: &str,
     filter: &Filter,
@@ -2344,8 +2339,8 @@ pub(crate) fn try_count_document_ge(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_scan_document_collection_with_bitmap(
-    db: &crate::storage::unified::RedDB,
-    manager: &crate::storage::unified::SegmentManager,
+    db: &RedDB,
+    manager: &SegmentManager,
     table_name: &str,
     table_alias: &str,
     filter: &Filter,
@@ -2367,7 +2362,7 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     }
     let is_document = db
         .collection_contract(table_name)
-        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+        .is_some_and(|c| c.declared_model == CollectionModel::Document);
     if !is_document {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     }
@@ -2376,10 +2371,7 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
         if rt.has_rls_enabled(table_name) {
             return Ok(DocBitmapScanOutcome::FallbackToRowScan);
         }
-        default_doc_bitmap_budget_bytes(
-            rt.memory_accounting()
-                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
-        )
+        default_doc_bitmap_budget_bytes(rt.memory_accounting().share_bytes(MemoryPool::IndexMemory))
     } else {
         DEFAULT_GLOBAL_BUDGET_BYTES
     };
@@ -2434,10 +2426,7 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
             allow_learn,
             global_budget,
             observed,
-            |entity| {
-                !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
-                    || visit(entity)
-            },
+            |entity| !SegmentManager::scan_entity_visible(snapshot, entity) || visit(entity),
         )
     })?;
     Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
@@ -2614,7 +2603,7 @@ fn execute_learn_scan(
 
         if let Some(proof) = &mut coverage {
             if entity.branch_version().is_some()
-                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, &entity)
+                || !SegmentManager::scan_entity_visible(None, &entity)
             {
                 coverage = None;
             } else if entity.xmin != 0 {
@@ -2995,7 +2984,7 @@ pub(crate) fn probe_frozen_source(
         {
             let (&ov_id, ov_val) = overlay_iter.next().unwrap();
             if let Some(bytes) = ov_val {
-                let rec = reddb_engine::storage::collection_read::EncodedRecord {
+                let rec = EncodedRecord {
                     id: ov_id,
                     bytes: bytes.to_vec(),
                 };
@@ -3068,7 +3057,7 @@ pub(crate) fn probe_frozen_source(
                     let (_, ov_val) = overlay_iter.next().unwrap();
                     c.skip_record()?;
                     if let Some(bytes) = ov_val {
-                        let rec = reddb_engine::storage::collection_read::EncodedRecord {
+                        let rec = EncodedRecord {
                             id: base_id,
                             bytes: bytes.to_vec(),
                         };

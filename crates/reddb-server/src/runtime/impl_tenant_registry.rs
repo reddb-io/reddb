@@ -1,4 +1,9 @@
 use super::*;
+use crate::runtime::continuous_materialized_view::MaterializedViewDescriptor;
+use crate::storage::unified::EntityId;
+use crate::storage::EntityData;
+use crate::telemetry::operator_event::OperatorEvent;
+use std::sync::atomic::Ordering;
 
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
@@ -24,7 +29,7 @@ impl RedDBRuntime {
             tables.remove(table);
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
         Ok(())
     }
@@ -84,7 +89,7 @@ impl RedDBRuntime {
                         tables.insert(table.into());
                         self.inner
                             .rls_enabled_count
-                            .store(tables.len(), std::sync::atomic::Ordering::Release);
+                            .store(tables.len(), Ordering::Release);
                     }
                     self.inner.rls_requires_policy.write().insert(table.into());
                     continue;
@@ -122,7 +127,7 @@ impl RedDBRuntime {
         for descriptor in descriptors {
             match self.load_materialized_view(&descriptor) {
                 Err(RedDBError::Query(detail)) => {
-                    crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
+                    OperatorEvent::SchemaCorruption {
                         collection:
                             crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
                                 .to_string(),
@@ -140,7 +145,7 @@ impl RedDBRuntime {
 
     pub(super) fn load_materialized_view(
         &self,
-        descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
+        descriptor: &MaterializedViewDescriptor,
     ) -> RedDBResult<()> {
         let (parsed, _) =
             reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
@@ -255,7 +260,7 @@ impl RedDBRuntime {
             tables.insert(table.to_string());
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
     }
 
@@ -286,14 +291,11 @@ impl RedDBRuntime {
             return;
         };
         let entities = manager.query_all(|_| true);
-        let entity_fields: Vec<(
-            crate::storage::unified::EntityId,
-            Vec<(String, reddb_types::Value)>,
-        )> = entities
+        let entity_fields: Vec<(EntityId, Vec<(String, reddb_types::Value)>)> = entities
             .iter()
             .map(|e| {
                 let fields = match &e.data {
-                    crate::storage::EntityData::Row(row) => {
+                    EntityData::Row(row) => {
                         if let Some(ref named) = row.named {
                             named.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                         } else if let Some(ref schema) = row.schema {
@@ -306,7 +308,7 @@ impl RedDBRuntime {
                             Vec::new()
                         }
                     }
-                    crate::storage::EntityData::Node(node) => node
+                    EntityData::Node(node) => node
                         .properties
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -384,14 +386,11 @@ impl RedDBRuntime {
             return;
         }
         let entities = manager.query_all(|_| true);
-        let entity_fields: Vec<(
-            crate::storage::unified::EntityId,
-            Vec<(String, reddb_types::Value)>,
-        )> = entities
+        let entity_fields: Vec<(EntityId, Vec<(String, reddb_types::Value)>)> = entities
             .iter()
             .map(|e| {
                 let fields = match &e.data {
-                    crate::storage::EntityData::Row(row) => row
+                    EntityData::Row(row) => row
                         .iter_fields()
                         .map(|(k, v)| (k.to_string(), v.clone()))
                         .collect(),
@@ -481,7 +480,7 @@ impl RedDBRuntime {
             tables.remove(table);
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
     }
 

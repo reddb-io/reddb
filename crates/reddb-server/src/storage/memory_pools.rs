@@ -1,3 +1,5 @@
+use crate::storage::elastic_projection::{ElasticSqlProjectionCache, ElasticSqlProjectionStats};
+use crate::storage::elastic_slab::{ElasticSlabPool, ElasticSlabPoolStats};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Once, OnceLock};
@@ -530,9 +532,8 @@ pub struct MemoryAccounting {
     high_water_bytes: PaddedAtomicU64,
     ledger_flushes_total: PaddedAtomicU64,
     elastic_accel_bytes: PaddedAtomicU64,
-    elastic_slab_pool: OnceLock<Arc<crate::storage::elastic_slab::ElasticSlabPool>>,
-    elastic_sql_projections:
-        OnceLock<Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>>,
+    elastic_slab_pool: OnceLock<Arc<ElasticSlabPool>>,
+    elastic_sql_projections: OnceLock<Arc<ElasticSqlProjectionCache>>,
     admission_committed_bytes: SharedCommittedBytes,
     admission_non_query_bytes: parking_lot::Mutex<u64>,
 }
@@ -699,25 +700,18 @@ impl MemoryAccounting {
         self.elastic_accel_bytes.load(Ordering::Relaxed)
     }
 
-    pub fn elastic_slab_pool(
-        self: &Arc<Self>,
-    ) -> Arc<crate::storage::elastic_slab::ElasticSlabPool> {
+    pub fn elastic_slab_pool(self: &Arc<Self>) -> Arc<ElasticSlabPool> {
         Arc::clone(
             self.elastic_slab_pool
-                .get_or_init(|| Arc::new(crate::storage::elastic_slab::ElasticSlabPool::new(self))),
+                .get_or_init(|| Arc::new(ElasticSlabPool::new(self))),
         )
     }
 
-    pub fn elastic_sql_projections(
-        self: &Arc<Self>,
-    ) -> Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache> {
-        Arc::clone(self.elastic_sql_projections.get_or_init(|| {
-            Arc::new(
-                crate::storage::elastic_projection::ElasticSqlProjectionCache::new(
-                    self.elastic_slab_pool(),
-                ),
-            )
-        }))
+    pub fn elastic_sql_projections(self: &Arc<Self>) -> Arc<ElasticSqlProjectionCache> {
+        Arc::clone(
+            self.elastic_sql_projections
+                .get_or_init(|| Arc::new(ElasticSqlProjectionCache::new(self.elastic_slab_pool()))),
+        )
     }
 
     pub(crate) fn try_reserve_elastic_accel(&self, bytes: u64, cap_bytes: u64) -> bool {
@@ -792,15 +786,11 @@ impl MemoryAccounting {
         );
     }
 
-    pub fn elastic_slab_pool_stats(
-        &self,
-    ) -> Option<crate::storage::elastic_slab::ElasticSlabPoolStats> {
+    pub fn elastic_slab_pool_stats(&self) -> Option<ElasticSlabPoolStats> {
         self.elastic_slab_pool.get().map(|pool| pool.stats())
     }
 
-    pub fn elastic_sql_projection_stats(
-        &self,
-    ) -> Option<crate::storage::elastic_projection::ElasticSqlProjectionStats> {
+    pub fn elastic_sql_projection_stats(&self) -> Option<ElasticSqlProjectionStats> {
         self.elastic_sql_projections
             .get()
             .map(|cache| cache.stats())

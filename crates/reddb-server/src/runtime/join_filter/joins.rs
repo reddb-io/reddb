@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::fast_hash::{FastHashMap, SeededFastBuildHasher};
 
 pub(crate) trait JoinOutput {
     fn reserve(&mut self, _rows: usize) {}
@@ -239,7 +240,7 @@ pub(crate) fn execute_runtime_hash_join(
     let mut merger = JoinRecordMerger::new(left_query, right_prefix);
     let right_col = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_col = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
-    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    let hasher = SeededFastBuildHasher::new();
     let mut right_is_pure_int =
         !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_entries: Vec<(i64, u32)> = Vec::new();
@@ -290,10 +291,7 @@ pub(crate) fn execute_runtime_hash_join(
         );
     }
     let mut heads: crate::runtime::fast_hash::FastHashMap<String, u32> =
-        crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-            right_records.len(),
-            hasher,
-        );
+        FastHashMap::with_capacity_and_hasher(right_records.len(), hasher);
     let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_records.len()];
     for (idx, right_record) in right_records.iter().enumerate().rev() {
         crate::runtime::function_budget::charge(1)?;
@@ -469,7 +467,7 @@ fn execute_int_hash_join(
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(left_records.len());
         pairs.extend_from_slice(&special_pairs);
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(avg_cap * 2, hasher);
+            FastHashMap::with_capacity_and_hasher(avg_cap * 2, hasher);
         let mut next: Vec<u32> = Vec::with_capacity(avg_cap * 2);
 
         for p in 0..RADIX_JOIN_PARTITIONS {
@@ -552,10 +550,7 @@ fn execute_int_hash_join(
         return Ok(());
     }
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-        crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-            right_int_entries.len(),
-            hasher,
-        );
+        FastHashMap::with_capacity_and_hasher(right_int_entries.len(), hasher);
     let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_int_entries.len()];
     for (pos, &(k, _)) in right_int_entries.iter().enumerate().rev() {
         let pos_u32 = pos as u32;
@@ -828,12 +823,9 @@ pub(crate) fn execute_runtime_indexed_join(
     }
 
     if right_pure_int {
-        let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+        let hasher = SeededFastBuildHasher::new();
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
-            crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                right_int_keys.len(),
-                hasher,
-            );
+            FastHashMap::with_capacity_and_hasher(right_int_keys.len(), hasher);
         let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_int_keys.len()];
         for (pos, &(k, _)) in right_int_keys.iter().enumerate().rev() {
             let pos_u32 = pos as u32;

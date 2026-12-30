@@ -1,6 +1,7 @@
 use super::super::masking::tests::{
     as_user, seen, setup_auth_runtime, setup_documents, MASKED, RAW,
 };
+use crate::auth::enforcement_mode::PolicyEnforcementMode;
 use crate::auth::policies::Policy;
 use crate::auth::store::PrincipalRef;
 use crate::auth::{Role, UserId};
@@ -505,9 +506,7 @@ fn only_unmask_lifts_a_mask() {
         setup_tables(&runtime);
         setup_documents(&runtime, true);
         if policies {
-            auth.set_enforcement_mode(
-                crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly,
-            );
+            auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
             for (user, policy) in [("writer", "all"), ("admin", "all")] {
                 let all = Policy::from_json_str(
                     r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,

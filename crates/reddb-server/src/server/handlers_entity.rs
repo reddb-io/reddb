@@ -1,4 +1,15 @@
 use super::*;
+use crate::application::CreateRowInput;
+use crate::application::CreateRowsBatchInput;
+use crate::application::DeleteTreeNodeInput;
+use crate::application::EntityUseCases;
+use crate::application::{
+    InsertTreeNodeInput, RebalanceTreeInput, TreeNodeInput, TreePositionInput,
+};
+use crate::runtime::ai::batch_client::AiBatchClient;
+use crate::runtime::batch_insert::BatchTransaction;
+use crate::runtime::impl_kv::KvAtomicOps;
+use crate::runtime::RedDBRuntime;
 
 use crate::application::entity_payload::{json_string_array_field, parse_kv_value};
 use crate::application::patch_payload::{check_patch_of_a_key, lifetime_of_a_key, new_document};
@@ -231,13 +242,13 @@ impl RedDBServer {
         }
 
         let count = rows.len();
-        let created = match self.entity_use_cases().create_rows_batch(
-            crate::application::CreateRowsBatchInput {
+        let created = match self
+            .entity_use_cases()
+            .create_rows_batch(CreateRowsBatchInput {
                 collection: collection.to_string(),
                 rows,
                 suppress_events: false,
-            },
-        ) {
+            }) {
             Ok(created) => created,
             Err(err) => return json_error(400, err.to_string()),
         };
@@ -258,7 +269,7 @@ impl RedDBServer {
     fn handle_bulk_rows_with_embed(
         &self,
         collection: &str,
-        rows: Vec<crate::application::CreateRowInput>,
+        rows: Vec<CreateRowInput>,
         auto_embed_json: &JsonValue,
     ) -> HttpResponse {
         let Some(provider_str) = auto_embed_json.get("provider").and_then(JsonValue::as_str) else {
@@ -316,8 +327,7 @@ impl RedDBServer {
                 parts.join(" ")
             })
             .collect();
-        let batch_client =
-            crate::runtime::ai::batch_client::AiBatchClient::from_runtime(&self.runtime);
+        let batch_client = AiBatchClient::from_runtime(&self.runtime);
         let embeddings = match tokio::runtime::Handle::try_current() {
             Ok(handle) => tokio::task::block_in_place(|| {
                 handle.block_on(batch_client.embed_batch_at(
@@ -336,13 +346,13 @@ impl RedDBServer {
         };
 
         let count = rows.len();
-        if let Err(err) =
-            self.entity_use_cases()
-                .create_rows_batch(crate::application::CreateRowsBatchInput {
-                    collection: collection.to_string(),
-                    rows,
-                    suppress_events: false,
-                })
+        if let Err(err) = self
+            .entity_use_cases()
+            .create_rows_batch(CreateRowsBatchInput {
+                collection: collection.to_string(),
+                rows,
+                suppress_events: false,
+            })
         {
             return json_error(400, err.to_string());
         }
@@ -564,7 +574,7 @@ impl RedDBServer {
                 .get_kv(collection, key)
                 .map(|found| found.map(|(value, id)| apply(&value).map(|_| id)))
         } else {
-            let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
+            let ops = KvAtomicOps::new(&self.runtime);
             self.runtime
                 .check_direct_write()
                 .and_then(|()| ops.change(collection, key, apply))
@@ -631,7 +641,7 @@ impl RedDBServer {
             Err(err) => return json_error(400, err.to_string()),
         };
 
-        let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
+        let ops = KvAtomicOps::new(&self.runtime);
         match self
             .runtime
             .check_direct_write()
@@ -664,7 +674,7 @@ impl RedDBServer {
             Ok(_) => return json_error(400, "field 'tags' must contain at least one string"),
             Err(message) => return json_error(400, message),
         };
-        let ops = crate::runtime::impl_kv::KvAtomicOps::new(&self.runtime);
+        let ops = KvAtomicOps::new(&self.runtime);
         match self
             .runtime
             .check_direct_write()
@@ -923,15 +933,13 @@ impl RedDBServer {
             Err(err) => return json_error(400, err),
         };
 
-        match self
-            .tree_use_cases()
-            .insert_node(crate::application::InsertTreeNodeInput {
-                collection: collection.to_string(),
-                tree_name: tree_name.to_string(),
-                parent_id,
-                node,
-                position,
-            }) {
+        match self.tree_use_cases().insert_node(InsertTreeNodeInput {
+            collection: collection.to_string(),
+            tree_name: tree_name.to_string(),
+            parent_id,
+            node,
+            position,
+        }) {
             Ok(result) => json_response(
                 200,
                 crate::presentation::query_result_json::runtime_query_json(&result, &None, &None),
@@ -996,13 +1004,11 @@ impl RedDBServer {
         tree_name: &str,
         node_id: u64,
     ) -> HttpResponse {
-        match self
-            .tree_use_cases()
-            .delete_node(crate::application::DeleteTreeNodeInput {
-                collection: collection.to_string(),
-                tree_name: tree_name.to_string(),
-                node_id,
-            }) {
+        match self.tree_use_cases().delete_node(DeleteTreeNodeInput {
+            collection: collection.to_string(),
+            tree_name: tree_name.to_string(),
+            node_id,
+        }) {
             Ok(result) => json_response(
                 200,
                 crate::presentation::query_result_json::runtime_query_json(&result, &None, &None),
@@ -1038,13 +1044,11 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-        match self
-            .tree_use_cases()
-            .rebalance(crate::application::RebalanceTreeInput {
-                collection: collection.to_string(),
-                tree_name: tree_name.to_string(),
-                dry_run: json_bool_field(&payload, "dry_run").unwrap_or(false),
-            }) {
+        match self.tree_use_cases().rebalance(RebalanceTreeInput {
+            collection: collection.to_string(),
+            tree_name: tree_name.to_string(),
+            dry_run: json_bool_field(&payload, "dry_run").unwrap_or(false),
+        }) {
             Ok(result) => json_response(
                 200,
                 crate::presentation::query_result_json::runtime_query_json(&result, &None, &None),
@@ -1116,7 +1120,7 @@ fn batch_outcome_to_http(outcome: BatchOutcome) -> HttpResponse {
 }
 
 pub(crate) fn process_batch_insert(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     collection: &str,
     items: &[JsonValue],
     idempotency_key: Option<&str>,
@@ -1219,13 +1223,11 @@ pub(crate) fn process_batch_insert(
         };
     }
 
-    let result = crate::application::EntityUseCases::new(runtime).create_rows_batch(
-        crate::application::CreateRowsBatchInput {
-            collection: collection.to_string(),
-            rows: row_inputs,
-            suppress_events: false,
-        },
-    );
+    let result = EntityUseCases::new(runtime).create_rows_batch(CreateRowsBatchInput {
+        collection: collection.to_string(),
+        rows: row_inputs,
+        suppress_events: false,
+    });
 
     match result {
         Ok(_) => BatchOutcome::ok(count),
@@ -1234,22 +1236,20 @@ pub(crate) fn process_batch_insert(
 }
 
 fn commit_batch_with_durable_receipt(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     collection: &str,
-    rows: Vec<crate::application::CreateRowInput>,
+    rows: Vec<CreateRowInput>,
     idempotency_key: &str,
     outcome: &BatchOutcome,
     expires_at_ms: u64,
 ) -> crate::api::RedDBResult<()> {
-    let transaction = crate::runtime::batch_insert::BatchTransaction::begin(runtime)?;
+    let transaction = BatchTransaction::begin(runtime)?;
     runtime.with_deferred_store_wal_if_transaction(|| {
-        crate::application::EntityUseCases::new(runtime).create_rows_batch(
-            crate::application::CreateRowsBatchInput {
-                collection: collection.to_string(),
-                rows,
-                suppress_events: false,
-            },
-        )?;
+        EntityUseCases::new(runtime).create_rows_batch(CreateRowsBatchInput {
+            collection: collection.to_string(),
+            rows,
+            suppress_events: false,
+        })?;
         crate::runtime::batch_insert::insert_durable_receipt(
             runtime,
             collection,
@@ -1264,7 +1264,7 @@ fn commit_batch_with_durable_receipt(
 
 fn schema_validate_row(
     store: &crate::storage::unified::UnifiedStore,
-    input: &crate::application::CreateRowInput,
+    input: &CreateRowInput,
 ) -> Option<String> {
     let event_name = input.fields.iter().find_map(|(k, v)| {
         if k.eq_ignore_ascii_case("event_name") {
@@ -1303,7 +1303,7 @@ fn schema_validate_row(
 fn parse_tree_node_input(
     payload: &JsonValue,
     allow_max_children: bool,
-) -> Result<crate::application::TreeNodeInput, String> {
+) -> Result<TreeNodeInput, String> {
     let JsonValue::Object(object) = payload else {
         return Err("tree node payload must be a JSON object".to_string());
     };
@@ -1337,7 +1337,7 @@ fn parse_tree_node_input(
         None
     };
 
-    Ok(crate::application::TreeNodeInput {
+    Ok(TreeNodeInput {
         label,
         node_type,
         properties,
@@ -1374,24 +1374,20 @@ fn parse_tree_metadata(payload: &JsonValue) -> Result<Vec<(String, MetadataValue
         .collect()
 }
 
-fn parse_tree_position_input(
-    payload: &JsonValue,
-) -> Result<crate::application::TreePositionInput, String> {
+fn parse_tree_position_input(payload: &JsonValue) -> Result<TreePositionInput, String> {
     match payload.get("position") {
-        None | Some(JsonValue::Null) => Ok(crate::application::TreePositionInput::Last),
+        None | Some(JsonValue::Null) => Ok(TreePositionInput::Last),
         Some(JsonValue::String(value)) if value.eq_ignore_ascii_case("first") => {
-            Ok(crate::application::TreePositionInput::First)
+            Ok(TreePositionInput::First)
         }
         Some(JsonValue::String(value)) if value.eq_ignore_ascii_case("last") => {
-            Ok(crate::application::TreePositionInput::Last)
+            Ok(TreePositionInput::Last)
         }
-        Some(JsonValue::Integer(value)) if *value >= 0 => Ok(
-            crate::application::TreePositionInput::Index(*value as usize),
-        ),
+        Some(JsonValue::Integer(value)) if *value >= 0 => {
+            Ok(TreePositionInput::Index(*value as usize))
+        }
         Some(JsonValue::Number(value)) if *value >= 0.0 && value.fract().abs() < f64::EPSILON => {
-            Ok(crate::application::TreePositionInput::Index(
-                *value as usize,
-            ))
+            Ok(TreePositionInput::Index(*value as usize))
         }
         Some(_) => Err("field 'position' must be 'first', 'last', or an integer".to_string()),
     }

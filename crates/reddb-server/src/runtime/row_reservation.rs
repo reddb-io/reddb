@@ -1,4 +1,5 @@
 use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
+use crate::storage::query::unified::UnifiedRecord;
 use crate::transport::execution_admission::LentSlot;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::cell::RefCell;
@@ -637,10 +638,7 @@ impl RedDBRuntime {
                 .iter()
                 .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
                 .collect();
-            *row = crate::storage::query::unified::UnifiedRecord::with_schema(
-                Arc::clone(&schema),
-                values,
-            );
+            *row = UnifiedRecord::with_schema(Arc::clone(&schema), values);
         }
         result.result.columns = columns;
         Ok(result)

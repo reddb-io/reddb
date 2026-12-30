@@ -1,18 +1,17 @@
 use super::*;
+use crate::runtime::blockchain_kind::{ChainTipFull, VerifyChainOutcome};
+use crate::runtime::integrity_tombstone::TombstoneRange;
 use crate::storage::query::unified::UnifiedResult;
 
 impl RedDBRuntime {
-    pub fn chain_tip_for_collection(
-        &self,
-        collection: &str,
-    ) -> Option<crate::runtime::blockchain_kind::ChainTipFull> {
+    pub fn chain_tip_for_collection(&self, collection: &str) -> Option<ChainTipFull> {
         self.try_chain_tip_for_collection(collection).ok().flatten()
     }
 
     pub fn try_chain_tip_for_collection(
         &self,
         collection: &str,
-    ) -> RedDBResult<Option<crate::runtime::blockchain_kind::ChainTipFull>> {
+    ) -> RedDBResult<Option<ChainTipFull>> {
         let db = self.inner.db.snapshot();
         let store = db.store();
         if !super::blockchain_kind::try_is_chain_for_db(&db, collection)? {
@@ -29,10 +28,7 @@ impl RedDBRuntime {
         Ok(Some(scanned))
     }
 
-    pub fn verify_chain_for_collection(
-        &self,
-        collection: &str,
-    ) -> Option<crate::runtime::blockchain_kind::VerifyChainOutcome> {
+    pub fn verify_chain_for_collection(&self, collection: &str) -> Option<VerifyChainOutcome> {
         self.try_verify_chain_for_collection(collection)
             .ok()
             .flatten()
@@ -41,7 +37,7 @@ impl RedDBRuntime {
     pub fn try_verify_chain_for_collection(
         &self,
         collection: &str,
-    ) -> RedDBResult<Option<crate::runtime::blockchain_kind::VerifyChainOutcome>> {
+    ) -> RedDBResult<Option<VerifyChainOutcome>> {
         let db = self.inner.db.snapshot();
         let store = db.store();
         let Some(outcome) =
@@ -129,15 +125,10 @@ impl RedDBRuntime {
     }
 
     pub fn record_integrity_tombstone(&self, table: &str, lo: u64, hi: u64) -> RedDBResult<()> {
-        self.record_integrity_tombstones(&[
-            crate::runtime::integrity_tombstone::TombstoneRange::new(table, lo, hi),
-        ])
+        self.record_integrity_tombstones(&[TombstoneRange::new(table, lo, hi)])
     }
 
-    pub(crate) fn record_integrity_tombstones(
-        &self,
-        ranges: &[crate::runtime::integrity_tombstone::TombstoneRange],
-    ) -> RedDBResult<()> {
+    pub(crate) fn record_integrity_tombstones(&self, ranges: &[TombstoneRange]) -> RedDBResult<()> {
         use std::sync::atomic::Ordering;
         if ranges.is_empty() {
             return Ok(());
@@ -159,9 +150,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub fn integrity_tombstone_ranges(
-        &self,
-    ) -> RedDBResult<Vec<crate::runtime::integrity_tombstone::TombstoneRange>> {
+    pub fn integrity_tombstone_ranges(&self) -> RedDBResult<Vec<TombstoneRange>> {
         self.ensure_integrity_tombstones_loaded()?;
         Ok(self.inner.integrity_tombstones.lock().clone())
     }

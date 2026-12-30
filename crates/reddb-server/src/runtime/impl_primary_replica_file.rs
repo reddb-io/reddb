@@ -1,5 +1,14 @@
 use super::*;
+use crate::replication::cdc::ChangeOperation;
+use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
+use crate::replication::primary::PrimaryReplication;
+use crate::replication::replica::ReplicaBootstrapper;
+use crate::replication::request_auth::ReplicaRequestAuth;
+use crate::storage::unified::store::StoreWalAction;
+use crate::storage::unified::{DeferredStoreWalActions, UnifiedStoreConfig};
+use crate::telemetry::admin_intent_log::AdminIntentLog;
 use reddb_types::encoding::hex;
+use reddb_wire::replication::BaseBackupChunk;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
 const COALESCED_RELAY_MAX_RECORDS: usize = 8;
@@ -683,13 +692,12 @@ impl RedDBRuntime {
         let starting_term = replayed_wal
             .map_or(crate::replication::DEFAULT_REPLICATION_TERM, |w| w.term)
             .max(self.current_replication_term());
-        let applier =
-            crate::replication::logical::LogicalChangeApplier::with_watermark_and_term_store(
-                applied_before,
-                starting_term,
-                self.shared_term_store(),
-                self.inner.replica_apply_metrics.clone(),
-            );
+        let applier = LogicalChangeApplier::with_watermark_and_term_store(
+            applied_before,
+            starting_term,
+            self.shared_term_store(),
+            self.inner.replica_apply_metrics.clone(),
+        );
         let range_authority = self.inner.write_gate.primary_replica_range_authority();
         let mut changes = Vec::with_capacity(staged.len());
         for (_, raw) in &staged {
@@ -719,9 +727,7 @@ impl RedDBRuntime {
         let all_plain = changes.iter().all(|c| {
             matches!(
                 c.operation,
-                crate::replication::cdc::ChangeOperation::Insert
-                    | crate::replication::cdc::ChangeOperation::Update
-                    | crate::replication::cdc::ChangeOperation::Delete
+                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
             )
         });
         if all_plain {
@@ -748,10 +754,7 @@ impl RedDBRuntime {
                     self.inner.db.snapshot().as_ref(),
                     &changes,
                     range_authority.as_ref(),
-                    Some(
-                        &mut publish_progress
-                            as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
-                    ),
+                    Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
                 )
                 .map_err(|err| crate::err!(Internal, "replay staged replica WAL batch: {err}"))?;
             for change in &changes {
@@ -769,7 +772,7 @@ impl RedDBRuntime {
                     .apply_fenced_with_progress(
                         self.inner.db.snapshot().as_ref(),
                         change,
-                        crate::replication::logical::ApplyMode::Replica,
+                        ApplyMode::Replica,
                         range_authority.as_ref(),
                         None,
                     )
@@ -791,7 +794,7 @@ impl RedDBRuntime {
                 &relay_records,
                 last_lsn,
                 Some(&cursor),
-                crate::storage::unified::DeferredStoreWalActions::default(),
+                DeferredStoreWalActions::default(),
                 false,
             )?;
         }
@@ -1070,7 +1073,7 @@ impl RedDBRuntime {
     fn primary_replica_root(&self) -> Option<std::path::PathBuf> {
         let db = self.db();
         let data_path = db.options().data_path.as_ref()?;
-        Some(crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path))
+        Some(PrimaryReplication::primary_replica_root_for(data_path))
     }
 
     pub fn primary_replica_file_plan_result(
@@ -1178,7 +1181,7 @@ impl RedDBRuntime {
             .map_err(RedDBError::internal)?;
         let loaded = crate::storage::unified::UnifiedStore::load_from_bytes_with_config(
             &snapshot,
-            crate::storage::unified::UnifiedStoreConfig::default(),
+            UnifiedStoreConfig::default(),
         )
         .map_err(|err| crate::err!(Internal, "validate basebackup snapshot: {err}"))?;
         loaded
@@ -1268,11 +1271,9 @@ impl RedDBRuntime {
             .clone()
             .ok_or_else(|| RedDBError::internal("replica data path unavailable"))?;
         let intent_log_path = reddb_file::layout::rebootstrap_intent_log_path(&data_path);
-        let intent_log = crate::telemetry::admin_intent_log::AdminIntentLog::open(intent_log_path)
-            .map_err(RedDBError::internal)?;
+        let intent_log = AdminIntentLog::open(intent_log_path).map_err(RedDBError::internal)?;
         let replica_id = self.resolve_replica_id();
-        let bootstrapper =
-            crate::replication::replica::ReplicaBootstrapper::new(replica_id.clone());
+        let bootstrapper = ReplicaBootstrapper::new(replica_id.clone());
         let source_lsn = self.config_u64("replication.last_applied_lsn", 0);
         let _ = std::fs::remove_file(&pending_path);
 
@@ -1296,7 +1297,7 @@ impl RedDBRuntime {
             .map(|resume| resume.snapshot_offset)
             .unwrap_or(0);
 
-        let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()
+        let request_auth = ReplicaRequestAuth::from_env()
             .map_err(|message| RedDBError::InvalidOperation(message.into()))?;
         loop {
             let mut request = tonic::Request::new(crate::grpc::proto::Empty {});
@@ -1334,10 +1335,8 @@ impl RedDBRuntime {
                 .replication_snapshot(request)
                 .await
                 .map_err(|err| NewCopyError::Interrupted(err.to_string()))?;
-            let payload = reddb_wire::replication::BaseBackupChunk::decode_json(
-                response.into_inner().payload.as_bytes(),
-            )
-            .map_err(|err| crate::err!(Internal, "parse replication snapshot: {err}"))?;
+            let payload = BaseBackupChunk::decode_json(response.into_inner().payload.as_bytes())
+                .map_err(|err| crate::err!(Internal, "parse replication snapshot: {err}"))?;
             if token.is_none() {
                 token = payload.snapshot_token.clone();
             }
@@ -1701,7 +1700,7 @@ impl RedDBRuntime {
 
     pub(crate) fn ack_primary_replica_lsn_from_rpc(
         &self,
-        repl: &crate::replication::primary::PrimaryReplication,
+        repl: &PrimaryReplication,
         replica_id: &str,
         applied_lsn: u64,
         durable_lsn: u64,
@@ -1854,7 +1853,7 @@ impl RedDBRuntime {
             records,
             applied_lsn,
             None,
-            crate::storage::unified::DeferredStoreWalActions::default(),
+            DeferredStoreWalActions::default(),
             false,
         )
         .map(|_| ())
@@ -2119,21 +2118,19 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
     let replica = "replica-coalesced";
     let plan = runtime.primary_replica_file_plan().unwrap();
     let dummy_action = || {
-        let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+        let mut actions = DeferredStoreWalActions::default();
         let row = UnifiedEntity::table_row(
             EntityId::new(1),
             "test_coalesced",
             1,
             vec![Value::Integer(1)],
         );
-        actions.push(
-            crate::storage::unified::store::StoreWalAction::upsert_entity(
-                "test_coalesced",
-                &row,
-                None,
-                runtime.db().store().format_version(),
-            ),
-        );
+        actions.push(StoreWalAction::upsert_entity(
+            "test_coalesced",
+            &row,
+            None,
+            runtime.db().store().format_version(),
+        ));
         actions
     };
     let cursor1 = crate::json!({ "last_applied_lsn": 2 });

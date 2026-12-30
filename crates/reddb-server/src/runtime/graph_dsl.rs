@@ -1,5 +1,7 @@
 use super::execution_context::current_auth_identity;
 use super::*;
+use crate::storage::engine::pathfinding::Path;
+use crate::storage::unified::segment::GraphEntityKind;
 
 pub(super) fn materialize_graph_with_projection(
     runtime: &RedDBRuntime,
@@ -35,7 +37,7 @@ pub(super) fn resolve_graph_node_properties(
             &store,
             &manager,
             Some(&view.snapshot),
-            crate::storage::unified::segment::GraphEntityKind::Node,
+            GraphEntityKind::Node,
             |entity| {
                 let EntityKind::GraphNode(ref node) = entity.kind else {
                     return Ok(());
@@ -139,10 +141,7 @@ pub(super) fn stored_node_to_runtime(node: StoredNode) -> RuntimeGraphNode {
     }
 }
 
-pub(super) fn path_to_runtime(
-    graph: &GraphStore,
-    path: &crate::storage::engine::pathfinding::Path,
-) -> RuntimeGraphPath {
+pub(super) fn path_to_runtime(graph: &GraphStore, path: &Path) -> RuntimeGraphPath {
     let nodes = path
         .nodes
         .iter()

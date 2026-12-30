@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashMap};
 extern crate reddb_server as reddb;
 #[path = "../../../tests/support/prometheus.rs"]
 mod prometheus;
@@ -2281,7 +2282,7 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
     while Instant::now() < conv_deadline {
-        let wms: Vec<std::collections::HashMap<u64, u64>> = nodes
+        let wms: Vec<HashMap<u64, u64>> = nodes
             .iter()
             .map(|n| {
                 n.coordinator
@@ -2373,7 +2374,7 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     let conv_deadline = Instant::now() + Duration::from_secs(5);
     let mut converged = false;
     while Instant::now() < conv_deadline {
-        let wms: Vec<std::collections::HashMap<u64, u64>> = nodes
+        let wms: Vec<HashMap<u64, u64>> = nodes
             .iter()
             .map(|n| {
                 n.coordinator
@@ -2455,7 +2456,7 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
     })
     .await
     .expect("");
-    let mut positions = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+    let mut positions = BTreeMap::<u64, Vec<u64>>::new();
     for node in &nodes {
         for w in node.coordinator.local_range_watermarks_proto() {
             if w.collection == "bulk_items" {
@@ -3360,8 +3361,7 @@ async fn distributed_metrics_aggregations_sum_avg_min_max_group_by_and_order_lim
     let mut expected_h1_cpu_min = f64::INFINITY;
     let mut expected_h1_cpu_max = f64::NEG_INFINITY;
 
-    let mut per_db: std::collections::BTreeMap<String, (i64, i64, f64, f64, f64)> =
-        std::collections::BTreeMap::new();
+    let mut per_db: std::collections::BTreeMap<String, (i64, i64, f64, f64, f64)> = BTreeMap::new();
 
     for hour_idx in 0..3i64 {
         let base_ts = h0 + hour_idx * 3_600_000_000_000;
@@ -4972,8 +4972,7 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
             .as_str()
             .is_some_and(|id| !first_gen_ids.contains(id))
     }));
-    let mut per_range_counts: std::collections::HashMap<u64, usize> =
-        std::collections::HashMap::new();
+    let mut per_range_counts: std::collections::HashMap<u64, usize> = HashMap::new();
     for a in archives2 {
         let rid = a["range_id"].as_u64().expect("");
         *per_range_counts.entry(rid).or_insert(0) += 1;

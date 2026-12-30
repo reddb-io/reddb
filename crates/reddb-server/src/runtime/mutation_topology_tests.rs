@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::memory_pools::MemoryPool;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -287,11 +288,7 @@ fn denied_admission_releases_topology_for_ddl_and_retry() {
     let remaining =
         runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
     let reservation = runtime
-        .admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
-            "test pressure",
-            remaining,
-        )
+        .admit_non_evictable_growth(MemoryPool::SegmentArena, "test pressure", remaining)
         .expect("");
     assert!(runtime
         .execute_query("INSERT INTO topology_records (id) VALUES (1)")

@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::probabilistic_store::ProbabilisticStore;
 
 impl RedDBRuntime {
     pub(crate) fn vcs_initial_probabilistic_state(
@@ -8,11 +9,8 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    pub(super) fn probabilistic_view(
-        &self,
-        _names: &[&str],
-    ) -> RedDBResult<crate::runtime::probabilistic_store::ProbabilisticStore> {
-        Ok(crate::runtime::probabilistic_store::ProbabilisticStore::new())
+    pub(super) fn probabilistic_view(&self, _names: &[&str]) -> RedDBResult<ProbabilisticStore> {
+        Ok(ProbabilisticStore::new())
     }
 
     pub(super) fn execute_versioned_probabilistic(

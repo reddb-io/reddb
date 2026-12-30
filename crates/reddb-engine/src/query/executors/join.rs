@@ -1,5 +1,6 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use super::super::engine::binding::{Binding, Value, Var};
@@ -189,7 +190,7 @@ pub fn hash_join(
         }
     }
     let mut results = Vec::new();
-    let mut matched_build: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut matched_build: std::collections::HashSet<usize> = HashSet::new();
 
     for probe_binding in probe_side {
         let matches = hash_table
@@ -245,8 +246,7 @@ pub fn hash_join(
     }
     match (join_type, is_left_build) {
         (JoinType::Left, true) => {
-            let mut all_left_matched: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
+            let mut all_left_matched: std::collections::HashSet<usize> = HashSet::new();
             for binding in &results {
                 for (idx, left_binding) in left.iter().enumerate() {
                     if bindings_match(binding, left_binding, &left_keys) {
@@ -261,8 +261,7 @@ pub fn hash_join(
             }
         }
         (JoinType::Right, false) => {
-            let mut all_right_matched: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
+            let mut all_right_matched: std::collections::HashSet<usize> = HashSet::new();
             for binding in &results {
                 for (idx, right_binding) in right.iter().enumerate() {
                     if bindings_match(binding, right_binding, &right_keys) {

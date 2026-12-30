@@ -1,3 +1,9 @@
+use crate::application::native::RuntimeReadiness;
+use crate::application::vcs::{Commit, CommitHash, MergeOutcome, Ref};
+use crate::application::OperationContext;
+use crate::health::HealthReport;
+use crate::storage::transaction::snapshot::Xid;
+use crate::storage::EntityId;
 use std::collections::BTreeMap;
 
 use crate::application::entity::{
@@ -82,12 +88,9 @@ pub trait RuntimeEntityPort {
         &self,
         collection: &str,
         key: &str,
-    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>>;
+    ) -> RedDBResult<Option<(reddb_types::Value, EntityId)>>;
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool>;
-    fn red_config_entry(
-        &self,
-        key: &str,
-    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
+    fn red_config_entry(&self, key: &str) -> RedDBResult<Option<(reddb_types::Value, EntityId)>> {
         self.get_kv("red.config", key)
     }
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput>;
@@ -177,18 +180,15 @@ pub trait RuntimeAdminPort {
 }
 
 pub trait RuntimeNativePort {
-    fn health_report(&self) -> crate::health::HealthReport;
+    fn health_report(&self) -> HealthReport;
     fn health_report_from_catalog(
         &self,
         _catalog: &crate::catalog::CatalogModelSnapshot,
-    ) -> crate::health::HealthReport {
+    ) -> HealthReport {
         self.health_report()
     }
-    fn readiness_from_health(
-        &self,
-        _report: &crate::health::HealthReport,
-    ) -> crate::application::native::RuntimeReadiness {
-        crate::application::native::RuntimeReadiness {
+    fn readiness_from_health(&self, _report: &HealthReport) -> RuntimeReadiness {
+        RuntimeReadiness {
             query: self.readiness_for_query(),
             query_serverless: self.readiness_for_query_serverless(),
             write: self.readiness_for_write(),
@@ -342,58 +342,42 @@ pub trait RuntimeGraphPort {
 }
 
 pub trait RuntimeVcsPort {
-    fn vcs_commit(
-        &self,
-        input: crate::application::vcs::CreateCommitInput,
-    ) -> RedDBResult<crate::application::vcs::Commit>;
+    fn vcs_commit(&self, input: crate::application::vcs::CreateCommitInput) -> RedDBResult<Commit>;
 
     fn vcs_branch_create(
         &self,
         input: crate::application::vcs::CreateBranchInput,
-    ) -> RedDBResult<crate::application::vcs::Ref>;
+    ) -> RedDBResult<Ref>;
 
     fn vcs_branch_delete(&self, name: &str) -> RedDBResult<()>;
 
-    fn vcs_tag_create(
-        &self,
-        input: crate::application::vcs::CreateTagInput,
-    ) -> RedDBResult<crate::application::vcs::Ref>;
+    fn vcs_tag_create(&self, input: crate::application::vcs::CreateTagInput) -> RedDBResult<Ref>;
 
     fn vcs_tag_delete(&self, name: &str) -> RedDBResult<()>;
 
-    fn vcs_list_refs(&self, prefix: Option<&str>)
-        -> RedDBResult<Vec<crate::application::vcs::Ref>>;
+    fn vcs_list_refs(&self, prefix: Option<&str>) -> RedDBResult<Vec<Ref>>;
 
-    fn vcs_checkout(
-        &self,
-        input: crate::application::vcs::CheckoutInput,
-    ) -> RedDBResult<crate::application::vcs::Ref>;
+    fn vcs_checkout(&self, input: crate::application::vcs::CheckoutInput) -> RedDBResult<Ref>;
 
-    fn vcs_merge(
-        &self,
-        input: crate::application::vcs::MergeInput,
-    ) -> RedDBResult<crate::application::vcs::MergeOutcome>;
+    fn vcs_merge(&self, input: crate::application::vcs::MergeInput) -> RedDBResult<MergeOutcome>;
 
     fn vcs_cherry_pick(
         &self,
         connection_id: u64,
         commit: &str,
         author: crate::application::vcs::Author,
-    ) -> RedDBResult<crate::application::vcs::MergeOutcome>;
+    ) -> RedDBResult<MergeOutcome>;
 
     fn vcs_revert(
         &self,
         connection_id: u64,
         commit: &str,
         author: crate::application::vcs::Author,
-    ) -> RedDBResult<crate::application::vcs::Commit>;
+    ) -> RedDBResult<Commit>;
 
     fn vcs_reset(&self, input: crate::application::vcs::ResetInput) -> RedDBResult<()>;
 
-    fn vcs_log(
-        &self,
-        input: crate::application::vcs::LogInput,
-    ) -> RedDBResult<Vec<crate::application::vcs::Commit>>;
+    fn vcs_log(&self, input: crate::application::vcs::LogInput) -> RedDBResult<Vec<Commit>>;
 
     fn vcs_diff(
         &self,
@@ -405,8 +389,7 @@ pub trait RuntimeVcsPort {
         input: crate::application::vcs::StatusInput,
     ) -> RedDBResult<crate::application::vcs::Status>;
 
-    fn vcs_lca(&self, a: &str, b: &str)
-        -> RedDBResult<Option<crate::application::vcs::CommitHash>>;
+    fn vcs_lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>>;
 
     fn vcs_conflicts_list(
         &self,
@@ -419,13 +402,9 @@ pub trait RuntimeVcsPort {
         resolved: crate::json::Value,
     ) -> RedDBResult<()>;
 
-    fn vcs_resolve_as_of(
-        &self,
-        spec: crate::application::vcs::AsOfSpec,
-    ) -> RedDBResult<crate::storage::transaction::snapshot::Xid>;
+    fn vcs_resolve_as_of(&self, spec: crate::application::vcs::AsOfSpec) -> RedDBResult<Xid>;
 
-    fn vcs_resolve_commitish(&self, spec: &str)
-        -> RedDBResult<crate::application::vcs::CommitHash>;
+    fn vcs_resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash>;
 
     fn vcs_set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()>;
     fn vcs_list_versioned(&self) -> RedDBResult<Vec<String>>;
@@ -435,7 +414,7 @@ pub trait RuntimeVcsPort {
 pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     fn create_row_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateRowInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -443,7 +422,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_node_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -451,7 +430,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_edge_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -459,7 +438,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_vector_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateVectorInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -467,7 +446,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_document_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateDocumentInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -475,7 +454,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_kv_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateKvInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -483,7 +462,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn create_timeseries_point_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateTimeSeriesPointInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -491,16 +470,16 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn get_kv_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         collection: &str,
         key: &str,
-    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
+    ) -> RedDBResult<Option<(reddb_types::Value, EntityId)>> {
         let _ = ctx;
         self.get_kv(collection, key)
     }
     fn delete_kv_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         collection: &str,
         key: &str,
     ) -> RedDBResult<bool> {
@@ -509,7 +488,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn patch_entity_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: PatchEntityInput,
     ) -> RedDBResult<CreateEntityOutput> {
         let _ = ctx;
@@ -517,7 +496,7 @@ pub trait RuntimeEntityPortCtx: RuntimeEntityPort {
     }
     fn delete_entity_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: DeleteEntityInput,
     ) -> RedDBResult<DeleteEntityOutput> {
         let _ = ctx;
@@ -530,7 +509,7 @@ impl<T: RuntimeEntityPort + ?Sized> RuntimeEntityPortCtx for T {}
 pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
     fn create_table_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateTableInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -538,7 +517,7 @@ pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
     }
     fn drop_table_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: DropTableInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -546,7 +525,7 @@ pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
     }
     fn create_timeseries_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateTimeSeriesInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -554,7 +533,7 @@ pub trait RuntimeSchemaPortCtx: RuntimeSchemaPort {
     }
     fn drop_timeseries_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: DropTimeSeriesInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -566,7 +545,7 @@ impl<T: RuntimeSchemaPort + ?Sized> RuntimeSchemaPortCtx for T {}
 pub trait RuntimeTreePortCtx: RuntimeTreePort {
     fn create_tree_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: CreateTreeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -574,7 +553,7 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
     }
     fn drop_tree_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: DropTreeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -582,7 +561,7 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
     }
     fn insert_tree_node_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: InsertTreeNodeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -590,7 +569,7 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
     }
     fn move_tree_node_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: MoveTreeNodeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -598,7 +577,7 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
     }
     fn delete_tree_node_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: DeleteTreeNodeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -606,7 +585,7 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
     }
     fn rebalance_tree_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: RebalanceTreeInput,
     ) -> RedDBResult<RuntimeQueryResult> {
         let _ = ctx;
@@ -616,46 +595,40 @@ pub trait RuntimeTreePortCtx: RuntimeTreePort {
 impl<T: RuntimeTreePort + ?Sized> RuntimeTreePortCtx for T {}
 
 pub trait RuntimeNativePortCtx: RuntimeNativePort {
-    fn create_snapshot_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<SnapshotDescriptor> {
+    fn create_snapshot_ctx(&self, ctx: &OperationContext) -> RedDBResult<SnapshotDescriptor> {
         let _ = ctx;
         self.create_snapshot()
     }
     fn create_export_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         name: String,
     ) -> RedDBResult<ExportDescriptor> {
         let _ = ctx;
         self.create_export(name)
     }
-    fn checkpoint_ctx(&self, ctx: &crate::application::OperationContext) -> RedDBResult<()> {
+    fn checkpoint_ctx(&self, ctx: &OperationContext) -> RedDBResult<()> {
         let _ = ctx;
         self.checkpoint()
     }
-    fn apply_retention_policy_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-    ) -> RedDBResult<()> {
+    fn apply_retention_policy_ctx(&self, ctx: &OperationContext) -> RedDBResult<()> {
         let _ = ctx;
         self.apply_retention_policy()
     }
-    fn run_maintenance_ctx(&self, ctx: &crate::application::OperationContext) -> RedDBResult<()> {
+    fn run_maintenance_ctx(&self, ctx: &OperationContext) -> RedDBResult<()> {
         let _ = ctx;
         self.run_maintenance()
     }
     fn repair_native_header_from_metadata_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
     ) -> RedDBResult<String> {
         let _ = ctx;
         self.repair_native_header_from_metadata()
     }
     fn rebuild_physical_metadata_from_native_state_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
     ) -> RedDBResult<bool> {
         let _ = ctx;
         self.rebuild_physical_metadata_from_native_state()
@@ -664,17 +637,13 @@ pub trait RuntimeNativePortCtx: RuntimeNativePort {
 impl<T: RuntimeNativePort + ?Sized> RuntimeNativePortCtx for T {}
 
 pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
-    fn vcs_branch_delete_ctx(
-        &self,
-        ctx: &crate::application::OperationContext,
-        name: &str,
-    ) -> RedDBResult<()> {
+    fn vcs_branch_delete_ctx(&self, ctx: &OperationContext, name: &str) -> RedDBResult<()> {
         let _ = ctx;
         self.vcs_branch_delete(name)
     }
     fn vcs_reset_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         input: crate::application::vcs::ResetInput,
     ) -> RedDBResult<()> {
         let _ = ctx;
@@ -682,7 +651,7 @@ pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
     }
     fn vcs_set_versioned_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         collection: &str,
         enabled: bool,
     ) -> RedDBResult<()> {
@@ -691,7 +660,7 @@ pub trait RuntimeVcsPortCtx: RuntimeVcsPort {
     }
     fn vcs_conflict_resolve_ctx(
         &self,
-        ctx: &crate::application::OperationContext,
+        ctx: &OperationContext,
         conflict_id: &str,
         resolved: crate::json::Value,
     ) -> RedDBResult<()> {

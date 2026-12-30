@@ -1,3 +1,24 @@
+use crate::catalog::CollectionModel;
+use crate::runtime::fast_hash::{FastHashMap, SeededFastBuildHasher};
+use crate::runtime::impl_core::SnapshotContext;
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::storage::doc_bitmap_cache::DocBitmapScanOutcome;
+use crate::storage::elastic_projection::ElasticFoldGroupKey;
+use crate::storage::elastic_projection::ElasticParallelIntGroupState;
+use crate::storage::elastic_projection::ElasticProjectionRequest;
+use crate::storage::elastic_projection::{ElasticProjectionScanOutcome, ProjectedRange};
+use crate::storage::query::executors::agg_spill::SpilledHashAgg;
+use crate::storage::timeseries::adaptive_regions::AdaptiveRegionMode;
+use crate::storage::unified::hash_index::HashCandidates;
+use crate::storage::unified::SegmentManager;
+use crate::storage::EntityId;
+use crate::utils::hardware_envelope::MorselExecutionPlan;
+use reddb_engine::query::runtime::aggregate_results::AggregateResultHost;
+use reddb_engine::storage::entity_codec::GroupAggProjectionSpec;
+use reddb_engine::storage::error::StoreError;
+use reddb_engine::storage::manager::{PinnedBackingView, ProjectedGroupScanItem};
+use reddb_engine::storage::scan_metrics::CountScan;
+use std::collections::HashMap;
 #[path = "table_scan.rs"]
 pub(crate) mod table_scan;
 
@@ -92,9 +113,7 @@ impl AggregateHost for NativeAggregateResultHost<'_> {
         NativeAggregateHost.evaluate_static_projection(projection)
     }
 }
-impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
-    for NativeAggregateResultHost<'_>
-{
+impl AggregateResultHost for NativeAggregateResultHost<'_> {
     type Error = RedDBError;
     fn guard_materialization(&self, groups: usize) -> RedDBResult<()> {
         use crate::runtime::materialization_limit;
@@ -153,7 +172,7 @@ impl reddb_engine::query::runtime::aggregate_results::AggregateResultHost
 }
 
 enum IndexedAggregateInput {
-    Candidates(crate::storage::unified::hash_index::HashCandidates),
+    Candidates(HashCandidates),
     Count(u64),
 }
 
@@ -247,7 +266,7 @@ fn count_equality<'a>(
     query: &TableQuery,
     filter: &'a Filter,
     index_store: &IndexStore,
-    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    snapshot: Option<&SnapshotContext>,
 ) -> Option<(crate::RedDBRuntime, &'a str, &'a Value)> {
     use super::filter_compiled::{classify_field, EntityFieldKind};
 
@@ -277,7 +296,7 @@ fn count_equality<'a>(
         return None;
     }
     let contract = db.collection_contract(&query.table)?;
-    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+    if contract.declared_model != CollectionModel::TABLE
         || contract
             .declared_columns
             .iter()
@@ -418,7 +437,7 @@ fn geo_index_rows(
     query: &TableQuery,
     filter: &Filter,
     count: usize,
-) -> Option<crate::storage::unified::hash_index::HashCandidates> {
+) -> Option<HashCandidates> {
     use crate::storage::geo_envelope::{geo_envelope_enabled, record_h3_reuse};
 
     if !geo_envelope_enabled() {
@@ -521,7 +540,7 @@ pub(super) fn aggregate_materialized_records(
     let projections = effective_table_projections(query);
     let slots = CompiledAggPlan::compile(&runtime_plan.aggregate_projections)
         .ok_or_else(|| RedDBError::query("aggregate projection exceeds nesting limit"))?;
-    let mut groups = std::collections::HashMap::new();
+    let mut groups = HashMap::new();
     let table = Some(query.table.as_str());
     let alias = query.alias.as_deref().or(table);
     let group_limit = crate::runtime::materialization_limit::max_materialized_rows(db)?;
@@ -647,7 +666,7 @@ fn aggregate_rows(
     let contract = db.collection_contract(&query.table);
     let declared_table = contract
         .as_ref()
-        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::TABLE);
+        .is_some_and(|c| c.declared_model == CollectionModel::TABLE);
     let declared_schema = contract
         .as_ref()
         .is_some_and(|contract| !contract.declared_columns.is_empty());
@@ -954,7 +973,7 @@ fn aggregate_rows(
         && query.expand.is_none()
         && !crate::runtime::function_budget::stored_function_active()
         && crate::storage::timeseries::adaptive_regions::current_config(db).mode
-            != crate::storage::timeseries::adaptive_regions::AdaptiveRegionMode::Off
+            != AdaptiveRegionMode::Off
     {
         if let Some(state) = adaptive_moving_window_state(
             db,
@@ -993,12 +1012,10 @@ fn aggregate_rows(
             &agg_plan,
         )? {
             if scalar_count {
-                reddb_engine::storage::scan_metrics::record_count(
-                    reddb_engine::storage::scan_metrics::CountScan {
-                        matched: state.count,
-                        ..Default::default()
-                    },
-                );
+                reddb_engine::storage::scan_metrics::record_count(CountScan {
+                    matched: state.count,
+                    ..Default::default()
+                });
             }
             return finish_scalar((state.count != 0).then_some(&state), None);
         }
@@ -1028,12 +1045,10 @@ fn aggregate_rows(
                     ctx,
                 ) {
                     crate::runtime::query_budget::charge(0)?;
-                    reddb_engine::storage::scan_metrics::record_count(
-                        reddb_engine::storage::scan_metrics::CountScan {
-                            matched: count,
-                            ..Default::default()
-                        },
-                    );
+                    reddb_engine::storage::scan_metrics::record_count(CountScan {
+                        matched: count,
+                        ..Default::default()
+                    });
                     return finish_count((count != 0).then_some(count), None);
                 }
             }
@@ -1043,12 +1058,11 @@ fn aggregate_rows(
     const ESTIMATED_ENTRY_BYTES: usize = 256;
     let max_groups = (WORK_MEM_BYTES / ESTIMATED_ENTRY_BYTES)
         .min(group_limit.map_or(usize::MAX, |(_, limit)| limit));
-    let mut groups: std::collections::HashMap<AggregateGroupKey, AggregateGroup> =
-        std::collections::HashMap::new();
-    let mut spill_agg = crate::storage::query::executors::agg_spill::SpilledHashAgg::<
-        AggregateGroupKey,
-        AggregateGroup,
-    >::temporary(WORK_MEM_BYTES, ESTIMATED_ENTRY_BYTES);
+    let mut groups: std::collections::HashMap<AggregateGroupKey, AggregateGroup> = HashMap::new();
+    let mut spill_agg = SpilledHashAgg::<AggregateGroupKey, AggregateGroup>::temporary(
+        WORK_MEM_BYTES,
+        ESTIMATED_ENTRY_BYTES,
+    );
     let mut spill_err: Option<String> = None;
     let integer_equality = if indexed.is_none()
         && declared_table
@@ -1071,7 +1085,7 @@ fn aggregate_rows(
         .as_ref()
         .filter(|_| scalar_count && count_projection_has_no_expiry)
     {
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let cancel = QueryCancellationHandle::capture();
         cancel.check()?;
         let snapshot = snapshot.as_ref();
         let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
@@ -1091,12 +1105,8 @@ fn aggregate_rows(
                         return None;
                     }
                 }
-                compare(row).map(|matched| {
-                    matched
-                        && crate::storage::unified::SegmentManager::scan_entity_visible(
-                            snapshot, row,
-                        )
-                })
+                compare(row)
+                    .map(|matched| matched && SegmentManager::scan_entity_visible(snapshot, row))
             }
         }) {
             if cancelled_flag.load(std::sync::atomic::Ordering::Acquire) {
@@ -1119,7 +1129,7 @@ fn aggregate_rows(
     let filter_proven = std::cell::Cell::new(false);
     let mut observed =
         (scalar_count && indexed.is_none() && reddb_engine::storage::scan_metrics::active())
-            .then(reddb_engine::storage::scan_metrics::CountScan::default);
+            .then(CountScan::default);
     let hypertable = (manager.has_backing()
         && !sensitive_query
         && snapshot
@@ -1438,7 +1448,7 @@ fn aggregate_rows(
         Ok(true)
     };
     let visible = |entity: &crate::storage::UnifiedEntity| {
-        crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
+        SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
     };
     match &indexed {
         None => {
@@ -1494,7 +1504,7 @@ fn aggregate_rows(
                                         ),
                                     observed.as_mut(),
                                     visit,
-                                )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
+                                )? == DocBitmapScanOutcome::Handled
                                 {
                                     bitmap_handled = true;
                                 }
@@ -1614,9 +1624,8 @@ fn aggregate_rows(
                                 if observed.is_some() && !count_whole_blocks {
                                     return Ok(false);
                                 }
-                                let resident_set: std::collections::HashSet<
-                                    crate::storage::EntityId,
-                                > = resident_ids.iter().copied().collect();
+                                let resident_set: std::collections::HashSet<EntityId> =
+                                    resident_ids.iter().copied().collect();
                                 let (spans, total_blocks, skipped_blocks) = match window_opt {
                                     None => (Vec::new(), fence.blocks.len(), fence.blocks.len()),
                                     Some((low_ts, high_ts)) => {
@@ -1632,9 +1641,7 @@ fn aggregate_rows(
                                         (plan.spans, plan.total_blocks, plan.skipped_blocks)
                                     }
                                 };
-                                let cancel =
-                                    crate::runtime::query_budget::QueryCancellationHandle::capture(
-                                    );
+                                let cancel = QueryCancellationHandle::capture();
                                 let mut seen = 0u32;
                                 let mut res_idx = 0usize;
                                 let mut stopped_early = false;
@@ -1643,18 +1650,18 @@ fn aggregate_rows(
                                 fn flush_residents<V, C>(
                                     db: &RedDB,
                                     table_name: &str,
-                                    manager: &crate::storage::unified::SegmentManager,
-                                    view: &reddb_engine::storage::manager::PinnedBackingView<'_>,
-                                    resident_ids: &[crate::storage::EntityId],
-                                    limit_id: Option<crate::storage::EntityId>,
+                                    manager: &SegmentManager,
+                                    view: &PinnedBackingView<'_>,
+                                    resident_ids: &[EntityId],
+                                    limit_id: Option<EntityId>,
                                     res_idx: &mut usize,
                                     seen: &mut u32,
                                     stopped_early: &mut bool,
                                     cb_err: &mut Option<RedDBError>,
-                                    cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+                                    cancel: &QueryCancellationHandle,
                                     visible: &V,
                                     consume: &mut C,
-                                ) -> Result<bool, reddb_engine::storage::error::StoreError>
+                                ) -> Result<bool, StoreError>
                                 where
                                     V: Fn(&crate::storage::UnifiedEntity) -> bool,
                                     C: FnMut(&crate::storage::UnifiedEntity) -> RedDBResult<bool>,
@@ -1865,8 +1872,7 @@ fn aggregate_rows(
                         };
                         let mut learn_state = learn_meta;
                         let mut scan_stopped_early = false;
-                        let mut learning_scan =
-                            reddb_engine::storage::scan_metrics::CountScan::default();
+                        let mut learning_scan = CountScan::default();
                         crate::runtime::function_budget::try_scan_result(
                             |visit| {
                                 if let Some(mut compare) = integer_equality {
@@ -2269,21 +2275,18 @@ fn nested_fields(
         };
         super::helpers::names_nested_field(db, table, alias, field)
             && match contract.declared_model {
-                crate::catalog::CollectionModel::Document => {
+                CollectionModel::Document => {
                     !parent.eq_ignore_ascii_case(table) && !parent.eq_ignore_ascii_case(alias)
                 }
-                crate::catalog::CollectionModel::TABLE => parse_runtime_document_path(parent)
+                CollectionModel::TABLE => parse_runtime_document_path(parent)
                     .first()
                     .is_some_and(|root| contract.declared_columns.iter().any(|c| c.name == *root)),
                 _ => false,
             }
     };
-    let series = contract.as_ref().is_some_and(|contract| {
-        matches!(
-            contract.declared_model,
-            crate::catalog::CollectionModel::TimeSeries(_)
-        )
-    });
+    let series = contract
+        .as_ref()
+        .is_some_and(|contract| matches!(contract.declared_model, CollectionModel::TimeSeries(_)));
     let mut fields: Vec<NestedField> = Vec::new();
     let mut collect = |expr: &Expr| {
         let Expr::Column { field, .. } = expr else {
@@ -3996,17 +3999,14 @@ impl RadixScatterAccumulator {
     }
 }
 
-pub(super) fn resolve_htap_morsel_plan(
-    db: &RedDB,
-    row_count: usize,
-) -> crate::utils::hardware_envelope::MorselExecutionPlan {
+pub(super) fn resolve_htap_morsel_plan(db: &RedDB, row_count: usize) -> MorselExecutionPlan {
     if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
         return rt
             .auto_tuning_plan()
             .morsel_execution_plan(row_count, rt.hardware_governor().mode());
     }
     let workers = crate::storage::query::batch::default_htap_workers();
-    let plan = crate::utils::hardware_envelope::MorselExecutionPlan::new(
+    let plan = MorselExecutionPlan::new(
         workers,
         crate::utils::hardware_envelope::HTAP_DEFAULT_MORSEL_ROWS,
         crate::utils::hardware_envelope::HTAP_MIN_PARALLEL_ROWS,
@@ -4014,7 +4014,7 @@ pub(super) fn resolve_htap_morsel_plan(
     if plan.should_parallelize(row_count) {
         plan
     } else {
-        crate::utils::hardware_envelope::MorselExecutionPlan::single_threaded()
+        MorselExecutionPlan::single_threaded()
     }
 }
 
@@ -4229,11 +4229,11 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
         return Ok(None);
     };
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
     let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
+    let hasher = SeededFastBuildHasher::new();
     let morsel_plan = resolve_htap_morsel_plan(db, manager.count());
     let single_seg_resident_direct = !has_backing
         && single_seg_direct_group_by_enabled()
@@ -4320,13 +4320,13 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 None => return Ok(None),
             };
             compared_slots |= 1u8 << slot;
-            ranges.push(crate::storage::elastic_projection::ProjectedRange {
+            ranges.push(ProjectedRange {
                 slot,
                 low: condition.low,
                 high: condition.high,
             });
         }
-        let spec = reddb_engine::storage::entity_codec::GroupAggProjectionSpec {
+        let spec = GroupAggProjectionSpec {
             group_col_name: group_accessor.name.as_str(),
             group_col_idx: group_accessor.schema_idx.map(usize::from),
             agg_col_names,
@@ -4369,7 +4369,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 if !rt.is_rls_enabled(table_name) {
                     let proj_cache = std::sync::Arc::clone(&rt.inner.memory_accounting)
                         .elastic_sql_projections();
-                    let req = crate::storage::elastic_projection::ElasticProjectionRequest {
+                    let req = ElasticProjectionRequest {
                         collection: table_name,
                         group_col_name: group_accessor.name.as_str(),
                         group_col_idx: group_accessor.schema_idx.map(usize::from),
@@ -4428,26 +4428,24 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                             Ok(true)
                         },
                     )? {
-                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Handled(
-                            Some(folded),
-                        ) => {
-                            let mut groups: Vec<(
-                                SingleGroupKey,
-                                crate::storage::elastic_projection::ElasticParallelIntGroupState,
-                            )> = folded
-                                .into_iter()
-                                .map(|(k, st)| {
-                                    let sk = match k {
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Null => SingleGroupKey::Null,
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Bool(b) => SingleGroupKey::Bool(b),
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Int(n) => SingleGroupKey::Int(n),
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::BigInt(n) => SingleGroupKey::BigInt(n),
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::UInt(u) => SingleGroupKey::UInt(u),
-                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Text(s) => SingleGroupKey::Text(s),
-                                    };
-                                    (sk, st)
-                                })
-                                .collect();
+                        ElasticProjectionScanOutcome::Handled(Some(folded)) => {
+                            let mut groups: Vec<(SingleGroupKey, ElasticParallelIntGroupState)> =
+                                folded
+                                    .into_iter()
+                                    .map(|(k, st)| {
+                                        let sk = match k {
+                                            ElasticFoldGroupKey::Null => SingleGroupKey::Null,
+                                            ElasticFoldGroupKey::Bool(b) => SingleGroupKey::Bool(b),
+                                            ElasticFoldGroupKey::Int(n) => SingleGroupKey::Int(n),
+                                            ElasticFoldGroupKey::BigInt(n) => {
+                                                SingleGroupKey::BigInt(n)
+                                            }
+                                            ElasticFoldGroupKey::UInt(u) => SingleGroupKey::UInt(u),
+                                            ElasticFoldGroupKey::Text(s) => SingleGroupKey::Text(s),
+                                        };
+                                        (sk, st)
+                                    })
+                                    .collect();
                             let build_elastic_values =
                                 |key: SingleGroupKey,
                                  state: crate::storage::elastic_projection::ElasticParallelIntGroupState| {
@@ -4555,9 +4553,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 pre_serialized_json: None,
                             }));
                         }
-                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Handled(
-                            None,
-                        ) => {
+                        ElasticProjectionScanOutcome::Handled(None) => {
                             if budget_active {
                                 crate::runtime::function_budget::charge(0)?;
                             }
@@ -4573,7 +4569,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                                 )));
                             }
                         }
-                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Fallback => {}
+                        ElasticProjectionScanOutcome::Fallback => {}
                     }
                 }
             }
@@ -4608,7 +4604,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 }
                 scanned = scanned.wrapping_add(1);
                 match item {
-                    reddb_engine::storage::manager::ProjectedGroupScanItem::Projected(row) => {
+                    ProjectedGroupScanItem::Projected(row) => {
                         if !ranges
                             .iter()
                             .all(|range| range.admits_projected(row.agg_values[range.slot]))
@@ -4631,7 +4627,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                             }
                         }
                     }
-                    reddb_engine::storage::manager::ProjectedGroupScanItem::Entity(entity) => {
+                    ProjectedGroupScanItem::Entity(entity) => {
                         for condition in &conditions {
                             match condition.admits(entity) {
                                 Some(true) => {}
@@ -4930,9 +4926,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let next_part_ref = &next_part;
                 let partitions_ref = &partitions;
                 let handle = scope.spawn(move || {
-                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        512, hasher,
-                    );
+                    let mut map = FastHashMap::with_capacity_and_hasher(512, hasher);
                     let mut out = Vec::new();
                     loop {
                         if cancel_ref.is_active()
@@ -5136,9 +5130,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
                 let next_part_ref = &next_part;
                 let partitions_ref = &partitions;
                 let handle = scope.spawn(move || {
-                    let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
-                        256, hasher,
-                    );
+                    let mut map = FastHashMap::with_capacity_and_hasher(256, hasher);
                     let mut out = Vec::new();
                     loop {
                         if cancel_ref.is_active()
@@ -5398,7 +5390,7 @@ fn try_execute_parallel_single_col_numeric_aggs_inner(
 fn covering_btree_query_allowed(
     db: &RedDB,
     rt: &crate::RedDBRuntime,
-    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    snapshot: Option<&SnapshotContext>,
     query: &TableQuery,
     index_store: &IndexStore,
 ) -> bool {
@@ -5432,8 +5424,8 @@ fn covering_btree_query_allowed(
 fn try_execute_covering_btree_ordered_agg(
     db: &RedDB,
     rt: &crate::RedDBRuntime,
-    manager: &crate::storage::unified::SegmentManager,
-    snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
+    manager: &SegmentManager,
+    snapshot: Option<&SnapshotContext>,
     query: &TableQuery,
     group_col: &str,
     outputs: &[FastAggOutput],
@@ -5444,7 +5436,7 @@ fn try_execute_covering_btree_ordered_agg(
     agg_cols: &[&str],
     max_groups: usize,
     budget_active: bool,
-    cancel: &crate::runtime::query_budget::QueryCancellationHandle,
+    cancel: &QueryCancellationHandle,
 ) -> RedDBResult<Option<UnifiedResult>> {
     use crate::runtime::paged_btree_index::{
         record_covering_btree_skip, CoveringBtreeAggRequest, CoveringBtreeSkipReason,
@@ -5861,7 +5853,7 @@ fn try_execute_btree_subtree_range_agg(
     let Some(contract) = db.collection_contract(table_name) else {
         return Ok(None);
     };
-    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+    if contract.declared_model != CollectionModel::TABLE
         || contract.declared_columns.is_empty()
         || contract
             .declared_columns
@@ -6068,7 +6060,7 @@ fn try_execute_btree_subtree_range_agg(
         config: SubtreeSummaryConfig::default(),
     };
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
 
     let Ok(res) = index_store.paged_btree_subtree_range_agg(&rt, &req, &cancel)? else {
@@ -6178,7 +6170,7 @@ fn try_execute_btree_subtree_grouped_agg(
     let Some(contract) = db.collection_contract(table_name) else {
         return Ok(None);
     };
-    if contract.declared_model != crate::catalog::CollectionModel::TABLE
+    if contract.declared_model != CollectionModel::TABLE
         || contract.declared_columns.is_empty()
         || contract
             .declared_columns
@@ -6410,7 +6402,7 @@ fn try_execute_btree_subtree_grouped_agg(
         config: SubtreeSummaryConfig::default(),
     };
 
-    let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+    let cancel = QueryCancellationHandle::capture();
     cancel.check()?;
 
     let Ok(res) = index_store.paged_btree_subtree_grouped_agg(&rt, &req, &cancel)? else {
@@ -6494,7 +6486,7 @@ impl FastIntegerCondition {
     #[inline]
     fn admits(&self, entity: &crate::storage::UnifiedEntity) -> Option<bool> {
         let value = self.accessor.get_value(entity);
-        crate::storage::elastic_projection::ProjectedRange {
+        ProjectedRange {
             slot: 0,
             low: self.low,
             high: self.high,
@@ -6651,7 +6643,7 @@ fn exact_time_predicate(filter: &Filter) -> bool {
 fn columnar_range_state(
     db: &RedDB,
     query: &TableQuery,
-    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    manager: &std::sync::Arc<SegmentManager>,
     filter: Option<&Filter>,
     projections: &[Projection],
     plan: &CompiledAggPlan,
@@ -6757,7 +6749,7 @@ fn columnar_range_state(
                 };
                 upgraded.push(sealed);
             }
-            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            let cancel = QueryCancellationHandle::capture();
             cancel.check()?;
             let active_workers = morsel_plan.workers.min(upgraded.len()).max(1);
             let cursor = AtomicUsize::new(0);

@@ -1,3 +1,17 @@
+use crate::cluster::drain::{ForceCapability, ForceRemoveOrder};
+use crate::cluster::failure_domain::SpreadLevel;
+use crate::cluster::routing::{ForwardMetricsSnapshot, RoutingHint};
+use crate::cluster::RangeWriteReject;
+use crate::replication::election::MemberKind;
+use crate::runtime::execution_context::SessionReadOnlyGuard;
+use crate::runtime::masking::ActiveMaskingGuard;
+use crate::runtime::primary_queue_store::PrimaryQueueStore;
+use crate::runtime::statement_tables::PlacingKey;
+use crate::runtime::ClusterFastKey;
+use crate::storage::unified::store::{DenseCheckpointRows, StoreWalCaptureGuard};
+use crate::storage::{EntityData, SegmentManager, UnifiedEntity};
+use reddb_rql::ast::{FieldRef, TreeCommand, TxnControl, UpdateQuery};
+use reddb_wire::replication::ChangeRecordJsonValue;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -537,8 +551,7 @@ impl ClusterReadContextGuard {
             read_only: effective_ro,
         };
         let previous = CLUSTER_READ_CONTEXT.with(|cell| cell.replace(next));
-        let session_ro =
-            crate::runtime::execution_context::SessionReadOnlyGuard::install(effective_ro);
+        let session_ro = SessionReadOnlyGuard::install(effective_ro);
         Self {
             previous,
             _session_ro: session_ro,
@@ -623,7 +636,7 @@ impl ForwardedContextGuard {
             None => crate::runtime::execution_context::clear_current_tenant(),
         }
         let read_ctx = ClusterReadContextGuard::enter(preference, read_only);
-        let masking = crate::runtime::masking::ActiveMaskingGuard::enter(runtime);
+        let masking = ActiveMaskingGuard::enter(runtime);
         Self {
             prev_auth_identity,
             prev_auth_principal,
@@ -717,7 +730,7 @@ pub(crate) fn reset_cluster_scatter_read_attempt(table: &str) {
 
 pub(crate) fn cluster_scatter_read_accepts_entity(
     table: &str,
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     fallback_schema: Option<&[String]>,
 ) -> bool {
     CLUSTER_SCATTER_READ_SCOPE.with(|cell| {
@@ -1011,7 +1024,7 @@ pub struct ClusterConfig {
     pub default_commit_policy: CommitPolicy,
     pub failover_unreachable_ms: u64,
     pub repair_after_ms: Option<u64>,
-    pub spread_key: Option<crate::cluster::failure_domain::SpreadLevel>,
+    pub spread_key: Option<SpreadLevel>,
     pub allow_single_node_dev: bool,
     pub failure_domains: BTreeMap<String, crate::cluster::failure_domain::FailureDomainMap>,
 }
@@ -1184,7 +1197,7 @@ impl ClusterConfig {
             crate::replication::supervisor::parse_supervisor_peers(&raw)?
                 .into_iter()
                 .map(|p| {
-                    if matches!(p.kind, crate::replication::election::MemberKind::Witness) {
+                    if matches!(p.kind, MemberKind::Witness) {
                         ClusterPeerInfo::witness(p.id, p.addr)
                     } else {
                         ClusterPeerInfo::data(p.id, p.addr, "", "")
@@ -1257,7 +1270,7 @@ impl ClusterConfig {
         if let Ok(raw) = std::env::var("REDDB_CLUSTER_SPREAD_KEY") {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                let level = crate::cluster::failure_domain::SpreadLevel::parse(trimmed)
+                let level = SpreadLevel::parse(trimmed)
                     .map_err(|err| format!("REDDB_CLUSTER_SPREAD_KEY: {err}"))?;
                 cfg.spread_key = Some(level);
             }
@@ -3300,10 +3313,7 @@ impl LiveClusterCoordinator {
         Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
     }
 
-    pub(crate) fn third_replica_rows(
-        &self,
-        collection: &str,
-    ) -> Option<crate::storage::unified::store::DenseCheckpointRows> {
+    pub(crate) fn third_replica_rows(&self, collection: &str) -> Option<DenseCheckpointRows> {
         if !self
             .tiering_policies
             .read()
@@ -3375,11 +3385,7 @@ impl LiveClusterCoordinator {
         self.hypertable_time_buckets.read().get(collection).copied()
     }
 
-    pub fn local_node_owns_entity(
-        &self,
-        collection: &str,
-        entity: &crate::storage::UnifiedEntity,
-    ) -> bool {
+    pub fn local_node_owns_entity(&self, collection: &str, entity: &UnifiedEntity) -> bool {
         let Ok(coll_id) = CollectionId::new(collection) else {
             return true;
         };
@@ -3424,7 +3430,7 @@ impl LiveClusterCoordinator {
         self.peers.read().get(node_id).cloned()
     }
 
-    pub fn forward_metrics(&self) -> crate::cluster::routing::ForwardMetricsSnapshot {
+    pub fn forward_metrics(&self) -> ForwardMetricsSnapshot {
         self.forward_coordinator.metrics()
     }
 
@@ -4500,11 +4506,7 @@ impl LiveClusterCoordinator {
         };
         let guard = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
-        let spread_key = self
-            .config
-            .spread_key
-            .as_ref()
-            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+        let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
         if let FailoverRanges { ranges } = proposal {
             let active = self.active_backfills.lock();
             let catalog = self.catalog.read();
@@ -4608,8 +4610,8 @@ impl LiveClusterCoordinator {
                 promoted_ranges,
                 replica_drops,
             } => {
-                crate::cluster::drain::ForceRemoveOrder::new(
-                    crate::cluster::drain::ForceCapability::granted(operator),
+                ForceRemoveOrder::new(
+                    ForceCapability::granted(operator),
                     node_identity_for_id(&node_id),
                     reason,
                 )
@@ -4817,11 +4819,7 @@ impl LiveClusterCoordinator {
             member_count.max(1)
         }
         .clamp(1, usize::from(PRODUCTION_HASH_SLOT_COUNT));
-        let spread_key = self
-            .config
-            .spread_key
-            .as_ref()
-            .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+        let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
         let rf = if spread_key.is_some() {
             self.tiering_policies
                 .read()
@@ -5522,7 +5520,7 @@ impl LiveClusterCoordinator {
                 let Some(entity) = entity_opt else {
                     return true;
                 };
-                if !crate::storage::SegmentManager::scan_entity_visible(None, &entity) {
+                if !SegmentManager::scan_entity_visible(None, &entity) {
                     return true;
                 }
                 let Some(key) = extract_entity_shard_key_for_collection(&entity, &shard, bucket)
@@ -5547,7 +5545,7 @@ impl LiveClusterCoordinator {
                     })
                 };
                 let (entity_kind, bytes) = match &entity.data {
-                    crate::storage::EntityData::TimeSeries(point) if point.series_id.is_some() => {
+                    EntityData::TimeSeries(point) if point.series_id.is_some() => {
                         interned.push((record_index, entity.into_owned()));
                         ("timeseries".to_string(), Vec::new())
                     }
@@ -5590,9 +5588,9 @@ impl LiveClusterCoordinator {
 
     fn scan_snapshot_range(
         &self,
-        coll: &crate::storage::SegmentManager,
+        coll: &SegmentManager,
         range: &WireRangeOwnership,
-        mut visit: impl FnMut(&crate::storage::UnifiedEntity),
+        mut visit: impl FnMut(&UnifiedEntity),
     ) -> RedDBResult<()> {
         let collection = &range.collection;
         let shard = self.shard_column_for(collection);
@@ -5611,9 +5609,9 @@ impl LiveClusterCoordinator {
     }
 
     fn snapshot_metadata(
-        coll: &crate::storage::SegmentManager,
+        coll: &SegmentManager,
         id: EntityId,
-    ) -> RedDBResult<Option<reddb_wire::replication::ChangeRecordJsonValue>> {
+    ) -> RedDBResult<Option<ChangeRecordJsonValue>> {
         Ok(coll
             .try_get_metadata(id, usize::MAX)
             .map_err(|err| crate::err!(Internal, "snapshot metadata: {err}"))?
@@ -6093,11 +6091,7 @@ impl LiveClusterCoordinator {
                 for rep in &live_mirrors {
                     current_holders.insert(node_id_from_identity(rep));
                 }
-                let spread_key = self
-                    .config
-                    .spread_key
-                    .as_ref()
-                    .map(crate::cluster::failure_domain::SpreadLevel::as_key);
+                let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
                 let domains = self.failure_domains.read();
                 let candidate = live_data_ids
                     .iter()
@@ -8492,7 +8486,7 @@ impl LiveClusterCoordinator {
         collection: &CollectionId,
         table: &str,
         answers: &impl Fn(RangeRole) -> bool,
-    ) -> Option<crate::runtime::statement_tables::PlacingKey> {
+    ) -> Option<PlacingKey> {
         let id = CollectionId::new(table).ok()?;
         let contract = runtime.db().collection_contract_arc(table)?;
         let column = self.shard_column_for(table);
@@ -8516,7 +8510,7 @@ impl LiveClusterCoordinator {
                             && (is_copy(role(other)) || !other.bounds().overlaps(own.bounds()))
                     })
             });
-        same_servers.then(|| crate::runtime::statement_tables::PlacingKey {
+        same_servers.then(|| PlacingKey {
             column,
             data_type: declared.data_type.clone(),
             primary: declared.primary_key,
@@ -9565,35 +9559,30 @@ impl LiveClusterCoordinator {
             self.check_read_generation(coll_id.as_str(), generation)?;
             return Ok(result);
         }
-        let fanout_group_op: Option<(String, String, Option<String>, bool)> = match parsed_expr
-            .as_ref()
-        {
-            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupSeek {
-                queue,
-                group,
-                ..
-            })) => Some((queue.clone(), group.clone(), None, true)),
-            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::Ack {
-                queue,
-                group,
-                delivery_id,
-                ..
-            })) if crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone())
-                .is_fanout_queue(queue) =>
-            {
-                Some((queue.clone(), group.clone(), delivery_id.clone(), false))
-            }
-            Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::AckBatch {
-                queue,
-                group,
-                ..
-            })) if crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone())
-                .is_fanout_queue(queue) =>
-            {
-                Some((queue.clone(), group.clone(), None, false))
-            }
-            _ => None,
-        };
+        let fanout_group_op: Option<(String, String, Option<String>, bool)> =
+            match parsed_expr.as_ref() {
+                Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupSeek {
+                    queue,
+                    group,
+                    ..
+                })) => Some((queue.clone(), group.clone(), None, true)),
+                Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::Ack {
+                    queue,
+                    group,
+                    delivery_id,
+                    ..
+                })) if PrimaryQueueStore::new(runtime.clone()).is_fanout_queue(queue) => {
+                    Some((queue.clone(), group.clone(), delivery_id.clone(), false))
+                }
+                Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::AckBatch {
+                    queue,
+                    group,
+                    ..
+                })) if PrimaryQueueStore::new(runtime.clone()).is_fanout_queue(queue) => {
+                    Some((queue.clone(), group.clone(), None, false))
+                }
+                _ => None,
+            };
         if let Some((queue_name, group_hint, delivery_hint, allow_regression)) = fanout_group_op {
             let effective_policy =
                 requested_commit_policy.unwrap_or(self.config.default_commit_policy);
@@ -9617,7 +9606,7 @@ impl LiveClusterCoordinator {
                 let range = catalog
                     .admit_public_write(&self.local_identity, coll_id, shard_key, epoch)
                     .map_err(|reject| match reject {
-                        crate::cluster::RangeWriteReject::NotOwner {
+                        RangeWriteReject::NotOwner {
                             collection,
                             range_id,
                             owner,
@@ -9650,7 +9639,7 @@ impl LiveClusterCoordinator {
                 coll_id,
                 range_id
             );
-            let pqs = crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone());
+            let pqs = PrimaryQueueStore::new(runtime.clone());
             let resolved_group =
                 pqs.resolve_fanout_ack_group(&queue_name, &group_hint, delivery_hint.as_deref());
             let result = {
@@ -9914,7 +9903,7 @@ impl LiveClusterCoordinator {
                 catalog
                     .admit_public_write(&self.local_identity, coll_id, key, epoch)
                     .map_err(|reject| match reject {
-                        crate::cluster::RangeWriteReject::NotOwner {
+                        RangeWriteReject::NotOwner {
                             collection,
                             range_id,
                             owner,
@@ -10442,7 +10431,7 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         decision: &RouteDecision,
         routed: &RoutedRequest,
-        hint: &crate::cluster::routing::RoutingHint,
+        hint: &RoutingHint,
         shard_key: &[u8],
         sql: &str,
         params: &[Value],
@@ -12017,7 +12006,7 @@ impl LiveClusterCoordinator {
         let mut agg_slots: Vec<Option<usize>> = vec![None; agg_specs.len()];
 
         coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
-            let crate::storage::EntityData::Row(row) = &entity.data else {
+            let EntityData::Row(row) = &entity.data else {
                 return true;
             };
             if row.named.is_none() {
@@ -12629,7 +12618,7 @@ impl LiveClusterCoordinator {
                 let mut shard_slot: Option<usize> = None;
                 coll.try_scan_for_each(Some(&snapshot_ctx), usize::MAX, |entity| {
                     match &entity.data {
-                        crate::storage::EntityData::Row(row) if row.named.is_none() => {
+                        EntityData::Row(row) if row.named.is_none() => {
                             if let Some(schema) = &row.schema {
                                 let ptr = Arc::as_ptr(schema) as usize;
                                 if ptr != cached_schema_ptr {
@@ -12792,7 +12781,7 @@ impl LiveClusterCoordinator {
         let mut pred_slots: Vec<Option<usize>> = vec![None; preds.len()];
 
         coll.scan_for_each_zoned_with_stats(Some(&snapshot_ctx), &zone_preds, |entity| {
-            let crate::storage::EntityData::Row(row) = &entity.data else {
+            let EntityData::Row(row) = &entity.data else {
                 return true;
             };
             if row.named.is_none() {
@@ -13996,7 +13985,7 @@ impl LiveClusterCoordinator {
                 let range = catalog
                     .admit_public_write(&self.local_identity, coll_id, &sample_key, epoch)
                     .map_err(|reject| match reject {
-                        crate::cluster::RangeWriteReject::NotOwner {
+                        RangeWriteReject::NotOwner {
                             collection,
                             range_id,
                             owner,
@@ -16029,7 +16018,7 @@ impl LiveClusterCoordinator {
                 }
             };
             let _guard = LocalExecGuard::enter();
-            let pqs = crate::runtime::primary_queue_store::PrimaryQueueStore::new(runtime.clone());
+            let pqs = PrimaryQueueStore::new(runtime.clone());
             if let Err(err) = pqs.apply_replicated_fanout_group_state(
                 &payload.queue,
                 &payload.group,
@@ -16133,7 +16122,7 @@ impl LiveClusterCoordinator {
 
     fn build_moved_redirect(
         &self,
-        hint: &crate::cluster::routing::RoutingHint,
+        hint: &RoutingHint,
         shard_key: &[u8],
         reason: RedirectReason,
     ) -> MovedRedirect {
@@ -17124,7 +17113,7 @@ fn persist_owner_range_cursor(
             .map_err(|err| crate::err!(Internal, "stage owner range cursor: {err}"))?;
         return Ok(());
     }
-    let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+    let capture = StoreWalCaptureGuard::begin(None);
     store
         .stage_range_cursor(collection, range_id, Some(cursor))
         .map_err(|err| crate::err!(Internal, "stage owner range cursor: {err}"))?;
@@ -17247,7 +17236,7 @@ where
     if preparsed_expr.is_none() {
         if let Some(fast) = runtime.try_classify_cluster_fast_key(sql, params, &shard_col_lookup) {
             match fast {
-                crate::runtime::ClusterFastKey::TableValue {
+                ClusterFastKey::TableValue {
                     table,
                     value,
                     is_write,
@@ -17263,7 +17252,7 @@ where
                         None,
                     );
                 }
-                crate::runtime::ClusterFastKey::KvKey {
+                ClusterFastKey::KvKey {
                     collection,
                     key,
                     is_write,
@@ -17304,13 +17293,13 @@ where
     let bound_expr = runtime.resolve_keyword_columns(bound_expr);
     let classified = match &bound_expr {
         QueryExpr::TransactionControl(ctrl) => match ctrl {
-            reddb_rql::ast::TxnControl::Commit => ClusterStatement::TxnEnd { is_commit: true },
-            reddb_rql::ast::TxnControl::Rollback => ClusterStatement::TxnEnd { is_commit: false },
-            reddb_rql::ast::TxnControl::Begin(_)
-            | reddb_rql::ast::TxnControl::BeginReadOnly(_)
-            | reddb_rql::ast::TxnControl::Savepoint(_)
-            | reddb_rql::ast::TxnControl::ReleaseSavepoint(_)
-            | reddb_rql::ast::TxnControl::RollbackToSavepoint(_) => ClusterStatement::LocalOnly,
+            TxnControl::Commit => ClusterStatement::TxnEnd { is_commit: true },
+            TxnControl::Rollback => ClusterStatement::TxnEnd { is_commit: false },
+            TxnControl::Begin(_)
+            | TxnControl::BeginReadOnly(_)
+            | TxnControl::Savepoint(_)
+            | TxnControl::ReleaseSavepoint(_)
+            | TxnControl::RollbackToSavepoint(_) => ClusterStatement::LocalOnly,
         },
         QueryExpr::CreateTable(ct) => {
             if is_system_collection(&ct.name) {
@@ -18037,11 +18026,11 @@ where
             }
         },
         QueryExpr::TreeCommand(cmd) => match cmd {
-            reddb_rql::ast::TreeCommand::Validate { .. } => ClusterStatement::LocalOnly,
-            reddb_rql::ast::TreeCommand::Insert { .. }
-            | reddb_rql::ast::TreeCommand::Move { .. }
-            | reddb_rql::ast::TreeCommand::Delete { .. }
-            | reddb_rql::ast::TreeCommand::Rebalance { .. } => ClusterStatement::Unsupported(
+            TreeCommand::Validate { .. } => ClusterStatement::LocalOnly,
+            TreeCommand::Insert { .. }
+            | TreeCommand::Move { .. }
+            | TreeCommand::Delete { .. }
+            | TreeCommand::Rebalance { .. } => ClusterStatement::Unsupported(
                 "unsupported distributed TREE mutation across sharded ranges".to_string(),
             ),
         },
@@ -18146,7 +18135,7 @@ fn expr_contains_subquery(expr: &Expr) -> bool {
     found
 }
 
-fn update_modifies_shard_column(upd: &reddb_rql::ast::UpdateQuery, shard_col: &str) -> bool {
+fn update_modifies_shard_column(upd: &UpdateQuery, shard_col: &str) -> bool {
     let hits_target = |name: &str| {
         if shard_col == DOCUMENT_SHARD_COLUMN {
             let lower = name.to_ascii_lowercase();
@@ -18164,7 +18153,7 @@ fn update_modifies_shard_column(upd: &reddb_rql::ast::UpdateQuery, shard_col: &s
         || upd.assignments.iter().any(|(name, _)| hits_target(name))
 }
 
-fn classify_scatter_update(upd: &reddb_rql::ast::UpdateQuery, shard_col: &str) -> ClusterStatement {
+fn classify_scatter_update(upd: &UpdateQuery, shard_col: &str) -> ClusterStatement {
     if update_modifies_shard_column(upd, shard_col) {
         return ClusterStatement::Unsupported(format!(
             "unsupported distributed UPDATE on `{}`: modifying shard key column is not supported across sharded ranges",
@@ -18886,16 +18875,13 @@ fn strip_hidden_scatter_sort_columns(
     }
 }
 
-fn field_ref_matches(field: &reddb_rql::ast::FieldRef, shard_col: &str) -> bool {
+fn field_ref_matches(field: &FieldRef, shard_col: &str) -> bool {
     match field {
-        reddb_rql::ast::FieldRef::TableColumn { column, .. } => {
-            column.eq_ignore_ascii_case(shard_col)
-        }
-        reddb_rql::ast::FieldRef::NodeProperty { property, .. }
-        | reddb_rql::ast::FieldRef::EdgeProperty { property, .. } => {
+        FieldRef::TableColumn { column, .. } => column.eq_ignore_ascii_case(shard_col),
+        FieldRef::NodeProperty { property, .. } | FieldRef::EdgeProperty { property, .. } => {
             property.eq_ignore_ascii_case(shard_col)
         }
-        reddb_rql::ast::FieldRef::NodeId { .. } => shard_col.eq_ignore_ascii_case("id"),
+        FieldRef::NodeId { .. } => shard_col.eq_ignore_ascii_case("id"),
     }
 }
 
@@ -19075,7 +19061,7 @@ fn mirror_change_entity(
     operation: ChangeOperation,
     entity_id: u64,
     kind: &str,
-) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+) -> RedDBResult<Option<UnifiedEntity>> {
     let mut cache = None;
     mirror_change_entity_cached(store, collection, operation, entity_id, kind, &mut cache)
 }
@@ -19087,7 +19073,7 @@ fn mirror_change_entity_cached(
     entity_id: u64,
     kind: &str,
     series_tags_cache: &mut Option<HashMap<u64, HashMap<String, String>>>,
-) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+) -> RedDBResult<Option<UnifiedEntity>> {
     let id = EntityId::new(entity_id);
     match operation {
         ChangeOperation::Delete => Ok(None),
@@ -19117,10 +19103,10 @@ fn mirror_change_entity_cached(
 
 fn inline_mirror_series_tags_cached(
     store: &UnifiedStore,
-    entity: &mut crate::storage::UnifiedEntity,
+    entity: &mut UnifiedEntity,
     series_tags_cache: &mut Option<HashMap<u64, HashMap<String, String>>>,
 ) -> RedDBResult<()> {
-    if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+    if let EntityData::TimeSeries(point) = &mut entity.data {
         if let Some(id) = point.series_id.take() {
             if point.tags.is_empty() {
                 let collection = entity.kind.collection();
@@ -19145,18 +19131,13 @@ fn inline_mirror_series_tags_cached(
     Ok(())
 }
 
-fn snapshot_entity(
-    entity: &crate::storage::UnifiedEntity,
-    format_version: u32,
-) -> (String, Vec<u8>) {
+fn snapshot_entity(entity: &UnifiedEntity, format_version: u32) -> (String, Vec<u8>) {
     let (kind, version) = match &entity.data {
-        crate::storage::EntityData::TimeSeries(point)
-            if point.tags.contains_key("__reddb_kind") =>
-        {
+        EntityData::TimeSeries(point) if point.tags.contains_key("__reddb_kind") => {
             (RANGE_METRICS_KIND, RANGE_METRICS_FORMAT)
         }
-        crate::storage::EntityData::TimeSeries(_) => ("timeseries", format_version),
-        crate::storage::EntityData::QueueMessage(_) => ("queue_message", format_version),
+        EntityData::TimeSeries(_) => ("timeseries", format_version),
+        EntityData::QueueMessage(_) => ("queue_message", format_version),
         _ => ("row", format_version),
     };
     (
@@ -19181,14 +19162,14 @@ fn native_document_key(value: &Value) -> Vec<u8> {
 }
 
 fn extract_scatter_entity_shard_key(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     shard_col: &str,
     time_bucket_ns: Option<u64>,
     optional_vector_content: bool,
     fallback_schema: Option<&[String]>,
 ) -> Option<Vec<u8>> {
     match &entity.data {
-        crate::storage::EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => {
+        EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => {
             if let Some(val) = row_field_ci(row, "body") {
                 return Some(native_document_key(val));
             }
@@ -19201,7 +19182,7 @@ fn extract_scatter_entity_shard_key(
             }
             row.columns.first().map(native_document_key)
         }
-        crate::storage::EntityData::Row(row) => {
+        EntityData::Row(row) => {
             if let Some(named) = &row.named {
                 if let Some(val) = named
                     .iter()
@@ -19236,15 +19217,13 @@ fn extract_scatter_entity_shard_key(
             }
             None
         }
-        crate::storage::EntityData::TimeSeries(point)
-            if point.tags.contains_key("__reddb_kind") =>
-        {
+        EntityData::TimeSeries(point) if point.tags.contains_key("__reddb_kind") => {
             match (point.tags.get("__tenant_id"), point.tags.get("__namespace")) {
                 (Some(tenant), Some(namespace)) => Some(metrics_shard_key(tenant, namespace)),
                 _ => Some(entity.id.raw().to_be_bytes().to_vec()),
             }
         }
-        crate::storage::EntityData::TimeSeries(point) => {
+        EntityData::TimeSeries(point) => {
             if shard_col.eq_ignore_ascii_case("metric") {
                 return Some(point.metric.as_bytes().to_vec());
             }
@@ -19267,7 +19246,7 @@ fn extract_scatter_entity_shard_key(
                 .find(|(name, _)| name.eq_ignore_ascii_case(shard_col))
                 .map(|(_, value)| value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
         }
-        crate::storage::EntityData::Vector(vector) if shard_col == "content" => {
+        EntityData::Vector(vector) if shard_col == "content" => {
             if let Some(content) = vector.content.as_deref() {
                 Some(content.as_bytes().to_vec())
             } else if optional_vector_content {
@@ -19276,24 +19255,20 @@ fn extract_scatter_entity_shard_key(
                 None
             }
         }
-        crate::storage::EntityData::Node(_) | crate::storage::EntityData::Edge(_)
-            if shard_col == "label" =>
-        {
+        EntityData::Node(_) | EntityData::Edge(_) if shard_col == "label" => {
             Some(entity.kind.collection().as_bytes().to_vec())
         }
-        crate::storage::EntityData::Node(node) => node
+        EntityData::Node(node) => node
             .properties
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
             .map(|(_, v)| value_to_shard_key_bytes_bucketed(v, time_bucket_ns)),
-        crate::storage::EntityData::Edge(edge) => edge
+        EntityData::Edge(edge) => edge
             .properties
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
             .map(|(_, v)| value_to_shard_key_bytes_bucketed(v, time_bucket_ns)),
-        crate::storage::EntityData::QueueMessage(_) => {
-            Some(entity.kind.collection().as_bytes().to_vec())
-        }
+        EntityData::QueueMessage(_) => Some(entity.kind.collection().as_bytes().to_vec()),
         _ => None,
     }
 }
@@ -19317,17 +19292,15 @@ fn drops_a_collection(expr: &QueryExpr) -> bool {
 }
 
 fn extract_entity_shard_key_for_collection(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     shard_col: &str,
     time_bucket_ns: Option<u64>,
 ) -> Option<Vec<u8>> {
     match &entity.data {
-        crate::storage::EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => {
-            row_field_ci(row, "body")
-                .or_else(|| row.columns.first())
-                .map(native_document_key)
-        }
-        crate::storage::EntityData::Row(row) => {
+        EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => row_field_ci(row, "body")
+            .or_else(|| row.columns.first())
+            .map(native_document_key),
+        EntityData::Row(row) => {
             if let Some(named) = &row.named {
                 if let Some(val) = named
                     .iter()
@@ -19351,15 +19324,13 @@ fn extract_entity_shard_key_for_collection(
                 .first()
                 .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
         }
-        crate::storage::EntityData::TimeSeries(point)
-            if point.tags.contains_key("__reddb_kind") =>
-        {
+        EntityData::TimeSeries(point) if point.tags.contains_key("__reddb_kind") => {
             match (point.tags.get("__tenant_id"), point.tags.get("__namespace")) {
                 (Some(tenant), Some(namespace)) => Some(metrics_shard_key(tenant, namespace)),
                 _ => Some(entity.id.raw().to_be_bytes().to_vec()),
             }
         }
-        crate::storage::EntityData::TimeSeries(point) => {
+        EntityData::TimeSeries(point) => {
             if shard_col.eq_ignore_ascii_case("metric") {
                 return Some(point.metric.as_bytes().to_vec());
             }
@@ -19370,22 +19341,18 @@ fn extract_entity_shard_key_for_collection(
                 .map(|(_, value)| value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
                 .or_else(|| Some(entity.id.raw().to_be_bytes().to_vec()))
         }
-        crate::storage::EntityData::Node(_) | crate::storage::EntityData::Edge(_)
-            if shard_col == "label" =>
-        {
+        EntityData::Node(_) | EntityData::Edge(_) if shard_col == "label" => {
             Some(entity.kind.collection().as_bytes().to_vec())
         }
-        crate::storage::EntityData::QueueMessage(_) => {
-            Some(entity.kind.collection().as_bytes().to_vec())
-        }
-        crate::storage::EntityData::Vector(vector) if shard_col == "content" => Some(
+        EntityData::QueueMessage(_) => Some(entity.kind.collection().as_bytes().to_vec()),
+        EntityData::Vector(vector) if shard_col == "content" => Some(
             vector
                 .content
                 .as_deref()
                 .map(|s| s.as_bytes().to_vec())
                 .unwrap_or_else(|| value_to_shard_key_bytes(&Value::Null)),
         ),
-        crate::storage::EntityData::Node(node) => node
+        EntityData::Node(node) => node
             .properties
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
@@ -23225,10 +23192,7 @@ enum BloomEntityVal {
     Uncertain,
 }
 
-fn extract_bloom_entity_value(
-    entity: &crate::storage::UnifiedEntity,
-    col_name: &str,
-) -> BloomEntityVal {
+fn extract_bloom_entity_value(entity: &UnifiedEntity, col_name: &str) -> BloomEntityVal {
     use reddb_types::document_body_codec::{
         decode_borrowed_value_at_offset, resolve_field_offsets_last_wins, BorrowedDocValue,
     };
@@ -23256,7 +23220,7 @@ fn extract_bloom_entity_value(
         }
         ResidentDocBodyBorrow::ModerationHidden => BloomEntityVal::MissingOrNull,
         ResidentDocBodyBorrow::NeedFullDecode => match &entity.data {
-            crate::storage::EntityData::Row(row) => {
+            EntityData::Row(row) => {
                 if row_field_ci(row, "body").is_some() {
                     return BloomEntityVal::Uncertain;
                 }

@@ -11,6 +11,7 @@ use crate::lexer::Token;
 use reddb_types::catalog::{
     CollectionModel, SubscriptionDescriptor, SubscriptionOperation, SubscriptionTargetKind,
 };
+use reddb_types::catalog::{EmbedPolicy, ModeratePolicy, SchemaMode, VisionPolicy};
 use reddb_types::types::{SqlTypeName, TypeModifier, Value};
 
 const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
@@ -240,18 +241,12 @@ impl<'a> Parser<'a> {
         let mut ai_policy = reddb_types::catalog::AiPolicy::default();
         let mut description = None;
         let mut durability: Option<String> = None;
-        let mut schema_mode: Option<reddb_types::catalog::SchemaMode> = None;
+        let mut schema_mode: Option<SchemaMode> = None;
         if as_select.is_none() {
             if self.consume_ident_ci("FLEXIBLE")? {
-                self.assign_schema_mode(
-                    &mut schema_mode,
-                    reddb_types::catalog::SchemaMode::SemiStructured,
-                )?;
+                self.assign_schema_mode(&mut schema_mode, SchemaMode::SemiStructured)?;
             } else if self.consume_ident_ci("STRICT")? {
-                self.assign_schema_mode(
-                    &mut schema_mode,
-                    reddb_types::catalog::SchemaMode::Strict,
-                )?;
+                self.assign_schema_mode(&mut schema_mode, SchemaMode::Strict)?;
             }
         }
 
@@ -332,17 +327,17 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("FLEXIBLE")? {
                     let on = self.parse_bool_assign()?;
                     let mode = if on {
-                        reddb_types::catalog::SchemaMode::SemiStructured
+                        SchemaMode::SemiStructured
                     } else {
-                        reddb_types::catalog::SchemaMode::Strict
+                        SchemaMode::Strict
                     };
                     self.assign_schema_mode(&mut schema_mode, mode)?;
                 } else if self.consume_ident_ci("STRICT")? {
                     let on = self.parse_bool_assign()?;
                     let mode = if on {
-                        reddb_types::catalog::SchemaMode::Strict
+                        SchemaMode::Strict
                     } else {
-                        reddb_types::catalog::SchemaMode::SemiStructured
+                        SchemaMode::SemiStructured
                     };
                     self.assign_schema_mode(&mut schema_mode, mode)?;
                 } else if self.consume_ident_ci("SCHEMA_MODE")? {
@@ -391,15 +386,9 @@ impl<'a> Parser<'a> {
                 );
                 append_only = true;
             } else if as_select.is_none() && self.consume_ident_ci("FLEXIBLE")? {
-                self.assign_schema_mode(
-                    &mut schema_mode,
-                    reddb_types::catalog::SchemaMode::SemiStructured,
-                )?;
+                self.assign_schema_mode(&mut schema_mode, SchemaMode::SemiStructured)?;
             } else if as_select.is_none() && self.consume_ident_ci("STRICT")? {
-                self.assign_schema_mode(
-                    &mut schema_mode,
-                    reddb_types::catalog::SchemaMode::Strict,
-                )?;
+                self.assign_schema_mode(&mut schema_mode, SchemaMode::Strict)?;
             } else if tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
                 self.expect(Token::By)?;
                 self.expect(Token::LParen)?;
@@ -442,7 +431,7 @@ impl<'a> Parser<'a> {
 
     fn assign_schema_mode(
         &self,
-        slot: &mut Option<reddb_types::catalog::SchemaMode>,
+        slot: &mut Option<SchemaMode>,
         next: reddb_types::catalog::SchemaMode,
     ) -> Result<(), ParseError> {
         if let Some(existing) = *slot {
@@ -462,7 +451,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_schema_mode_option(&mut self) -> Result<reddb_types::catalog::SchemaMode, ParseError> {
+    fn parse_schema_mode_option(&mut self) -> Result<SchemaMode, ParseError> {
         let raw = if matches!(self.peek(), Token::String(_)) {
             match self.parse_literal_value()? {
                 Value::Text(s) => s.to_string(),
@@ -476,7 +465,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident_or_keyword()?
         };
-        reddb_types::catalog::SchemaMode::from_sql_name(&raw).ok_or_else(|| {
+        SchemaMode::from_sql_name(&raw).ok_or_else(|| {
             ParseError::new(
                 format!(
                     "invalid schema_mode '{raw}': expected strict, flexible, semi_structured, or dynamic"
@@ -1237,16 +1226,16 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("FLEXIBLE")? {
                 let on = self.parse_bool_assign()?;
                 Ok(AlterOperation::SetSchemaMode(if on {
-                    reddb_types::catalog::SchemaMode::SemiStructured
+                    SchemaMode::SemiStructured
                 } else {
-                    reddb_types::catalog::SchemaMode::Strict
+                    SchemaMode::Strict
                 }))
             } else if self.consume_ident_ci("STRICT")? {
                 let on = self.parse_bool_assign()?;
                 Ok(AlterOperation::SetSchemaMode(if on {
-                    reddb_types::catalog::SchemaMode::Strict
+                    SchemaMode::Strict
                 } else {
-                    reddb_types::catalog::SchemaMode::SemiStructured
+                    SchemaMode::SemiStructured
                 }))
             } else if self.consume_ident_ci("SCHEMA_MODE")? {
                 let _ = self.consume(&Token::Eq)?;
@@ -1996,7 +1985,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_ai_embed_policy(&mut self) -> Result<reddb_types::catalog::EmbedPolicy, ParseError> {
+    fn parse_ai_embed_policy(&mut self) -> Result<EmbedPolicy, ParseError> {
         self.expect(Token::LParen)?;
         let mut fields: Vec<String> = Vec::new();
         let mut provider: Option<String> = None;
@@ -2041,16 +2030,14 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })?;
-        Ok(reddb_types::catalog::EmbedPolicy {
+        Ok(EmbedPolicy {
             fields,
             provider,
             model,
         })
     }
 
-    fn parse_ai_moderate_policy(
-        &mut self,
-    ) -> Result<reddb_types::catalog::ModeratePolicy, ParseError> {
+    fn parse_ai_moderate_policy(&mut self) -> Result<ModeratePolicy, ParseError> {
         use reddb_types::catalog::{ModerateDegradedMode, ModerateRejectAction};
         self.expect(Token::LParen)?;
         let mut fields: Vec<String> = Vec::new();
@@ -2126,7 +2113,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })?;
-        Ok(reddb_types::catalog::ModeratePolicy {
+        Ok(ModeratePolicy {
             fields,
             provider,
             model,
@@ -2137,7 +2124,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_ai_vision_policy(&mut self) -> Result<reddb_types::catalog::VisionPolicy, ParseError> {
+    fn parse_ai_vision_policy(&mut self) -> Result<VisionPolicy, ParseError> {
         self.expect(Token::LParen)?;
         let mut image_field: Option<String> = None;
         let mut output_kinds: Vec<String> = Vec::new();
@@ -2190,7 +2177,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })?;
-        Ok(reddb_types::catalog::VisionPolicy {
+        Ok(VisionPolicy {
             image_field,
             output_kinds,
             provider,

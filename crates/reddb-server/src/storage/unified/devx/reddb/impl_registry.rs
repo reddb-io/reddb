@@ -1,4 +1,9 @@
 use super::*;
+use crate::physical::CollectionContract;
+use crate::physical::{PhysicalHypertable, PhysicalHypertableChunk, PhysicalTreeDefinition};
+use crate::storage::timeseries::HypertableSpec;
+use crate::storage::{DeployProfile, StoragePackaging};
+use std::collections::HashMap;
 
 impl RedDB {
     pub(crate) fn read_column_block_page(
@@ -35,7 +40,7 @@ impl RedDB {
         Ok(Some(out))
     }
 
-    pub fn tree_definitions(&self) -> Vec<crate::physical::PhysicalTreeDefinition> {
+    pub fn tree_definitions(&self) -> Vec<PhysicalTreeDefinition> {
         self.physical_metadata()
             .map(|metadata| metadata.tree_definitions)
             .unwrap_or_default()
@@ -45,7 +50,7 @@ impl RedDB {
         &self,
         collection: &str,
         name: &str,
-    ) -> Vec<crate::physical::PhysicalTreeDefinition> {
+    ) -> Vec<PhysicalTreeDefinition> {
         let mut definitions = self.tree_definitions();
         definitions
             .retain(|definition| definition.collection == collection && definition.name == name);
@@ -55,7 +60,7 @@ impl RedDB {
     pub fn save_tree_definition(
         &self,
         definition: crate::physical::PhysicalTreeDefinition,
-    ) -> Result<crate::physical::PhysicalTreeDefinition, Box<dyn std::error::Error>> {
+    ) -> Result<PhysicalTreeDefinition, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             if let Some(existing) = metadata.tree_definitions.iter_mut().find(|existing| {
                 existing.collection == definition.collection
@@ -77,8 +82,8 @@ impl RedDB {
 
     pub fn remove_tree_definition(
         &self,
-        removed: &crate::physical::PhysicalTreeDefinition,
-    ) -> Result<Option<crate::physical::PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
+        removed: &PhysicalTreeDefinition,
+    ) -> Result<Option<PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             metadata
                 .tree_definitions
@@ -111,17 +116,14 @@ impl RedDB {
         }
     }
 
-    pub fn collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+    pub fn collection_contracts(&self) -> Vec<CollectionContract> {
         self.contract_cache_map()
             .values()
             .map(|arc| (**arc).clone())
             .collect()
     }
 
-    pub fn collection_contract(
-        &self,
-        collection: &str,
-    ) -> Option<crate::physical::CollectionContract> {
+    pub fn collection_contract(&self, collection: &str) -> Option<CollectionContract> {
         self.contract_cache_map()
             .get(collection)
             .map(|arc| (**arc).clone())
@@ -130,7 +132,7 @@ impl RedDB {
     pub fn collection_contract_arc(
         &self,
         collection: &str,
-    ) -> Option<std::sync::Arc<crate::physical::CollectionContract>> {
+    ) -> Option<std::sync::Arc<CollectionContract>> {
         self.contract_cache_map()
             .get(collection)
             .map(std::sync::Arc::clone)
@@ -138,9 +140,7 @@ impl RedDB {
 
     pub(crate) fn contract_cache_map(
         &self,
-    ) -> std::sync::Arc<
-        std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
-    > {
+    ) -> std::sync::Arc<HashMap<String, std::sync::Arc<CollectionContract>>> {
         let bypass = self
             .store
             .vault_publication_lock
@@ -149,7 +149,7 @@ impl RedDB {
             .get_or_load_or_bypass(bypass, || self.load_collection_contracts())
     }
 
-    fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+    fn load_collection_contracts(&self) -> Vec<CollectionContract> {
         self.physical_metadata()
             .map(|metadata| metadata.collection_contracts)
             .unwrap_or_default()
@@ -276,10 +276,8 @@ impl RedDB {
         F: FnOnce(&mut PhysicalMetadataFile) -> T,
     {
         if !self.paged_mode
-            || self.options.storage_profile.deploy_profile
-                != crate::storage::DeployProfile::Embedded
-            || self.options.storage_profile.packaging
-                != crate::storage::StoragePackaging::SingleFile
+            || self.options.storage_profile.deploy_profile != DeployProfile::Embedded
+            || self.options.storage_profile.packaging != StoragePackaging::SingleFile
         {
             return self.update_physical_metadata(mutator);
         }
@@ -372,9 +370,8 @@ impl RedDB {
         if !self.store.set_foreign_key_snapshot_floor(true) {
             if let Some(path) = &self.path {
                 let result = if self.options.storage_profile.deploy_profile
-                    == crate::storage::DeployProfile::Embedded
-                    && self.options.storage_profile.packaging
-                        == crate::storage::StoragePackaging::SingleFile
+                    == DeployProfile::Embedded
+                    && self.options.storage_profile.packaging == StoragePackaging::SingleFile
                 {
                     self.write_embedded_snapshot(path, "foreign_key_reader_floor")
                         .map_err(Box::<dyn std::error::Error>::from)
@@ -392,15 +389,13 @@ impl RedDB {
 
     pub(crate) fn contract_save_publishes_immediately(&self) -> bool {
         self.paged_mode
-            && (self.options.storage_profile.deploy_profile
-                != crate::storage::DeployProfile::Embedded
-                || self.options.storage_profile.packaging
-                    != crate::storage::StoragePackaging::SingleFile)
+            && (self.options.storage_profile.deploy_profile != DeployProfile::Embedded
+                || self.options.storage_profile.packaging != StoragePackaging::SingleFile)
     }
 
     pub(crate) fn save_collection_contracts_batch(
         &self,
-        contracts: Vec<crate::physical::CollectionContract>,
+        contracts: Vec<CollectionContract>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if contracts.is_empty() {
             return Ok(());
@@ -437,9 +432,8 @@ impl RedDB {
                 manager.set_column_schema_if_empty(columns);
             }
         }
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let mut all = self.collection_contracts();
@@ -486,7 +480,7 @@ impl RedDB {
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         let name = &contract.name;
         let saved = {
             let _publication = self.store.vault_publication_lock.lock();
@@ -511,7 +505,7 @@ impl RedDB {
     pub(crate) fn save_received_contract(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         let required_capabilities =
             reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
         self.fence_contract_capabilities(required_capabilities)?;
@@ -529,10 +523,8 @@ impl RedDB {
         self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         if !self.paged_mode
-            && self.options.storage_profile.deploy_profile
-                == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+            && self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
         {
             let mut contracts = self.collection_contracts();
             contracts.retain(|existing| existing.name != contract.name);
@@ -568,7 +560,7 @@ impl RedDB {
         expected_version: u32,
         expected_created_at_unix_ms: u128,
         description: Option<String>,
-        columns: &std::collections::HashMap<String, String>,
+        columns: &HashMap<String, String>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let _publication = self.store.vault_publication_lock.lock();
         let Some(mut contract) = self.collection_contract(collection) else {
@@ -614,7 +606,7 @@ impl RedDB {
     fn save_collection_contract_locked(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             if let Some(ttl_ms) = contract.default_ttl_ms {
                 defaults.insert(contract.name.clone(), ttl_ms);
@@ -634,9 +626,8 @@ impl RedDB {
                 .collect();
             manager.set_column_schema_if_empty(columns);
         }
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let mut contracts = self.collection_contracts();
@@ -681,7 +672,7 @@ impl RedDB {
     pub fn remove_collection_contract(
         &self,
         collection: &str,
-    ) -> Result<Option<crate::physical::CollectionContract>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<CollectionContract>, Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
@@ -695,9 +686,8 @@ impl RedDB {
             .context_index()
             .set_collection_enabled(collection, false);
 
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let removed = self.collection_contract_cache.remove(collection);
@@ -790,19 +780,18 @@ impl RedDB {
         }
     }
 
-    pub(crate) fn hypertable_registry_snapshot(&self) -> Vec<crate::physical::PhysicalHypertable> {
+    pub(crate) fn hypertable_registry_snapshot(&self) -> Vec<PhysicalHypertable> {
         let registry = self.hypertables();
         if registry.is_empty() {
             return Vec::new();
         }
         use std::collections::BTreeMap;
-        let mut chunks_by_table: BTreeMap<String, Vec<crate::physical::PhysicalHypertableChunk>> =
-            BTreeMap::new();
+        let mut chunks_by_table: BTreeMap<String, Vec<PhysicalHypertableChunk>> = BTreeMap::new();
         for chunk in registry.snapshot_chunks() {
             chunks_by_table
                 .entry(chunk.id.hypertable.clone())
                 .or_default()
-                .push(crate::physical::PhysicalHypertableChunk {
+                .push(PhysicalHypertableChunk {
                     start_ns: chunk.id.start_ns,
                     end_ns_exclusive: chunk.end_ns_exclusive,
                     row_count: chunk.row_count,
@@ -817,7 +806,7 @@ impl RedDB {
         registry
             .list()
             .into_iter()
-            .map(|spec| crate::physical::PhysicalHypertable {
+            .map(|spec| PhysicalHypertable {
                 chunks: chunks_by_table.remove(&spec.name).unwrap_or_default(),
                 projection_seal: registry.projection_seal(&spec.name),
                 name: spec.name,
@@ -840,12 +829,12 @@ impl RedDB {
 
     fn restore_hypertable(
         &self,
-        hypertable: &crate::physical::PhysicalHypertable,
+        hypertable: &PhysicalHypertable,
         inline: Option<&crate::json::Value>,
     ) {
         use reddb_types::encoding::base64::Base64;
         let registry = self.hypertables();
-        let mut spec = crate::storage::timeseries::HypertableSpec::new(
+        let mut spec = HypertableSpec::new(
             hypertable.name.clone(),
             hypertable.time_column.clone(),
             hypertable.chunk_interval_ns,
@@ -1392,10 +1381,8 @@ impl RedDB {
         let mut metadata = match self.load_or_bootstrap_physical_metadata(true) {
             Ok(metadata) => metadata,
             Err(_)
-                if self.options.storage_profile.deploy_profile
-                    == crate::storage::DeployProfile::Embedded
-                    && self.options.storage_profile.packaging
-                        == crate::storage::StoragePackaging::SingleFile =>
+                if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+                    && self.options.storage_profile.packaging == StoragePackaging::SingleFile =>
             {
                 crate::physical::PhysicalMetadataFile::from_state(
                     self.options.clone(),

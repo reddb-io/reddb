@@ -2,6 +2,9 @@ use super::execution_context::{
     caller_account, current_auth_identity, current_connection_id, current_tenant,
 };
 use super::*;
+use crate::runtime::control_events::Outcome;
+use crate::runtime::query_audit::QueryAuditEvent;
+use reddb_rql::ast::{AlterOperation, ConfigCommand, VcsRefKind};
 
 #[derive(Clone)]
 pub(crate) struct QueryControlEventSpec {
@@ -116,7 +119,7 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
             schema("alter_table", Some(format!("table:{}", q.name)));
             for op in &q.operations {
                 match op {
-                    reddb_rql::ast::AlterOperation::EnableRowLevelSecurity => {
+                    AlterOperation::EnableRowLevelSecurity => {
                         specs.push(QueryControlEventSpec {
                             kind: EventKind::RlsGovernance,
                             action: "enable_rls",
@@ -124,7 +127,7 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
                             fields: Vec::new(),
                         });
                     }
-                    reddb_rql::ast::AlterOperation::DisableRowLevelSecurity => {
+                    AlterOperation::DisableRowLevelSecurity => {
                         specs.push(QueryControlEventSpec {
                             kind: EventKind::RlsGovernance,
                             action: "disable_rls",
@@ -132,7 +135,7 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
                             fields: Vec::new(),
                         });
                     }
-                    reddb_rql::ast::AlterOperation::EnableTenancy { column } => {
+                    AlterOperation::EnableTenancy { column } => {
                         specs.push(QueryControlEventSpec {
                             kind: EventKind::TenantGovernance,
                             action: "enable_tenancy",
@@ -140,7 +143,7 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
                             fields: vec![("tenant_column".to_string(), Sensitivity::raw(column))],
                         });
                     }
-                    reddb_rql::ast::AlterOperation::DisableTenancy => {
+                    AlterOperation::DisableTenancy => {
                         specs.push(QueryControlEventSpec {
                             kind: EventKind::TenantGovernance,
                             action: "disable_tenancy",
@@ -154,15 +157,15 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
         }
         QueryExpr::CreateVcsRef(q) => {
             let kind = match q.kind {
-                reddb_rql::ast::VcsRefKind::Branch => "branch",
-                reddb_rql::ast::VcsRefKind::Tag => "tag",
+                VcsRefKind::Branch => "branch",
+                VcsRefKind::Tag => "tag",
             };
             schema("create_vcs_ref", Some(format!("{kind}:{}", q.name)));
         }
         QueryExpr::DropVcsRef(q) => {
             let kind = match q.kind {
-                reddb_rql::ast::VcsRefKind::Branch => "branch",
-                reddb_rql::ast::VcsRefKind::Tag => "tag",
+                VcsRefKind::Branch => "branch",
+                VcsRefKind::Tag => "tag",
             };
             schema("drop_vcs_ref", Some(format!("{kind}:{}", q.name)));
         }
@@ -262,10 +265,10 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
             });
         }
         QueryExpr::ConfigCommand(cmd) => match cmd {
-            reddb_rql::ast::ConfigCommand::Put {
+            ConfigCommand::Put {
                 collection, key, ..
             }
-            | reddb_rql::ast::ConfigCommand::Rotate {
+            | ConfigCommand::Rotate {
                 collection, key, ..
             } => {
                 let target = format!("{collection}/{key}");
@@ -279,7 +282,7 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
                     ],
                 });
             }
-            reddb_rql::ast::ConfigCommand::Delete { collection, key } => {
+            ConfigCommand::Delete { collection, key } => {
                 let target = format!("{collection}/{key}");
                 specs.push(QueryControlEventSpec {
                     kind: EventKind::ConfigDelete,
@@ -322,19 +325,17 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
     specs
 }
 
-pub(crate) fn control_event_outcome_for_error(
-    err: &RedDBError,
-) -> crate::runtime::control_events::Outcome {
+pub(crate) fn control_event_outcome_for_error(err: &RedDBError) -> Outcome {
     match err {
-        RedDBError::ReadOnly(_) => crate::runtime::control_events::Outcome::Denied,
+        RedDBError::ReadOnly(_) => Outcome::Denied,
         RedDBError::Query(msg)
             if msg.contains("permission denied")
                 || msg.contains("cannot issue")
                 || msg.contains("lacks") =>
         {
-            crate::runtime::control_events::Outcome::Denied
+            Outcome::Denied
         }
-        _ => crate::runtime::control_events::Outcome::Error,
+        _ => Outcome::Error,
     }
 }
 
@@ -436,18 +437,16 @@ impl RedDBRuntime {
         } else {
             result.affected_rows
         };
-        self.inner
-            .query_audit
-            .emit(crate::runtime::query_audit::QueryAuditEvent {
-                actor,
-                login,
-                tenant,
-                statement_kind: plan.statement_kind,
-                touched_collections: plan.collections.clone(),
-                duration_ms,
-                row_count,
-                request_id: Some(crate::crypto::uuid::Uuid::new_v7().to_string()),
-                query_hash: Some(blake3::hash(query.as_bytes()).to_hex().to_string()),
-            });
+        self.inner.query_audit.emit(QueryAuditEvent {
+            actor,
+            login,
+            tenant,
+            statement_kind: plan.statement_kind,
+            touched_collections: plan.collections.clone(),
+            duration_ms,
+            row_count,
+            request_id: Some(crate::crypto::uuid::Uuid::new_v7().to_string()),
+            query_hash: Some(blake3::hash(query.as_bytes()).to_hex().to_string()),
+        });
     }
 }

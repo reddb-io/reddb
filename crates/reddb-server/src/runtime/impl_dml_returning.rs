@@ -11,6 +11,7 @@ use crate::storage::query::unified::{
     sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at, sys_key_tenant,
     sys_key_updated_at,
 };
+use crate::storage::EntityKind;
 use reddb_rql::ast::ReturningItem;
 
 pub(super) fn build_patch_operations_from_materialized_assignments(
@@ -63,20 +64,14 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
 pub(super) fn update_patch_path_for_entity(entity: &UnifiedEntity, column: &str) -> Vec<String> {
     if matches!(
         (&entity.kind, &entity.data),
-        (
-            crate::storage::EntityKind::GraphNode(_),
-            EntityData::Node(_)
-        )
+        (EntityKind::GraphNode(_), EntityData::Node(_))
     ) && column.eq_ignore_ascii_case("node_type")
     {
         return vec!["node_type".to_string()];
     }
     if matches!(
         (&entity.kind, &entity.data),
-        (
-            crate::storage::EntityKind::GraphEdge(_),
-            EntityData::Edge(_)
-        )
+        (EntityKind::GraphEdge(_), EntityData::Edge(_))
     ) && column.eq_ignore_ascii_case("weight")
     {
         return vec!["weight".to_string()];
@@ -280,12 +275,8 @@ pub(super) fn public_returning_item_kind(
     entity: &crate::storage::UnifiedEntity,
 ) -> Option<&'static str> {
     match (&entity.kind, &entity.data) {
-        (crate::storage::EntityKind::GraphNode(_), crate::storage::EntityData::Node(_)) => {
-            Some("node")
-        }
-        (crate::storage::EntityKind::GraphEdge(_), crate::storage::EntityData::Edge(_)) => {
-            Some("edge")
-        }
+        (EntityKind::GraphNode(_), crate::storage::EntityData::Node(_)) => Some("node"),
+        (EntityKind::GraphEdge(_), crate::storage::EntityData::Edge(_)) => Some("edge"),
         (_, crate::storage::EntityData::Row(_)) => Some(public_returning_row_kind(entity)),
         (_, crate::storage::EntityData::Vector(_)) => Some("vector"),
         _ => None,

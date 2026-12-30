@@ -1,7 +1,9 @@
 use super::*;
+use crate::replication::scheduler::{BackupResult, BackupStatus};
+use crate::replication::AwaitOutcome;
 
 impl RedDBRuntime {
-    pub fn backup_status(&self) -> crate::replication::scheduler::BackupStatus {
+    pub fn backup_status(&self) -> BackupStatus {
         self.inner.backup_scheduler.status()
     }
 
@@ -18,14 +20,11 @@ impl RedDBRuntime {
         (current_lsn, last_archived_lsn)
     }
 
-    pub fn trigger_backup(&self) -> RedDBResult<crate::replication::scheduler::BackupResult> {
+    pub fn trigger_backup(&self) -> RedDBResult<BackupResult> {
         self.run_backup(false)
     }
 
-    pub(super) fn run_backup(
-        &self,
-        scheduled: bool,
-    ) -> RedDBResult<crate::replication::scheduler::BackupResult> {
+    pub(super) fn run_backup(&self, scheduled: bool) -> RedDBResult<BackupResult> {
         let result = (|| {
             self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
             self.assert_remote_write_allowed("admin/backup")?;
@@ -228,7 +227,7 @@ impl RedDBRuntime {
                         let timeout = self.inner.commit_settings.ack_timeout;
                         let outcome = self.await_replica_acks(archived_lsn, n, timeout);
                         match outcome {
-                            crate::replication::AwaitOutcome::Reached(count) => {
+                            AwaitOutcome::Reached(count) => {
                                 tracing::debug!(
                                     target: "reddb::backup",
                                     archived_lsn,
@@ -237,7 +236,7 @@ impl RedDBRuntime {
                                     "ack_n: replicas synced before backup return"
                                 );
                             }
-                            crate::replication::AwaitOutcome::TimedOut { observed, required } => {
+                            AwaitOutcome::TimedOut { observed, required } => {
                                 tracing::warn!(
                                     target: "reddb::backup",
                                     archived_lsn,
@@ -247,7 +246,7 @@ impl RedDBRuntime {
                                     "ack_n: timed out waiting for replicas; backup uploaded but DR posture degraded"
                                 );
                             }
-                            crate::replication::AwaitOutcome::NotRequired => {}
+                            AwaitOutcome::NotRequired => {}
                         }
                     }
                     _ => {}
@@ -291,7 +290,7 @@ impl RedDBRuntime {
                 uploaded_to = Some(snapshot_place);
             }
 
-            Ok(crate::replication::scheduler::BackupResult {
+            Ok(BackupResult {
                 snapshot_id: snapshot.snapshot_id,
                 uploaded: uploaded_to.is_some(),
                 uploaded_to,

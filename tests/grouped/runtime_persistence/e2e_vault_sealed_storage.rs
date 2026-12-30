@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 #[path = "../../support/mod.rs"]
 #[allow(dead_code)]
 mod support;
@@ -104,7 +105,7 @@ fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> b
     }
 }
 
-fn control_event_rows(rt: &RedDBRuntime) -> Vec<std::collections::HashMap<String, Value>> {
+fn control_event_rows(rt: &RedDBRuntime) -> Vec<HashMap<String, Value>> {
     rt.db()
         .store()
         .get_collection(CONTROL_EVENTS_COLLECTION)
@@ -118,11 +119,7 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<std::collections::HashMap<String
         .collect()
 }
 
-fn text_field_eq(
-    row: &std::collections::HashMap<String, Value>,
-    name: &str,
-    expected: &str,
-) -> bool {
+fn text_field_eq(row: &HashMap<String, Value>, name: &str, expected: &str) -> bool {
     matches!(row.get(name), Some(Value::Text(value)) if value.as_ref() == expected)
 }
 

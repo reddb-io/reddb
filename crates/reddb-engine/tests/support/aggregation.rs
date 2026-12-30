@@ -1,7 +1,10 @@
+use reddb_engine::catalog::CollectionContract;
+use reddb_engine::query::unified::UnifiedRecord;
 use reddb_engine::query::{
     evaluator,
     runtime::{aggregation::*, values::runtime_partial_cmp},
 };
+use reddb_rql::ast::FieldRef;
 use reddb_rql::{ast::Projection, sql_lowering::projection_to_expr};
 use reddb_types::Value;
 
@@ -99,7 +102,7 @@ impl AggregateHost for Host {
     }
     fn evaluate_static_projection(&self, projection: &Projection) -> Option<Value> {
         let (expression, _) = projection_to_expr(projection)?;
-        evaluator::evaluate(&expression, &|_: &reddb_rql::ast::FieldRef| None).ok()
+        evaluator::evaluate(&expression, &|_: &FieldRef| None).ok()
     }
 }
 fn projection(name: &str, argument: &str, alias: &str) -> Projection {
@@ -433,11 +436,7 @@ fn depth_and_host_policy() {
     );
 }
 
-pub fn verify_recovered(
-    records: &[reddb_engine::query::unified::UnifiedRecord],
-    contract: &reddb_engine::catalog::CollectionContract,
-    updated: bool,
-) {
+pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract, updated: bool) {
     use reddb_engine::query::planning::aggregation::prepare_aggregate_runtime_plan;
     use reddb_engine::query::runtime::filter::resolve_filter_row_value;
     use reddb_rql::sql_lowering::effective_table_projections;
@@ -458,7 +457,7 @@ pub fn verify_recovered(
             continue;
         }
         let evaluate = |expression: &reddb_rql::ast::Expr| {
-            evaluator::evaluate(expression, &|field: &reddb_rql::ast::FieldRef| {
+            evaluator::evaluate(expression, &|field: &FieldRef| {
                 resolve_filter_row_value(
                     record,
                     field,

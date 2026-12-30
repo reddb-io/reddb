@@ -1,3 +1,5 @@
+use crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer;
+use crate::application::collection_contract_enforcer::RowConstraintLock;
 use crate::application::entity::{
     metadata_from_json, AppliedEntityMutation, CreateDocumentInput, CreateEdgeInput,
     CreateEntityOutput, CreateKvInput, CreateNodeInput, CreateRowInput, CreateRowsBatchInput,
@@ -10,7 +12,15 @@ use crate::application::ports::{
     RuntimeEntityPort,
 };
 use crate::application::ttl_payload::has_internal_ttl_metadata;
+use crate::auth::policies::Decision;
+use crate::catalog::CollectionModel;
+use crate::runtime::ai::batch_client::AiBatchClient;
+use crate::runtime::blockchain_kind::ChainTipFull;
+use crate::runtime::collection_contract::{CollectionContractGate, MutationKind};
+use crate::runtime::impl_core::{CurrentSnapshotGuard, SnapshotContext};
 use crate::runtime::mvcc::current_connection_id;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::memory_pools::MemoryPool;
 use crate::storage::query::unified::{
     sys_key_collection, sys_key_created_at, sys_key_kind, sys_key_rid, sys_key_tenant,
     sys_key_updated_at, UnifiedRecord, UnifiedResult,
@@ -26,6 +36,7 @@ use reddb_rql::sql_lowering::{
     failed_constant_cast, fold_expr_to_value,
 };
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::identity_columns::{identity_columns, SqlIdentityRange};
@@ -357,7 +368,7 @@ impl RedDBRuntime {
             .collection_contract_arc(&query.table)
             .map(|contract| contract.declared_model)
         {
-            Some(crate::catalog::CollectionModel::Document) => {
+            Some(CollectionModel::Document) => {
                 let mut rewritten = query.clone();
                 rewritten.entity_type = InsertEntityType::Document;
                 rewritten.columns = vec!["body".to_string()];
@@ -394,14 +405,11 @@ impl RedDBRuntime {
             .db()
             .collection_contract_arc(&query.table)
             .map(|contract| contract.declared_model);
-        let is_document = matches!(
-            declared_model,
-            Some(crate::catalog::CollectionModel::Document)
-        );
+        let is_document = matches!(declared_model, Some(CollectionModel::Document));
         ensure_update_dotted_targets_allowed(query, is_document)?;
         let inferred = match declared_model {
-            Some(crate::catalog::CollectionModel::Document) => UpdateTarget::Documents,
-            Some(crate::catalog::CollectionModel::KV) => UpdateTarget::Kv,
+            Some(CollectionModel::Document) => UpdateTarget::Documents,
+            Some(CollectionModel::KV) => UpdateTarget::Kv,
             _ => return Ok(None),
         };
         let mut rewritten = query.clone();
@@ -428,7 +436,7 @@ impl RedDBRuntime {
         }
         let mut from_select;
         let query = if let Some(source) = &query.source {
-            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+            self.check_write(WriteKind::Dml)?;
             let (width, rows) = self.rows_to_insert(source)?;
             from_select = query.clone();
             if from_select.columns.is_empty() {
@@ -547,7 +555,7 @@ impl RedDBRuntime {
         if generated.is_empty() || row_count == 0 {
             return Ok(Vec::new());
         }
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         self.check_insert_column_policy(query)?;
         self.allocate_identity_ranges(&query.table, &generated, row_count)
     }
@@ -573,9 +581,7 @@ impl RedDBRuntime {
                     && self
                         .db()
                         .collection_contract_arc(&query.table)
-                        .is_some_and(|c| {
-                            c.declared_model == crate::catalog::CollectionModel::Document
-                        })))
+                        .is_some_and(|c| c.declared_model == CollectionModel::Document)))
     }
 
     fn execute_insert_batch_transaction(
@@ -637,16 +643,12 @@ impl RedDBRuntime {
         crate::bail_if!(
             self.db()
                 .collection_contract_arc(&query.table)
-                .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Stream),
+                .is_some_and(|c| c.declared_model == CollectionModel::Stream),
             TableLockReason::Other
         );
         let plan = self.bound_row_insert_plan(query)?;
-        if let Err(error) = crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &query.table,
-            crate::runtime::collection_contract::MutationKind::Insert,
-        )
-        .and_then(|()| self.check_insert_column_policy(query))
+        if let Err(error) = CollectionContractGate::check(self, &query.table, MutationKind::Insert)
+            .and_then(|()| self.check_insert_column_policy(query))
         {
             return Ok(Err(error));
         }
@@ -693,7 +695,7 @@ impl RedDBRuntime {
         batch_upsert: bool,
         identity: &[SqlIdentityRange],
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         let _row_policies = self.prepare_insert_policies(query)?;
         let table_lock = if identity.is_empty() {
             match self.insert_row_with_key_lock(raw_query, query) {
@@ -734,11 +736,7 @@ impl RedDBRuntime {
             .as_ref()
             .filter(|_| keeps_table)
             .map(|lock| lock.lock());
-        crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &query.table,
-            crate::runtime::collection_contract::MutationKind::Insert,
-        )?;
+        CollectionContractGate::check(self, &query.table, MutationKind::Insert)?;
         crate::bail_if!((query.ttl_ms.is_some() || query.expires_at_ms.is_some())
             && self
                 .db()
@@ -872,10 +870,7 @@ impl RedDBRuntime {
             .collect();
         crate::bail_if!(
             query.on_conflict.is_some()
-                && matches!(
-                    declared_model,
-                    Some(crate::catalog::CollectionModel::TIME_SERIES)
-                ),
+                && matches!(declared_model, Some(CollectionModel::TIME_SERIES)),
             RedDBError::invalid_op("ON CONFLICT is not supported for time-series collections")
         );
         let topology = self
@@ -936,10 +931,7 @@ impl RedDBRuntime {
         let mut auto_embed_ids = Vec::new();
 
         if matches!(query.entity_type, InsertEntityType::Row)
-            && !matches!(
-                declared_model,
-                Some(crate::catalog::CollectionModel::TIME_SERIES)
-            )
+            && !matches!(declared_model, Some(CollectionModel::TIME_SERIES))
         {
             let chain_mode = crate::runtime::blockchain_kind::try_is_chain_for_db(
                 &self.inner.db.snapshot(),
@@ -962,25 +954,24 @@ impl RedDBRuntime {
                 query.table,
                 query.table
             );
-            let mut chain_tip_full: Option<crate::runtime::blockchain_kind::ChainTipFull> =
-                if chain_mode {
-                    let mut cache = self.inner.chain_tip_cache.lock();
-                    if let Some(existing) = cache.get(&query.table) {
-                        Some(existing.clone())
-                    } else if let Some(scanned) =
-                        crate::runtime::blockchain_kind::try_chain_tip_full(&store, &query.table)?
-                    {
-                        cache.insert(query.table.clone(), scanned.clone());
-                        Some(scanned)
-                    } else {
-                        None
-                    }
+            let mut chain_tip_full: Option<ChainTipFull> = if chain_mode {
+                let mut cache = self.inner.chain_tip_cache.lock();
+                if let Some(existing) = cache.get(&query.table) {
+                    Some(existing.clone())
+                } else if let Some(scanned) =
+                    crate::runtime::blockchain_kind::try_chain_tip_full(&store, &query.table)?
+                {
+                    cache.insert(query.table.clone(), scanned.clone());
+                    Some(scanned)
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let can_use_columnar_batch = effective_rows.len() > 1
-                && declared_model == Some(crate::catalog::CollectionModel::TABLE)
+                && declared_model == Some(CollectionModel::TABLE)
                 && !chain_mode
                 && !signed_mode
                 && query.on_conflict.is_none()
@@ -1035,7 +1026,7 @@ impl RedDBRuntime {
             } else {
                 let mut rows = Vec::with_capacity(effective_rows.len());
                 let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
-                let mut updated_conflicts = std::collections::HashSet::new();
+                let mut updated_conflicts = HashSet::new();
                 for (position, row_values) in effective_rows.iter().enumerate() {
                     crate::bail_if!(
                         row_values.len() != query.columns.len(),
@@ -1059,12 +1050,9 @@ impl RedDBRuntime {
                     }));
                     let visitor = super::execution_context::VisitorInsert::active();
                     if visitor || query.on_conflict.is_some() {
-                        fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                        self,
-                        &self.db(),
-                        &query.table,
-                    )
-                    .normalize_insert_fields(fields)?;
+                        fields =
+                            CollectionContractWriteEnforcer::new(self, &self.db(), &query.table)
+                                .normalize_insert_fields(fields)?;
                     }
                     if visitor {
                         self.check_collection_privilege(
@@ -1078,12 +1066,9 @@ impl RedDBRuntime {
                         if select_conflict.is_some() {
                             self.authorize_insert_conflict_row(query, &mut fields)?;
                         }
-                        let conflict_id = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                        self,
-                        &self.db(),
-                        &query.table,
-                    )
-                    .row_uniqueness_conflict_id(&fields, clause.target.as_deref())?;
+                        let conflict_id =
+                            CollectionContractWriteEnforcer::new(self, &self.db(), &query.table)
+                                .row_uniqueness_conflict_id(&fields, clause.target.as_deref())?;
                         if let (Some(conflict_id), Some(returning)) =
                             (conflict_id, select_returning.as_deref())
                         {
@@ -1198,20 +1183,21 @@ impl RedDBRuntime {
                             }
                         }
                         if (batch_upsert || matches!(&clause.action, OnConflictAction::DoNothing))
-                        && crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                            self,
-                            &self.db(),
-                            &query.table,
-                        )
-                        .has_row_uniqueness_conflict_with_rows(
-                            &fields,
-                            &accepted_row_fields,
-                            clause.target.as_deref(),
-                        )?
-                    {
-                        crate::bail_if!(batch_upsert, RedDBError::query("ON CONFLICT DO UPDATE cannot affect a row twice"));
-                        continue;
-                    }
+                            && CollectionContractWriteEnforcer::new(self, &self.db(), &query.table)
+                                .has_row_uniqueness_conflict_with_rows(
+                                    &fields,
+                                    &accepted_row_fields,
+                                    clause.target.as_deref(),
+                                )?
+                        {
+                            crate::bail_if!(
+                                batch_upsert,
+                                RedDBError::query(
+                                    "ON CONFLICT DO UPDATE cannot affect a row twice"
+                                )
+                            );
+                            continue;
+                        }
                     }
                     if chain_mode {
                         use crate::runtime::blockchain_kind::{
@@ -1376,7 +1362,7 @@ impl RedDBRuntime {
                                 use_prev, use_height, use_ts, &payload,
                             );
                         fields.extend(reserved);
-                        chain_tip_full = Some(crate::runtime::blockchain_kind::ChainTipFull {
+                        chain_tip_full = Some(ChainTipFull {
                             height: use_height,
                             hash: new_hash,
                             timestamp_ms: use_ts,
@@ -1437,15 +1423,13 @@ impl RedDBRuntime {
                 }
                 if select_conflict.is_some() {
                     let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                    self, &db, &query.table,
-                );
+                    let contract = CollectionContractWriteEnforcer::new(self, &db, &query.table);
                     for row in &rows {
                         contract.enforce_row_uniqueness(&row.fields, None)?;
                     }
                 }
                 let (stream_autocommit_guards, stream_row_coords) =
-                    if declared_model == Some(crate::catalog::CollectionModel::Stream) {
+                    if declared_model == Some(CollectionModel::Stream) {
                         self.prepare_stream_sql_insert_rows(&query.table, &mut rows)?
                     } else {
                         (Vec::new(), Vec::new())
@@ -1477,7 +1461,7 @@ impl RedDBRuntime {
                     let out = self.create_rows_batch(batch)?;
                     inserted_count += out.len() as u64;
                     Some(out)
-                } else if declared_model == Some(crate::catalog::CollectionModel::Stream) {
+                } else if declared_model == Some(CollectionModel::Stream) {
                     let ids = self.create_rows_batch_ids(batch)?;
                     inserted_count += ids.len() as u64;
                     stream_inserted_ids = ids;
@@ -2044,10 +2028,8 @@ impl RedDBRuntime {
                         &query.table,
                     )?;
                     let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                        self, &db, &query.table,
-                    );
-                    contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
+                    let contract = CollectionContractWriteEnforcer::new(self, &db, &query.table);
+                    contract.ensure_model(CollectionModel::Vector)?;
                     for (input, _) in &prepared_vectors {
                         contract.ensure_vector_dimension(input.dense.len())?;
                     }
@@ -2264,8 +2246,7 @@ impl RedDBRuntime {
                     )?;
                     response.embeddings
                 } else {
-                    let batch_client =
-                        crate::runtime::ai::batch_client::AiBatchClient::from_runtime(self);
+                    let batch_client = AiBatchClient::from_runtime(self);
 
                     super::ai::block_on_provider(batch_client.embed_batch_at(
                         provider,
@@ -2393,7 +2374,7 @@ impl RedDBRuntime {
             .collection_contract_arc(&query.table)
             .filter(|contract| {
                 query.entity_type == InsertEntityType::Row
-                    && contract.declared_model == crate::catalog::CollectionModel::TABLE
+                    && contract.declared_model == CollectionModel::TABLE
             })
             .ok_or_else(|| {
                 RedDBError::invalid_op("ON CONFLICT DO SELECT requires a relational table")
@@ -2408,12 +2389,7 @@ impl RedDBRuntime {
             .as_deref()
             .filter(|items| !items.is_empty())
             .ok_or_else(|| RedDBError::query("ON CONFLICT DO SELECT requires RETURNING"))?;
-        let contract =
-            crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
-                self,
-                &db,
-                &query.table,
-            );
+        let contract = CollectionContractWriteEnforcer::new(self, &db, &query.table);
         crate::bail_if!(
             !contract.has_row_uniqueness_target(target),
             Query,
@@ -2449,7 +2425,7 @@ impl RedDBRuntime {
                 ReturningItem::All => None,
             }));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         columns.retain(|column| seen.insert(column.clone()));
         let mut read_columns = target.to_vec();
         for column in &columns {
@@ -2591,8 +2567,7 @@ impl RedDBRuntime {
         };
         let table_allowed = matches!(
             outcome.table_decision,
-            crate::auth::policies::Decision::Allow { .. }
-                | crate::auth::policies::Decision::AdminBypass
+            Decision::Allow { .. } | Decision::AdminBypass
         );
         crate::bail_if!(
             !table_allowed,
@@ -2720,7 +2695,7 @@ impl RedDBRuntime {
         );
         self.check_memory_line(collection, growth)?;
         let _segment_reservation = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
             growth,
         )?;
@@ -2746,7 +2721,7 @@ impl RedDBRuntime {
             None
         } else {
             Some(self.admit_non_evictable_growth(
-                crate::storage::memory_pools::MemoryPool::IndexMemory,
+                MemoryPool::IndexMemory,
                 &format!("index insert into {collection}"),
                 crate::runtime::memory_admission::estimate_index_growth(
                     std::slice::from_ref(&index_fields),
@@ -2911,7 +2886,7 @@ impl RedDBRuntime {
         if let Some(source) = &query.source {
             return self.execute_joined_update(raw_query, query, source);
         }
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         let resolved_subqueries;
         let query = match self.resolve_update_subqueries(query)? {
             Some(resolved) => {
@@ -2961,11 +2936,7 @@ impl RedDBRuntime {
             }
             None => query,
         };
-        crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &query.table,
-            crate::runtime::collection_contract::MutationKind::Update,
-        )?;
+        CollectionContractGate::check(self, &query.table, MutationKind::Update)?;
         ensure_update_target_contract(self, &query.table, query.target)?;
         ensure_kv_key_update_target_allowed(query)?;
         ensure_graph_identity_update_target_allowed(query)?;
@@ -3116,7 +3087,7 @@ impl RedDBRuntime {
         &self,
         raw_query: &str,
         query: &UpdateQuery,
-        constraint_lock: &crate::application::collection_contract_enforcer::RowConstraintLock,
+        constraint_lock: &RowConstraintLock,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
         if query.target != UpdateTarget::Rows
             || query.returning.is_some()
@@ -3167,7 +3138,7 @@ impl RedDBRuntime {
         let Some(contract) = self.db().collection_contract_arc(&query.table) else {
             return Ok(None);
         };
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+        if contract.declared_model != CollectionModel::TABLE
             || !contract.table_def.as_ref().is_some_and(|table| {
                 let [key] = table.primary_key.as_slice() else {
                     return false;
@@ -3452,7 +3423,7 @@ impl RedDBRuntime {
                 let mut ctx =
                     crate::runtime::impl_core::capture_current_snapshot().unwrap_or_else(|| {
                         let manager = self.snapshot_manager();
-                        crate::runtime::impl_core::SnapshotContext {
+                        SnapshotContext {
                             branch: None,
                             snapshot: manager.fresh_read_snapshot(),
                             manager,
@@ -3474,9 +3445,7 @@ impl RedDBRuntime {
                     ctx.requires_index_fallback = true;
                     ctx.hidden_writers_only = true;
                 }
-                Some(crate::runtime::impl_core::CurrentSnapshotGuard::install(
-                    ctx,
-                ))
+                Some(CurrentSnapshotGuard::install(ctx))
             } else {
                 None
             };
@@ -3617,7 +3586,7 @@ impl RedDBRuntime {
                         .is_some_and(|plan| plan.has_expressions)
                 {
                     let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
+                    let contract = CollectionContractWriteEnforcer::new(self, &db, &query.table);
                     for item in chunk {
                         let fields =
                             crate::application::ports::entity_row_fields_snapshot(&item.entity);
@@ -3869,7 +3838,7 @@ impl RedDBRuntime {
                         .is_some_and(|plan| plan.has_expressions)
                 {
                     let db = self.db();
-                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, &query.table);
+                    let contract = CollectionContractWriteEnforcer::new(self, &db, &query.table);
                     for item in chunk {
                         let fields =
                             crate::application::ports::entity_row_fields_snapshot(&item.entity);
@@ -3932,7 +3901,7 @@ impl RedDBRuntime {
                     .is_some_and(|plan| plan.has_expressions))
         {
             let db = self.db();
-            let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(self, &db, collection);
+            let contract = CollectionContractWriteEnforcer::new(self, &db, collection);
             contract.enforce_updated_rows_differ(
                 applied
                     .iter()
@@ -4352,7 +4321,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DeleteQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
+        self.check_write(WriteKind::Delete)?;
         let _row_policies = self.prepare_row_policies(
             &query.table,
             if query.returning.is_some() {
@@ -4382,18 +4351,14 @@ impl RedDBRuntime {
             "BlockchainCollectionImmutable: DELETE not allowed on '{}'",
             query.table
         );
-        crate::runtime::collection_contract::CollectionContractGate::check(
-            self,
-            &query.table,
-            crate::runtime::collection_contract::MutationKind::Delete,
-        )?;
+        CollectionContractGate::check(self, &query.table, MutationKind::Delete)?;
         crate::bail_if!(self.current_xid().is_some()
             && !self.vcs_is_versioned(&query.table)?
             && self
                 .db()
                 .collection_contract_arc(&query.table)
                 .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Vector
+                    contract.declared_model == CollectionModel::Vector
                 }), RedDBError::invalid_op("DELETE on non-MVCC vector collection is not supported inside an explicit transaction"));
         let declared_returning = query.returning.as_ref().filter(|_| {
             self.db()
@@ -4581,9 +4546,7 @@ impl RedDBRuntime {
                 && self
                     .db()
                     .collection_contract_arc(&query.table)
-                    .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::TABLE
-                    });
+                    .is_some_and(|contract| contract.declared_model == CollectionModel::TABLE);
             let batch_size = if bulk_table {
                 ids.len()
             } else {

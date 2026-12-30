@@ -1,4 +1,9 @@
+use crate::runtime::ai::pg_wire_ask_row_encoder::AskRow;
+use crate::runtime::{OwnedQueryResult, RuntimeQueryResult};
+use reddb_rql::ast::{InsertQuery, TableSource};
+use reddb_rql::modes::QueryMode;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -60,7 +65,7 @@ struct PgPortal {
     plan: PgPlan,
     params: Vec<ParamValue>,
     row_description_sent: bool,
-    result: Option<crate::runtime::OwnedQueryResult>,
+    result: Option<OwnedQueryResult>,
     row_offset: usize,
     completed_rows: Option<RowPortalCommand>,
 }
@@ -1303,7 +1308,7 @@ fn run_plan(
     plan: &mut PgPlan,
     params: &[ParamValue],
     describe_only: bool,
-) -> Result<crate::runtime::OwnedQueryResult, (&'static str, String)> {
+) -> Result<OwnedQueryResult, (&'static str, String)> {
     let shared = plan.prepared_id;
     for _ in 0..MAX_REPLANS {
         let before = plan.prepared_id;
@@ -1629,16 +1634,16 @@ fn read_metadata(
     auth: Option<&PgAuthContext>,
     query: MetadataQuery,
     portal: &PgPortal,
-) -> Result<crate::runtime::OwnedQueryResult, String> {
+) -> Result<OwnedQueryResult, String> {
     crate::bail_if!(
         transaction_status() == TransactionStatus::Failed,
         FAILED_TRANSACTION.to_string()
     );
     execute_with_pg_auth_context(auth, || {
         let result = query.read(runtime, &portal.params)?;
-        runtime.own_query_result(crate::runtime::RuntimeQueryResult::select(
+        runtime.own_query_result(RuntimeQueryResult::select(
             portal.plan.sql.clone(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "pg-catalog",
             result,
@@ -1906,7 +1911,7 @@ fn execute_temporary(
     auth_context: Option<&PgAuthContext>,
     sql: &str,
     params: &[ParamValue],
-) -> Option<crate::RedDBResult<crate::runtime::OwnedQueryResult>> {
+) -> Option<crate::RedDBResult<OwnedQueryResult>> {
     use crate::runtime::temporary_tables::TemporaryTables;
     if !TemporaryTables::may_create(sql) && !references_temporary_table(sql) {
         return None;
@@ -1938,7 +1943,7 @@ fn execute_pg_query_result(
     prepared_id: PreparedId,
     sql: &str,
     params: &[ParamValue],
-) -> Result<crate::runtime::OwnedQueryResult, String> {
+) -> Result<OwnedQueryResult, String> {
     if let Some(result) = recover_failed_transaction(runtime, auth_context, sql) {
         return result.map_err(|error| error.to_string());
     }
@@ -2031,9 +2036,9 @@ fn execute_pg_query_result(
             execute_with_pg_auth_context(auth_context, || translate_pg_catalog_query(runtime, sql));
         return match catalog {
             Ok(Some(result)) => runtime
-                .own_query_result(crate::runtime::RuntimeQueryResult::select(
+                .own_query_result(RuntimeQueryResult::select(
                     sql.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "select",
                     "pg-catalog",
                     result,
@@ -2079,19 +2084,16 @@ fn execute_pg_query_result(
     .map_err(|err| err.to_string())
 }
 
-fn try_execute_pg_scalar_select(
-    sql: &str,
-    params: &[Value],
-) -> Option<crate::runtime::RuntimeQueryResult> {
+fn try_execute_pg_scalar_select(sql: &str, params: &[Value]) -> Option<RuntimeQueryResult> {
     let index = pg_scalar_select_param_index(sql)?;
     let value = params.get(index)?.clone();
     let mut result = UnifiedResult::with_columns(vec!["?column?".to_string()]);
     let mut record = UnifiedRecord::new();
     record.set("?column?", value);
     result.push(record);
-    Some(crate::runtime::RuntimeQueryResult::select(
+    Some(RuntimeQueryResult::select(
         sql.to_string(),
-        reddb_rql::modes::QueryMode::Sql,
+        QueryMode::Sql,
         "select",
         "pg-wire",
         result,
@@ -2563,10 +2565,7 @@ fn pg_declared_table_star(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
     let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).ok()? else {
         return None;
     };
-    if !matches!(
-        query.source,
-        None | Some(reddb_rql::ast::TableSource::Name(_))
-    ) {
+    if !matches!(query.source, None | Some(TableSource::Name(_))) {
         return None;
     }
     let contract = runtime.db().collection_contract_arc(&query.table)?;
@@ -2644,10 +2643,7 @@ fn pg_qualified_wildcards(runtime: &RedDBRuntime, sql: &str) -> Option<String> {
         match node {
             QueryExpr::Join(join) => nodes.extend([join.left.as_ref(), join.right.as_ref()]),
             QueryExpr::Table(table)
-                if matches!(
-                    table.source,
-                    None | Some(reddb_rql::ast::TableSource::Name(_))
-                ) =>
+                if matches!(table.source, None | Some(TableSource::Name(_))) =>
             {
                 inputs.push(table);
             }
@@ -3041,9 +3037,9 @@ where
         _ => translate_pg_catalog_query(runtime, sql),
     });
     let query_result = match catalog {
-        Ok(Some(result)) => runtime.own_query_result(crate::runtime::RuntimeQueryResult::select(
+        Ok(Some(result)) => runtime.own_query_result(RuntimeQueryResult::select(
             sql.to_string(),
-            reddb_rql::modes::QueryMode::Sql,
+            QueryMode::Sql,
             "select",
             "pg-catalog",
             result,
@@ -3367,7 +3363,7 @@ async fn emit_insert_conflict_description<S>(
     stream: &mut S,
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
-    insert: &reddb_rql::ast::InsertQuery,
+    insert: &InsertQuery,
 ) -> Result<Option<Arc<[ColumnDescriptor]>>, PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3388,7 +3384,7 @@ where
 fn insert_conflict_columns(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
-    insert: &reddb_rql::ast::InsertQuery,
+    insert: &InsertQuery,
 ) -> crate::RedDBResult<Vec<ColumnDescriptor>> {
     execute_with_pg_auth_context(auth_context, || {
         let clause = insert
@@ -3430,7 +3426,7 @@ fn insert_conflict_columns(
 async fn emit_success_result<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3459,7 +3455,7 @@ where
 
 async fn emit_success_result_without_row_description<S>(
     stream: &mut S,
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3514,7 +3510,7 @@ enum PortalExecution {
 async fn emit_portal_execution<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
@@ -3560,7 +3556,7 @@ where
 async fn emit_row_returning_portal_execution<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
     row_description_sent: bool,
     row_offset: usize,
     max_rows: u32,
@@ -3639,7 +3635,7 @@ where
 async fn emit_row_description_for_result<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3653,7 +3649,7 @@ where
     }
 }
 
-fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
+fn result_returns_rows(result: &RuntimeQueryResult) -> bool {
     result.statement_type == "select"
         || (!result.result.columns.is_empty()
             && matches!(
@@ -3662,7 +3658,7 @@ fn result_returns_rows(result: &crate::runtime::RuntimeQueryResult) -> bool {
             ))
 }
 
-fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
+fn result_command_tag(result: &RuntimeQueryResult) -> String {
     match result.statement_type {
         "select" => format!("SELECT {}", result.result.records.len()),
         "insert" => format!("INSERT 0 {}", result.affected_rows),
@@ -3680,7 +3676,7 @@ fn result_command_tag(result: &crate::runtime::RuntimeQueryResult) -> String {
 pub(super) async fn emit_result_row_description<S>(
     stream: &mut S,
     catalog: (&RedDBRuntime, Option<&PgAuthContext>),
-    response: &crate::runtime::RuntimeQueryResult,
+    response: &RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3809,7 +3805,7 @@ where
 
 async fn emit_ask_result_row<S>(
     stream: &mut S,
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
 ) -> Result<(), PgWireError>
 where
     S: AsyncWrite + Unpin,
@@ -3839,9 +3835,7 @@ where
     write_frame(stream, &BackendMessage::RowDescription(descriptors)).await
 }
 
-fn ask_query_result_to_pg_wire_row(
-    result: &crate::runtime::RuntimeQueryResult,
-) -> Option<crate::runtime::ai::pg_wire_ask_row_encoder::AskRow> {
+fn ask_query_result_to_pg_wire_row(result: &RuntimeQueryResult) -> Option<AskRow> {
     if result.statement != "ask" {
         return None;
     }
@@ -3892,7 +3886,7 @@ fn recover_failed_transaction(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     sql: &str,
-) -> Option<Result<crate::runtime::OwnedQueryResult, crate::RedDBError>> {
+) -> Option<Result<OwnedQueryResult, crate::RedDBError>> {
     if transaction_status() != TransactionStatus::Failed {
         return None;
     }
@@ -3910,11 +3904,7 @@ fn recover_failed_transaction(
         })
     });
     if result.is_ok() {
-        SESSION.with(|session| {
-            session
-                .failed
-                .store(false, std::sync::atomic::Ordering::Relaxed)
-        });
+        SESSION.with(|session| session.failed.store(false, Ordering::Relaxed));
     }
     Some(result)
 }
@@ -3928,11 +3918,7 @@ where
     S: AsyncWrite + Unpin,
 {
     if transaction_status() == TransactionStatus::InTransaction {
-        SESSION.with(|session| {
-            session
-                .failed
-                .store(true, std::sync::atomic::Ordering::Relaxed)
-        });
+        SESSION.with(|session| session.failed.store(true, Ordering::Relaxed));
     }
     write_frame(
         stream,

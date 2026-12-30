@@ -1,8 +1,15 @@
 use super::ask_pipeline::partial_top_k;
 use super::spatial_read::SpatialRead;
 use super::*;
+use crate::runtime::ai::transport::AiTransport;
+use crate::runtime::authorized_search::AuthorizedSearch;
+use crate::storage::doc_bitmap_cache::DocBitmapScanOutcome;
+use crate::storage::geo_envelope::GeoQueryRegion;
+use crate::storage::unified::store::UnifiedStore;
+use crate::storage::unified::SegmentManager;
 use reddb_rql::ast::GraphCommandOrderBy;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 impl RedDBRuntime {
     pub fn execute_graph_command(
@@ -473,7 +480,7 @@ impl RedDBRuntime {
                     let crate::ai::AiConnection { api_key, api_base } =
                         crate::ai::resolve_connection_from_runtime(&provider, None, self)?;
                     let model = crate::ai::resolve_embeddings_model(&provider, &kv_getter);
-                    let transport = crate::runtime::ai::transport::AiTransport::from_runtime(self);
+                    let transport = AiTransport::from_runtime(self);
                     let request = crate::ai::OpenAiEmbeddingRequest {
                         api_key,
                         model,
@@ -496,7 +503,7 @@ impl RedDBRuntime {
                 let scope = self.ai_scope();
                 let results =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {
-                        crate::runtime::authorized_search::AuthorizedSearch::execute_similar(
+                        AuthorizedSearch::execute_similar(
                             self,
                             &scope,
                             collection,
@@ -547,7 +554,7 @@ impl RedDBRuntime {
                 let scope = self.ai_scope();
                 let res =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {
-                        crate::runtime::authorized_search::AuthorizedSearch::execute_text(
+                        AuthorizedSearch::execute_text(
                             self,
                             &scope,
                             query.clone(),
@@ -724,9 +731,7 @@ impl RedDBRuntime {
                 let scope = self.ai_scope();
                 let res =
                     if super::statement_frame::ReadFrame::visible_collections(&scope).is_some() {
-                        crate::runtime::authorized_search::AuthorizedSearch::execute_context(
-                            self, &scope, input,
-                        )?
+                        AuthorizedSearch::execute_context(self, &scope, input)?
                     } else {
                         self.search_context(input)?
                     };
@@ -789,13 +794,9 @@ impl RedDBRuntime {
                 );
                 let db = self.inner.db.snapshot();
                 let store = db.store();
-                let geo_region = h3_candidates.is_none().then(|| {
-                    crate::storage::geo_envelope::GeoQueryRegion::from_radius_km(
-                        *center_lat,
-                        *center_lon,
-                        *radius_km,
-                    )
-                });
+                let geo_region = h3_candidates
+                    .is_none()
+                    .then(|| GeoQueryRegion::from_radius_km(*center_lat, *center_lon, *radius_km));
                 let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
@@ -869,11 +870,9 @@ impl RedDBRuntime {
                 );
                 let db = self.inner.db.snapshot();
                 let store = db.store();
-                let geo_region = h3_candidates.is_none().then(|| {
-                    crate::storage::geo_envelope::GeoQueryRegion::from_bbox(
-                        *min_lat, *min_lon, *max_lat, *max_lon,
-                    )
-                });
+                let geo_region = h3_candidates
+                    .is_none()
+                    .then(|| GeoQueryRegion::from_bbox(*min_lat, *min_lon, *max_lat, *max_lon));
                 let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
@@ -936,7 +935,7 @@ impl RedDBRuntime {
                 let store = db.store();
                 let geo_region = h3_candidates
                     .is_none()
-                    .then(|| crate::storage::geo_envelope::GeoQueryRegion::from_polygon(vertices));
+                    .then(|| GeoQueryRegion::from_polygon(vertices));
                 let mut entities = scan_collection_with_geo_fallback(
                     &db,
                     &store,
@@ -1259,9 +1258,9 @@ pub(super) fn entity_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<
 }
 
 fn scan_collection_with_candidates(
-    store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
+    store: &std::sync::Arc<UnifiedStore>,
     collection: &str,
-    candidates: &Option<std::collections::HashSet<u64>>,
+    candidates: &Option<HashSet<u64>>,
 ) -> Vec<UnifiedEntity> {
     let Some(manager) = store.get_collection(collection) else {
         return Vec::new();
@@ -1276,10 +1275,7 @@ fn scan_collection_with_candidates(
             sorted_ids.sort_unstable();
             let mut out = Vec::with_capacity(sorted_ids.len());
             let _ = manager.try_for_each_sorted_id(&sorted_ids, usize::MAX, |_, entity| {
-                if crate::storage::unified::SegmentManager::scan_entity_visible(
-                    snapshot.as_ref(),
-                    entity,
-                ) {
+                if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
                     out.push(entity.clone());
                 }
                 true
@@ -1292,10 +1288,7 @@ fn scan_collection_with_candidates(
         let mut out = Vec::new();
         let _ = manager.try_for_each_entity(usize::MAX, |entity| {
             if ids.contains(&entity.id.raw())
-                && crate::storage::unified::SegmentManager::scan_entity_visible(
-                    snapshot.as_ref(),
-                    entity,
-                )
+                && SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
             {
                 out.push(entity.clone());
             }
@@ -1309,7 +1302,7 @@ fn scan_collection_with_candidates(
     }
     let mut out = Vec::new();
     let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-        if crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
+        if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
             out.push(entity.clone());
         }
         true
@@ -1324,17 +1317,17 @@ pub(crate) fn spatial_snapshot_requires_scan(collection: &str) -> bool {
 
 fn scan_collection_with_geo_fallback(
     db: &crate::storage::unified::RedDB,
-    store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
+    store: &std::sync::Arc<UnifiedStore>,
     collection: &str,
     column: &str,
-    candidates: &Option<std::collections::HashSet<u64>>,
-    region: Option<crate::storage::geo_envelope::GeoQueryRegion>,
+    candidates: &Option<HashSet<u64>>,
+    region: Option<GeoQueryRegion>,
 ) -> Vec<UnifiedEntity> {
     if candidates.is_none() && !spatial_snapshot_requires_scan(collection) {
         if let (Some(region), Some(manager)) = (region, store.get_collection(collection)) {
             let snapshot = crate::runtime::impl_core::capture_current_snapshot();
             let mut out = Vec::new();
-            if let Ok(crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled) =
+            if let Ok(DocBitmapScanOutcome::Handled) =
                 crate::storage::doc_bitmap_cache::try_scan_document_collection_with_geo_region(
                     db,
                     &manager,
@@ -1596,7 +1589,7 @@ impl RedDBRuntime {
         collection: &str,
         column: &str,
         cells: &[u64],
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Option<HashSet<u64>> {
         let ids = self.h3_postings(collection, column, cells)?;
         Some(ids.into_iter().map(|id| id.raw()).collect())
     }
@@ -1608,7 +1601,7 @@ impl RedDBRuntime {
         center_lat: f64,
         center_lon: f64,
         radius_km: f64,
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Option<HashSet<u64>> {
         let resolution = self.h3_index_resolution(collection, column)?;
         let cells =
             crate::geo::h3::radius_cover_cells(center_lat, center_lon, radius_km, resolution)?;
@@ -1623,7 +1616,7 @@ impl RedDBRuntime {
         min_lon: f64,
         max_lat: f64,
         max_lon: f64,
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Option<HashSet<u64>> {
         let resolution = self.h3_index_resolution(collection, column)?;
         let bbox = [min_lat, min_lon, max_lat, max_lon];
         let cells = crate::geo::h3::bbox_cover_cells(bbox, resolution)?;
@@ -1635,7 +1628,7 @@ impl RedDBRuntime {
         collection: &str,
         column: &str,
         vertices: &[(f64, f64)],
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Option<HashSet<u64>> {
         let resolution = self.h3_index_resolution(collection, column)?;
         let cells = crate::geo::h3::polygon_to_cover_cells(
             vertices,
@@ -1666,8 +1659,8 @@ impl RedDBRuntime {
             .store()
             .get_collection(collection)?;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-        let mut cells_read = std::collections::HashSet::new();
-        let mut rows_read = std::collections::HashSet::new();
+        let mut cells_read = HashSet::new();
+        let mut rows_read = HashSet::new();
         let mut hits = Vec::new();
         let mut read_cells = |mut cells: Vec<u64>, hits: &mut Vec<(u64, f64)>| -> Option<()> {
             cells.retain(|cell| cells_read.insert(*cell));
@@ -1680,10 +1673,7 @@ impl RedDBRuntime {
             let mut to_test = Vec::new();
             manager
                 .try_for_each_sorted_id(&ids, usize::MAX, |_, entity| {
-                    if crate::storage::unified::SegmentManager::scan_entity_visible(
-                        snapshot.as_ref(),
-                        entity,
-                    ) {
+                    if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
                         if read.is_limited() {
                             to_test.push(entity.clone());
                         } else {

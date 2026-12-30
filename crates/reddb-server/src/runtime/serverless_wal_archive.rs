@@ -1,3 +1,6 @@
+use crate::runtime::lifecycle::Phase;
+use crate::storage::unified::store::SealedWalSegment;
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -418,7 +421,7 @@ pub struct ServerlessWalArchive {
     last_generation_at: Mutex<Instant>,
     out_of_wal_writes: AtomicU64,
     out_of_wal_covered: AtomicU64,
-    out_of_wal_holds: Mutex<std::collections::VecDeque<(u64, u64)>>,
+    out_of_wal_holds: Mutex<VecDeque<(u64, u64)>>,
     over_bound: AtomicBool,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     generation_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -469,7 +472,7 @@ impl ServerlessWalArchive {
             last_generation_at: Mutex::new(Instant::now()),
             out_of_wal_writes: AtomicU64::new(0),
             out_of_wal_covered: AtomicU64::new(0),
-            out_of_wal_holds: Mutex::new(std::collections::VecDeque::new()),
+            out_of_wal_holds: Mutex::new(VecDeque::new()),
             over_bound: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
             generation_thread: Mutex::new(None),
@@ -783,10 +786,7 @@ impl ServerlessWalArchive {
         }
     }
 
-    fn upload_segment(
-        &self,
-        segment: &crate::storage::unified::store::SealedWalSegment,
-    ) -> Result<(), BackendError> {
+    fn upload_segment(&self, segment: &SealedWalSegment) -> Result<(), BackendError> {
         let key = reddb_file::serverless_wal_segment_key(
             &self.database_key,
             segment.epoch,
@@ -968,9 +968,7 @@ impl ServerlessWalArchive {
 
     fn run_lag_monitor(&self, runtime: RedDBRuntime) {
         let tick = self.tick();
-        while !self.stop.load(Ordering::Acquire)
-            && runtime.lifecycle().phase() != crate::runtime::lifecycle::Phase::Stopped
-        {
+        while !self.stop.load(Ordering::Acquire) && runtime.lifecycle().phase() != Phase::Stopped {
             self.account_lag(&runtime);
             std::thread::sleep(tick);
         }
@@ -980,7 +978,7 @@ impl ServerlessWalArchive {
         let tick = self.tick();
         let mut last_error_log: Option<Instant> = None;
         while !self.stop.load(Ordering::Acquire) {
-            if runtime.lifecycle().phase() == crate::runtime::lifecycle::Phase::Stopped {
+            if runtime.lifecycle().phase() == Phase::Stopped {
                 break;
             }
             if let Err(err) = self.archive_tick(&runtime, false) {

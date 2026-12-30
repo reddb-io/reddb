@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::profile::StorageDeployPreset;
 use crate::RedDBOptions;
 use reddb_engine::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
 use std::collections::HashMap;
@@ -122,9 +123,7 @@ fn cold_dedup_and_capacity_do_not_scan_payloads_and_propagate_read_errors() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("queues.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let runtime = RedDBRuntime::with_options(options.clone()).expect("");
     runtime.exec("CREATE QUEUE jobs MAX_SIZE 2");

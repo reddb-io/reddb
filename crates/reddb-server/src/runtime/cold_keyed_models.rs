@@ -1,7 +1,11 @@
 use super::*;
 use crate::storage::engine::BTree;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::profile::StorageDeployPreset;
 use crate::storage::RowData;
+use crate::storage::{RedDB, StoreError};
 use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
+use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -139,9 +143,7 @@ fn cold_retention_sweeps_persisted_rows_in_bounded_batches() {
         let directory = tempfile::tempdir().unwrap();
         let options = RedDBOptions::persistent(directory.path().join("retention.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .unwrap();
         {
             let rt = RedDBRuntime::with_options(options.clone()).unwrap();
@@ -171,7 +173,7 @@ fn cold_retention_sweeps_persisted_rows_in_bounded_batches() {
             rt.flush().unwrap();
         }
         for (previous, expected) in [(5, 3), (3, 1), (1, 0)] {
-            let rt = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+            let rt = RedDB::with_disk_residency_for_qualification(|| {
                 RedDBRuntime::with_options(options.clone())
             })
             .unwrap();
@@ -207,9 +209,7 @@ fn runtime() -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
         .with_memory_budget(128 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let runtime = RedDBRuntime::with_options(options).expect("");
     (directory, runtime)
@@ -220,9 +220,7 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("runtime.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let rows = |runtime: &RedDBRuntime| {
         runtime.invalidate_result_cache();
@@ -250,10 +248,8 @@ fn complete_runtime_reopens_cold_tables_and_preserves_committed_crud() {
     drop(seed);
 
     let cold_open = || {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.clone())
-        })
-        .expect("")
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options.clone()))
+            .expect("")
     };
     let cold = cold_open();
     let store = cold.db().store();
@@ -295,9 +291,7 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("drop.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let seed = RedDBRuntime::with_options(options.clone()).expect("");
     seed.exec("CREATE TABLE dropped_rows (id INTEGER PRIMARY KEY, payload TEXT)");
@@ -316,7 +310,7 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
     seed.flush().expect("");
     drop(seed);
 
-    let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+    let runtime = RedDB::with_disk_residency_for_qualification(|| {
         RedDBRuntime::with_options(options.clone())
     })
     .expect("");
@@ -343,10 +337,9 @@ fn cold_indexed_table_drop_completes_before_a_follow_up_lookup() {
     );
     worker.join().expect("");
 
-    let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-        RedDBRuntime::with_options(options)
-    })
-    .expect("");
+    let reopened =
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options))
+            .expect("");
     assert!(reopened
         .execute_query("SELECT id FROM dropped_rows LIMIT 1")
         .is_err());
@@ -362,9 +355,7 @@ fn complete_runtime_cold_reopen_restores_unique_secondary_indexes() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("indexes.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let seed = RedDBRuntime::with_options(options.clone()).expect("");
     for sql in [
@@ -379,10 +370,8 @@ fn complete_runtime_cold_reopen_restores_unique_secondary_indexes() {
     assert!(seed.execute_query(duplicate).is_err());
     seed.flush().expect("");
     drop(seed);
-    let cold = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-        RedDBRuntime::with_options(options)
-    })
-    .expect("");
+    let cold = RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options))
+        .expect("");
     let collection_names = cold.db().store().list_collections();
     assert!(collection_names
         .iter()
@@ -445,9 +434,7 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("mvcc-indexes.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let seed = RedDBRuntime::with_options(options.clone()).expect("");
     for sql in [
@@ -480,10 +467,8 @@ fn cold_mvcc_indexes_restore_visible_heads_before_and_after_vacuum() {
     drop(seed);
 
     let open = || {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.clone())
-        })
-        .expect("")
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options.clone()))
+            .expect("")
     };
     let assert_reads = |runtime: &RedDBRuntime, phase: &str| {
         runtime.invalidate_result_cache();
@@ -537,16 +522,12 @@ fn long_engine_rollout_id_survives_crash_during_checkpoint_publication() {
     let options = |path: std::path::PathBuf| {
         RedDBOptions::persistent(path)
             .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("")
     };
     let open = |path| {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options(path))
-        })
-        .expect("")
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options(path)))
+            .expect("")
     };
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         let runtime = open(path.into());
@@ -671,15 +652,11 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     let path = directory.path().join("platform.rdb");
     let options = RedDBOptions::persistent(path.clone())
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let open = || {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.clone())
-        })
-        .expect("")
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options.clone()))
+            .expect("")
     };
 
     let legacy = crate::storage::unified::store::secondary_index::
@@ -900,15 +877,11 @@ fn non_queryable_index_lifecycle_invalidates_cached_candidates_and_falls_back_to
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("lifecycle-gate.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let open = || {
-        crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options.clone())
-        })
-        .expect("")
+        RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options.clone()))
+            .expect("")
     };
     let runtime = open();
     for sql in [
@@ -1208,15 +1181,13 @@ fn disk_full_wal_recovers_committed_rows_and_indexes_before_accepting_retry() {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path)
                     .with_memory_budget(64 * 1024 * 1024)
-                    .with_storage_profile(
-                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                    )
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect("")
                     .with_durability_mode(mode),
             )
         };
         let runtime = if bounded {
-            crate::storage::RedDB::with_disk_residency_for_qualification(create)
+            RedDB::with_disk_residency_for_qualification(create)
         } else {
             create()
         }
@@ -1363,13 +1334,11 @@ fn disk_full_checkpoint_recovers_pages_catalog_and_indexes() {
     const CHILD_TARGET: &str = "REDDB_CHECKPOINT_FULL_TARGET";
     const CHILD_PREFIX: &str = "REDDB_CHECKPOINT_FULL_PREFIX";
     let open = |path: std::path::PathBuf| {
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        let runtime = RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path)
                     .with_memory_budget(64 * 1024 * 1024)
-                    .with_storage_profile(
-                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                    )
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect(""),
             )
         })
@@ -1493,13 +1462,11 @@ fn a_torn_home_write_of_a_rewritten_page_is_undone_by_recovery() {
     const CHILD_PATH: &str = "REDDB_TORN_REWRITE_PATH";
     const CHILD_PAGE: &str = "REDDB_TORN_REWRITE_PAGE";
     let open = |path: std::path::PathBuf| {
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        let runtime = RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path)
                     .with_memory_budget(64 * 1024 * 1024)
-                    .with_storage_profile(
-                        crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                    )
+                    .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect(""),
             )
         })
@@ -1602,9 +1569,7 @@ fn repeated_cold_boot_reuses_published_index_pages() {
     let path = directory.path().join("cold-growth.rdb");
     let options = RedDBOptions::persistent(path.clone())
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let seed = RedDBRuntime::with_options(options.clone()).expect("");
     seed.exec("CREATE TABLE cold_growth_rows (id INTEGER, email TEXT)");
@@ -1624,7 +1589,7 @@ fn repeated_cold_boot_reuses_published_index_pages() {
     let mut warmed_pages = 0;
     let mut warmed_bytes = 0;
     for boot in 0..8 {
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        let runtime = RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("");
@@ -1655,9 +1620,7 @@ fn cold_hash_indexes_do_not_retain_a_posting_map_on_reopen() {
     let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("hash.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("");
     let seed = RedDBRuntime::with_options(options.clone()).expect("");
     seed.exec("CREATE TABLE paged_hash_rows (id INTEGER, email TEXT)");
@@ -1674,7 +1637,7 @@ fn cold_hash_indexes_do_not_retain_a_posting_map_on_reopen() {
     seed.flush().expect("");
     drop(seed);
     for _ in 0..2 {
-        let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        let runtime = RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("");
@@ -1700,9 +1663,7 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
         let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("history.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("");
         let seed = RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
@@ -1719,7 +1680,7 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
         seed.exec(&format!("CREATE UNIQUE INDEX reused_index ON cold_index_history (tenant_id, email) USING {method}"));
         seed.flush().expect("");
         drop(seed);
-        let cold = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
+        let cold = RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
         .expect("");
@@ -1750,10 +1711,9 @@ fn cold_secondary_index_history_and_null_keys_survive_reopen() {
         }
         cold.flush().expect("");
         drop(cold);
-        let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
-            RedDBRuntime::with_options(options)
-        })
-        .expect("");
+        let reopened =
+            RedDB::with_disk_residency_for_qualification(|| RedDBRuntime::with_options(options))
+                .expect("");
         for (tenant, email) in [(10, "one"), (20, "one"), (30, "one"), (10, "changed")] {
             let duplicate = format!("INSERT INTO cold_index_history (id, tenant_id, email) VALUES (100, {tenant}, '{email}')");
             let error = reopened.execute_query(&duplicate).err().expect("");
@@ -1777,19 +1737,17 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
             &self,
             id: EntityId,
             limit: usize,
-        ) -> Result<Option<EncodedRecord>, crate::storage::StoreError> {
+        ) -> Result<Option<EncodedRecord>, StoreError> {
             self.source.get_record(id, limit)
         }
-        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
+        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
             crate::bail_if!(
                 self.opened.fetch_add(1, Ordering::SeqCst) == 1,
-                crate::storage::StoreError::Io(std::io::Error::other(
-                    "injected index backfill failure",
-                ))
+                StoreError::Io(std::io::Error::other("injected index backfill failure",))
             );
             self.source.cursor()
         }
-        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, crate::storage::StoreError> {
+        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
             self.source.owned_cursor()
         }
     }
@@ -1841,7 +1799,7 @@ fn cold_index_backfill_failure_preserves_complete_indexes_and_is_retryable() {
         let available = budget.saturating_sub(runtime.memory_accounting().total_used_bytes());
         let reservation = runtime
             .admit_non_evictable_growth(
-                crate::storage::memory_pools::MemoryPool::IndexMemory,
+                MemoryPool::IndexMemory,
                 "test index workspace denial",
                 available.saturating_sub(1024),
             )
@@ -1886,8 +1844,7 @@ fn install_indexed_cold(runtime: &RedDBRuntime, collection: &str, read_bytes_max
     let mut cursor = published.scan().expect("");
     while let Some(record) = cursor.next_record(usize::MAX).expect("") {
         let (entity, _) = record.decode(store.format_version()).expect("");
-        if let Some(key) = reddb_engine::storage::segment_key_lookup::SegmentKeyLookup::key(&entity)
-        {
+        if let Some(key) = SegmentKeyLookup::key(&entity) {
             let fingerprint = reddb_file::native_key_index::fingerprint(key);
             keys.insert(
                 &reddb_file::native_key_index::encode_candidate(&fingerprint, entity.id.raw()),
@@ -3443,20 +3400,18 @@ fn cold_dml_delete_late_point_failure_preserves_preimages_and_writer_horizon() {
             &self,
             id: EntityId,
             limit: usize,
-        ) -> Result<Option<EncodedRecord>, crate::storage::StoreError> {
+        ) -> Result<Option<EncodedRecord>, StoreError> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
             crate::bail_if!(
                 read == self.fail_at.load(Ordering::SeqCst),
-                crate::storage::StoreError::Io(std::io::Error::other(
-                    "injected delete point failure",
-                ))
+                StoreError::Io(std::io::Error::other("injected delete point failure",))
             );
             self.source.get_record(id, limit)
         }
-        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
+        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
             self.source.cursor()
         }
-        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, crate::storage::StoreError> {
+        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
             self.source.owned_cursor()
         }
     }
@@ -3598,9 +3553,7 @@ fn cold_dml_deferred_delete_abort_preserves_indexes_and_releases_admission() {
         drop(runtime);
         let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
             .expect("");
         let reopened = RedDBRuntime::with_options(options).expect("");
         assert!(observe(&reopened, "SELECT id FROM cold_dml_probe WHERE id = 2").is_empty());
@@ -3839,20 +3792,18 @@ fn cold_dml_late_io_failure_discards_prepared_updates_and_remains_retryable() {
             &self,
             id: EntityId,
             limit: usize,
-        ) -> Result<Option<EncodedRecord>, crate::storage::StoreError> {
+        ) -> Result<Option<EncodedRecord>, StoreError> {
             let opened = self.opened.fetch_add(1, Ordering::SeqCst) + 1;
             crate::bail_if!(
                 opened == self.fail_at.load(Ordering::SeqCst),
-                crate::storage::StoreError::Io(std::io::Error::other(
-                    "injected late DML cursor failure",
-                ))
+                StoreError::Io(std::io::Error::other("injected late DML cursor failure",))
             );
             self.source.get_record(id, limit)
         }
-        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, crate::storage::StoreError> {
+        fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
             self.source.cursor()
         }
-        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, crate::storage::StoreError> {
+        fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
             self.source.owned_cursor()
         }
     }
@@ -4098,10 +4049,7 @@ fn cold_dml_delete_events_abort_with_the_source() {
                     .with_memory_budget(128 * 1024 * 1024);
                 if paged {
                     options
-                        .with_storage_profile(
-                            crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev
-                                .selection(),
-                        )
+                        .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                         .expect("")
                 } else {
                     options

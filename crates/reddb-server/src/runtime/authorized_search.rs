@@ -1,3 +1,5 @@
+use crate::runtime::ContextSearchResult;
+use crate::storage::unified::dsl::QueryResult;
 use std::collections::HashSet;
 
 use tracing::{debug, info_span, warn};
@@ -53,7 +55,7 @@ impl AuthorizedSearch {
         fields: Option<Vec<String>>,
         limit: Option<usize>,
         fuzzy: bool,
-    ) -> RedDBResult<crate::storage::unified::dsl::QueryResult> {
+    ) -> RedDBResult<QueryResult> {
         let span = info_span!(
             "authorized_search.text",
             tenant = ?scope.effective_scope(),
@@ -87,7 +89,7 @@ impl AuthorizedSearch {
         runtime: &RedDBRuntime,
         scope: &dyn ReadFrame,
         mut input: SearchContextInput,
-    ) -> RedDBResult<crate::runtime::ContextSearchResult> {
+    ) -> RedDBResult<ContextSearchResult> {
         let span = info_span!(
             "authorized_search.context",
             tenant = ?scope.effective_scope(),
@@ -129,10 +131,7 @@ fn with_read_frame<R>(runtime: &RedDBRuntime, frame: &dyn ReadFrame, run: impl F
     super::execution_context::with_snapshot_bundle(&bundle, run)
 }
 
-fn post_filter_context_result(
-    result: &mut crate::runtime::ContextSearchResult,
-    allowed: &HashSet<String>,
-) {
+fn post_filter_context_result(result: &mut ContextSearchResult, allowed: &HashSet<String>) {
     let retain = |bucket: &mut Vec<crate::runtime::ContextEntity>| {
         bucket.retain(|e| allowed.contains(&e.collection));
     };

@@ -1,3 +1,4 @@
+use crate::storage::unified::devx::RedDB;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::storage::blockchain::{
@@ -56,10 +57,7 @@ pub fn is_chain(store: &UnifiedStore, collection: &str) -> bool {
     try_is_chain(store, collection).unwrap_or(true)
 }
 
-pub fn try_is_chain_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> RedDBResult<bool> {
+pub fn try_is_chain_for_db(db: &RedDB, collection: &str) -> RedDBResult<bool> {
     if let Some(contract) = db.collection_contract_arc(collection) {
         if contract.is_ledger() {
             return Ok(true);
@@ -68,7 +66,7 @@ pub fn try_is_chain_for_db(
     try_is_chain(&db.store(), collection)
 }
 
-pub fn is_chain_for_db(db: &crate::storage::unified::devx::RedDB, collection: &str) -> bool {
+pub fn is_chain_for_db(db: &RedDB, collection: &str) -> bool {
     try_is_chain_for_db(db, collection).unwrap_or(true)
 }
 
@@ -252,17 +250,11 @@ pub fn collect_blocks(store: &UnifiedStore, collection: &str) -> Option<Vec<Bloc
     try_collect_blocks(store, collection).ok().flatten()
 }
 
-pub fn collect_blocks_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> Option<Vec<Block>> {
+pub fn collect_blocks_for_db(db: &RedDB, collection: &str) -> Option<Vec<Block>> {
     try_collect_blocks_for_db(db, collection).ok().flatten()
 }
 
-pub fn try_collect_blocks_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> RedDBResult<Option<Vec<Block>>> {
+pub fn try_collect_blocks_for_db(db: &RedDB, collection: &str) -> RedDBResult<Option<Vec<Block>>> {
     if !try_is_chain_for_db(db, collection)? {
         return Ok(None);
     }
@@ -321,7 +313,7 @@ pub fn verify_chain_outcome(store: &UnifiedStore, collection: &str) -> Option<Ve
 }
 
 pub fn try_verify_chain_outcome_for_db(
-    db: &crate::storage::unified::devx::RedDB,
+    db: &RedDB,
     collection: &str,
 ) -> RedDBResult<Option<VerifyChainOutcome>> {
     let Some(blocks) = try_collect_blocks_for_db(db, collection)? else {

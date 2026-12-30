@@ -1,3 +1,4 @@
+use reddb_engine::storage::collection_read::EncodedRecord;
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 #[allow(unused_imports)]
@@ -877,10 +878,7 @@ fn physical_wal_recovery_keeps_secondary_index_consistent_with_changed_data() {
     let id = reddb_server::storage::EntityId::new(u64::from_be_bytes(
         key.as_slice().try_into().unwrap(),
     ));
-    let (mut entity, metadata) =
-        reddb_engine::storage::collection_read::EncodedRecord { id, bytes }
-            .decode(format)
-            .unwrap();
+    let (mut entity, metadata) = EncodedRecord { id, bytes }.decode(format).unwrap();
     let reddb_server::storage::EntityData::Row(row) = &mut entity.data else {
         panic!()
     };
@@ -2406,7 +2404,7 @@ fn salvage_preserves_healthy_collection_and_reports_lost_data_page() {
         .find(|(key, _)| key == &1u64.to_be_bytes())
         .unwrap()
         .1;
-    let (entity, _) = reddb_engine::storage::collection_read::EncodedRecord {
+    let (entity, _) = EncodedRecord {
         id: EntityId::new(1),
         bytes,
     }

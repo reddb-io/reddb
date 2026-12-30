@@ -1,11 +1,10 @@
 use super::super::evaluator::EvalError;
+use crate::query::runtime::field_resolution::DocumentSource;
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, UnaryOp};
 use reddb_types::Value;
 
 pub trait RuntimeExpressionHost {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
 
@@ -21,9 +20,7 @@ pub trait RuntimeExpressionHost {
 }
 
 pub trait FallibleRuntimeExpressionHost {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
 
@@ -54,9 +51,7 @@ pub trait FallibleRuntimeExpressionHost {
 struct OptionalExpressionHost<'a, H>(&'a H);
 impl<H: RuntimeExpressionHost> FallibleRuntimeExpressionHost for OptionalExpressionHost<'_, H> {
     type Error = std::convert::Infallible;
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         self.0.document_source()
     }
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error> {

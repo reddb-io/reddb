@@ -1,5 +1,10 @@
 use super::join_own_columns::{self, OwnColumn};
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::query::unified::QueryStats;
 use crate::storage::query::unified::{
     sys_key_collection, sys_key_created_at, sys_key_rcollection, sys_key_updated_at,
 };
@@ -28,9 +33,7 @@ impl StoredRows {
             store: db.store(),
             documents: db
                 .collection_contract_arc(collection)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Document
-                }),
+                .is_some_and(|contract| contract.declared_model == CollectionModel::Document),
         }
     }
 
@@ -128,9 +131,9 @@ pub(super) fn record_document_scan(db: &RedDB, table: &str, materialized: usize,
     use reddb_engine::storage::scan_metrics::{self, DocumentScan};
 
     if scan_metrics::active()
-        && db.collection_contract_arc(table).is_some_and(|contract| {
-            contract.declared_model == crate::catalog::CollectionModel::Document
-        })
+        && db
+            .collection_contract_arc(table)
+            .is_some_and(|contract| contract.declared_model == CollectionModel::Document)
     {
         scan_metrics::record_document_scan(DocumentScan {
             scanned: materialized as u64 + rejected as u64,
@@ -167,7 +170,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
         && !crate::runtime::masking::active_table_has_masking(table)
         && entity_count >= MIN_PARALLEL_ROWS;
     if go_parallel {
-        let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+        let cancel = QueryCancellationHandle::capture();
         cancel.check()?;
         let schema = manager.column_schema();
         let table_name = table.to_string();
@@ -466,7 +469,7 @@ pub(crate) fn stream_runtime_table_source_scan(
                 .unwrap_or_default();
             return Ok(super::query_exec::RowStream::from_lazy(
                 columns,
-                crate::storage::query::unified::QueryStats::default(),
+                QueryStats::default(),
                 high_water_mark,
                 Box::new(first.into_iter().map(Ok).chain(source)),
             ));
@@ -514,7 +517,7 @@ pub(crate) fn stream_runtime_table_source_scan(
 
     Ok(super::query_exec::RowStream::from_lazy(
         columns,
-        crate::storage::query::unified::QueryStats::default(),
+        QueryStats::default(),
         high_water_mark,
         Box::new(source),
     ))
@@ -658,9 +661,7 @@ fn embed_runtime_vector_text(runtime: &RedDBRuntime, text: &str) -> RedDBResult<
 
     let crate::ai::AiConnection { api_key, api_base } =
         crate::ai::resolve_connection_from_runtime(&provider, None, runtime)?;
-    let transport = crate::runtime::ai::transport::AiTransport::new(
-        crate::runtime::ai::transport::AiTransportConfig::default(),
-    );
+    let transport = AiTransport::new(AiTransportConfig::default());
     let request = crate::ai::OpenAiEmbeddingRequest {
         api_key,
         model,
@@ -1534,9 +1535,7 @@ pub(super) fn join_condition_matches(
     }
 }
 
-pub(super) fn canonical_join_type(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
-) -> RedDBResult<JoinType> {
+pub(super) fn canonical_join_type(node: &CanonicalLogicalNode) -> RedDBResult<JoinType> {
     match node.details.get("join_type").map(String::as_str) {
         Some("inner") => Ok(JoinType::Inner),
         Some("left_outer") => Ok(JoinType::LeftOuter),
@@ -1553,7 +1552,7 @@ pub(super) fn canonical_join_type(
 }
 
 pub(super) fn canonical_join_field(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     key: &str,
 ) -> RedDBResult<FieldRef> {
     let value = node
@@ -1572,7 +1571,7 @@ pub(super) enum CanonicalJoinStrategy {
 }
 
 pub(super) fn canonical_join_strategy(
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
 ) -> RedDBResult<CanonicalJoinStrategy> {
     match node.details.get("join_strategy").map(String::as_str) {
         Some("indexed_nested_loop") => Ok(CanonicalJoinStrategy::IndexedNestedLoop),

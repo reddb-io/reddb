@@ -1,5 +1,12 @@
 use super::*;
+use crate::application::SearchContextInput;
+use crate::runtime::control_events::ControlEventConfig;
+use crate::runtime::control_events::ControlEventCtx;
+use crate::runtime::control_events::{ControlEventError, ControlEventLedger, EventId};
+use crate::runtime::execution_context::SessionReadOnlyGuard;
+use crate::runtime::quota_bucket::QuotaOutcome;
 use crate::runtime::request_connection::RequestConnection;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) struct StreamAuditCtx<'a> {
@@ -231,8 +238,7 @@ impl RedDBServer {
         );
         let _connection = RequestConnection::enter(&self.runtime);
         let session_read_only = request_is_read_only(&request.headers);
-        let _session_read_only =
-            crate::runtime::execution_context::SessionReadOnlyGuard::install(session_read_only);
+        let _session_read_only = SessionReadOnlyGuard::install(session_read_only);
         if session_read_only {
             if is_input_stream_post {
                 json_error_code(
@@ -266,7 +272,7 @@ impl RedDBServer {
 
         let principal = principal_for(&request.headers);
         match self.runtime.quota_bucket().consume(&principal) {
-            crate::runtime::quota_bucket::QuotaOutcome::Throttled => {
+            QuotaOutcome::Throttled => {
                 let retry = self.runtime.quota_bucket().retry_after_secs();
                 let response = HttpResponse {
                     status: 429,
@@ -280,8 +286,7 @@ impl RedDBServer {
                 writer.flush()?;
                 Ok(true)
             }
-            crate::runtime::quota_bucket::QuotaOutcome::Granted
-            | crate::runtime::quota_bucket::QuotaOutcome::NotConfigured => {
+            QuotaOutcome::Granted | QuotaOutcome::NotConfigured => {
                 let bearer = extract_bearer(&request.headers);
                 let audit_ctx = StreamAuditCtx {
                     principal: &principal,
@@ -488,8 +493,7 @@ impl RedDBServer {
                 .is_some_and(|store| store.is_enabled()),
         );
         let session_read_only = request_is_read_only(&headers);
-        let _session_read_only =
-            crate::runtime::execution_context::SessionReadOnlyGuard::install(session_read_only);
+        let _session_read_only = SessionReadOnlyGuard::install(session_read_only);
         if session_read_only && !http_route_allowed_in_read_only(&method, &path) {
             return json_error_code(
                 403,
@@ -504,7 +508,7 @@ impl RedDBServer {
         ) {
             let principal = principal_for(&headers);
             match self.runtime.quota_bucket().consume(&principal) {
-                crate::runtime::quota_bucket::QuotaOutcome::Throttled => {
+                QuotaOutcome::Throttled => {
                     let retry = self.runtime.quota_bucket().retry_after_secs();
                     return HttpResponse {
                         status: 429,
@@ -517,8 +521,7 @@ impl RedDBServer {
                         extra_headers: Vec::new(),
                     };
                 }
-                crate::runtime::quota_bucket::QuotaOutcome::Granted
-                | crate::runtime::quota_bucket::QuotaOutcome::NotConfigured => {}
+                QuotaOutcome::Granted | QuotaOutcome::NotConfigured => {}
             }
         }
 
@@ -2195,17 +2198,14 @@ mod tests {
     #[derive(Default)]
     struct CountingLedger(std::sync::atomic::AtomicU64);
 
-    impl crate::runtime::control_events::ControlEventLedger for CountingLedger {
+    impl ControlEventLedger for CountingLedger {
         fn emit(
             &self,
-            _: &crate::runtime::control_events::ControlEventCtx<'_>,
+            _: &ControlEventCtx<'_>,
             _: crate::runtime::control_events::ControlEvent,
-        ) -> Result<
-            crate::runtime::control_events::EventId,
-            crate::runtime::control_events::ControlEventError,
-        > {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::runtime::control_events::EventId(String::new()))
+        ) -> Result<EventId, ControlEventError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(EventId(String::new()))
         }
     }
 
@@ -2262,16 +2262,13 @@ mod tests {
             .create_user("svc", "pw", crate::auth::Role::Write)
             .expect("");
         let ledger = std::sync::Arc::new(CountingLedger::default());
-        store.configure_control_events(
-            ledger.clone(),
-            crate::runtime::control_events::ControlEventConfig::default(),
-        );
+        store.configure_control_events(ledger.clone(), ControlEventConfig::default());
         let clock = ManualClock::new();
         store.set_login_rate_limiter(login_limiter((2, 0.5), (0, 0.0), clock.clone()));
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "bad", None)).status, 401);
         let hashes = store.password_verification_count();
-        let events = ledger.0.load(std::sync::atomic::Ordering::SeqCst);
+        let events = ledger.0.load(Ordering::SeqCst);
         assert_eq!(hashes, 2);
         assert_eq!(events, 2);
 
@@ -2293,7 +2290,7 @@ mod tests {
         );
         assert_eq!(body.get("ok").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(store.password_verification_count(), hashes);
-        assert_eq!(ledger.0.load(std::sync::atomic::Ordering::SeqCst), events);
+        assert_eq!(ledger.0.load(Ordering::SeqCst), events);
         clock.advance(std::time::Duration::from_secs(2));
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 200);
         assert_eq!(server.route(login_request("svc", "pw", None)).status, 429);
@@ -2864,7 +2861,7 @@ mod tests {
                 .iter()
                 .all(|m| m.entity.kind.collection() != "red.config"));
             let context = runtime
-                .search_context(crate::application::SearchContextInput {
+                .search_context(SearchContextInput {
                     query: SECRET.to_string(),
                     global_scan: Some(true),
                     ..Default::default()

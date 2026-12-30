@@ -4,6 +4,8 @@ use super::super::{
     METRIC_CACHE_BLOB_SYNOPSIS_METADATA_READS_TOTAL, METRIC_CACHE_VERSION_MISMATCH_TOTAL,
 };
 use super::*;
+use crate::storage::UnifiedStore;
+use std::sync::atomic::AtomicUsize;
 
 fn small_cache(bytes: usize) -> BlobCache {
     BlobCache::new(
@@ -72,7 +74,7 @@ fn adaptive_targets_bound_l1_reclamation_and_preserve_the_configured_limit() {
 fn slow_l2_promotion_preserves_concurrent_mutations() {
     use std::sync::mpsc::sync_channel;
 
-    let store = Arc::new(crate::storage::UnifiedStore::new());
+    let store = Arc::new(UnifiedStore::new());
     let config = BlobCacheConfig::default().with_l2_promotion_policy(L2PromotionPolicy::Immediate);
     let cache =
         Arc::new(BlobCache::open_with_internal_l2(config.clone(), Arc::clone(&store)).unwrap());
@@ -399,11 +401,8 @@ fn oversized_l2_reads_do_not_evict_resident_keys() {
                 .with_namespace_bytes_max(namespace)
                 .with_l2_promotion_policy(policy)
                 .with_shard_count(1);
-            let cache = BlobCache::open_with_internal_l2(
-                config,
-                Arc::new(crate::storage::UnifiedStore::new()),
-            )
-            .unwrap();
+            let cache =
+                BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
             cache
                 .put("ns", "small", BlobCachePut::new(vec![1]))
                 .unwrap();
@@ -426,9 +425,7 @@ fn oversized_l2_reads_do_not_evict_resident_keys() {
 #[test]
 fn queued_promotion_rechecks_the_current_entry_charge() {
     let config = BlobCacheConfig::default().with_namespace_bytes_max(2048);
-    let cache =
-        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
-            .unwrap();
+    let cache = BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
     let policy = BlobCachePolicy::default().l1_admission(L1Admission::Never);
     let request = PromotionRequest {
         namespace: "ns".into(),
@@ -462,9 +459,7 @@ fn exact_l1_charge_still_allows_l2_promotion() {
         .with_l1_bytes_max(charge)
         .with_namespace_bytes_max(charge)
         .with_l2_promotion_policy(L2PromotionPolicy::Immediate);
-    let cache =
-        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
-            .unwrap();
+    let cache = BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
     let put = BlobCachePut::new(vec![7; 4])
         .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never));
     cache.put("ns", "key", put).unwrap();
@@ -1717,10 +1712,7 @@ fn cleanup_l2(path: &Path) {
     remove_l2(path);
 }
 
-fn slow_executor(
-    delay: std::time::Duration,
-    counter: Arc<std::sync::atomic::AtomicUsize>,
-) -> PromotionExecutor {
+fn slow_executor(delay: std::time::Duration, counter: Arc<AtomicUsize>) -> PromotionExecutor {
     Arc::new(move |_req| {
         std::thread::sleep(delay);
         counter.fetch_add(1, Ordering::Relaxed);
@@ -1748,7 +1740,7 @@ async fn l2_hit_with_async_on_returns_immediately() {
             .expect("");
     }
 
-    let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 16,
@@ -1831,7 +1823,7 @@ async fn drop_on_saturation_never_loses_correctness() {
             )
             .expect("");
     }
-    let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blocked = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 1,
@@ -1873,7 +1865,7 @@ async fn shutdown_drains_pool_within_budget() {
             )
             .expect("");
     }
-    let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 64,

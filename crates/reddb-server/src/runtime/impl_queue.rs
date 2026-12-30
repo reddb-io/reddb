@@ -1,3 +1,18 @@
+use crate::auth::browser_token::{BrowserTokenError, VerifiedBrowserCredential};
+use crate::catalog::CollectionModel;
+use crate::physical::CollectionContract;
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::execution_context::CurrentSnapshotGuard;
+use crate::runtime::queue_lifecycle::DeliveredMessage;
+use crate::runtime::queue_telemetry::WaitOutcomeLabel;
+use crate::runtime::queue_wait_registry::WaitOutcome;
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::unified::SegmentManager;
+use reddb_rql::ast::PolicyAction;
+use reddb_rql::ast::{PolicyTargetKind, QueryExpr, QueueAvailability, QueueLeaseDurability};
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -68,7 +83,7 @@ pub(crate) struct QueueCaller {
     pub(crate) tenant: Option<String>,
     pub(crate) account: Option<AccountWatch>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) browser_login: Option<Arc<crate::auth::browser_token::VerifiedBrowserCredential>>,
+    pub(crate) browser_login: Option<Arc<VerifiedBrowserCredential>>,
 }
 
 impl QueueCaller {
@@ -81,7 +96,7 @@ impl QueueCaller {
         if let Some(login) = &self.browser_login {
             _runtime
                 .browser_token_authority()
-                .ok_or(crate::auth::browser_token::BrowserTokenError::Unavailable)
+                .ok_or(BrowserTokenError::Unavailable)
                 .and_then(|authority| authority.require_live(login, crate::auth::now_ms()))
                 .map_err(RedDBError::query)?;
         }
@@ -127,15 +142,13 @@ impl RedwireWaitProbe {
                         self.queue, self.consumer
                     ),
                 };
-                let expr = reddb_rql::ast::QueryExpr::QueueCommand(
-                    reddb_rql::ast::QueueCommand::GroupRead {
-                        queue: self.queue.clone(),
-                        group: group.map(str::to_string),
-                        consumer: self.consumer.clone(),
-                        count: 0,
-                        wait_ms: None,
-                    },
-                );
+                let expr = QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
+                    queue: self.queue.clone(),
+                    group: group.map(str::to_string),
+                    consumer: self.consumer.clone(),
+                    count: 0,
+                    wait_ms: None,
+                });
                 runtime.execute_prepared_query_clustered(&sql, expr)?;
                 if let Some(g) = group {
                     return Ok(g.to_string());
@@ -166,10 +179,7 @@ impl RedwireWaitProbe {
         &self,
         runtime: &RedDBRuntime,
         group: &str,
-    ) -> RedDBResult<(
-        Vec<crate::runtime::queue_lifecycle::DeliveredMessage>,
-        Option<u64>,
-    )> {
+    ) -> RedDBResult<(Vec<DeliveredMessage>, Option<u64>)> {
         self.caller.check_login(runtime)?;
         #[cfg(not(target_family = "wasm"))]
         let is_clustered = runtime.cluster_coordinator().is_some();
@@ -181,15 +191,13 @@ impl RedwireWaitProbe {
                     "QUEUE READ {} GROUP {} CONSUMER {} COUNT {}",
                     self.queue, group, self.consumer, self.count
                 );
-                let expr = reddb_rql::ast::QueryExpr::QueueCommand(
-                    reddb_rql::ast::QueueCommand::GroupRead {
-                        queue: self.queue.clone(),
-                        group: Some(group.to_string()),
-                        consumer: self.consumer.clone(),
-                        count: self.count,
-                        wait_ms: None,
-                    },
-                );
+                let expr = QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
+                    queue: self.queue.clone(),
+                    group: Some(group.to_string()),
+                    consumer: self.consumer.clone(),
+                    count: self.count,
+                    wait_ms: None,
+                });
                 let qr = runtime.execute_prepared_query_clustered(&sql, expr)?;
                 let mut delivered = Vec::with_capacity(qr.result.records.len());
                 for rec in qr.result.records {
@@ -209,7 +217,7 @@ impl RedwireWaitProbe {
                         Some(Value::Integer(i)) if *i >= 0 => *i as u32,
                         _ => 1,
                     };
-                    delivered.push(crate::runtime::queue_lifecycle::DeliveredMessage {
+                    delivered.push(DeliveredMessage {
                         delivery_id,
                         message_id: msg_id,
                         payload,
@@ -402,15 +410,14 @@ impl RedDBRuntime {
     }
 
     fn check_live_read(&self, queue: &str, group: Option<&str>, consumer: &str) -> RedDBResult<()> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
-        let read =
-            reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
-                queue: queue.to_string(),
-                group: group.map(str::to_string),
-                consumer: consumer.to_string(),
-                count: 0,
-                wait_ms: None,
-            });
+        self.check_write(WriteKind::Delete)?;
+        let read = QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
+            queue: queue.to_string(),
+            group: group.map(str::to_string),
+            consumer: consumer.to_string(),
+            count: 0,
+            wait_ms: None,
+        });
         self.check_query_privilege(&read).map_err(RedDBError::Query)
     }
 
@@ -438,7 +445,7 @@ impl RedDBRuntime {
         consumer: &str,
         count: usize,
         live: bool,
-    ) -> RedDBResult<Vec<crate::runtime::queue_lifecycle::DeliveredMessage>> {
+    ) -> RedDBResult<Vec<DeliveredMessage>> {
         if live {
             self.check_live_read(queue, Some(group), consumer)?;
         }
@@ -446,15 +453,14 @@ impl RedDBRuntime {
             return Ok(Vec::new());
         }
         let runtime = self;
-        let _row_policies =
-            self.prepare_entity_policies(queue, &[reddb_rql::ast::PolicyAction::Select])?;
+        let _row_policies = self.prepare_entity_policies(queue, &[PolicyAction::Select])?;
         super::vcs_queue::with_operation(runtime, &[queue], Access::Deliver, || {
             let _snapshot_guard = live
                 .then(crate::runtime::impl_core::capture_current_snapshot)
                 .flatten()
                 .map(|mut context| {
                     context.snapshot = context.manager.fresh_read_snapshot();
-                    crate::runtime::execution_context::CurrentSnapshotGuard::install(context)
+                    CurrentSnapshotGuard::install(context)
                 });
             let adapter = PrimaryQueueStore::new(runtime.clone());
             if let Some(delivered) = adapter
@@ -484,7 +490,7 @@ impl RedDBRuntime {
         consumer: &str,
         count: usize,
         wait_ms: Option<u64>,
-    ) -> RedDBResult<Vec<crate::runtime::queue_lifecycle::DeliveredMessage>> {
+    ) -> RedDBResult<Vec<DeliveredMessage>> {
         let account = wait_ms.and_then(|_| {
             let store = self.inner.auth_store.read().clone()?;
             let principal = crate::runtime::execution_context::current_auth_principal()?;
@@ -516,15 +522,15 @@ impl RedDBRuntime {
             let snapshot = registry.snapshot(&scope, queue);
             let delivered = do_read(self)?;
             if !delivered.is_empty() {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Woken);
+                observe(WaitOutcomeLabel::Woken);
                 return Ok(delivered);
             }
             if registry.is_cancelled() {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Cancelled);
+                observe(WaitOutcomeLabel::Cancelled);
                 return Err(RedDBError::Query(QUEUE_READ_WAIT_CANCELLED.to_string()));
             }
             if std::time::Instant::now() >= deadline {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
+                observe(WaitOutcomeLabel::Timeout);
                 return Ok(Vec::new());
             }
             let park_deadline =
@@ -547,16 +553,16 @@ impl RedDBRuntime {
                 registry.wait_until(&snapshot, park_deadline)
             };
             match parked {
-                crate::runtime::queue_wait_registry::WaitOutcome::Woken => continue,
-                crate::runtime::queue_wait_registry::WaitOutcome::Timeout => {
+                WaitOutcome::Woken => continue,
+                WaitOutcome::Timeout => {
                     if std::time::Instant::now() >= deadline {
-                        observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
+                        observe(WaitOutcomeLabel::Timeout);
                         return Ok(Vec::new());
                     }
                     continue;
                 }
-                crate::runtime::queue_wait_registry::WaitOutcome::Cancelled => {
-                    observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Cancelled);
+                WaitOutcome::Cancelled => {
+                    observe(WaitOutcomeLabel::Cancelled);
                     return Err(RedDBError::Query(QUEUE_READ_WAIT_CANCELLED.to_string()));
                 }
             }
@@ -600,7 +606,7 @@ impl RedDBRuntime {
             move |runtime: &RedDBRuntime| probe.read(runtime, &group)
         };
 
-        let render = |delivered: Vec<crate::runtime::queue_lifecycle::DeliveredMessage>| {
+        let render = |delivered: Vec<DeliveredMessage>| {
             RedwireWaitOutcome::Delivered(
                 delivered.into_iter().map(delivered_message_json).collect(),
             )
@@ -651,20 +657,20 @@ impl RedDBRuntime {
         loop {
             let waiter = registry.async_waiter(&scope, queue);
             let Some(probed) = self.redwire_wait_blocking(deadline, read(&probe)).await? else {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
+                observe(WaitOutcomeLabel::Timeout);
                 return Ok(RedwireWaitOutcome::TimedOut);
             };
             let (delivered, next_available_at_ns) = probed?;
             if !delivered.is_empty() {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Woken);
+                observe(WaitOutcomeLabel::Woken);
                 return Ok(render(delivered));
             }
             if registry.is_cancelled() {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Cancelled);
+                observe(WaitOutcomeLabel::Cancelled);
                 return Ok(RedwireWaitOutcome::Cancelled);
             }
             if std::time::Instant::now() >= deadline {
-                observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
+                observe(WaitOutcomeLabel::Timeout);
                 return Ok(RedwireWaitOutcome::TimedOut);
             }
             let max_park_deadline = if is_clustered {
@@ -689,19 +695,19 @@ impl RedDBRuntime {
                 None => max_park_deadline,
             };
             match registry.wait_until_async(&waiter, park_deadline).await {
-                crate::runtime::queue_wait_registry::WaitOutcome::Woken => {
+                WaitOutcome::Woken => {
                     consecutive_empty = 0;
                     continue;
                 }
-                crate::runtime::queue_wait_registry::WaitOutcome::Timeout => {
+                WaitOutcome::Timeout => {
                     if std::time::Instant::now() >= deadline {
-                        observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
+                        observe(WaitOutcomeLabel::Timeout);
                         return Ok(RedwireWaitOutcome::TimedOut);
                     }
                     continue;
                 }
-                crate::runtime::queue_wait_registry::WaitOutcome::Cancelled => {
-                    observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Cancelled);
+                WaitOutcome::Cancelled => {
+                    observe(WaitOutcomeLabel::Cancelled);
                     return Ok(RedwireWaitOutcome::Cancelled);
                 }
             }
@@ -802,10 +808,7 @@ impl RedDBRuntime {
         consumer: &str,
         count: usize,
         caller: QueueCaller,
-    ) -> RedDBResult<(
-        Vec<crate::runtime::queue_lifecycle::DeliveredMessage>,
-        Option<u64>,
-    )> {
+    ) -> RedDBResult<(Vec<DeliveredMessage>, Option<u64>)> {
         let probe = RedwireWaitProbe {
             queue: queue.to_string(),
             consumer: consumer.to_string(),
@@ -904,7 +907,7 @@ impl RedDBRuntime {
     }
 
     pub(super) fn send_stored_messages(&self, queue: &str, ids: &[EntityId]) -> RedDBResult<()> {
-        let operation = crate::replication::cdc::ChangeOperation::Insert;
+        let operation = ChangeOperation::Insert;
         let store = self.inner.db.snapshot().store();
         let mut sent = Ok(());
         for &id in ids {
@@ -966,7 +969,7 @@ impl RedDBRuntime {
         super::vcs_queue::stamp_entity(store, queue, &mut entity)?;
         let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
         let _admission = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             "enqueue event",
             bytes.saturating_mul(3),
         )?;
@@ -1001,7 +1004,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(WriteKind::Ddl)?;
         crate::bail_if!(
             super::impl_ddl::is_system_schema_name(&query.name),
             RedDBError::query("system schema is read-only")
@@ -1070,7 +1073,7 @@ impl RedDBRuntime {
                 && super::ddl::polymorphic_resolver::create_if_missing(
                     &self.inner.db.snapshot(),
                     dlq,
-                    crate::catalog::CollectionModel::Queue,
+                    CollectionModel::Queue,
                 )?
             {
                 super::queue_storage_index::prepare_queue(self, dlq)?;
@@ -1092,14 +1095,12 @@ impl RedDBRuntime {
         if let Some(dlq) = &query.dlq {
             type_tags.push(format!("dlq:{}", dlq));
         }
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: query.name.clone(),
-                columns: vec!["payload".to_string()],
-                type_tags,
-                description: None,
-            },
-        );
+        self.schema_vocabulary_apply(DdlEvent::CreateCollection {
+            collection: query.name.clone(),
+            columns: vec!["payload".to_string()],
+            type_tags,
+            description: None,
+        });
 
         let mut msg = format!("queue '{}' created", query.name);
         msg.push_str(&format!(" (mode={})", query.mode.as_str()));
@@ -1131,7 +1132,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &AlterQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(WriteKind::Ddl)?;
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), &query.name)?;
 
@@ -1219,7 +1220,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropQueueQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+        self.check_write(WriteKind::Drop)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -1243,7 +1244,7 @@ impl RedDBRuntime {
             &self.inner.db.snapshot(),
         )?;
         crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-            crate::catalog::CollectionModel::Queue,
+            CollectionModel::Queue,
             actual,
         )?;
 
@@ -1268,15 +1269,13 @@ impl RedDBRuntime {
             .snapshot()
             .persist_metadata()
             .map_err(RedDBError::internal)?;
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
-                collection: query.name.clone(),
-            },
-        );
+        self.schema_vocabulary_apply(DdlEvent::DropCollection {
+            collection: query.name.clone(),
+        });
         drop(_held);
         if self.primary_replication().is_some() && !deleted_meta_ids.is_empty() {
             self.cdc_emit_batch_no_cache_invalidate(
-                crate::replication::cdc::ChangeOperation::Delete,
+                ChangeOperation::Delete,
                 QUEUE_META_COLLECTION,
                 &deleted_meta_ids,
                 "queue_meta",
@@ -1315,7 +1314,7 @@ impl RedDBRuntime {
         old: Vec<EntityId>,
         fields: HashMap<String, Value>,
     ) -> RedDBResult<()> {
-        let insert = crate::replication::cdc::ChangeOperation::Insert;
+        let insert = ChangeOperation::Insert;
         if !self.queue_autocommit(store) {
             for id in old {
                 let _ = super::vcs_queue::delete_metadata(store, id);
@@ -1533,7 +1532,7 @@ impl RedDBRuntime {
         let bytes = crate::storage::unified::memory_size::entity_bytes(&entity) as u64;
         self.check_memory_line(queue, bytes)?;
         let admission = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             "queue push",
             bytes.saturating_mul(3),
         )?;
@@ -1709,9 +1708,9 @@ impl RedDBRuntime {
                     | QueueCommand::Move { .. }
             );
             self.check_write(if puts_in {
-                crate::runtime::write_gate::WriteKind::Dml
+                WriteKind::Dml
             } else {
-                crate::runtime::write_gate::WriteKind::Delete
+                WriteKind::Delete
             })?;
         }
         let pushed = match cmd {
@@ -1763,10 +1762,7 @@ impl RedDBRuntime {
                 if let Some(dedup_key) = dedup_key.as_deref() {
                     let now = now_ns();
                     let expired = reclaim_expired_queue_dedup(store.as_ref(), queue, now)?;
-                    let _ = self.send_queue_meta(
-                        crate::replication::cdc::ChangeOperation::Delete,
-                        &expired,
-                    );
+                    let _ = self.send_queue_meta(ChangeOperation::Delete, &expired);
                     if let Some(existing_id) =
                         self.find_queue_duplicate(store.as_ref(), queue, dedup_key, now)?
                     {
@@ -1788,10 +1784,10 @@ impl RedDBRuntime {
                     *priority,
                 )?;
                 let available_at_ns = available.map(|a| match a {
-                    reddb_rql::ast::QueueAvailability::DelayMs(ms) => {
+                    QueueAvailability::DelayMs(ms) => {
                         now_ns().saturating_add(ms.saturating_mul(1_000_000))
                     }
-                    reddb_rql::ast::QueueAvailability::AtUnixMs(ms) => ms.saturating_mul(1_000_000),
+                    QueueAvailability::AtUnixMs(ms) => ms.saturating_mul(1_000_000),
                 });
                 let metadata = (config.ttl_ms.is_some()
                     || available_at_ns.is_some()
@@ -1911,10 +1907,7 @@ impl RedDBRuntime {
                     Some(rows) => rows.send(),
                     None => self
                         .send_stored_messages(queue, &[id])
-                        .and(self.send_queue_meta(
-                            crate::replication::cdc::ChangeOperation::Insert,
-                            remembered.as_slice(),
-                        )),
+                        .and(self.send_queue_meta(ChangeOperation::Insert, remembered.as_slice())),
                 };
                 self.record_queue_wake(&queue_wait_scope(), queue);
                 self.invalidate_queue_result_cache(queue);
@@ -1962,10 +1955,10 @@ impl RedDBRuntime {
                     self.reserve_queue_positions(store.as_ref(), queue, *side, values.len())?;
                 let enqueued_at_ns = now_ns();
                 let available_at_ns = available.map(|a| match a {
-                    reddb_rql::ast::QueueAvailability::DelayMs(ms) => {
+                    QueueAvailability::DelayMs(ms) => {
                         enqueued_at_ns.saturating_add(ms.saturating_mul(1_000_000))
                     }
-                    reddb_rql::ast::QueueAvailability::AtUnixMs(ms) => ms.saturating_mul(1_000_000),
+                    QueueAvailability::AtUnixMs(ms) => ms.saturating_mul(1_000_000),
                 });
                 let shared_meta =
                     if config.ttl_ms.is_some() || available_at_ns.is_some() || key.is_some() {
@@ -2009,7 +2002,7 @@ impl RedDBRuntime {
 
                 self.check_memory_line(queue, total_bytes)?;
                 let _admission = self.admit_non_evictable_growth(
-                    crate::storage::memory_pools::MemoryPool::SegmentArena,
+                    MemoryPool::SegmentArena,
                     "queue push batch",
                     total_bytes.saturating_mul(3),
                 )?;
@@ -2392,11 +2385,7 @@ impl RedDBRuntime {
                     }
                 }
                 pending.retain(|entry| {
-                    self.queue_message_admitted(
-                        queue,
-                        entry.message_id,
-                        &[reddb_rql::ast::PolicyAction::Select],
-                    )
+                    self.queue_message_admitted(queue, entry.message_id, &[PolicyAction::Select])
                 });
                 pending.sort_by_key(|entry| entry.delivered_at_ns);
 
@@ -2545,8 +2534,7 @@ impl RedDBRuntime {
                         }
                     } else if !group.is_empty() && !message_id.is_empty() {
                         let config = self.cached_queue_config(store.as_ref(), queue);
-                        if config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
-                        {
+                        if config.lease_durability == QueueLeaseDurability::Volatile {
                             self.cached_require_queue_group(store.as_ref(), queue, group)?;
                             let parsed = parse_message_id(message_id)?;
                             let ps = PrimaryQueueStore::new(self.clone());
@@ -2656,8 +2644,7 @@ impl RedDBRuntime {
                 let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
                 crate::bail_if!(fanout && self.current_xid().is_some(), RedDBError::invalid_op("QUEUE ACK BATCH on FANOUT queues is autocommit-only: explicit BEGIN/ROLLBACK transactions are not supported for FANOUT consumer-group progress"));
                 self.cached_require_queue_group(store.as_ref(), queue, group)?;
-                let volatile = config.lease_durability
-                    == reddb_rql::ast::QueueLeaseDurability::Volatile
+                let volatile = config.lease_durability == QueueLeaseDurability::Volatile
                     && self.queue_hot_eligible(store.as_ref(), queue);
                 let mut parsed_ids = Vec::with_capacity(message_ids.len());
                 for message_id in message_ids {
@@ -2785,7 +2772,7 @@ impl RedDBRuntime {
                     !self.queue_message_admitted(
                         queue,
                         EntityId::new(pending.message_id),
-                        &[reddb_rql::ast::PolicyAction::Select],
+                        &[PolicyAction::Select],
                     ),
                     map_qse(QueueStoreError::UnknownDelivery(delivery_id.clone(),))
                 );
@@ -3510,7 +3497,7 @@ impl RedDBRuntime {
     pub(super) fn is_queue_collection(&self, collection: &str) -> bool {
         self.db()
             .collection_contract_arc(collection)
-            .map(|contract| contract.declared_model == crate::catalog::CollectionModel::Queue)
+            .map(|contract| contract.declared_model == CollectionModel::Queue)
             .unwrap_or(false)
     }
 
@@ -3522,8 +3509,7 @@ impl RedDBRuntime {
         validate_queue_claim_shape(query)?;
 
         let queue = query.table.as_str();
-        let _row_policies =
-            self.prepare_entity_policies(queue, &[reddb_rql::ast::PolicyAction::Select])?;
+        let _row_policies = self.prepare_entity_policies(queue, &[PolicyAction::Select])?;
         let store = self.inner.db.snapshot().store();
         ensure_queue_exists(store.as_ref(), queue)?;
         let config = load_queue_config(store.as_ref(), queue);
@@ -3670,7 +3656,7 @@ pub(super) fn load_queue_config(store: &UnifiedStore, queue: &str) -> QueueRunti
             dedup_window_ms: row_u64(&row, "dedup_window_ms"),
             lease_durability: row_text(&row, "lease_durability")
                 .as_deref()
-                .and_then(reddb_rql::ast::QueueLeaseDurability::parse)
+                .and_then(QueueLeaseDurability::parse)
                 .unwrap_or_default(),
         })
         .unwrap_or(default)
@@ -4046,8 +4032,8 @@ fn queue_capacity_reached_by_scan(
     let policy = super::impl_core::rls_policy_filter_for_kind(
         runtime,
         queue,
-        reddb_rql::ast::PolicyAction::Select,
-        reddb_rql::ast::PolicyTargetKind::Messages,
+        PolicyAction::Select,
+        PolicyTargetKind::Messages,
     )?;
     if runtime.is_rls_enabled(queue) && policy.is_none() {
         return Ok(limit == 0);
@@ -4092,8 +4078,8 @@ pub(super) fn load_queue_message_views_with_runtime(
         Some(rt) => crate::runtime::impl_core::rls_policy_filter_for_kind(
             rt,
             queue,
-            reddb_rql::ast::PolicyAction::Select,
-            reddb_rql::ast::PolicyTargetKind::Messages,
+            PolicyAction::Select,
+            PolicyTargetKind::Messages,
         )?,
         None => None,
     };
@@ -4620,12 +4606,7 @@ pub(super) fn insert_meta_row(
     let id = store.insert_auto(QUEUE_META_COLLECTION, entity)?;
     super::queue_transactions::added(store, id);
     if operational {
-        super::vcs_queue::record_change(
-            store,
-            crate::replication::cdc::ChangeOperation::Insert,
-            QUEUE_META_COLLECTION,
-            id,
-        );
+        super::vcs_queue::record_change(store, ChangeOperation::Insert, QUEUE_META_COLLECTION, id);
     }
     Ok(id)
 }
@@ -4904,20 +4885,17 @@ fn delivered_message_json(
     JsonValue::Object(obj)
 }
 
-pub(crate) fn pending_counts_by_group(
-    store: &UnifiedStore,
-) -> std::collections::BTreeMap<(String, String), u64> {
-    let mut counts: std::collections::BTreeMap<(String, String), u64> =
-        std::collections::BTreeMap::new();
+pub(crate) fn pending_counts_by_group(store: &UnifiedStore) -> BTreeMap<(String, String), u64> {
+    let mut counts: std::collections::BTreeMap<(String, String), u64> = BTreeMap::new();
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
         return counts;
     };
     let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
     let record_entity =
         |entity: &UnifiedEntity,
-         counts: &mut std::collections::BTreeMap<(String, String), u64>,
+         counts: &mut BTreeMap<(String, String), u64>,
          seen_pending: &mut HashSet<(String, String, u64)>| {
-            if !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity) {
+            if !SegmentManager::scan_entity_visible(None, entity) {
                 return;
             }
             let Some(row) = entity.data.as_row() else {
@@ -4993,14 +4971,14 @@ fn queue_collection_contract(
     name: &str,
     priority: bool,
     ttl_ms: Option<u64>,
-) -> crate::physical::CollectionContract {
+) -> CollectionContract {
     let now = current_unix_ms();
     let mut context_index_fields = Vec::new();
     if priority {
         context_index_fields.push("priority".to_string());
     }
 
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: name.to_string(),
         declared_model: crate::catalog::CollectionModel::Queue,
         schema_mode: crate::catalog::SchemaMode::Dynamic,

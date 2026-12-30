@@ -1,7 +1,14 @@
 #![deny(clippy::disallowed_methods)]
 
+use crate::auth::scram::ScramVerifier;
+use crate::runtime::control_events::ActorRef;
+use crate::runtime::RedDBRuntime;
+use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
+use crate::storage::UnifiedStore;
+use crate::telemetry::operator_event::OperatorEvent;
 use reddb_types::encoding::hex;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -59,9 +66,7 @@ pub(crate) fn first_admin_allow_all_policy() -> Policy {
     .expect("first administrator policy must compile")
 }
 
-fn lock_changes(
-    store: &Option<Arc<crate::storage::UnifiedStore>>,
-) -> Option<crate::storage::unified::store::publication_fence::PublicationFenceGuard<'_>> {
+fn lock_changes(store: &Option<Arc<UnifiedStore>>) -> Option<PublicationFenceGuard<'_>> {
     store
         .as_ref()
         .map(|store| store.vault_publication_lock.lock())
@@ -685,8 +690,8 @@ impl AuthStore {
         };
         let ctx = ControlEventCtx {
             actor: match actor {
-                Some(id) => crate::runtime::control_events::ActorRef::User(id),
-                None => crate::runtime::control_events::ActorRef::System("admin_token"),
+                Some(id) => ActorRef::User(id),
+                None => ActorRef::System("admin_token"),
             },
             scope: actor.and_then(|id| id.tenant.as_deref()).map(Cow::Borrowed),
             request_id: None,
@@ -743,10 +748,8 @@ impl AuthStore {
             return;
         };
         let actor = match ban.target {
-            LoginBanTarget::Source(_) => {
-                crate::runtime::control_events::ActorRef::System("login_guard")
-            }
-            LoginBanTarget::Account => crate::runtime::control_events::ActorRef::User(id),
+            LoginBanTarget::Source(_) => ActorRef::System("login_guard"),
+            LoginBanTarget::Account => ActorRef::User(id),
         };
         let ctx = ControlEventCtx {
             actor,
@@ -1230,7 +1233,7 @@ impl AuthStore {
         self.pager.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn runtime(&self) -> Option<crate::runtime::RedDBRuntime> {
+    fn runtime(&self) -> Option<RedDBRuntime> {
         self.runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -1238,7 +1241,7 @@ impl AuthStore {
             .upgrade()
     }
 
-    fn data_store(&self) -> Option<Arc<crate::storage::UnifiedStore>> {
+    fn data_store(&self) -> Option<Arc<UnifiedStore>> {
         self.runtime().map(|runtime| runtime.db().store())
     }
 
@@ -1333,7 +1336,7 @@ impl AuthStore {
     fn save_vault(
         &self,
         pager: &Pager,
-        runtime: Option<&crate::runtime::RedDBRuntime>,
+        runtime: Option<&RedDBRuntime>,
     ) -> Result<SealedVault, AuthError> {
         self.refuse_on_replica()?;
         let vault = self.vault.read().unwrap_or_else(|e| e.into_inner());
@@ -1421,7 +1424,7 @@ impl AuthStore {
     fn persist_to_vault(&self) -> Result<(), AuthError> {
         if let Err(e) = self.persist_to_vault_result() {
             tracing::error!(err = %e, "vault persist failed");
-            crate::telemetry::operator_event::OperatorEvent::SecretRotationFailed {
+            OperatorEvent::SecretRotationFailed {
                 secret_ref: "auth_vault".to_string(),
                 error: e.to_string(),
             }
@@ -1917,7 +1920,7 @@ impl AuthStore {
         }
     }
 
-    pub fn lookup_scram_verifier(&self, id: &UserId) -> Option<crate::auth::scram::ScramVerifier> {
+    pub fn lookup_scram_verifier(&self, id: &UserId) -> Option<ScramVerifier> {
         if crate::auth::self_lock_guard::is_synthetic_principal(&id.username) {
             return None;
         }
@@ -1928,10 +1931,7 @@ impl AuthStore {
             .and_then(|u| u.scram_verifier.clone())
     }
 
-    pub fn lookup_scram_verifier_global(
-        &self,
-        username: &str,
-    ) -> Option<crate::auth::scram::ScramVerifier> {
+    pub fn lookup_scram_verifier_global(&self, username: &str) -> Option<ScramVerifier> {
         self.lookup_scram_verifier(&UserId::platform(username))
     }
 
@@ -2421,7 +2421,7 @@ impl AuthStore {
         user.role = new_role;
         user.updated_at = now_ms();
         if new_role == Role::Admin && prior_role != Role::Admin {
-            crate::telemetry::operator_event::OperatorEvent::AdminCapabilityGranted {
+            OperatorEvent::AdminCapabilityGranted {
                 granted_to: id.to_string(),
                 capability: "Role::Admin".to_string(),
                 granted_by: "auth_store::change_role".to_string(),
@@ -3269,7 +3269,7 @@ impl AuthStore {
             )));
         }
 
-        let mut actions_set = std::collections::BTreeSet::new();
+        let mut actions_set = BTreeSet::new();
         for a in actions {
             actions_set.insert(a);
         }
@@ -5813,10 +5813,7 @@ const ACTIONS_OF_ALL: [Action; 8] = [
     Action::Usage,
 ];
 
-fn actions_left(
-    held: &std::collections::BTreeSet<Action>,
-    revoked: &[Action],
-) -> std::collections::BTreeSet<Action> {
+fn actions_left(held: &BTreeSet<Action>, revoked: &[Action]) -> BTreeSet<Action> {
     let revokes = |action: Action| {
         revoked.contains(&action) || action != Action::Unmask && revoked.contains(&Action::All)
     };
@@ -6019,7 +6016,7 @@ fn decode_grants_blob(s: &str) -> Option<Vec<Grant>> {
             return None;
         }
         let resource = decode_resource(parts[1])?;
-        let mut actions = std::collections::BTreeSet::new();
+        let mut actions = BTreeSet::new();
         for token in parts[2].split(',') {
             if let Some(a) = Action::from_keyword(token) {
                 actions.insert(a);
@@ -6112,13 +6109,9 @@ fn decode_attrs_blob(s: &str) -> Option<UserAttributes> {
     })
 }
 
-fn make_scram_verifier(password: &str) -> crate::auth::scram::ScramVerifier {
+fn make_scram_verifier(password: &str) -> ScramVerifier {
     let salt = random_bytes(16);
-    crate::auth::scram::ScramVerifier::from_password(
-        password,
-        salt,
-        crate::auth::scram::DEFAULT_ITER,
-    )
+    ScramVerifier::from_password(password, salt, crate::auth::scram::DEFAULT_ITER)
 }
 
 const PASSWORD_M_COST_KIB: u32 = 19 * 1024;

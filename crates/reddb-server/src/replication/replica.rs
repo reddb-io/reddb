@@ -1,3 +1,5 @@
+use crate::replication::request_auth::ReplicaRequestAuth;
+use reddb_wire::replication::{BaseBackupChunk, ReplicationPayloadError};
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -59,18 +61,13 @@ impl From<std::io::Error> for ReplicaBaseBackupError {
     }
 }
 
-impl From<reddb_wire::replication::ReplicationPayloadError> for ReplicaBaseBackupError {
+impl From<ReplicationPayloadError> for ReplicaBaseBackupError {
     fn from(value: reddb_wire::replication::ReplicationPayloadError) -> Self {
         match value {
-            reddb_wire::replication::ReplicationPayloadError::MissingField(field) => {
-                Self::MissingField(field)
-            }
-            reddb_wire::replication::ReplicationPayloadError::InvalidField(field)
-            | reddb_wire::replication::ReplicationPayloadError::InvalidHex(field) => {
-                Self::InvalidField(field)
-            }
-            reddb_wire::replication::ReplicationPayloadError::NotJson
-            | reddb_wire::replication::ReplicationPayloadError::NotObject => {
+            ReplicationPayloadError::MissingField(field) => Self::MissingField(field),
+            ReplicationPayloadError::InvalidField(field)
+            | ReplicationPayloadError::InvalidHex(field) => Self::InvalidField(field),
+            ReplicationPayloadError::NotJson | ReplicationPayloadError::NotObject => {
                 Self::Decode(value.to_string())
             }
         }
@@ -78,7 +75,7 @@ impl From<reddb_wire::replication::ReplicationPayloadError> for ReplicaBaseBacku
 }
 
 pub fn stage_basebackup_snapshot_chunk(
-    payload: &reddb_wire::replication::BaseBackupChunk,
+    payload: &BaseBackupChunk,
     parts_root: impl AsRef<Path>,
 ) -> Result<Option<StagedBaseBackupChunk>, ReplicaBaseBackupError> {
     if !payload.basebackup_available {
@@ -137,12 +134,12 @@ const FIRST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600)
 pub(crate) async fn fetch_first_copy(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    request_auth: &ReplicaRequestAuth,
     image: &mut std::fs::File,
-) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+) -> Result<Option<BaseBackupChunk>, Box<dyn std::error::Error>> {
     use std::io::Write;
     let piece_bytes = FIRST_COPY_PIECE_BYTES.min(crate::transport::grpc_max_message_bytes() / 4);
-    let mut first: Option<reddb_wire::replication::BaseBackupChunk> = None;
+    let mut first: Option<BaseBackupChunk> = None;
     let (mut offset, mut checksum) = (0u64, 0u32);
     let started = std::time::Instant::now();
     loop {
@@ -175,8 +172,7 @@ pub(crate) async fn fetch_first_copy(
             }
             answer => answer?.into_inner(),
         };
-        let mut piece =
-            reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+        let mut piece = BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
         let bytes = piece.snapshot_chunk.take();
         let (Some(bytes), Some(expected)) = (bytes, piece.snapshot_checksum) else {
             if first.is_some() {
@@ -218,17 +214,16 @@ pub(crate) async fn fetch_first_copy(
 async fn fetch_first_copy_at_once(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    request_auth: &ReplicaRequestAuth,
     image: &mut std::fs::File,
-) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+) -> Result<Option<BaseBackupChunk>, Box<dyn std::error::Error>> {
     let mut request = request_auth.request(crate::grpc::proto::Empty {});
     request.metadata_mut().insert(
         "x-reddb-replica-id",
         replica_id.parse().map_err(|_| "invalid replica identity")?,
     );
     let answer = client.replication_snapshot(request).await?.into_inner();
-    let mut copy =
-        reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+    let mut copy = BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
     let Some(bytes) = copy.snapshot_hex.take() else {
         return Ok(None);
     };

@@ -1,3 +1,4 @@
+use crate::storage::engine::{BTree, PageType, Pager};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +20,8 @@ use reddb_file::{
 type L2Synopsis = SplitBlockBloom;
 
 pub(super) struct BlobCacheL2 {
-    pager: Arc<crate::storage::engine::Pager>,
-    metadata: RwLock<crate::storage::engine::BTree>,
+    pager: Arc<Pager>,
+    metadata: RwLock<BTree>,
     synopsis: RwLock<HashMap<String, L2Synopsis>>,
     control: RwLock<L2Control>,
     control_path: PathBuf,
@@ -75,16 +76,13 @@ impl BlobCacheL2 {
         let control =
             L2Control::read(&control_path).map_err(|err| CacheError::L2Io(err.to_string()))?;
         let pager = Arc::new(
-            crate::storage::engine::Pager::open(
-                &path,
-                crate::storage::engine::PagerConfig::default(),
-            )
-            .map_err(|err| CacheError::L2Io(err.to_string()))?,
+            Pager::open(&path, crate::storage::engine::PagerConfig::default())
+                .map_err(|err| CacheError::L2Io(err.to_string()))?,
         );
         let metadata = if control.metadata_root == 0 {
-            crate::storage::engine::BTree::new(Arc::clone(&pager))
+            BTree::new(Arc::clone(&pager))
         } else {
-            crate::storage::engine::BTree::with_root(Arc::clone(&pager), control.metadata_root)
+            BTree::with_root(Arc::clone(&pager), control.metadata_root)
         };
         let synopsis = rebuild_l2_synopsis(&metadata);
         Ok(Self {
@@ -553,7 +551,7 @@ impl BlobCacheL2 {
         for _ in payload.chunks(chunk_capacity) {
             page_ids.push(
                 self.pager
-                    .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                    .allocate_page(PageType::NativeMeta)
                     .map_err(|err| CacheError::L2Io(err.to_string()))?
                     .page_id(),
             );
@@ -561,10 +559,7 @@ impl BlobCacheL2 {
         for (index, chunk) in payload.chunks(chunk_capacity).enumerate() {
             let page_id = page_ids[index];
             let next_page = page_ids.get(index + 1).copied().unwrap_or(0);
-            let mut page = crate::storage::engine::Page::new(
-                crate::storage::engine::PageType::NativeMeta,
-                page_id,
-            );
+            let mut page = crate::storage::engine::Page::new(PageType::NativeMeta, page_id);
             let bytes = page.as_bytes_mut();
             let start = crate::storage::engine::HEADER_SIZE;
             bytes[start..start + 4].copy_from_slice(L2_BLOB_MAGIC);
@@ -627,7 +622,7 @@ fn synopsis_heap_bytes(filter: &L2Synopsis) -> u64 {
     (filter.num_blocks() * 32) as u64
 }
 
-fn rebuild_l2_synopsis(metadata: &crate::storage::engine::BTree) -> HashMap<String, L2Synopsis> {
+fn rebuild_l2_synopsis(metadata: &BTree) -> HashMap<String, L2Synopsis> {
     let mut synopsis: HashMap<String, L2Synopsis> = HashMap::new();
     let Ok(mut cursor) = metadata.cursor_first() else {
         return synopsis;

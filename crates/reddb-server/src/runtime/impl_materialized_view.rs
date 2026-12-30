@@ -5,11 +5,18 @@ use super::execution_context::{
 };
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::cluster::LiveClusterCoordinator;
+use crate::replication::CommitPolicy;
+use crate::runtime::retention_sweeper::SweeperState;
+use crate::storage::cache::result::MaterializedViewMetadata;
+use crate::storage::unified::UnifiedStore;
+use crate::storage::{EntityId, EntityKind, SegmentManager, UnifiedEntity};
+use reddb_rql::ast::CreateViewQuery;
+use std::collections::{BTreeMap, HashSet};
 
 impl RedDBRuntime {
-    pub fn materialized_view_metadata(
-        &self,
-    ) -> Vec<crate::storage::cache::result::MaterializedViewMetadata> {
+    pub fn materialized_view_metadata(&self) -> Vec<MaterializedViewMetadata> {
         let store = self.inner.db.snapshot().store();
         let mut entries = self.inner.materialized_views.read().metadata();
         for entry in &mut entries {
@@ -20,9 +27,7 @@ impl RedDBRuntime {
         entries
     }
 
-    pub(crate) fn retention_sweeper_snapshot(
-        &self,
-    ) -> Vec<(String, crate::runtime::retention_sweeper::SweeperState)> {
+    pub(crate) fn retention_sweeper_snapshot(&self) -> Vec<(String, SweeperState)> {
         self.inner.retention_sweeper.read().snapshot()
     }
 
@@ -50,7 +55,7 @@ impl RedDBRuntime {
     fn cluster_placed_shard_column(
         &self,
         collection: &str,
-    ) -> Option<(Arc<crate::cluster::LiveClusterCoordinator>, String)> {
+    ) -> Option<(Arc<LiveClusterCoordinator>, String)> {
         let coord = self.cluster_coordinator()?;
         let coll_id = crate::cluster::CollectionId::new(collection).ok()?;
         let placed = coord
@@ -67,12 +72,12 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     fn collect_owned_expired_ttl_candidates(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        manager: &crate::storage::SegmentManager,
+        manager: &SegmentManager,
         now_ms: u64,
         limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
+    ) -> (Vec<EntityId>, bool) {
         let Some(coord) = self.cluster_coordinator() else {
             let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
             let has_more = candidates.len() > limit;
@@ -92,8 +97,7 @@ impl RedDBRuntime {
             }
             cursor = page.last().copied();
             let exhausted = page.len() < page_size;
-            let mut page_ids: Vec<crate::storage::EntityId> =
-                page.into_iter().map(|(_, id)| id).collect();
+            let mut page_ids: Vec<EntityId> = page.into_iter().map(|(_, id)| id).collect();
             self.retain_owned_sweep_candidates(store, collection, &mut page_ids);
             for id in page_ids {
                 if owned.len() < limit {
@@ -111,12 +115,12 @@ impl RedDBRuntime {
     #[cfg(target_family = "wasm")]
     fn collect_owned_expired_ttl_candidates(
         &self,
-        _store: &crate::storage::unified::UnifiedStore,
+        _store: &UnifiedStore,
         _collection: &str,
-        manager: &crate::storage::SegmentManager,
+        manager: &SegmentManager,
         now_ms: u64,
         limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
+    ) -> (Vec<EntityId>, bool) {
         let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
         let has_more = candidates.len() > limit;
         candidates.truncate(limit);
@@ -126,16 +130,16 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     fn execute_replicated_retention_deletes(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: Vec<crate::storage::EntityId>,
+        candidates: Vec<EntityId>,
         explicit_retention: bool,
         ts_column: &str,
         cutoff: i64,
         now_ms: u64,
     ) -> RedDBResult<u64> {
         let table = quote_maintenance_identifier(collection);
-        let run_local = |ids: Vec<crate::storage::EntityId>| -> RedDBResult<u64> {
+        let run_local = |ids: Vec<EntityId>| -> RedDBResult<u64> {
             let res = if explicit_retention {
                 super::retention_sweeper::with_explicit_retention_delete_candidates(
                     ids,
@@ -176,7 +180,7 @@ impl RedDBRuntime {
                         coord.intercept_query(
                             &stmt,
                             std::slice::from_ref(&shard_val),
-                            Some(crate::replication::CommitPolicy::Local),
+                            Some(CommitPolicy::Local),
                             0,
                             true,
                         )
@@ -191,7 +195,7 @@ impl RedDBRuntime {
                         coord.intercept_query(
                             &stmt,
                             std::slice::from_ref(&shard_val),
-                            Some(crate::replication::CommitPolicy::Local),
+                            Some(CommitPolicy::Local),
                             0,
                             true,
                         )
@@ -213,15 +217,15 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     fn execute_replicated_ttl_deletes(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: Vec<crate::storage::EntityId>,
-        cascade_ids: std::collections::HashSet<crate::storage::EntityId>,
+        candidates: Vec<EntityId>,
+        cascade_ids: std::collections::HashSet<EntityId>,
         now_ms: u64,
     ) -> RedDBResult<u64> {
         let table = quote_maintenance_identifier(collection);
-        let run_local = |ids: Vec<crate::storage::EntityId>,
-                         cascades: std::collections::HashSet<crate::storage::EntityId>|
+        let run_local = |ids: Vec<EntityId>,
+                         cascades: std::collections::HashSet<EntityId>|
          -> RedDBResult<u64> {
             let statement = format!("DELETE FROM {table} WHERE rid >= 0");
             let res = super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
@@ -243,7 +247,7 @@ impl RedDBRuntime {
         let mut total_deleted = 0u64;
         for (_, (shard_val, group_ids)) in grouped {
             let group_cascades = if cascade_ids.is_empty() {
-                std::collections::HashSet::new()
+                HashSet::new()
             } else {
                 group_ids
                     .iter()
@@ -260,7 +264,7 @@ impl RedDBRuntime {
                     coord.intercept_query(
                         &stmt,
                         std::slice::from_ref(&shard_val),
-                        Some(crate::replication::CommitPolicy::Local),
+                        Some(CommitPolicy::Local),
                         0,
                         true,
                     )
@@ -274,7 +278,7 @@ impl RedDBRuntime {
         }
         if !fallback.is_empty() {
             let fallback_cascades = if cascade_ids.is_empty() {
-                std::collections::HashSet::new()
+                HashSet::new()
             } else {
                 fallback
                     .iter()
@@ -290,9 +294,9 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     fn retain_owned_sweep_candidates(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: &mut Vec<crate::storage::EntityId>,
+        candidates: &mut Vec<EntityId>,
     ) {
         if let Some(coord) = self.cluster_coordinator() {
             candidates.retain(|id| {
@@ -308,9 +312,9 @@ impl RedDBRuntime {
     #[cfg(target_family = "wasm")]
     fn retain_owned_sweep_candidates(
         &self,
-        _store: &crate::storage::unified::UnifiedStore,
+        _store: &UnifiedStore,
         _collection: &str,
-        _candidates: &mut Vec<crate::storage::EntityId>,
+        _candidates: &mut Vec<EntityId>,
     ) {
     }
 
@@ -337,7 +341,7 @@ impl RedDBRuntime {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
-                if contract.declared_model == crate::catalog::CollectionModel::Stream
+                if contract.declared_model == CollectionModel::Stream
                     && self.owns_collection_range_for_sweep(name)
                 {
                     let cfg = contract.effective_stream_config();
@@ -357,7 +361,7 @@ impl RedDBRuntime {
                 }
                 continue;
             };
-            if contract.declared_model == crate::catalog::CollectionModel::Stream
+            if contract.declared_model == CollectionModel::Stream
                 && self.owns_collection_range_for_sweep(name)
             {
                 let cfg = contract.effective_stream_config();
@@ -395,19 +399,19 @@ impl RedDBRuntime {
             if allowance == 0 {
                 continue;
             }
-            let ledger_expired = |entity: &crate::storage::UnifiedEntity| {
+            let ledger_expired = |entity: &UnifiedEntity| {
                 super::control_events_retention::is_expired(entity, cutoff)
             };
-            let stream_expired = |entity: &crate::storage::UnifiedEntity| {
+            let stream_expired = |entity: &UnifiedEntity| {
                 super::retention_filter::explicit_policy_expired(&contract, entity, now_ms)
             };
-            let ordered: Option<&dyn Fn(&crate::storage::UnifiedEntity) -> bool> = if (name
+            let ordered: Option<&dyn Fn(&UnifiedEntity) -> bool> = if (name
                 == super::control_events::CONTROL_EVENTS_COLLECTION
-                || contract.declared_model == crate::catalog::CollectionModel::Stream)
+                || contract.declared_model == CollectionModel::Stream)
                 && ts_column == "created_at"
             {
                 Some(&ledger_expired)
-            } else if contract.declared_model == crate::catalog::CollectionModel::Stream
+            } else if contract.declared_model == CollectionModel::Stream
                 && contract.retention_column.is_some()
             {
                 Some(&stream_expired)
@@ -625,14 +629,14 @@ impl RedDBRuntime {
                 continue;
             }
             remaining = remaining.saturating_sub(candidates.len());
-            let mut cascade_ids = std::collections::HashSet::new();
+            let mut cascade_ids = HashSet::new();
             let is_graph = contract
                 .as_ref()
                 .is_some_and(|c| c.declared_model.is_graph());
-            let mut expired_node_refs = std::collections::HashSet::new();
+            let mut expired_node_refs = HashSet::new();
             for id in &candidates {
                 if let Ok(Some(entity)) = store.try_get(collection, *id, usize::MAX) {
-                    if let crate::storage::EntityKind::GraphNode(node) = &entity.kind {
+                    if let EntityKind::GraphNode(node) = &entity.kind {
                         expired_node_refs.insert(entity.id.raw().to_string());
                         if !node.label.is_empty() {
                             expired_node_refs.insert(node.label.clone());
@@ -644,10 +648,10 @@ impl RedDBRuntime {
                 let existing_set: std::collections::HashSet<_> =
                     candidates.iter().copied().collect();
                 let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-                    if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
+                    if !SegmentManager::scan_entity_visible(None, entity) {
                         return true;
                     }
-                    if let crate::storage::EntityKind::GraphEdge(edge) = &entity.kind {
+                    if let EntityKind::GraphEdge(edge) = &entity.kind {
                         if (expired_node_refs.contains(&edge.from_node)
                             || expired_node_refs.contains(&edge.to_node))
                             && !existing_set.contains(&entity.id)
@@ -827,7 +831,7 @@ impl RedDBRuntime {
     pub(super) fn restore_backing_of_a_view(
         &self,
         name: &str,
-        view: &Arc<reddb_rql::ast::CreateViewQuery>,
+        view: &Arc<CreateViewQuery>,
     ) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         if db.store().get_collection(name).is_some() && db.collection_contract_arc(name).is_some() {
@@ -934,10 +938,7 @@ impl RedDBRuntime {
     pub(super) fn materialized_view_to_refresh(
         &self,
         name: &str,
-    ) -> RedDBResult<(
-        Option<Arc<reddb_rql::ast::CreateViewQuery>>,
-        Option<MaterializedViewOwner>,
-    )> {
+    ) -> RedDBResult<(Option<Arc<CreateViewQuery>>, Option<MaterializedViewOwner>)> {
         let views = self.inner.views.hold();
         let view = views.get(name).cloned();
         let owner = if view.as_ref().is_some_and(|view| view.materialized)
@@ -1033,7 +1034,7 @@ impl RedDBRuntime {
 
 fn may_be_made_for_a_view(contract: &crate::physical::CollectionContract) -> bool {
     contract.origin == crate::physical::ContractOrigin::Implicit
-        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+        && contract.declared_model == CollectionModel::TABLE
         && contract.table_def.is_none()
 }
 
@@ -1049,7 +1050,7 @@ fn quote_maintenance_identifier(identifier: &str) -> String {
 
 #[cfg(not(target_family = "wasm"))]
 fn extract_sql_shard_value(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     shard_col: &str,
     collection_schema: Option<&[String]>,
 ) -> Option<reddb_types::Value> {
@@ -1096,24 +1097,21 @@ fn extract_sql_shard_value(
 
 #[cfg(not(target_family = "wasm"))]
 type GroupedShardCandidates = (
-    std::collections::BTreeMap<Vec<u8>, (reddb_types::Value, Vec<crate::storage::EntityId>)>,
-    Vec<crate::storage::EntityId>,
+    BTreeMap<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>,
+    Vec<EntityId>,
 );
 
 #[cfg(not(target_family = "wasm"))]
 fn partition_sweep_candidates_by_shard_value(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     shard_col: &str,
-    candidates: Vec<crate::storage::EntityId>,
+    candidates: Vec<EntityId>,
 ) -> GroupedShardCandidates {
     let collection_schema = store
         .get_collection(collection)
         .and_then(|manager| manager.column_schema());
-    let mut grouped = std::collections::BTreeMap::<
-        Vec<u8>,
-        (reddb_types::Value, Vec<crate::storage::EntityId>),
-    >::new();
+    let mut grouped = BTreeMap::<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>::new();
     let mut fallback = Vec::new();
     for id in candidates {
         let shard_val = store

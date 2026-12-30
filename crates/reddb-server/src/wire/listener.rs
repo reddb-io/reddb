@@ -1,3 +1,8 @@
+use crate::application::CreateRowsBatchInput;
+use crate::runtime::memory_buffers::QueryBufferError;
+use crate::storage::query::unified::UnifiedRecord;
+use reddb_rql::ast::PolicyAction;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::protocol::encode_value;
@@ -96,7 +101,7 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
 
     let (result, post_lsn) = runtime.with_commit_lsn(|| {
         runtime.check_direct_write()?;
-        runtime.create_rows_batch(crate::application::CreateRowsBatchInput {
+        runtime.create_rows_batch(CreateRowsBatchInput {
             collection: decoded.collection,
             rows,
             suppress_events: false,
@@ -125,10 +130,10 @@ pub(crate) fn encode_result(
 ) -> LegacyQueryResponse {
     match runtime.serialize_binary_result(result) {
         Ok(buffer) => buffer,
-        Err(crate::runtime::memory_buffers::QueryBufferError::MemoryBudget) => {
+        Err(QueryBufferError::MemoryBudget) => {
             make_error(b"binary response exceeds shared memory budget").into()
         }
-        Err(crate::runtime::memory_buffers::QueryBufferError::ResultLimit) => {
+        Err(QueryBufferError::ResultLimit) => {
             make_error(b"binary response exceeds result size limit").into()
         }
     }
@@ -141,10 +146,9 @@ pub(crate) fn handle_bulk_insert_binary(runtime: &RedDBRuntime, payload: &[u8]) 
     };
     if let Some(cluster) = runtime.cluster_coordinator() {
         if !crate::cluster::live_coordinator::in_cluster_local_exec() {
-            if let Err(error) = runtime.check_collection_privilege(
-                reddb_rql::ast::PolicyAction::Insert,
-                &decoded.collection,
-            ) {
+            if let Err(error) =
+                runtime.check_collection_privilege(PolicyAction::Insert, &decoded.collection)
+            {
                 return make_error(format!("bulk insert: {error}").as_bytes());
             }
             return match cluster.execute_cluster_bulk_insert(
@@ -205,10 +209,9 @@ pub(crate) fn handle_bulk_insert_binary_prevalidated(
     };
     if let Some(cluster) = runtime.cluster_coordinator() {
         if !crate::cluster::live_coordinator::in_cluster_local_exec() {
-            if let Err(error) = runtime.check_collection_privilege(
-                reddb_rql::ast::PolicyAction::Insert,
-                &decoded.collection,
-            ) {
+            if let Err(error) =
+                runtime.check_collection_privilege(PolicyAction::Insert, &decoded.collection)
+            {
                 return make_error(format!("prevalidated bulk insert: {error}").as_bytes());
             }
             return match cluster.execute_cluster_bulk_insert(
@@ -596,7 +599,7 @@ const MAX_CURSORS_PER_CONN: usize = 16;
 
 struct CursorState {
     columns: Vec<std::sync::Arc<str>>,
-    records: Vec<crate::storage::query::unified::UnifiedRecord>,
+    records: Vec<UnifiedRecord>,
     pos: usize,
     bundle: crate::runtime::mvcc::SnapshotBundle,
 }
@@ -614,7 +617,7 @@ fn cursor_disabled() -> bool {
 fn handle_declare_cursor(
     runtime: &RedDBRuntime,
     payload: &[u8],
-    cursors: &mut std::collections::HashMap<u32, CursorState>,
+    cursors: &mut HashMap<u32, CursorState>,
 ) -> Vec<u8> {
     if cursor_disabled() {
         return make_error(b"cursors disabled");
@@ -667,10 +670,7 @@ fn handle_declare_cursor(
     build_legacy_cursor_ok_frame(&payload_body)
 }
 
-fn handle_fetch(
-    payload: &[u8],
-    cursors: &mut std::collections::HashMap<u32, CursorState>,
-) -> Vec<u8> {
+fn handle_fetch(payload: &[u8], cursors: &mut HashMap<u32, CursorState>) -> Vec<u8> {
     if cursor_disabled() {
         return make_error(b"cursors disabled");
     }
@@ -708,10 +708,7 @@ fn handle_fetch(
     build_legacy_cursor_batch_frame(&body)
 }
 
-fn handle_close_cursor(
-    payload: &[u8],
-    cursors: &mut std::collections::HashMap<u32, CursorState>,
-) -> Vec<u8> {
+fn handle_close_cursor(payload: &[u8], cursors: &mut HashMap<u32, CursorState>) -> Vec<u8> {
     if cursor_disabled() {
         return make_error(b"cursors disabled");
     }

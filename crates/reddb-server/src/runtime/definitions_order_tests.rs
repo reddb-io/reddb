@@ -1,6 +1,7 @@
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::api::DurabilityMode;
 use crate::replication::ReplicationConfig;
+use crate::runtime::RuntimeQueryResult;
 use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::path::Path;
@@ -50,18 +51,14 @@ fn open(path: &Path, server: Server) -> RedDBRuntime {
     runtime
 }
 
-fn on(
-    rt: &RedDBRuntime,
-    connection: u64,
-    sql: &str,
-) -> Result<crate::runtime::RuntimeQueryResult, String> {
+fn on(rt: &RedDBRuntime, connection: u64, sql: &str) -> Result<RuntimeQueryResult, String> {
     set_current_connection_id(connection);
     let answer = rt.execute_query(sql).map_err(|error| error.to_string());
     clear_current_connection_id();
     answer
 }
 
-fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> crate::runtime::RuntimeQueryResult {
+fn run(rt: &RedDBRuntime, connection: u64, sql: &str) -> RuntimeQueryResult {
     on(rt, connection, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 

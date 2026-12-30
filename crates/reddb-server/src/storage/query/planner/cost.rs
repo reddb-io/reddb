@@ -1,3 +1,4 @@
+use reddb_rql::ast::FusionStrategy;
 use std::sync::Arc;
 
 use super::stats_provider::{NullProvider, StatsProvider};
@@ -395,12 +396,12 @@ impl CostEstimator {
         let structured_cost = self.estimate(&query.structured);
         let vector_cost = self.estimate_vector(&query.vector);
         let fusion_overhead = match &query.fusion {
-            reddb_rql::ast::FusionStrategy::Rerank { .. } => 50.0,
-            reddb_rql::ast::FusionStrategy::FilterThenSearch => 10.0,
-            reddb_rql::ast::FusionStrategy::SearchThenFilter => 10.0,
-            reddb_rql::ast::FusionStrategy::RRF { .. } => 30.0,
-            reddb_rql::ast::FusionStrategy::Intersection => 20.0,
-            reddb_rql::ast::FusionStrategy::Union { .. } => 40.0,
+            FusionStrategy::Rerank { .. } => 50.0,
+            FusionStrategy::FilterThenSearch => 10.0,
+            FusionStrategy::SearchThenFilter => 10.0,
+            FusionStrategy::RRF { .. } => 30.0,
+            FusionStrategy::Intersection => 20.0,
+            FusionStrategy::Union { .. } => 40.0,
         };
 
         PlanCost::new(
@@ -414,10 +415,8 @@ impl CostEstimator {
         let structured_card = self.estimate_cardinality(&query.structured);
         let vector_card = self.estimate_vector_cardinality(&query.vector);
         let rows = match &query.fusion {
-            reddb_rql::ast::FusionStrategy::Intersection => {
-                structured_card.rows.min(vector_card.rows)
-            }
-            reddb_rql::ast::FusionStrategy::Union { .. } => structured_card.rows + vector_card.rows,
+            FusionStrategy::Intersection => structured_card.rows.min(vector_card.rows),
+            FusionStrategy::Union { .. } => structured_card.rows + vector_card.rows,
             _ => vector_card.rows,
         };
 

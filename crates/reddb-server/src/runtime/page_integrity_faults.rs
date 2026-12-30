@@ -1,5 +1,6 @@
 use super::*;
 use crate::storage::engine::{Page, PageType, Pager, PagerConfig, PAGE_SIZE};
+use crate::storage::profile::StorageDeployPreset;
 use std::collections::BTreeMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
@@ -18,9 +19,7 @@ fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_memory_budget(64 * 1024 * 1024)
-                .with_storage_profile(
-                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                 .expect(""),
         )
     })?;

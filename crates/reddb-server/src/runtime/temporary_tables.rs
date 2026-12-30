@@ -2,6 +2,7 @@ use super::authz::privilege::collect_nested_read_tables;
 use super::impl_core_result_cache_scopes::collect_table_refs;
 use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::catalog::DeclaredColumnContract;
 use reddb_rql::ast::{
     Expr, FieldRef, InsertEntityType, MaintenanceCommand, QueryExpr, SelectItem, Span, TableSource,
 };
@@ -187,9 +188,7 @@ impl TemporaryTables {
     }
 }
 
-fn declared_projection(
-    columns: &[reddb_engine::catalog::DeclaredColumnContract],
-) -> Vec<SelectItem> {
+fn declared_projection(columns: &[DeclaredColumnContract]) -> Vec<SelectItem> {
     columns
         .iter()
         .map(|column| SelectItem::Expr {

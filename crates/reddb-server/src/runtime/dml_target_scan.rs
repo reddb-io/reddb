@@ -1,9 +1,14 @@
 use super::{query_exec, RedDBRuntime};
 use crate::api::{RedDBError, RedDBResult};
+use crate::catalog::CollectionModel;
+use crate::runtime::impl_core::SnapshotContext;
 use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::unified::entity::EntityKind;
 use crate::storage::unified::hash_index::{bounded_integer_range_size, HashCandidates};
+use crate::storage::unified::segment::{ZoneColPred, ZoneColPredKind};
+use crate::storage::UnifiedEntity;
 use crate::storage::{EntityData, EntityId};
+use reddb_engine::catalog::ContractOrigin;
 use reddb_rql::ast::{CompareOp, FieldRef, Filter, UpdateTarget};
 use reddb_types::{DataType, Value};
 use std::ops::RangeInclusive;
@@ -138,9 +143,7 @@ impl<'a> DmlTargetScan<'a> {
             declared_table: runtime
                 .db()
                 .collection_contract_arc(table)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::TABLE
-                }),
+                .is_some_and(|contract| contract.declared_model == CollectionModel::TABLE),
             side_values: Default::default(),
             stored: super::record_search::StoredRows::of(&runtime.db(), table),
         }
@@ -325,27 +328,17 @@ impl<'a> DmlTargetScan<'a> {
                     (
                         column.as_str(),
                         match kind {
-                            crate::storage::unified::segment::ZoneColPredKind::Eq => {
-                                crate::storage::unified::segment::ZoneColPred::Eq(value)
-                            }
-                            crate::storage::unified::segment::ZoneColPredKind::Gt => {
-                                crate::storage::unified::segment::ZoneColPred::Gt(value)
-                            }
-                            crate::storage::unified::segment::ZoneColPredKind::Gte => {
-                                crate::storage::unified::segment::ZoneColPred::Gte(value)
-                            }
-                            crate::storage::unified::segment::ZoneColPredKind::Lt => {
-                                crate::storage::unified::segment::ZoneColPred::Lt(value)
-                            }
-                            crate::storage::unified::segment::ZoneColPredKind::Lte => {
-                                crate::storage::unified::segment::ZoneColPred::Lte(value)
-                            }
+                            ZoneColPredKind::Eq => ZoneColPred::Eq(value),
+                            ZoneColPredKind::Gt => ZoneColPred::Gt(value),
+                            ZoneColPredKind::Gte => ZoneColPred::Gte(value),
+                            ZoneColPredKind::Lt => ZoneColPred::Lt(value),
+                            ZoneColPredKind::Lte => ZoneColPred::Lte(value),
                         },
                     )
                 })
                 .collect();
 
-            let mut visit = |entity: &crate::storage::UnifiedEntity| {
+            let mut visit = |entity: &UnifiedEntity| {
                 #[cfg(test)]
                 self.runtime.index_store_ref().mutation_test_hook(
                     self.table,
@@ -439,9 +432,9 @@ impl<'a> DmlTargetScan<'a> {
         let Some(contract) = db.collection_contract_arc(self.table) else {
             return Ok(None);
         };
-        if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
+        if contract.origin != ContractOrigin::Explicit
             || contract.version != 1
-            || contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.declared_model != CollectionModel::TABLE
             || contract.default_ttl_ms.is_some()
             || !contract.table_def.as_ref().is_some_and(|def| {
                 def.primary_key.as_slice() == [column.as_str()]
@@ -706,9 +699,7 @@ impl<'a> DmlTargetScan<'a> {
                     .runtime
                     .db()
                     .collection_contract_arc(self.table)
-                    .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::TABLE
-                    }))
+                    .is_some_and(|contract| contract.declared_model == CollectionModel::TABLE))
     }
 
     fn try_integer_primary_key_range(
@@ -735,7 +726,7 @@ impl<'a> DmlTargetScan<'a> {
         let Some(contract) = db.collection_contract_arc(self.table) else {
             return Ok(None);
         };
-        if contract.origin != reddb_engine::catalog::ContractOrigin::Explicit
+        if contract.origin != ContractOrigin::Explicit
             || contract.version != 1
             || !contract.table_def.as_ref().is_some_and(|table| {
                 table.primary_key == [column]
@@ -849,7 +840,7 @@ impl<'a> DmlTargetScan<'a> {
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<Vec<EntityId>>
     where
-        I: IntoIterator<Item = crate::storage::UnifiedEntity>,
+        I: IntoIterator<Item = UnifiedEntity>,
     {
         let mut ids = Vec::new();
         for entity in entities {
@@ -864,7 +855,7 @@ impl<'a> DmlTargetScan<'a> {
         Ok(ids)
     }
 
-    fn visible_candidate(&self, entity: &crate::storage::UnifiedEntity) -> bool {
+    fn visible_candidate(&self, entity: &UnifiedEntity) -> bool {
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
         }
@@ -879,8 +870,8 @@ impl<'a> DmlTargetScan<'a> {
 
     fn candidate_visible(
         &self,
-        snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
-        entity: &crate::storage::UnifiedEntity,
+        snapshot: Option<&SnapshotContext>,
+        entity: &UnifiedEntity,
     ) -> bool {
         if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
             return false;
@@ -894,7 +885,7 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
-    fn matches_update_target(&self, entity: &crate::storage::UnifiedEntity) -> bool {
+    fn matches_update_target(&self, entity: &UnifiedEntity) -> bool {
         let Some(target) = self.target else {
             return true;
         };
@@ -926,13 +917,13 @@ impl<'a> DmlTargetScan<'a> {
         }
     }
 
-    pub(super) fn row_matches(&self, entity: &crate::storage::UnifiedEntity) -> RedDBResult<bool> {
+    pub(super) fn row_matches(&self, entity: &UnifiedEntity) -> RedDBResult<bool> {
         self.matches_filter(entity, self.compiled_filter().as_ref())
     }
 
     fn matches_filter(
         &self,
-        entity: &crate::storage::UnifiedEntity,
+        entity: &UnifiedEntity,
         compiled_filter: Option<&query_exec::CompiledEntityFilter>,
     ) -> RedDBResult<bool> {
         let row = self.stored.read(entity);
@@ -986,7 +977,7 @@ enum RowItemKind {
     Kv,
 }
 
-fn row_item_kind(entity: &crate::storage::UnifiedEntity) -> Option<RowItemKind> {
+fn row_item_kind(entity: &UnifiedEntity) -> Option<RowItemKind> {
     let row = entity.data.as_row()?;
     if row.has_kv_shape() {
         return Some(RowItemKind::Kv);
@@ -1059,7 +1050,7 @@ fn extract_document_numeric_eq(filter: &Filter) -> Option<(&str, &Value)> {
     }
 }
 
-fn entity_row_snapshot(entity: &crate::storage::UnifiedEntity) -> Option<Vec<(String, Value)>> {
+fn entity_row_snapshot(entity: &UnifiedEntity) -> Option<Vec<(String, Value)>> {
     match &entity.data {
         EntityData::Row(row) => {
             let mut snapshot = crate::application::ports::entity_row_fields_snapshot(entity);

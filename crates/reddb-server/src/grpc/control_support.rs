@@ -1,4 +1,6 @@
 use super::*;
+use crate::application::serverless_payload::{DeploymentProfileToken, ServerlessWarmupScopeToken};
+use crate::storage::unified::devx::PhysicalAuthorityStatus;
 
 impl GrpcRuntime {
     pub(crate) fn resolve_auth(&self, metadata: &MetadataMap) -> AuthResult {
@@ -316,27 +318,23 @@ pub(crate) fn grpc_parse_serverless_reclaim_operations(
 pub(crate) fn grpc_parse_serverless_warmup_scopes(
     payload: &JsonValue,
 ) -> Result<Vec<GrpcServerlessWarmupScope>, String> {
-    crate::application::serverless_payload::parse_serverless_warmup_scopes(payload).map(
-        |scopes| {
-            scopes
-                .into_iter()
-                .map(|scope| match scope {
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::Indexes => {
-                        GrpcServerlessWarmupScope::Indexes
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::GraphProjections => {
-                        GrpcServerlessWarmupScope::GraphProjections
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::AnalyticsJobs => {
-                        GrpcServerlessWarmupScope::AnalyticsJobs
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::NativeArtifacts => {
-                        GrpcServerlessWarmupScope::NativeArtifacts
-                    }
-                })
-                .collect()
-        },
-    )
+    crate::application::serverless_payload::parse_serverless_warmup_scopes(payload).map(|scopes| {
+        scopes
+            .into_iter()
+            .map(|scope| match scope {
+                ServerlessWarmupScopeToken::Indexes => GrpcServerlessWarmupScope::Indexes,
+                ServerlessWarmupScopeToken::GraphProjections => {
+                    GrpcServerlessWarmupScope::GraphProjections
+                }
+                ServerlessWarmupScopeToken::AnalyticsJobs => {
+                    GrpcServerlessWarmupScope::AnalyticsJobs
+                }
+                ServerlessWarmupScopeToken::NativeArtifacts => {
+                    GrpcServerlessWarmupScope::NativeArtifacts
+                }
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn grpc_serverless_readiness_summary_to_json(
@@ -344,7 +342,7 @@ pub(crate) fn grpc_serverless_readiness_summary_to_json(
     write_ready: bool,
     repair_ready: bool,
     health: &crate::health::HealthReport,
-    authority: &crate::storage::unified::devx::PhysicalAuthorityStatus,
+    authority: &PhysicalAuthorityStatus,
 ) -> JsonValue {
     crate::presentation::serverless_json::serverless_readiness_summary_json(
         query_ready,
@@ -367,15 +365,9 @@ pub(crate) enum GrpcDeploymentProfile {
 pub(crate) fn grpc_deployment_profile_from_token(value: &str) -> Option<GrpcDeploymentProfile> {
     crate::application::serverless_payload::deployment_profile_from_token(value).map(|profile| {
         match profile {
-            crate::application::serverless_payload::DeploymentProfileToken::Embedded => {
-                GrpcDeploymentProfile::Embedded
-            }
-            crate::application::serverless_payload::DeploymentProfileToken::Server => {
-                GrpcDeploymentProfile::Server
-            }
-            crate::application::serverless_payload::DeploymentProfileToken::Serverless => {
-                GrpcDeploymentProfile::Serverless
-            }
+            DeploymentProfileToken::Embedded => GrpcDeploymentProfile::Embedded,
+            DeploymentProfileToken::Server => GrpcDeploymentProfile::Server,
+            DeploymentProfileToken::Serverless => GrpcDeploymentProfile::Serverless,
         }
     })
 }

@@ -1,5 +1,6 @@
 #![cfg(feature = "turbo-crash-inject")]
 
+use std::sync::atomic::Ordering;
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 use runtime_ext::RuntimeTestExt;
@@ -52,12 +53,7 @@ impl TurboCrashInjector for PanicOnce {
         }
         if self
             .fired
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             panic!("{:?}", point);

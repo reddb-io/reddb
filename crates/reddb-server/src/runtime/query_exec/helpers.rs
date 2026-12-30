@@ -1,11 +1,17 @@
 use super::json_writers::timeseries_tags_json_value;
 use super::*;
+use crate::storage::query::planner::stats_catalog::PersistedTableStats;
+use crate::storage::timeseries::HypertableSpec;
+use crate::storage::unified::entity::UnifiedEntity;
+use crate::storage::unified::hash_index::HashCandidates;
+use reddb_engine::storage::metadata_codec::SealedTimeFilter;
+use std::collections::HashSet;
 
 pub(super) fn sealed_time_filter<'a>(
-    spec: &'a crate::storage::timeseries::HypertableSpec,
+    spec: &'a HypertableSpec,
     query: &TableQuery,
     filter: &Filter,
-) -> Option<reddb_engine::storage::metadata_codec::SealedTimeFilter<'a>> {
+) -> Option<SealedTimeFilter<'a>> {
     if crate::runtime::function_budget::stored_function_active() {
         return None;
     }
@@ -697,7 +703,7 @@ fn probe_hash_conjunct_count(
                 Some((count, false))
             }
             HashConjunct::In { values, .. } => {
-                let mut seen = std::collections::HashSet::with_capacity(values.len());
+                let mut seen = HashSet::with_capacity(values.len());
                 let mut total = 0usize;
                 for value in *values {
                     let key = hash_lookup_key(value)?;
@@ -727,7 +733,7 @@ fn probe_hash_conjunct_count(
             }
         }
         HashConjunct::In { column, values } => {
-            let mut seen = std::collections::HashSet::with_capacity(values.len());
+            let mut seen = HashSet::with_capacity(values.len());
             let mut total = 0usize;
             for value in *values {
                 let key = hash_lookup_key(value)?;
@@ -773,7 +779,7 @@ fn stats_column_value(value: &Value) -> Option<crate::storage::query::planner::C
 }
 
 fn estimate_hash_conjunct_rows(
-    persisted: &crate::storage::query::planner::stats_catalog::PersistedTableStats,
+    persisted: &PersistedTableStats,
     conjunct: &HashConjunct<'_>,
 ) -> Option<f64> {
     let table_stats = persisted.table.as_ref()?;
@@ -1096,7 +1102,7 @@ pub(crate) fn lookup_hash_conjunct(
     is_paged: bool,
     conjunct: &HashConjunct<'_>,
     idx_store: &super::super::index_store::IndexStore,
-) -> Result<crate::storage::unified::hash_index::HashCandidates, crate::RedDBError> {
+) -> Result<HashCandidates, crate::RedDBError> {
     let lookup_name = index.hash_lookup_name();
     match conjunct {
         HashConjunct::Eq { key, .. } => idx_store
@@ -1362,7 +1368,7 @@ pub(super) fn native_filter_value(data: &EntityData, column: &str) -> Option<Val
 }
 
 pub(crate) fn resolve_entity_field<'a>(
-    entity: &'a crate::storage::unified::entity::UnifiedEntity,
+    entity: &'a UnifiedEntity,
     field: &FieldRef,
     table_name: &str,
     table_alias: &str,
@@ -1532,10 +1538,7 @@ pub(crate) fn resolve_entity_field<'a>(
     None
 }
 
-pub(crate) fn resolve_entity_document_path(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-    path: &str,
-) -> Option<Value> {
+pub(crate) fn resolve_entity_document_path(entity: &UnifiedEntity, path: &str) -> Option<Value> {
     let segments = parse_runtime_document_path(path);
     let (root, tail) = segments.split_first()?;
 
@@ -1628,7 +1631,7 @@ pub(crate) fn try_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
-) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
+) -> Result<Option<HashCandidates>, crate::RedDBError> {
     hash_eq_lookup(filter, table, idx_store, false)
 }
 
@@ -1637,7 +1640,7 @@ fn hash_eq_lookup(
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
     resident_only: bool,
-) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
+) -> Result<Option<HashCandidates>, crate::RedDBError> {
     use reddb_rql::ast::{FieldRef, Filter};
     if let Filter::In { field, values } = filter {
         let FieldRef::TableColumn { column, .. } = field else {
@@ -1708,10 +1711,9 @@ pub(crate) fn hash_in_lookup_by_key(
     index_name: &str,
     values: &[Value],
     idx_store: &super::super::index_store::IndexStore,
-) -> Result<crate::storage::unified::hash_index::HashCandidates, crate::RedDBError> {
-    let mut seen_keys = std::collections::HashSet::with_capacity(values.len());
-    let mut parts: Vec<crate::storage::unified::hash_index::HashCandidates> =
-        Vec::with_capacity(values.len());
+) -> Result<HashCandidates, crate::RedDBError> {
+    let mut seen_keys = HashSet::with_capacity(values.len());
+    let mut parts: Vec<HashCandidates> = Vec::with_capacity(values.len());
     let mut total_ids = 0usize;
     for value in values {
         let key = hash_lookup_key(value).expect("invariant: validated IN hash keys");
@@ -1754,13 +1756,13 @@ pub(crate) fn try_resident_hash_eq_lookup(
     filter: &reddb_rql::ast::Filter,
     table: &str,
     idx_store: &super::super::index_store::IndexStore,
-) -> Result<Option<crate::storage::unified::hash_index::HashCandidates>, crate::RedDBError> {
+) -> Result<Option<HashCandidates>, crate::RedDBError> {
     hash_eq_lookup(filter, table, idx_store, true)
 }
 
 #[cfg(test)]
 pub(crate) fn evaluate_entity_filter(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     filter: &Filter,
     table_name: &str,
     table_alias: &str,
@@ -1770,7 +1772,7 @@ pub(crate) fn evaluate_entity_filter(
 
 pub(crate) fn evaluate_entity_filter_with_db(
     db: Option<&RedDB>,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     filter: &Filter,
     table_name: &str,
     table_alias: &str,
@@ -1780,7 +1782,7 @@ pub(crate) fn evaluate_entity_filter_with_db(
 }
 
 fn try_resolve_entity_filter_field<'a>(
-    entity: &'a crate::storage::unified::entity::UnifiedEntity,
+    entity: &'a UnifiedEntity,
     field: &FieldRef,
     table_name: &str,
     table_alias: &str,
@@ -1831,11 +1833,7 @@ fn reads_field(filter: &Filter, table: &str, name: &str) -> bool {
     }
 }
 
-pub(super) fn needs_vector_metadata(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-    filter: &Filter,
-    table: &str,
-) -> bool {
+pub(super) fn needs_vector_metadata(entity: &UnifiedEntity, filter: &Filter, table: &str) -> bool {
     matches!(entity.data, EntityData::Vector(_)) && reads_field(filter, table, "metadata")
 }
 
@@ -1869,8 +1867,8 @@ pub(super) fn with_vector_metadata<'a>(
 
 fn with_series_tags<'a>(
     db: &RedDB,
-    entity: &'a crate::storage::unified::entity::UnifiedEntity,
-) -> Option<std::borrow::Cow<'a, crate::storage::unified::entity::UnifiedEntity>> {
+    entity: &'a UnifiedEntity,
+) -> Option<std::borrow::Cow<'a, UnifiedEntity>> {
     use std::borrow::Cow;
     let EntityData::TimeSeries(point) = &entity.data else {
         return Some(Cow::Borrowed(entity));
@@ -1892,7 +1890,7 @@ fn with_series_tags<'a>(
 
 pub(crate) fn stored_text(
     db: &RedDB,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     table_name: &str,
     column: &str,
 ) -> Option<std::sync::Arc<str>> {
@@ -1924,7 +1922,7 @@ pub(crate) fn stored_text(
 
 pub(crate) fn evaluate_vector_filter(
     db: Option<&RedDB>,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     metadata: &crate::storage::Metadata,
     filter: &Filter,
     table_name: &str,
@@ -1948,7 +1946,7 @@ pub(crate) fn evaluate_vector_filter(
 
 pub(crate) fn evaluate_entity_filter_result_with_db(
     db: Option<&RedDB>,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     filter: &Filter,
     table_name: &str,
     table_alias: &str,
@@ -1964,7 +1962,7 @@ pub(crate) fn evaluate_entity_filter_result_with_db(
 
 fn evaluate_readable_entity(
     db: Option<&RedDB>,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     filter: &Filter,
     table_name: &str,
     table_alias: &str,

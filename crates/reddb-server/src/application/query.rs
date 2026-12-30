@@ -1,3 +1,4 @@
+use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
 use crate::runtime::{
     ContextSearchResult, RedDBRuntime, RuntimeFilter, RuntimeGraphPattern, RuntimeIvfSearchResult,
     RuntimeQueryExplain, RuntimeQueryResult, RuntimeQueryWeights, ScanCursor, ScanPage,
@@ -161,9 +162,7 @@ impl RedDBRuntime {
                 .or_else(|| std::env::var("REDDB_OPENAI_EMBEDDING_MODEL").ok())
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| provider.default_embedding_model().to_string());
-                let transport = crate::runtime::ai::transport::AiTransport::new(
-                    crate::runtime::ai::transport::AiTransportConfig::default(),
-                );
+                let transport = AiTransport::new(AiTransportConfig::default());
                 let request = crate::ai::OpenAiEmbeddingRequest {
                     api_key,
                     model,

@@ -1,5 +1,12 @@
 use super::*;
+use crate::storage::compact::catalog_aliases::CanonicalCatalogPlan;
 use parking_lot::RwLock;
+use reddb_engine::storage::collection_read::EncodedRecord;
+use reddb_engine::storage::manager::{BackingRefusal, BackingReservation, CleanBackingCut};
+use reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy;
+use reddb_engine::storage::resident_store::ResidentStore;
+use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 
 pub(super) const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
 const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
@@ -80,10 +87,10 @@ impl std::ops::Deref for PublishedTrees<'_> {
     }
 }
 
-struct WritersHeld<'a>(&'a std::sync::atomic::AtomicBool);
+struct WritersHeld<'a>(&'a AtomicBool);
 
 impl<'a> WritersHeld<'a> {
-    fn from_here(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+    fn from_here(flag: &'a AtomicBool) -> Self {
         flag.store(true, Ordering::Release);
         Self(flag)
     }
@@ -107,10 +114,7 @@ enum RepackScope<'a> {
     HighPagesAtOrAbove(u32),
 }
 
-fn clean_published_cut(
-    manager: &SegmentManager,
-    tree: &BTree,
-) -> Option<reddb_engine::storage::manager::CleanBackingCut> {
+fn clean_published_cut(manager: &SegmentManager, tree: &BTree) -> Option<CleanBackingCut> {
     let cut = manager.clean_backing_cut()?;
     (cut.sealed_primary_image()? == tree.sealed_primary_image()?).then_some(cut)
 }
@@ -185,7 +189,7 @@ struct CheckpointTreeBuilder<'a> {
     tree: Arc<BTree>,
     pager: Arc<Pager>,
     format_version: u32,
-    row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+    row_blocks: Option<&'a AppendOnlyBlockPolicy>,
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
     bytes_since_writeback: usize,
@@ -198,7 +202,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
     fn new(
         pager: &Arc<Pager>,
         format_version: u32,
-        row_blocks: Option<&'a reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        row_blocks: Option<&'a AppendOnlyBlockPolicy>,
     ) -> Result<Self, StoreError> {
         pager
             .fence_required_capabilities(
@@ -419,7 +423,7 @@ fn existing_overflow_chain(pager: &Pager) -> Result<Vec<u32>, PagerError> {
     };
     let mut next = header.next_overflow_page_id;
     let mut pages = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     while next != 0 {
         crate::bail_if!(
             !seen.insert(next) || pages.len() >= pager.page_count()? as usize,
@@ -667,7 +671,7 @@ fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
     payload.extend_from_slice(
         &bytes[cs + META_V3_PAGE1_HEADER..cs + META_V3_PAGE1_HEADER + first_take],
     );
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     while next != 0 && payload.len() < total {
         crate::bail_if!(
             !seen.insert(next)
@@ -775,7 +779,7 @@ impl UnifiedStore {
         pager: &Arc<Pager>,
         manager: &SegmentManager,
         previous: Option<&Arc<BTree>>,
-        row_blocks: Option<&reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        row_blocks: Option<&AppendOnlyBlockPolicy>,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
     ) -> Result<(Arc<BTree>, Option<u64>), StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
@@ -865,7 +869,7 @@ impl UnifiedStore {
         collections: &HashMap<String, Arc<SegmentManager>>,
         live: &HashMap<String, Arc<BTree>>,
         keys: &HashMap<String, PublishedKeyIndex>,
-        reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
+        reserved: &HashMap<String, BackingReservation<'_>>,
         known_counts: &HashMap<String, u64>,
     ) -> Result<(), StoreError> {
         let mut lap_started = std::time::Instant::now();
@@ -891,7 +895,7 @@ impl UnifiedStore {
         let mut retired = self.retired_btrees.lock();
         let mut roots = Vec::new();
         let mut reclaim = Vec::new();
-        let mut remove = std::collections::HashSet::new();
+        let mut remove = HashSet::new();
         for (index, entry) in retired.iter_mut().enumerate() {
             if live
                 .values()
@@ -1056,8 +1060,7 @@ impl UnifiedStore {
                 let normalized_entity_next = if cluster_prefix != 0 {
                     let tag = entity_next >> 48;
                     if tag == 0 || tag == cluster_prefix {
-                        entity_next
-                            & reddb_engine::storage::resident_store::ResidentStore::CLUSTER_SEQ_MASK
+                        entity_next & ResidentStore::CLUSTER_SEQ_MASK
                     } else {
                         0
                     }
@@ -1776,7 +1779,7 @@ impl UnifiedStore {
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             replicated_entity_limit: Default::default(),
-            pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
+            pending_vault_versions: RwLock::new(HashSet::new()),
         }
     }
 
@@ -1883,7 +1886,7 @@ impl UnifiedStore {
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
-        catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
+        catalog_plan: Option<&CanonicalCatalogPlan>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
@@ -1945,7 +1948,7 @@ impl UnifiedStore {
             .map_err(StoreError::Io)?,
         ));
 
-        let resident = reddb_engine::storage::resident_store::ResidentStore::new();
+        let resident = ResidentStore::new();
         resident.foreign_keys_required.store(
             header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS
                 != 0,
@@ -2009,7 +2012,7 @@ impl UnifiedStore {
             result_cache_epoch_active: std::sync::atomic::AtomicBool::new(false),
             row_publications: Default::default(),
             replicated_entity_limit: Default::default(),
-            pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
+            pending_vault_versions: RwLock::new(HashSet::new()),
         };
         let checkpoint_recovery_started = std::time::Instant::now();
         if let Some(commit) = &store.commit {
@@ -2263,7 +2266,7 @@ impl UnifiedStore {
 
     fn load_from_pages(
         &self,
-        catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
+        catalog_plan: Option<&CanonicalCatalogPlan>,
     ) -> Result<CatalogLoadOutcome, StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(CatalogLoadOutcome::default());
@@ -2318,7 +2321,7 @@ impl UnifiedStore {
                 None
             };
             let mut outcome = CatalogLoadOutcome::default();
-            let mut ignored_collections = std::collections::HashSet::new();
+            let mut ignored_collections = HashSet::new();
             if let Some(resume) = &resume {
                 for &(legacy, canonical) in
                     reddb_engine::storage::system_collection_names::LEGACY_NAMES
@@ -2382,7 +2385,7 @@ impl UnifiedStore {
                             )
                     })
                     .filter(|root| *root != 0)
-                    .collect::<std::collections::HashSet<_>>();
+                    .collect::<HashSet<_>>();
                 for collision in &outcome.collisions {
                     if collision.shared_physical_state {
                         continue;
@@ -2545,7 +2548,7 @@ impl UnifiedStore {
                 }
                 let mut source_names = std::collections::HashMap::<String, String>::new();
                 let mut migrated_catalog = !outcome.collisions.is_empty();
-                let mut empty_duplicate_roots = std::collections::HashSet::new();
+                let mut empty_duplicate_roots = HashSet::new();
                 let mut scanned_xid_high_water_mark = 0u64;
                 let mut count_seed_bytes_remaining = self
                     .config
@@ -2679,7 +2682,7 @@ impl UnifiedStore {
                                     "physical entity key must contain eight bytes",
                                 )
                             })?;
-                            let record = reddb_engine::storage::collection_read::EncodedRecord {
+                            let record = EncodedRecord {
                                 id: EntityId::new(u64::from_be_bytes(key_bytes)),
                                 bytes: value,
                             };
@@ -2897,10 +2900,7 @@ impl UnifiedStore {
                 }
                 let retired = reddb_file::decode_native_paged_retired_trees(content, &mut pos)
                     .map_err(|e| StoreError::Serialization(e.to_string()))?;
-                let already_retired = retired
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::HashSet<_>>();
+                let already_retired = retired.iter().copied().collect::<HashSet<_>>();
                 let mut live_roots: std::collections::HashSet<_> = self
                     .btree_indices
                     .read()
@@ -3309,7 +3309,7 @@ impl UnifiedStore {
         prepared: Option<&PreparedPrimary>,
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_collection: Option<&str>,
-        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        row_blocks: &HashMap<String, AppendOnlyBlockPolicy>,
     ) -> Result<(), StoreError> {
         let scope = match repack_collection {
             None => RepackScope::None,
@@ -3343,7 +3343,7 @@ impl UnifiedStore {
         prepared: Option<&PreparedPrimary>,
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_scope: RepackScope<'_>,
-        row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        row_blocks: &HashMap<String, AppendOnlyBlockPolicy>,
         truncate_wal: bool,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
@@ -3454,7 +3454,7 @@ impl UnifiedStore {
         }
         drop(timing);
 
-        let mut adopted_prewrite: Option<(u64, std::collections::HashSet<u32>)> = None;
+        let mut adopted_prewrite: Option<(u64, HashSet<u32>)> = None;
         let checkpoint = if let Some(commit) = &self.commit {
             let boundary = commit.checkpoint_boundary();
             if let Some((pre_epoch, pre_page_ids)) = ready_prewrite {
@@ -3508,10 +3508,7 @@ impl UnifiedStore {
         let mut checkpoint_versions = HashMap::with_capacity(collections.len());
         let mut unchanged_bases = HashMap::new();
         let mut deferred_for_readers: Vec<String> = Vec::new();
-        let mut reservations: HashMap<
-            String,
-            reddb_engine::storage::manager::BackingReservation<'_>,
-        > = HashMap::new();
+        let mut reservations: HashMap<String, BackingReservation<'_>> = HashMap::new();
         let mut pending_installs: Vec<(String, bool)> = Vec::new();
         let wal_has_room = self.reader_wal_has_room();
         let may_defer = self.may_defer_for_reader(deferral);
@@ -3672,10 +3669,7 @@ impl UnifiedStore {
                         )?;
                         if sparse.is_none() {
                             if let Some(declined) = super::checkpoint_delta::take_declined() {
-                                if declined.reason
-                                    == reddb_engine::storage::manager::BackingRefusal::ReaderLeft
-                                        .reason()
-                                {
+                                if declined.reason == BackingRefusal::ReaderLeft.reason() {
                                     return self.sparse_checkpoint_tree(
                                         name,
                                         manager,

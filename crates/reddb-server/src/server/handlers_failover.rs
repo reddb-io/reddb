@@ -1,4 +1,6 @@
 use super::*;
+use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
+use reddb_wire::replication::{FailoverPromotionReply, FailoverPromotionRequest};
 
 fn default_holder_id() -> String {
     if let Some(explicit) = crate::utils::env_with_file_fallback("RED_LEASE_HOLDER_ID") {
@@ -18,8 +20,8 @@ impl RedDBServer {
         ) {
             let reason = "promotion only allowed on a replica (current role is not Replica)";
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::FailoverPromotion,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::FailoverPromotion,
+                Outcome::Denied,
                 "failover_promote",
                 Some("replication:role".to_string()),
                 Some(reason.to_string()),
@@ -32,8 +34,8 @@ impl RedDBServer {
         let Some(backend) = self.runtime.db().options().remote_backend_atomic.clone() else {
             let reason = "promotion requires a CAS-capable remote backend (use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true)";
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::FailoverPromotion,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::FailoverPromotion,
+                Outcome::Denied,
                 "failover_promote",
                 Some("replication:backend".to_string()),
                 Some(reason.to_string()),
@@ -55,15 +57,12 @@ impl RedDBServer {
                 "promotion refused — replica apply state `{health}` is not promotion-ready"
             );
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:apply_health".to_string()),
                 Some(reason.clone()),
-                vec![(
-                    "apply_health".to_string(),
-                    crate::runtime::control_events::Sensitivity::raw(health),
-                )],
+                vec![("apply_health".to_string(), Sensitivity::raw(health))],
             ) {
                 return json_error(500, err.to_string());
             }
@@ -75,21 +74,19 @@ impl RedDBServer {
                 "promotion refused — replica applied LSN {applied_lsn} is behind last seen primary LSN {last_seen_primary_lsn}"
             );
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:apply_lag".to_string()),
                 Some(reason.clone()),
                 vec![
                     (
                         "applied_lsn".to_string(),
-                        crate::runtime::control_events::Sensitivity::raw(applied_lsn.to_string()),
+                        Sensitivity::raw(applied_lsn.to_string()),
                     ),
                     (
                         "last_seen_primary_lsn".to_string(),
-                        crate::runtime::control_events::Sensitivity::raw(
-                            last_seen_primary_lsn.to_string(),
-                        ),
+                        Sensitivity::raw(last_seen_primary_lsn.to_string()),
                     ),
                 ],
             ) {
@@ -100,7 +97,7 @@ impl RedDBServer {
         let (holder_id, ttl_ms) = if body.is_empty() {
             (default_holder_id(), 60_000u64)
         } else {
-            match reddb_wire::replication::FailoverPromotionRequest::decode_json(&body) {
+            match FailoverPromotionRequest::decode_json(&body) {
                 Ok(request) => (
                     request.holder_id.unwrap_or_else(default_holder_id),
                     request.ttl_ms.unwrap_or(60_000),
@@ -108,8 +105,8 @@ impl RedDBServer {
                 Err(err) => {
                     let reason = err.to_string();
                     if let Err(emit_err) = self.runtime.emit_control_event(
-                        crate::runtime::control_events::EventKind::FailoverPromotion,
-                        crate::runtime::control_events::Outcome::Error,
+                        EventKind::FailoverPromotion,
+                        Outcome::Error,
                         "failover_promote",
                         Some("replication:request".to_string()),
                         Some(reason.clone()),
@@ -139,8 +136,8 @@ impl RedDBServer {
         if let Err(err) = self.runtime.validate_replica_relay_history(&replica_id) {
             let reason = format!("promotion refused — {err}");
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:relay".to_string()),
                 Some(reason.clone()),
@@ -172,23 +169,19 @@ impl RedDBServer {
                             "promotion acquired lease but failed to promote in-process: {err}"
                         );
                         if let Err(emit_err) = self.runtime.emit_control_event(
-                            crate::runtime::control_events::EventKind::FailoverPromotion,
-                            crate::runtime::control_events::Outcome::Error,
+                            EventKind::FailoverPromotion,
+                            Outcome::Error,
                             "failover_promote",
                             Some(format!("replication:database:{database_key}")),
                             Some(reason.clone()),
                             vec![
                                 (
                                     "holder_id".to_string(),
-                                    crate::runtime::control_events::Sensitivity::raw(
-                                        lease.holder_id.clone(),
-                                    ),
+                                    Sensitivity::raw(lease.holder_id.clone()),
                                 ),
                                 (
                                     "applied_lsn".to_string(),
-                                    crate::runtime::control_events::Sensitivity::raw(
-                                        applied_lsn.to_string(),
-                                    ),
+                                    Sensitivity::raw(applied_lsn.to_string()),
                                 ),
                             ],
                         ) {
@@ -215,49 +208,35 @@ impl RedDBServer {
                 };
                 let timeline_id = outcome.timeline;
                 if let Err(err) = self.runtime.emit_control_event(
-                    crate::runtime::control_events::EventKind::FailoverPromotion,
-                    crate::runtime::control_events::Outcome::Allowed,
+                    EventKind::FailoverPromotion,
+                    Outcome::Allowed,
                     "failover_promote",
                     Some(format!("replication:database:{database_key}")),
                     None,
                     vec![
-                        (
-                            "holder_id".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(&lease.holder_id),
-                        ),
+                        ("holder_id".to_string(), Sensitivity::raw(&lease.holder_id)),
                         (
                             "generation".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                lease.generation.to_string(),
-                            ),
+                            Sensitivity::raw(lease.generation.to_string()),
                         ),
-                        (
-                            "ttl_ms".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(ttl_ms.to_string()),
-                        ),
+                        ("ttl_ms".to_string(), Sensitivity::raw(ttl_ms.to_string())),
                         (
                             "term".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                promotion_term.to_string(),
-                            ),
+                            Sensitivity::raw(promotion_term.to_string()),
                         ),
                         (
                             "timeline".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                timeline_id.0.to_string(),
-                            ),
+                            Sensitivity::raw(timeline_id.0.to_string()),
                         ),
                         (
                             "applied_lsn".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                applied_lsn.to_string(),
-                            ),
+                            Sensitivity::raw(applied_lsn.to_string()),
                         ),
                     ],
                 ) {
                     return json_error(500, err.to_string());
                 }
-                let reply = reddb_wire::replication::FailoverPromotionReply::promoted(
+                let reply = FailoverPromotionReply::promoted(
                     lease.holder_id,
                     lease.generation,
                     lease.acquired_at_ms,
@@ -273,20 +252,14 @@ impl RedDBServer {
             Err(err) => {
                 let reason = format!("promotion refused: {err}");
                 if let Err(emit_err) = self.runtime.emit_control_event(
-                    crate::runtime::control_events::EventKind::FailoverPromotion,
-                    crate::runtime::control_events::Outcome::Denied,
+                    EventKind::FailoverPromotion,
+                    Outcome::Denied,
                     "failover_promote",
                     Some(format!("replication:database:{database_key}")),
                     Some(reason.clone()),
                     vec![
-                        (
-                            "holder_id".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(holder_id),
-                        ),
-                        (
-                            "ttl_ms".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(ttl_ms.to_string()),
-                        ),
+                        ("holder_id".to_string(), Sensitivity::raw(holder_id)),
+                        ("ttl_ms".to_string(), Sensitivity::raw(ttl_ms.to_string())),
                     ],
                 ) {
                     return json_error(500, emit_err.to_string());

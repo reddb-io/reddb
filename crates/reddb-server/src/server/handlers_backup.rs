@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::wal::PointInTimeRecovery;
 
 impl RedDBServer {
     pub(crate) fn handle_cdc_poll(&self, query: &BTreeMap<String, String>) -> HttpResponse {
@@ -176,11 +177,7 @@ impl RedDBServer {
             .map(|head| head.wal_prefix.clone())
             .unwrap_or_else(|| options.default_wal_archive_prefix());
 
-        let recovery = crate::storage::wal::PointInTimeRecovery::new(
-            backend.clone(),
-            snapshot_prefix,
-            wal_prefix,
-        );
+        let recovery = PointInTimeRecovery::new(backend.clone(), snapshot_prefix, wal_prefix);
         let restore_points = match recovery.list_restore_points() {
             Ok(points) => points,
             Err(err) => return json_error(500, err.to_string()),

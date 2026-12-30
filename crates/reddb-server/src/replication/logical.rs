@@ -1,3 +1,7 @@
+use crate::cluster::op_dedup::OpDedupRecord;
+use crate::physical::CollectionContract;
+use crate::runtime::{TimeseriesBatchInterner, WeakRuntime};
+use crate::storage::unified::store::StoreWalCaptureGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
@@ -24,7 +28,7 @@ pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VER
 fn decode_and_verify_op_dedup_record<'a>(
     record: &'a ChangeRecord,
     range_fence: Option<&RangeAuthority>,
-) -> RedDBResult<(&'a str, u64, crate::cluster::op_dedup::OpDedupRecord)> {
+) -> RedDBResult<(&'a str, u64, OpDedupRecord)> {
     let (target_collection, range_id, bytes) = record.op_dedup_payload().ok_or_else(|| {
         RedDBError::invalid_op("invalid op-dedup replication record payload or key")
     })?;
@@ -238,7 +242,7 @@ fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<Rep
 fn decode_catalog_create(
     db: &RedDB,
     record: &ChangeRecord,
-) -> RedDBResult<(crate::physical::CollectionContract, CatalogCreateOptions)> {
+) -> RedDBResult<(CollectionContract, CatalogCreateOptions)> {
     use crate::catalog::CollectionModel;
 
     let invalid = || {
@@ -339,11 +343,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
     }
     if record.operation == ChangeOperation::CreateIndex {
         let spec = decode_replicated_index(db, record)?;
-        if let Some(runtime) = db
-            .runtime
-            .get()
-            .and_then(crate::runtime::WeakRuntime::upgrade)
-        {
+        if let Some(runtime) = db.runtime.get().and_then(WeakRuntime::upgrade) {
             if runtime.primary_replication().is_none() {
                 if spec.drop {
                     runtime.apply_replicated_drop_index(&spec)?;
@@ -361,10 +361,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
         .map(|table| table.primary_key.clone())
         .unwrap_or_default();
     let tenant_column = options.tenant_column.clone();
-    let runtime = db
-        .runtime
-        .get()
-        .and_then(crate::runtime::WeakRuntime::upgrade);
+    let runtime = db.runtime.get().and_then(WeakRuntime::upgrade);
     {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
@@ -433,7 +430,7 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
 
 fn catalog_already_installed(
     db: &RedDB,
-    contract: &crate::physical::CollectionContract,
+    contract: &CollectionContract,
     options: &CatalogCreateOptions,
 ) -> RedDBResult<bool> {
     use reddb_engine::catalog::codec::collection_contract_to_json;
@@ -1240,10 +1237,7 @@ impl LogicalChangeApplier {
             }
         }
         if all_members_plain {
-            let runtime = db
-                .runtime
-                .get()
-                .and_then(crate::runtime::WeakRuntime::upgrade);
+            let runtime = db.runtime.get().and_then(WeakRuntime::upgrade);
             let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
             let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
             let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
@@ -1293,14 +1287,14 @@ impl LogicalChangeApplier {
                 decoded_txs.last().and_then(|members| members.as_deref()),
             );
             let mut prior_cursor = None;
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            let capture = StoreWalCaptureGuard::begin(None);
             if let Some(rt) = &runtime {
                 for &coll in &collections {
                     rt.invalidate_result_cache_for_table(coll);
                 }
             }
             let apply_res = (|| -> Result<(), LogicalApplyError> {
-                let mut ts_interner = crate::runtime::TimeseriesBatchInterner::default();
+                let mut ts_interner = TimeseriesBatchInterner::default();
                 for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
                     if let Some(members) = tx_members {
                         let tx_xid = snapshot_manager.map(|manager| manager.begin());
@@ -1415,8 +1409,7 @@ impl LogicalChangeApplier {
                         }
                     }
                     if let Some((cursor_collection, range_id, cursor)) = prior_cursor {
-                        let _discard =
-                            crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                        let _discard = StoreWalCaptureGuard::begin(None);
                         store
                             .stage_range_cursor_with_committed_lsn(
                                 cursor_collection,
@@ -1561,7 +1554,7 @@ impl LogicalChangeApplier {
         mut batch_ctx: Option<(
             Option<&crate::RedDBRuntime>,
             bool,
-            &mut crate::runtime::TimeseriesBatchInterner,
+            &mut TimeseriesBatchInterner,
         )>,
         mut undo: Option<&mut ReplayUndo>,
     ) -> RedDBResult<()> {
@@ -1582,7 +1575,7 @@ impl LogicalChangeApplier {
                 None
             };
             if let Some(publish_progress) = publish_progress {
-                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                let capture = StoreWalCaptureGuard::begin(None);
                 store.stage_op_dedup_record(target_collection, range_id, &decoded)?;
                 let actions = capture.finish();
                 publish_progress(actions)?;
@@ -1620,9 +1613,7 @@ impl LogicalChangeApplier {
         };
         let store = db.store();
         let owned_runtime = if batch_ctx.is_none() {
-            db.runtime
-                .get()
-                .and_then(crate::runtime::WeakRuntime::upgrade)
+            db.runtime.get().and_then(WeakRuntime::upgrade)
         } else {
             None
         };
@@ -1821,7 +1812,7 @@ impl LogicalChangeApplier {
             Ok(())
         };
         let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
-            .then(|| crate::storage::unified::store::StoreWalCaptureGuard::begin(None));
+            .then(|| StoreWalCaptureGuard::begin(None));
         let mut replayed_xid = 0;
         match record.operation {
             ChangeOperation::Delete => {
@@ -2272,10 +2263,7 @@ impl LogicalChangeApplier {
                 metadata_from_json(&wire_json_to_server_json(metadata))?;
             }
         }
-        let runtime = db
-            .runtime
-            .get()
-            .and_then(crate::runtime::WeakRuntime::upgrade);
+        let runtime = db.runtime.get().and_then(WeakRuntime::upgrade);
         let indexes = runtime.as_ref().map(|runtime| runtime.index_store_ref());
         let _indexes = indexes.map(|indexes| indexes.begin_unscoped_indexed_mutation());
         let mut collections: Vec<_> = members.iter().map(|member| &member.collection).collect();
@@ -2294,7 +2282,7 @@ impl LogicalChangeApplier {
         let manager = store.snapshot_manager.get();
         let xid = manager.map(|manager| manager.begin());
         let mut undo = ReplayUndo::default();
-        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let capture = StoreWalCaptureGuard::begin(None);
         let applied = (|| -> RedDBResult<()> {
             for member in &members {
                 Self::apply_member_inner(db, member, metrics, xid, None, None, Some(&mut undo))?;

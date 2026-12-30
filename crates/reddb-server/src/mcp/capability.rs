@@ -1,3 +1,4 @@
+use reddb_rql::modes::QueryMode;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -134,14 +135,10 @@ pub fn statement_capability(sql: &str) -> McpCapability {
         return query_expr_capability(&parsed.query);
     }
     match reddb_rql::modes::detect_mode(single_stmt) {
-        reddb_rql::modes::QueryMode::Gremlin
-            if reddb_rql::modes::GremlinParser::parse(single_stmt).is_ok() =>
-        {
+        QueryMode::Gremlin if reddb_rql::modes::GremlinParser::parse(single_stmt).is_ok() => {
             return McpCapability::ReadOnly;
         }
-        reddb_rql::modes::QueryMode::Sparql
-            if reddb_rql::modes::SparqlParser::parse(single_stmt).is_ok() =>
-        {
+        QueryMode::Sparql if reddb_rql::modes::SparqlParser::parse(single_stmt).is_ok() => {
             return McpCapability::ReadOnly;
         }
         _ => {}

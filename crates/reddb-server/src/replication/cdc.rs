@@ -1,3 +1,4 @@
+use reddb_wire::replication::ChangeRecordJsonValue;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -99,16 +100,12 @@ pub fn change_record_from_entity(
     }
 }
 
-pub fn server_json_to_wire_json(
-    value: JsonValue,
-) -> reddb_wire::replication::ChangeRecordJsonValue {
+pub fn server_json_to_wire_json(value: JsonValue) -> ChangeRecordJsonValue {
     reddb_wire::replication::parse_change_record_json_value(&value.to_string_compact())
-        .unwrap_or(reddb_wire::replication::ChangeRecordJsonValue::Null)
+        .unwrap_or(ChangeRecordJsonValue::Null)
 }
 
-pub fn wire_json_to_server_json(
-    value: &reddb_wire::replication::ChangeRecordJsonValue,
-) -> JsonValue {
+pub fn wire_json_to_server_json(value: &ChangeRecordJsonValue) -> JsonValue {
     crate::json::from_str(&reddb_wire::replication::change_record_json_value_to_string(value))
         .unwrap_or(JsonValue::Null)
 }

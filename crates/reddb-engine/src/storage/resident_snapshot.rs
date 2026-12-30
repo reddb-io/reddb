@@ -11,6 +11,7 @@ use super::metadata::Metadata;
 use super::resident_store::ResidentStore;
 use super::snapshot::{visit_snapshot, SnapshotVisitor};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 
 impl ResidentStore {
     pub fn snapshot_excluded_graph_ids(
@@ -115,13 +116,12 @@ impl ResidentStore {
                         .min(ResidentStore::CLUSTER_SEQ_MASK);
                     self.store
                         .cluster_seq_high_water
-                        .fetch_max(seq_next, std::sync::atomic::Ordering::SeqCst);
+                        .fetch_max(seq_next, Ordering::SeqCst);
                 }
                 if self.max_raw_id > 0 {
-                    self.store.next_entity_id.fetch_max(
-                        self.max_raw_id.saturating_add(1),
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    self.store
+                        .next_entity_id
+                        .fetch_max(self.max_raw_id.saturating_add(1), Ordering::SeqCst);
                 }
                 self.max_raw_id = 0;
                 self.max_seq_id = 0;
@@ -284,7 +284,7 @@ impl ResidentStore {
         )?;
         store.foreign_keys_required.store(
             version == reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION,
-            std::sync::atomic::Ordering::Release,
+            Ordering::Release,
         );
         Ok((store, version))
     }
@@ -504,10 +504,7 @@ impl ResidentStore {
         reddb_file::native_resume::encode_verified_uuid_tables(&mut buf, &verified);
         before_footer();
 
-        let envelope = if self
-            .foreign_keys_required
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        let envelope = if self.foreign_keys_required.load(Ordering::Acquire) {
             reddb_file::native_store::FOREIGN_KEY_SNAPSHOT_VERSION
         } else if compact {
             reddb_file::native_store::COMPACT_SNAPSHOT_VERSION

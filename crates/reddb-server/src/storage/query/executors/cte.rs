@@ -1,3 +1,4 @@
+use reddb_rql::ast::TableQuery;
 use std::collections::{HashMap, HashSet};
 
 use super::super::unified::{ExecutionError, UnifiedRecord, UnifiedResult};
@@ -485,7 +486,7 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
             let mut preceding = resolved.clone();
             preceding.remove(&cte.name);
             rewrite(&mut term, &preceding);
-            let mut table = reddb_rql::ast::TableQuery::new("__subq_recursive");
+            let mut table = TableQuery::new("__subq_recursive");
             table.source = Some(TableSource::Recursive {
                 name: cte.name.clone(),
                 columns: cte.columns.clone(),
@@ -535,7 +536,7 @@ fn renamed_columns(
             given.len()
         )));
     }
-    let mut table = reddb_rql::ast::TableQuery::new(RENAMED);
+    let mut table = TableQuery::new(RENAMED);
     table.select_items = given
         .into_iter()
         .enumerate()
@@ -708,10 +709,7 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
     }
 }
 
-fn rewrite_table_query_parts(
-    tq: &mut reddb_rql::ast::TableQuery,
-    ctes: &HashMap<String, QueryExpr>,
-) {
+fn rewrite_table_query_parts(tq: &mut TableQuery, ctes: &HashMap<String, QueryExpr>) {
     for item in &mut tq.select_items {
         rewrite_select_item(item, ctes);
     }

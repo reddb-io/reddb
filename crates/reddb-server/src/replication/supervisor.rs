@@ -1,3 +1,4 @@
+use crate::cluster::LiveClusterCoordinator;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -479,7 +480,7 @@ pub struct SupervisorNode {
     managed_ballot: Mutex<Option<(u64, Instant)>>,
     profile: SupervisorProfileInner,
     tracker: Mutex<SupervisorTracker>,
-    cluster_coordinator: Mutex<Option<Weak<crate::cluster::LiveClusterCoordinator>>>,
+    cluster_coordinator: Mutex<Option<Weak<LiveClusterCoordinator>>>,
     peer_channels: Mutex<HashMap<String, tonic::transport::Channel>>,
     dynamic_peers: Mutex<Vec<SupervisorPeer>>,
     removed_peers: Mutex<HashSet<String>>,
@@ -889,14 +890,11 @@ impl SupervisorNode {
         self.profile().boots_data_plane()
     }
 
-    pub fn attach_cluster_coordinator(
-        &self,
-        coordinator: &Arc<crate::cluster::LiveClusterCoordinator>,
-    ) {
+    pub fn attach_cluster_coordinator(&self, coordinator: &Arc<LiveClusterCoordinator>) {
         *self.cluster_coordinator.lock() = Some(Arc::downgrade(coordinator));
     }
 
-    pub fn cluster_coordinator(&self) -> Option<Arc<crate::cluster::LiveClusterCoordinator>> {
+    pub fn cluster_coordinator(&self) -> Option<Arc<LiveClusterCoordinator>> {
         self.cluster_coordinator
             .lock()
             .as_ref()

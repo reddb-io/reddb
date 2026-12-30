@@ -8,6 +8,7 @@ use crate::storage::{
     UnifiedStore,
 };
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 use reddb_types::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Bound;
@@ -186,9 +187,7 @@ impl SecondaryIndexProjector for DedupProjection {
         entity: &UnifiedEntity,
         key: &mut [u8; SECONDARY_KEY_BYTES_MAX],
     ) -> Result<Option<usize>, StoreError> {
-        let Some((queue, dedup_key, expires)) =
-            reddb_engine::storage::segment_key_lookup::SegmentKeyLookup::queue_dedup(entity)
-        else {
+        let Some((queue, dedup_key, expires)) = SegmentKeyLookup::queue_dedup(entity) else {
             return Ok(None);
         };
         key[0] = 1;
@@ -647,8 +646,7 @@ pub(super) fn dedup_rows(
         if !super::vcs_queue::metadata_visible(entity) {
             return true;
         }
-        let Some((candidate_queue, candidate_key, expires)) =
-            reddb_engine::storage::segment_key_lookup::SegmentKeyLookup::queue_dedup(entity)
+        let Some((candidate_queue, candidate_key, expires)) = SegmentKeyLookup::queue_dedup(entity)
         else {
             return true;
         };

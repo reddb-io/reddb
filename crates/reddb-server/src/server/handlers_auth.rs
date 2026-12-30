@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::account_changes::AccountChange;
+use crate::auth::login_rate_limit::LoginRateLimited;
 use crate::auth::policies::{Decision, EvalContext, ResourceRef};
 use crate::auth::store::SimCtx;
 use crate::auth::unsaved_accounts::unsaved_change_warning;
@@ -1249,9 +1250,7 @@ pub(crate) fn login_peer(
     headers.get(LOGIN_PEER_HEADER)?.parse().ok()
 }
 
-pub(crate) fn login_rate_limited_response(
-    limited: &crate::auth::login_rate_limit::LoginRateLimited,
-) -> HttpResponse {
+pub(crate) fn login_rate_limited_response(limited: &LoginRateLimited) -> HttpResponse {
     let mut response = json_response(
         429,
         crate::json!({

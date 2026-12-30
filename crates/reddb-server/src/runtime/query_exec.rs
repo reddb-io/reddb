@@ -1,7 +1,12 @@
 use super::where_subquery::table_may_read;
 use super::*;
+use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
 use crate::storage::query::evaluator;
+use crate::storage::query::evaluator::EvalError;
+use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::query::unified::UnifiedExecutor;
 use reddb_engine::query::parameters::visit_expr;
+use reddb_rql::ast::TableSource;
 use reddb_rql::ast::{BinOp, Expr, SelectItem, EXISTS_EXPR};
 use reddb_rql::sql_lowering::{
     effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
@@ -218,7 +223,7 @@ fn execute_runtime_table_query_materialized_with_exists(
             ) || matches!(p, Projection::Column(column) | Projection::Alias(column, _) if column.starts_with("LIT:"))
         })
         && !is_universal_query_source(&query.table)
-        && matches!(query.source, None | Some(reddb_rql::ast::TableSource::Name(_)))
+        && matches!(query.source, None | Some(TableSource::Name(_)))
     {
         if let Some(entity_id) = extract_point_entity_id(&effective_filter)
             .and_then(|_| extract_point_entity_id(&bound_table_filter(db, query)))
@@ -608,9 +613,8 @@ fn resolve_table_row_by_logical_id(
     logical_id: EntityId,
 ) -> RedDBResult<Option<UnifiedEntity>> {
     let store = db.store();
-    if let Some(entity) =
-        crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::current_statement()
-            .try_resolve_logical_id(&store, table, logical_id)?
+    if let Some(entity) = TableRowMvccReadResolver::current_statement()
+        .try_resolve_logical_id(&store, table, logical_id)?
     {
         return Ok(db
             .entity_visible_at_read(table, &entity)
@@ -740,12 +744,7 @@ fn project_scalar_via_evaluator(
                 }
                 Err(err) => {
                     return Err(RedDBError::Query(
-                        if sensitive
-                            && !matches!(
-                                &err,
-                                crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }
-                            )
-                        {
+                        if sensitive && !matches!(&err, EvalError::ReadLimitExceeded { .. }) {
                             "secret expression evaluation failed".into()
                         } else {
                             err.to_string()
@@ -829,7 +828,7 @@ pub(super) fn compare_runtime_ranked_records(
 
 pub(super) fn execute_runtime_canonical_expr_node(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     expr: &QueryExpr,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let db_guard = runtime.inner.db.snapshot();
@@ -840,10 +839,10 @@ pub(super) fn execute_runtime_canonical_expr_node(
                 || matches!(
                     table.source,
                     Some(
-                        reddb_rql::ast::TableSource::Subquery(_)
-                            | reddb_rql::ast::TableSource::SetOperation { .. }
-                            | reddb_rql::ast::TableSource::Values { .. }
-                            | reddb_rql::ast::TableSource::Unnest { .. }
+                        TableSource::Subquery(_)
+                            | TableSource::SetOperation { .. }
+                            | TableSource::Values { .. }
+                            | TableSource::Unnest { .. }
                     )
                 )
             {
@@ -864,15 +863,14 @@ pub(super) fn execute_runtime_canonical_expr_node(
         }
         QueryExpr::Graph(_) | QueryExpr::Path(_) => {
             let (graph, node_properties, edge_properties) = runtime.materialize_graph_with_rls()?;
-            let result =
-                crate::storage::query::unified::UnifiedExecutor::execute_on_with_graph_properties_checked(
-                    &graph,
-                    expr,
-                    node_properties,
-                    edge_properties,
-                    crate::runtime::function_budget::graph_work_check(),
-                )
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let result = UnifiedExecutor::execute_on_with_graph_properties_checked(
+                &graph,
+                expr,
+                node_properties,
+                edge_properties,
+                crate::runtime::function_budget::graph_work_check(),
+            )
+            .map_err(|err| RedDBError::Query(err.to_string()))?;
             Ok(result.records)
         }
         QueryExpr::Vector(vector) => Ok(execute_runtime_vector_query(runtime, vector)?.records),

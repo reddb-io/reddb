@@ -1,5 +1,7 @@
 use super::*;
+use crate::storage::engine::PageType;
 use crate::storage::engine::{pager, Page, PAGE_SIZE};
+use crate::storage::profile::StorageDeployPreset;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -15,9 +17,7 @@ fn open(path: &Path) -> RedDBResult<RedDBRuntime> {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_memory_budget(64 * 1024 * 1024)
-                .with_storage_profile(
-                    crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                 .expect(""),
         )
     })?;
@@ -97,8 +97,7 @@ fn child(path: &Path, stage: &str, fault: &str) {
             let home = entries
                 .iter()
                 .find(|entry| {
-                    Page::from_bytes(entry.page).page_type().ok()
-                        == Some(crate::storage::engine::PageType::Header)
+                    Page::from_bytes(entry.page).page_type().ok() == Some(PageType::Header)
                 })
                 .map(|entry| u64::from(entry.page_id) * PAGE_SIZE as u64);
             assert!(home.is_some());
@@ -200,8 +199,7 @@ fn interrupted_dwb_recovery_preserves_rows_indexes_and_progress() {
         let entries = reddb_file::decode_paged_dwb_frame(frame).expect("");
         assert!(entries.iter().any(|entry| {
             entry.page_id >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-                && Page::from_bytes(entry.page).page_type().ok()
-                    == Some(crate::storage::engine::PageType::Header)
+                && Page::from_bytes(entry.page).page_type().ok() == Some(PageType::Header)
         }));
         for _ in 0..if fault.starts_with("home-") { 2 } else { 1 } {
             run_child(&path, "recover", fault);

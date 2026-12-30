@@ -1,3 +1,20 @@
+use crate::application::entity::AutocommitUpdate;
+use crate::catalog::CollectionModel;
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::execution_context::SqlInsertScope;
+use crate::runtime::impl_core::CurrentSnapshotGuard;
+use crate::runtime::kv_read::KvReadResolver;
+use crate::runtime::mutation::{ColumnarApplyHints, MutationRow, PendingSingleRowCommit};
+use crate::runtime::mvcc_lifecycle::ReplacedVersion;
+use crate::runtime::transactional_replication::StatementRecords;
+use crate::runtime::write_gate::WriteKind;
+use crate::runtime::MutationTestPhase;
+use crate::storage::engine::hot_update::HotUpdateInputs;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::transaction::snapshot::ClosedVersion;
+use crate::storage::unified::store::{PreparedBulkWalAction, StoreWalAction};
+use crate::storage::unified::{GraphEdgeKind, GraphNodeKind};
+use reddb_rql::ast::PolicyAction;
 use std::collections::HashMap;
 
 use crate::application::collection_contract_enforcer::{
@@ -66,7 +83,7 @@ pub(crate) fn ensure_insert_entity_rls(
     if crate::runtime::rls_injection::entity_passes_rls_action(
         runtime,
         collection,
-        reddb_rql::ast::PolicyAction::Insert,
+        PolicyAction::Insert,
         entity,
     )? {
         Ok(())
@@ -88,7 +105,7 @@ fn ensure_insert_vector_rls(
     if crate::runtime::rls_injection::vector_passes_rls(
         runtime,
         collection,
-        reddb_rql::ast::PolicyAction::Insert,
+        PolicyAction::Insert,
         vector,
         &metadata,
     )? {
@@ -113,7 +130,7 @@ pub(crate) fn ensure_insert_node_rls(
         .unwrap_or_else(|| input.label.clone());
     let candidate = crate::storage::UnifiedEntity::new(
         crate::storage::EntityId::new(0),
-        crate::storage::EntityKind::GraphNode(Box::new(crate::storage::unified::GraphNodeKind {
+        crate::storage::EntityKind::GraphNode(Box::new(GraphNodeKind {
             label: input.label.clone(),
             node_type,
         })),
@@ -163,7 +180,7 @@ pub(crate) fn ensure_insert_edge_rls(
     let weight = input.weight.unwrap_or(1.0);
     let candidate = crate::storage::UnifiedEntity::new(
         crate::storage::EntityId::new(0),
-        crate::storage::EntityKind::GraphEdge(Box::new(crate::storage::unified::GraphEdgeKind {
+        crate::storage::EntityKind::GraphEdge(Box::new(GraphEdgeKind {
             label: input.label.clone(),
             from_node: input.from.raw().to_string(),
             to_node: input.to.raw().to_string(),
@@ -537,7 +554,7 @@ impl RedDBRuntime {
         operations: Vec<PatchEntityOperation>,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
-        let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
+        let closes = Some(ClosedVersion {
             id,
             row: Some(entity.logical_id()),
         });
@@ -589,9 +606,7 @@ impl RedDBRuntime {
                 }
                 let is_document_collection = db
                     .collection_contract(&collection)
-                    .map(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::Document
-                    })
+                    .map(|contract| contract.declared_model == CollectionModel::Document)
                     .unwrap_or(false);
                 let binary_body = self.binary_document_body_enabled();
                 let mut field_ops = Vec::new();
@@ -1205,13 +1220,8 @@ impl RedDBRuntime {
         } else {
             self.write_xid(&collection)
         };
-        let autocommit_update = (patch_versions && current_xid.is_none()).then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = (patch_versions && current_xid.is_none())
+            .then(|| AutocommitUpdate::new(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid = if patch_versions {
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid))
         } else {
@@ -1259,7 +1269,7 @@ impl RedDBRuntime {
         row_touches_unique_columns: bool,
     ) -> RedDBResult<AppliedEntityMutation> {
         let id = entity.id;
-        let closes = Some(crate::storage::transaction::snapshot::ClosedVersion {
+        let closes = Some(ClosedVersion {
             id,
             row: Some(entity.logical_id()),
         });
@@ -1296,15 +1306,11 @@ impl RedDBRuntime {
         let declared_model = db
             .collection_contract_arc(&collection)
             .map(|contract| contract.declared_model);
-        let is_document_collection = matches!(
-            declared_model,
-            Some(crate::catalog::CollectionModel::Document)
-        );
-        let is_table_collection =
-            matches!(declared_model, Some(crate::catalog::CollectionModel::TABLE));
+        let is_document_collection = matches!(declared_model, Some(CollectionModel::Document));
+        let is_table_collection = matches!(declared_model, Some(CollectionModel::TABLE));
         let is_kv_row = !is_table_collection
             && !is_document_collection
-            && (matches!(declared_model, Some(crate::catalog::CollectionModel::KV))
+            && (matches!(declared_model, Some(CollectionModel::KV))
                 || (row.get_field("key").is_some() && row.get_field("value").is_some())
                 || (row.schema.is_none() && row.named.is_none() && row.columns.len() >= 2));
         let kv_key = if is_kv_row {
@@ -1433,13 +1439,9 @@ impl RedDBRuntime {
             .unwrap_or_default()
             .as_secs();
 
-        let autocommit_update = current_xid.is_none().then(|| {
-            crate::application::entity::AutocommitUpdate::new(
-                self.snapshot_manager(),
-                &collection,
-                closes,
-            )
-        });
+        let autocommit_update = current_xid
+            .is_none()
+            .then(|| AutocommitUpdate::new(self.snapshot_manager(), &collection, closes));
         let versioned_update_xid =
             current_xid.or_else(|| autocommit_update.as_ref().map(|update| update.xid));
         if let Some(xid) = versioned_update_xid {
@@ -1604,7 +1606,7 @@ impl RedDBRuntime {
                             #[cfg(test)]
                             self.index_store_ref().mutation_test_hook(
                                 collection,
-                                crate::runtime::MutationTestPhase::LoggedBeforeCommit,
+                                MutationTestPhase::LoggedBeforeCommit,
                             );
                             if let Some(update) = &item.autocommit_update {
                                 crate::runtime::mvcc_lifecycle::publish_autocommit_update(
@@ -1668,7 +1670,7 @@ impl RedDBRuntime {
                         item.entity.id,
                         item.entity.xmin,
                         previous_xmax,
-                        crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&old_version, epoch),
+                        ReplacedVersion::of(&old_version, epoch),
                     );
                 }
             } else {
@@ -1722,7 +1724,7 @@ impl RedDBRuntime {
     pub(crate) fn flush_applied_entity_mutation(
         &self,
         applied: &AppliedEntityMutation,
-        records: Option<crate::runtime::transactional_replication::StatementRecords<'_>>,
+        records: Option<StatementRecords<'_>>,
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<u64> {
         let store = self.db().store();
@@ -1773,15 +1775,13 @@ impl RedDBRuntime {
                     .into_iter()
                     .map(str::to_string)
                     .collect();
-                let decision = crate::storage::engine::hot_update::decide(
-                    &crate::storage::engine::hot_update::HotUpdateInputs {
-                        collection: applied.collection.as_str(),
-                        indexed_columns: &indexed_cols,
-                        modified_columns: &modified_cols,
-                        new_tuple_size: 0,
-                        page_free_space: usize::MAX,
-                    },
-                );
+                let decision = crate::storage::engine::hot_update::decide(&HotUpdateInputs {
+                    collection: applied.collection.as_str(),
+                    indexed_columns: &indexed_cols,
+                    modified_columns: &modified_cols,
+                    new_tuple_size: 0,
+                    page_free_space: usize::MAX,
+                });
                 if !decision.can_hot {
                     self.index_store_ref()
                         .index_entity_update(
@@ -1801,15 +1801,13 @@ impl RedDBRuntime {
         }
         drop(topology_guard);
         #[cfg(test)]
-        self.index_store_ref().mutation_test_hook(
-            &applied.collection,
-            crate::runtime::MutationTestPhase::BeforeEvents,
-        );
+        self.index_store_ref()
+            .mutation_test_hook(&applied.collection, MutationTestPhase::BeforeEvents);
         if let Some(records) = records {
             return records.announce_update(&applied.collection, &applied.entity, changed_columns);
         }
         self.cdc_emit_prebuilt_with_columns(
-            crate::replication::cdc::ChangeOperation::Update,
+            ChangeOperation::Update,
             &applied.collection,
             &applied.entity,
             "entity",
@@ -1866,10 +1864,8 @@ impl RedDBRuntime {
             self.persist_applied_entity_mutations(std::slice::from_ref(&applied))?;
         }
         #[cfg(test)]
-        self.index_store_ref().mutation_test_hook(
-            &applied.collection,
-            crate::runtime::MutationTestPhase::StoragePublished,
-        );
+        self.index_store_ref()
+            .mutation_test_hook(&applied.collection, MutationTestPhase::StoragePublished);
         let lsn = self.flush_applied_entity_mutation(&applied, records, topology_guard)?;
         self.note_table_write(&applied.collection);
         if send_events && !applied.modified_columns.is_empty() {
@@ -1965,8 +1961,8 @@ impl RedDBRuntime {
         &self,
         input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         if !input.node_links.is_empty()
             || self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection)
@@ -1981,7 +1977,7 @@ impl RedDBRuntime {
         &self,
         mut input: CreateNodeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
         crate::runtime::mutation::enforce_tenant_fields(
             self,
             &input.collection,
@@ -1990,7 +1986,7 @@ impl RedDBRuntime {
         ensure_insert_node_rls(self, &input)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        contract.ensure_model(CollectionModel::GRAPH)?;
         let embeddings = input.embeddings.iter();
         let vector_bytes: usize = embeddings.map(|e| size_of_val(e.vector.as_slice())).sum();
         self.check_memory_line(
@@ -2081,14 +2077,14 @@ impl RedDBRuntime {
         &self,
         mut input: CreateEdgeInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         self.check_edge_insert(&mut input)?;
         self.save_edge(input)
     }
 
     pub(crate) fn check_edge_insert(&self, input: &mut CreateEdgeInput) -> RedDBResult<()> {
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
         crate::runtime::mutation::enforce_tenant_fields(
             self,
             &input.collection,
@@ -2110,7 +2106,7 @@ impl RedDBRuntime {
     fn save_edge_inner(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
+        contract.ensure_model(CollectionModel::GRAPH)?;
         self.check_memory_line(
             &input.collection,
             crate::runtime::memory_admission::estimate_row_growth(&input.properties),
@@ -2221,7 +2217,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 
     let db = runtime.db();
     let contract = CollectionContractWriteEnforcer::new(runtime, &db, &collection);
-    contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+    contract.ensure_model(CollectionModel::TABLE)?;
 
     let store = db.store();
     let table_arc: Arc<str> = Arc::from(collection.as_str());
@@ -2332,7 +2328,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_row(&self, input: CreateRowInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         self.check_insert_columns(
             &input.collection,
             input.fields.iter().map(|(name, _)| name.as_str()),
@@ -2342,8 +2338,8 @@ impl RuntimeEntityPort for RedDBRuntime {
             &input.collection,
             fields.map(|(name, value)| (name.as_str(), value)),
         )?;
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
         .then(|| self.locks_to_change(&input.collection));
@@ -2362,7 +2358,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             vector_links,
         } = input;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+        contract.ensure_model(CollectionModel::TABLE)?;
         let mut metadata = input_metadata;
         contract.apply_default_ttl(&mut metadata);
         let fields = contract.normalize_insert_fields(fields)?;
@@ -2371,7 +2367,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         let (result, pending_wal) = if _branch_publication.is_none() {
             engine.apply_with_deferred_wal(
                 collection.clone(),
-                vec![crate::runtime::mutation::MutationRow {
+                vec![MutationRow {
                     fields,
                     metadata,
                     node_links,
@@ -2382,7 +2378,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             (
                 engine.apply(
                     collection.clone(),
-                    vec![crate::runtime::mutation::MutationRow {
+                    vec![MutationRow {
                         fields,
                         metadata,
                         node_links,
@@ -2445,11 +2441,11 @@ impl RuntimeEntityPort for RedDBRuntime {
 
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+        contract.ensure_model(CollectionModel::TABLE)?;
         let needs_normalisation = self.index_store_ref().has_unique_index(&collection)
             || match db.collection_contract(&collection) {
                 Some(c) => {
-                    c.declared_model == crate::catalog::CollectionModel::TABLE
+                    c.declared_model == CollectionModel::TABLE
                         && (!c.declared_columns.is_empty()
                             || c.table_def
                                 .as_ref()
@@ -2503,7 +2499,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         if self.insert_needs_typed_secrets(&input.collection) {
             return self.create_rows_batch(input);
         }
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         self.check_insert_columns(&input.collection, batch_columns(&input))?;
         self.check_new_values(&input.collection, batch_fields(&input))?;
         self.check_batch_size(input.rows.len())?;
@@ -2513,11 +2509,10 @@ impl RuntimeEntityPort for RedDBRuntime {
         let collection = input.collection;
         let suppress_events = input.suppress_events;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+        contract.ensure_model(CollectionModel::TABLE)?;
         let default_ttl_plan = contract.default_ttl_plan();
 
-        let mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
-            Vec::with_capacity(input.rows.len());
+        let mutation_rows: Vec<MutationRow> = Vec::with_capacity(input.rows.len());
         let mut mutation_rows = mutation_rows;
         for row in input.rows {
             crate::bail_if!(
@@ -2529,7 +2524,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             );
             let mut metadata = row.metadata;
             default_ttl_plan.apply(&mut metadata);
-            mutation_rows.push(crate::runtime::mutation::MutationRow {
+            mutation_rows.push(MutationRow {
                 fields: row.fields,
                 metadata,
                 node_links: row.node_links,
@@ -2558,7 +2553,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_node(&self, input: CreateNodeInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
             input.properties.iter().map(|(key, _)| key.as_str()),
             &format!("node '{}'", input.collection),
@@ -2571,7 +2566,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_edge(&self, input: CreateEdgeInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         crate::reserved_fields::ensure_no_reserved_public_item_fields(
             input.properties.iter().map(|(key, _)| key.as_str()),
             &format!("edge '{}'", input.collection),
@@ -2582,10 +2577,10 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn create_vector(&self, input: CreateVectorInput) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        self.check_write(WriteKind::Dml)?;
+        self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         let versioned = self.vcs_is_versioned(&input.collection)?;
         let create = || {
             let mut vector_data = crate::storage::VectorData::new(input.dense.clone());
@@ -2600,7 +2595,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             ensure_insert_vector_rls(self, &input.collection, &candidate, &input.metadata)?;
             let db = self.db();
             let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-            contract.ensure_model(crate::catalog::CollectionModel::Vector)?;
+            contract.ensure_model(CollectionModel::Vector)?;
             contract.ensure_vector_dimension(input.dense.len())?;
             let content = input.content.as_ref().map_or(0, String::len);
             let bytes = 2 * size_of_val(input.dense.as_slice()) + content;
@@ -2681,11 +2676,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         &self,
         input: CreateTimeSeriesPointInput,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        self.check_write(WriteKind::Dml)?;
+        self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TIME_SERIES)?;
+        contract.ensure_model(CollectionModel::TIME_SERIES)?;
 
         let mut fields = vec![
             ("metric".to_string(), reddb_types::Value::text(input.metric)),
@@ -2728,8 +2723,8 @@ impl RuntimeEntityPort for RedDBRuntime {
         collection: &str,
         key: &str,
     ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)?;
-        let resolver = crate::runtime::kv_read::KvReadResolver::for_rest_kv(self, collection)?;
+        self.check_collection_privilege(PolicyAction::Select, collection)?;
+        let resolver = KvReadResolver::for_rest_kv(self, collection)?;
         let Some(record) = resolver.record(key)? else {
             return Ok(None);
         };
@@ -2737,7 +2732,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             Some(entity) => crate::runtime::rls_injection::entity_passes_rls_action(
                 self,
                 collection,
-                reddb_rql::ast::PolicyAction::Select,
+                PolicyAction::Select,
                 &entity,
             )?,
             None => false,
@@ -2758,12 +2753,8 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
-        crate::runtime::impl_kv::KvAtomicOps::new(self).delete(
-            crate::catalog::CollectionModel::KV,
-            collection,
-            key,
-        )
+        self.check_write(WriteKind::Delete)?;
+        crate::runtime::impl_kv::KvAtomicOps::new(self).delete(CollectionModel::KV, collection, key)
     }
 
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
@@ -2772,7 +2763,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
-        self.check_change_by_id(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.check_change_by_id(PolicyAction::Delete, &input.collection)?;
         self.delete_entity_inner(input, None)
     }
 }
@@ -2793,11 +2784,11 @@ impl RedDBRuntime {
         parsed_body: bool,
         suppress_events: bool,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
+        self.check_write(WriteKind::Dml)?;
+        self.check_collection_privilege(PolicyAction::Insert, &input.collection)?;
         self.check_document_inserted(&input.collection, &input.body)?;
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         let (output, lsn) = loop {
             let publication_first = self.vcs_is_versioned(&input.collection)?
                 || self.needs_constraint_publication(&input.collection);
@@ -2825,7 +2816,7 @@ impl RedDBRuntime {
             break (|| -> RedDBResult<(CreateEntityOutput, u64)> {
                 let db = self.db();
                 let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-                contract.ensure_model(crate::catalog::CollectionModel::Document)?;
+                contract.ensure_model(CollectionModel::Document)?;
 
                 if let JsonValue::Object(ref map) = input.body {
                     crate::reserved_fields::ensure_no_reserved_public_item_fields(
@@ -2999,7 +2990,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<(
         Option<crate::storage::UnifiedEntity>,
         (
-            crate::runtime::impl_core::CurrentSnapshotGuard,
+            CurrentSnapshotGuard,
             reddb_engine::transaction::snapshot::SnapshotRetentionGuard,
         ),
     )> {
@@ -3008,10 +2999,7 @@ impl RedDBRuntime {
         let mut looked_again = in_transaction;
         loop {
             let (snapshot, retention) = self.native_read_snapshot()?;
-            let guards = (
-                crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot),
-                retention,
-            );
+            let guards = (CurrentSnapshotGuard::install(snapshot), retention);
             let target = self.mutation_target(collection, id, action, reviewed)?;
             let writer = target
                 .as_ref()
@@ -3044,10 +3032,10 @@ impl RedDBRuntime {
         input: PatchEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<CreateEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Update])?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Update, &input.collection)?;
+        self.check_write(WriteKind::Dml)?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Update])?;
+        self.check_collection_privilege(PolicyAction::Update, &input.collection)?;
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let reservation = self.reserve_row(&input.collection, input.id)?;
@@ -3077,12 +3065,8 @@ impl RedDBRuntime {
             crate::bail!(NotFound, "collection not found: {collection}");
         };
         let _held = self.hold_row(&collection, id, reservation)?;
-        let (entity, _snapshot) = self.held_mutation_target(
-            &collection,
-            id,
-            reddb_rql::ast::PolicyAction::Update,
-            reviewed,
-        )?;
+        let (entity, _snapshot) =
+            self.held_mutation_target(&collection, id, PolicyAction::Update, reviewed)?;
         let Some(entity) = entity else {
             crate::bail!(NotFound, "entity not found: {}", id.raw());
         };
@@ -3090,7 +3074,7 @@ impl RedDBRuntime {
             !crate::runtime::rls_injection::entity_passes_rls_action(
                 self,
                 &collection,
-                reddb_rql::ast::PolicyAction::Update,
+                PolicyAction::Update,
                 &entity,
             )?,
             NotFound,
@@ -3121,10 +3105,10 @@ impl RedDBRuntime {
         input: DeleteEntityInput,
         reviewed: Option<&crate::storage::UnifiedEntity>,
     ) -> RedDBResult<DeleteEntityOutput> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Delete])?;
-        self.check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, &input.collection)?;
+        self.check_write(WriteKind::Delete)?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Delete])?;
+        self.check_collection_privilege(PolicyAction::Delete, &input.collection)?;
         self.refuse_write_to_a_view(&input.collection)?;
         self.check_legacy_uuid_writable(&input.collection)?;
         let reservation = self.reserve_row(&input.collection, input.id)?;
@@ -3149,12 +3133,8 @@ impl RedDBRuntime {
         let topology_guard = topology_lock.read();
         let store = self.db().store();
         let held = self.hold_row(&input.collection, input.id, reservation)?;
-        let (entity, _snapshot) = self.held_mutation_target(
-            &input.collection,
-            input.id,
-            reddb_rql::ast::PolicyAction::Delete,
-            reviewed,
-        )?;
+        let (entity, _snapshot) =
+            self.held_mutation_target(&input.collection, input.id, PolicyAction::Delete, reviewed)?;
         let Some(entity) = entity else {
             return Ok(DeleteEntityOutput {
                 deleted: false,
@@ -3164,7 +3144,7 @@ impl RedDBRuntime {
         if !crate::runtime::rls_injection::entity_passes_rls_action(
             self,
             &input.collection,
-            reddb_rql::ast::PolicyAction::Delete,
+            PolicyAction::Delete,
             &entity,
         )? {
             return Ok(DeleteEntityOutput {
@@ -3198,10 +3178,8 @@ impl RedDBRuntime {
                     Some(held),
                 )?;
                 #[cfg(test)]
-                self.index_store_ref().mutation_test_hook(
-                    &input.collection,
-                    crate::runtime::MutationTestPhase::BeforeEvents,
-                );
+                self.index_store_ref()
+                    .mutation_test_hook(&input.collection, MutationTestPhase::BeforeEvents);
                 if send_events {
                     self.emit_delete_events(&input.collection, &deleted)?;
                 }
@@ -3220,10 +3198,8 @@ impl RedDBRuntime {
         let deleted = !removed.is_empty();
         if deleted {
             #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                &input.collection,
-                crate::runtime::MutationTestPhase::StoragePublished,
-            );
+            self.index_store_ref()
+                .mutation_test_hook(&input.collection, MutationTestPhase::StoragePublished);
             store.context_index().remove_entity(entity.id);
             if !pre_delete_fields.is_empty() {
                 self.index_store_ref()
@@ -3232,10 +3208,8 @@ impl RedDBRuntime {
             }
             drop(topology_guard);
             #[cfg(test)]
-            self.index_store_ref().mutation_test_hook(
-                &input.collection,
-                crate::runtime::MutationTestPhase::BeforeEvents,
-            );
+            self.index_store_ref()
+                .mutation_test_hook(&input.collection, MutationTestPhase::BeforeEvents);
             self.announce_removed_rows(&input.collection, "entity", &removed, records)?;
         }
         Ok(DeleteEntityOutput {
@@ -3262,7 +3236,7 @@ impl RedDBRuntime {
     }
 
     fn insert_needs_typed_secrets(&self, collection: &str) -> bool {
-        !crate::runtime::execution_context::SqlInsertScope::covers(collection)
+        !SqlInsertScope::covers(collection)
             && self
                 .db()
                 .collection_contract_arc(collection)
@@ -3379,7 +3353,7 @@ impl RedDBRuntime {
                 self.check_db_size()?;
                 let db = self.db();
                 let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-                contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+                contract.ensure_model(CollectionModel::TABLE)?;
                 if contract.normalize_and_check_columnar_batch(&column_names, rows_ref)? {
                     let engine = {
                         let e = self.mutation_engine();
@@ -3481,9 +3455,7 @@ impl RedDBRuntime {
         let Some(contract) = db.collection_contract_arc(collection) else {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         };
-        if contract.declared_model != crate::catalog::CollectionModel::TABLE
-            || contract.default_ttl_ms.is_some()
-        {
+        if contract.declared_model != CollectionModel::TABLE || contract.default_ttl_ms.is_some() {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
         let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
@@ -3544,7 +3516,7 @@ impl RedDBRuntime {
         let schema_epoch = manager.column_schema_epoch();
         let ddl_epoch = self.ddl_epoch();
         let contract_enforcer = CollectionContractWriteEnforcer::new(self, &db, collection);
-        contract_enforcer.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+        contract_enforcer.ensure_model(CollectionModel::TABLE)?;
         let mut rows = rows;
         if !contract_enforcer.normalize_columnar_rows_in_place(column_names, &mut rows)? {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
@@ -3766,7 +3738,7 @@ impl RedDBRuntime {
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.check_memory_line(collection, growth_bytes)?;
         let _reservation = self.admit_non_evictable_growth_lazy(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             || format!("insert into {collection}"),
             growth_bytes,
         )?;
@@ -3838,12 +3810,8 @@ impl RedDBRuntime {
             (pre_ser, None)
         } else if store.is_paged() || store.config().embedded_wal_path.is_some() {
             let canonical = crate::storage::UnifiedStore::canonical_collection(collection);
-            let prep = crate::storage::unified::store::PreparedBulkWalAction::build(
-                canonical,
-                &entities,
-                store.format_version(),
-            )
-            .map_err(|e| crate::err!(Internal, "preframe bulk WAL: {e}"))?;
+            let prep = PreparedBulkWalAction::build(canonical, &entities, store.format_version())
+                .map_err(|e| crate::err!(Internal, "preframe bulk WAL: {e}"))?;
             (None, Some(prep))
         } else {
             (None, None)
@@ -3928,7 +3896,7 @@ impl RedDBRuntime {
                     Err(err) => {
                         for id in &ids {
                             let _ = store.apply_replayed_action(
-                                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                                &StoreWalAction::DeleteEntityRecord {
                                     collection: collection.to_string(),
                                     entity_id: id.raw(),
                                 },
@@ -3966,7 +3934,7 @@ impl RedDBRuntime {
                 let _pub_guard = store.vault_publication_lock.lock();
                 for id in &ids {
                     let _ = store.apply_replayed_action(
-                        &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                        &StoreWalAction::DeleteEntityRecord {
                             collection: collection.to_string(),
                             entity_id: id.raw(),
                         },
@@ -3986,7 +3954,7 @@ impl RedDBRuntime {
                     let _pub_guard = store.vault_publication_lock.lock();
                     for id in &ids {
                         let _ = store.apply_replayed_action(
-                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                            &StoreWalAction::DeleteEntityRecord {
                                 collection: collection.to_string(),
                                 entity_id: id.raw(),
                             },
@@ -4076,7 +4044,7 @@ impl RedDBRuntime {
             self.check_db_size()?;
             let db = self.db();
             let contract = CollectionContractWriteEnforcer::new(self, &db, &plan.table);
-            contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+            contract.ensure_model(CollectionModel::TABLE)?;
             if !std::sync::Arc::ptr_eq(&columns, &plan.column_names) {
                 let one = std::slice::from_mut(&mut row);
                 match contract.complete_columnar_rows(&columns, one)? {
@@ -4168,7 +4136,7 @@ impl RedDBRuntime {
                                         plan.table.clone(),
                                         std::sync::Arc::clone(&plan.column_names),
                                         vec![taken],
-                                        crate::runtime::mutation::ColumnarApplyHints {
+                                        ColumnarApplyHints {
                                             skip_contract_unique: true,
                                             skip_standalone_unique: true,
                                             constraint_lock_held: true,
@@ -4253,10 +4221,7 @@ impl RedDBRuntime {
     pub(crate) fn create_rows_batch_count_deferred(
         &self,
         input: CreateRowsBatchInput,
-    ) -> RedDBResult<(
-        usize,
-        Option<crate::runtime::mutation::PendingSingleRowCommit>,
-    )> {
+    ) -> RedDBResult<(usize, Option<PendingSingleRowCommit>)> {
         let (count, _, pending) = self.create_rows_batch_internal(input, false, true)?;
         Ok((count, pending))
     }
@@ -4269,10 +4234,10 @@ impl RedDBRuntime {
     ) -> RedDBResult<(
         usize,
         Vec<CreateEntityOutput>,
-        Option<crate::runtime::mutation::PendingSingleRowCommit>,
+        Option<PendingSingleRowCommit>,
     )> {
-        let _row_policies = self
-            .prepare_entity_policies(&input.collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+        let _row_policies =
+            self.prepare_entity_policies(&input.collection, &[PolicyAction::Insert])?;
         let branch_locks = (self.vcs_is_versioned(&input.collection)?
             || self.needs_constraint_publication(&input.collection))
         .then(|| self.locks_to_change(&input.collection));
@@ -4294,10 +4259,9 @@ impl RedDBRuntime {
         let collection = input.collection;
         let suppress_events = input.suppress_events;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+        contract.ensure_model(CollectionModel::TABLE)?;
 
-        let mut mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
-            Vec::with_capacity(input.rows.len());
+        let mut mutation_rows: Vec<MutationRow> = Vec::with_capacity(input.rows.len());
         for row in input.rows {
             crate::bail_if!(
                 row.collection != collection,
@@ -4306,7 +4270,7 @@ impl RedDBRuntime {
                 collection,
                 row.collection
             );
-            mutation_rows.push(crate::runtime::mutation::MutationRow {
+            mutation_rows.push(MutationRow {
                 fields: row.fields,
                 metadata: row.metadata,
                 node_links: row.node_links,
@@ -4375,7 +4339,7 @@ impl RedDBRuntime {
                         &pending.fields,
                     );
                     let _ = store.apply_replayed_action(
-                        &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                        &StoreWalAction::DeleteEntityRecord {
                             collection: pending.collection.clone(),
                             entity_id: pending.id.raw(),
                         },
@@ -4399,7 +4363,7 @@ impl RedDBRuntime {
             cdc_lsn
         } else {
             self.cdc_emit_with_replaced_id(
-                crate::replication::cdc::ChangeOperation::Insert,
+                ChangeOperation::Insert,
                 &pending.collection,
                 pending.id.raw(),
                 pending.cdc_item_kind,

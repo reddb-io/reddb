@@ -1,4 +1,19 @@
 use super::*;
+use crate::runtime::audit_log::AuditLogger;
+use crate::runtime::lease_lifecycle::LeaseLifecycle;
+use crate::runtime::lifecycle::ShutdownReport;
+use crate::runtime::mutation::MutationEngine;
+use crate::runtime::node_load_telemetry::NodeLoadSnapshot;
+use crate::runtime::occupancy_sampler::OccupancySample;
+use crate::runtime::query_latency_telemetry::QueryLatencyHistogram;
+use crate::runtime::queue_telemetry::{QueueTelemetryCounters, QueueTelemetrySnapshot};
+use crate::runtime::quota_bucket::QuotaBucket;
+use crate::runtime::resource_limits::ResourceLimits;
+use crate::runtime::write_gate::WriteGate;
+use crate::runtime::{ClaimTelemetrySnapshot, MetricsTenantActivityStats};
+use crate::storage::queue::presence::{ConsumerPresence, ConsumerPresenceRegistry};
+use crate::storage::vector::introspection::VectorIntrospection;
+use crate::telemetry::slow_query_store::SlowQueryStore;
 
 fn folder_bytes(folder: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -70,8 +85,8 @@ impl RedDBRuntime {
     pub(crate) fn query_budget_scope(&self) -> crate::RedDBResult<super::query_budget::Scope<'_>> {
         super::query_budget::Scope::enter(self.resource_limits(), &self.inner.query_budget_slots)
     }
-    pub(crate) fn mutation_engine(&self) -> crate::runtime::mutation::MutationEngine<'_> {
-        crate::runtime::mutation::MutationEngine::new(self)
+    pub(crate) fn mutation_engine(&self) -> MutationEngine<'_> {
+        MutationEngine::new(self)
     }
 
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
@@ -88,7 +103,7 @@ impl RedDBRuntime {
         self.validated_request_commit_policy(None).map(|_| ())
     }
 
-    pub fn write_gate(&self) -> &crate::runtime::write_gate::WriteGate {
+    pub fn write_gate(&self) -> &WriteGate {
         &self.inner.write_gate
     }
 
@@ -96,28 +111,24 @@ impl RedDBRuntime {
         &self.inner.lifecycle
     }
 
-    pub fn resource_limits(&self) -> &crate::runtime::resource_limits::ResourceLimits {
+    pub fn resource_limits(&self) -> &ResourceLimits {
         &self.inner.resource_limits
     }
 
-    pub fn audit_log(&self) -> &crate::runtime::audit_log::AuditLogger {
+    pub fn audit_log(&self) -> &AuditLogger {
         &self.inner.audit_log
     }
 
-    pub fn audit_log_arc(&self) -> Arc<crate::runtime::audit_log::AuditLogger> {
+    pub fn audit_log_arc(&self) -> Arc<AuditLogger> {
         Arc::clone(&self.inner.audit_log)
     }
 
-    pub(crate) fn queue_telemetry(
-        &self,
-    ) -> &crate::runtime::queue_telemetry::QueueTelemetryCounters {
+    pub(crate) fn queue_telemetry(&self) -> &QueueTelemetryCounters {
         &self.inner.queue_telemetry
     }
 
-    pub fn queue_telemetry_snapshot(
-        &self,
-    ) -> crate::runtime::queue_telemetry::QueueTelemetrySnapshot {
-        crate::runtime::queue_telemetry::QueueTelemetrySnapshot {
+    pub fn queue_telemetry_snapshot(&self) -> QueueTelemetrySnapshot {
+        QueueTelemetrySnapshot {
             delivered: self.inner.queue_telemetry.delivered_snapshot(),
             acked: self.inner.queue_telemetry.acked_snapshot(),
             nacked: self.inner.queue_telemetry.nacked_snapshot(),
@@ -129,27 +140,23 @@ impl RedDBRuntime {
         }
     }
 
-    pub fn claim_telemetry_snapshot(&self) -> crate::runtime::ClaimTelemetrySnapshot {
+    pub fn claim_telemetry_snapshot(&self) -> ClaimTelemetrySnapshot {
         self.inner.claim_telemetry.snapshot()
     }
 
-    pub fn query_latency_snapshot(
-        &self,
-    ) -> Vec<crate::runtime::query_latency_telemetry::QueryLatencyHistogram> {
+    pub fn query_latency_snapshot(&self) -> Vec<QueryLatencyHistogram> {
         self.inner.query_latency_telemetry.snapshot()
     }
 
-    pub fn query_latency_rollup(
-        &self,
-    ) -> crate::runtime::query_latency_telemetry::QueryLatencyHistogram {
+    pub fn query_latency_rollup(&self) -> QueryLatencyHistogram {
         self.inner.query_latency_telemetry.rollup()
     }
 
-    pub fn sample_occupancy(&self) -> crate::runtime::occupancy_sampler::OccupancySample {
+    pub fn sample_occupancy(&self) -> OccupancySample {
         self.inner.occupancy_sampler.sample()
     }
 
-    pub fn node_load_snapshot(&self) -> crate::runtime::node_load_telemetry::NodeLoadSnapshot {
+    pub fn node_load_snapshot(&self) -> NodeLoadSnapshot {
         self.inner.node_load_telemetry.snapshot()
     }
 
@@ -159,16 +166,11 @@ impl RedDBRuntime {
         &self.inner.node_load_telemetry
     }
 
-    pub(crate) fn queue_presence(
-        &self,
-    ) -> &std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry> {
+    pub(crate) fn queue_presence(&self) -> &std::sync::Arc<ConsumerPresenceRegistry> {
         &self.inner.queue_presence
     }
 
-    pub fn queue_consumer_presence_snapshot(
-        &self,
-        ttl_ms: u64,
-    ) -> Vec<crate::storage::queue::presence::ConsumerPresence> {
+    pub fn queue_consumer_presence_snapshot(&self, ttl_ms: u64) -> Vec<ConsumerPresence> {
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -189,20 +191,15 @@ impl RedDBRuntime {
             .count_active_by_group(now_ns, ttl_ms)
     }
 
-    pub fn vector_introspection_snapshot(
-        &self,
-    ) -> Vec<crate::storage::vector::introspection::VectorIntrospection> {
+    pub fn vector_introspection_snapshot(&self) -> Vec<VectorIntrospection> {
         self.inner.vector_introspection.snapshot()
     }
 
-    pub fn vector_introspection_get(
-        &self,
-        collection: &str,
-    ) -> Option<crate::storage::vector::introspection::VectorIntrospection> {
+    pub fn vector_introspection_get(&self, collection: &str) -> Option<VectorIntrospection> {
         self.inner.vector_introspection.get(collection)
     }
 
-    pub fn slow_query_store(&self) -> &Arc<crate::telemetry::slow_query_store::SlowQueryStore> {
+    pub fn slow_query_store(&self) -> &Arc<SlowQueryStore> {
         &self.inner.slow_query_store
     }
 
@@ -213,18 +210,18 @@ impl RedDBRuntime {
             .collect()
     }
 
-    pub fn write_gate_arc(&self) -> Arc<crate::runtime::write_gate::WriteGate> {
+    pub fn write_gate_arc(&self) -> Arc<WriteGate> {
         Arc::clone(&self.inner.write_gate)
     }
 
-    pub fn lease_lifecycle(&self) -> Option<&Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>> {
+    pub fn lease_lifecycle(&self) -> Option<&Arc<LeaseLifecycle>> {
         self.inner.lease_lifecycle.get()
     }
 
     pub fn set_lease_lifecycle(
         &self,
-        lifecycle: Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>,
-    ) -> Result<(), Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>> {
+        lifecycle: Arc<LeaseLifecycle>,
+    ) -> Result<(), Arc<LeaseLifecycle>> {
         self.inner.lease_lifecycle.set(lifecycle)
     }
 
@@ -256,10 +253,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    pub fn graceful_shutdown(
-        &self,
-        backup_on_shutdown: bool,
-    ) -> RedDBResult<crate::runtime::lifecycle::ShutdownReport> {
+    pub fn graceful_shutdown(&self, backup_on_shutdown: bool) -> RedDBResult<ShutdownReport> {
         if !self.inner.lifecycle.begin_shutdown() {
             return Ok(self.inner.lifecycle.shutdown_report().unwrap_or_default());
         }
@@ -268,7 +262,7 @@ impl RedDBRuntime {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut report = crate::runtime::lifecycle::ShutdownReport {
+        let mut report = ShutdownReport {
             started_at_ms: started_ms,
             ..Default::default()
         };
@@ -393,7 +387,7 @@ impl RedDBRuntime {
         Ok(report)
     }
 
-    pub fn quota_bucket(&self) -> &crate::runtime::quota_bucket::QuotaBucket {
+    pub fn quota_bucket(&self) -> &QuotaBucket {
         &self.inner.quota_bucket
     }
 
@@ -453,9 +447,7 @@ impl RedDBRuntime {
             .record(tenant, namespace, operation);
     }
 
-    pub(crate) fn metrics_tenant_activity_snapshot(
-        &self,
-    ) -> Vec<crate::runtime::MetricsTenantActivityStats> {
+    pub(crate) fn metrics_tenant_activity_snapshot(&self) -> Vec<MetricsTenantActivityStats> {
         self.inner.metrics_tenant_activity_stats.snapshot()
     }
 }

@@ -1,7 +1,13 @@
 use super::*;
 use crate::runtime::vector_index::VectorTopK;
 use crate::storage::engine::distance::DistanceMetric;
+use crate::storage::engine::simd_distance::PreparedQuery;
+use crate::storage::engine::vector_sq8::{Sq8Builder, VectorCollectionGeneration};
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::query::unified::VectorOperatorStats;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
+use crate::storage::unified::SegmentManager;
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
 use reddb_types::vector_metadata::{all_true, any_true, MetadataValueRef};
@@ -47,7 +53,7 @@ pub(crate) fn execute_runtime_vector_query(
 
 pub(crate) fn execute_runtime_canonical_vector_node(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &VectorQuery,
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
@@ -112,20 +118,18 @@ pub(crate) fn execute_runtime_canonical_vector_node(
         }
     };
     let records = records?;
-    stats
-        .operators
-        .push(crate::storage::query::unified::VectorOperatorStats {
-            operator: node.operator.clone(),
-            input_rows,
-            output_rows: records.len() as u64,
-            inclusive_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        });
+    stats.operators.push(VectorOperatorStats {
+        operator: node.operator.clone(),
+        input_rows,
+        output_rows: records.len() as u64,
+        inclusive_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+    });
     Ok(records)
 }
 
 pub(crate) fn execute_runtime_canonical_vector_child(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &VectorQuery,
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
@@ -223,8 +227,7 @@ pub(crate) fn runtime_vector_matches(
         let mut visited = std::collections::HashSet::new();
         let mut top = VectorTopK::new(k);
         let filter = effective_vector_filter(query);
-        let prepared_query =
-            crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
+        let prepared_query = PreparedQuery::new(vector, metric);
         let needs_metadata = rls_enabled || filter.is_some();
         loop {
             for hit in &raw {
@@ -322,7 +325,7 @@ pub(crate) fn runtime_vector_matches(
 
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let filter = effective_vector_filter(query);
-    let prepared_query = crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
+    let prepared_query = PreparedQuery::new(vector, metric);
     let k = query.k.max(1);
     let mut top = VectorTopK::new(k);
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
@@ -347,7 +350,7 @@ pub(crate) fn runtime_vector_matches(
     };
     let sq8_generation = sq8_eligible.then(|| {
         let backing = backing_state();
-        crate::storage::engine::vector_sq8::VectorCollectionGeneration {
+        VectorCollectionGeneration {
             source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
             count: manager.count(),
@@ -581,7 +584,7 @@ pub(crate) fn runtime_vector_matches(
         crate::storage::engine::vector_sq8::default_vector_sq8_budget_bytes(
             runtime
                 .memory_accounting()
-                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
+                .share_bytes(MemoryPool::IndexMemory),
         )
     } else {
         0
@@ -590,13 +593,7 @@ pub(crate) fn runtime_vector_matches(
         let build_budget = db
             .vector_sq8_cache()
             .allowed_build_budget(&query.collection, sq8_global_budget);
-        (build_budget > 0).then(|| {
-            crate::storage::engine::vector_sq8::Sq8Builder::new(
-                generation.dim,
-                generation.count,
-                build_budget,
-            )
-        })
+        (build_budget > 0).then(|| Sq8Builder::new(generation.dim, generation.count, build_budget))
     });
     let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
@@ -720,7 +717,7 @@ enum VectorCandidate {
 }
 
 fn visit_vector_candidate(
-    manager: &crate::storage::unified::SegmentManager,
+    manager: &SegmentManager,
     id: EntityId,
     filter: Option<&VectorMetadataFilter>,
     visible: impl Fn(&UnifiedEntity) -> bool,

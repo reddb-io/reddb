@@ -1,21 +1,25 @@
 use super::*;
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::unified::SegmentManager;
+use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+use std::collections::{HashMap, HashSet};
 
 const RUNTIME_INDEX_REGISTRY_COLLECTION: &str = "red.index.registry";
 const RESIDENT_SCAN_BYTES: usize = 64 * 1024;
 
 fn for_each_index_row(
-    manager: &crate::storage::unified::SegmentManager,
-    columns: &std::collections::HashSet<String>,
+    manager: &SegmentManager,
+    columns: &HashSet<String>,
     read_bytes_max: usize,
-    mut visit: impl FnMut(crate::storage::EntityId, &[(String, reddb_types::Value)]) -> RedDBResult<()>,
+    mut visit: impl FnMut(EntityId, &[(String, reddb_types::Value)]) -> RedDBResult<()>,
 ) -> RedDBResult<()> {
     let schema = manager.column_schema();
     let mut failure = None;
     manager.try_for_each_entity(read_bytes_max, |entity| {
         if !matches!(
             entity.kind,
-            crate::storage::EntityKind::TableRow { .. }
-                | crate::storage::EntityKind::TimeSeriesPoint(_)
+            EntityKind::TableRow { .. }
+                | EntityKind::TimeSeriesPoint(_)
         ) {
             return true;
         }
@@ -24,7 +28,7 @@ fn for_each_index_row(
             failure = Some(crate::err!(InvalidOperation, "index backfill row needs {required_bytes} bytes; workspace row limit is {read_bytes_max}"));
             return false;
         }
-        if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+        if let EntityData::TimeSeries(point) = &entity.data {
             let columns = columns.iter();
             let fields: Vec<_> = columns
                 .filter_map(|column| {
@@ -40,7 +44,7 @@ fn for_each_index_row(
                 }
             };
         }
-        let crate::storage::EntityData::Row(row) = &entity.data else {
+        let EntityData::Row(row) = &entity.data else {
             return true;
         };
         let selected = |name: &str| columns.contains(name) || name == "body";
@@ -66,8 +70,8 @@ type IndexDescriptor = (
     Option<super::index_store::RegisteredIndex>,
 );
 
-fn index_descriptor(entity: &crate::storage::UnifiedEntity) -> Option<IndexDescriptor> {
-    let crate::storage::EntityData::Row(row) = &entity.data else {
+fn index_descriptor(entity: &UnifiedEntity) -> Option<IndexDescriptor> {
+    let EntityData::Row(row) = &entity.data else {
         return None;
     };
     let named = row.named.as_ref()?;
@@ -107,30 +111,21 @@ fn index_descriptor(entity: &crate::storage::UnifiedEntity) -> Option<IndexDescr
     ))
 }
 
-fn named_text(
-    named: &std::collections::HashMap<String, reddb_types::Value>,
-    key: &str,
-) -> Option<String> {
+fn named_text(named: &HashMap<String, reddb_types::Value>, key: &str) -> Option<String> {
     match named.get(key) {
         Some(reddb_types::Value::Text(value)) => Some(value.to_string()),
         _ => None,
     }
 }
 
-fn named_bool(
-    named: &std::collections::HashMap<String, reddb_types::Value>,
-    key: &str,
-) -> Option<bool> {
+fn named_bool(named: &HashMap<String, reddb_types::Value>, key: &str) -> Option<bool> {
     match named.get(key) {
         Some(reddb_types::Value::Boolean(value)) => Some(*value),
         _ => None,
     }
 }
 
-fn named_i64(
-    named: &std::collections::HashMap<String, reddb_types::Value>,
-    key: &str,
-) -> Option<i64> {
+fn named_i64(named: &HashMap<String, reddb_types::Value>, key: &str) -> Option<i64> {
     match named.get(key) {
         Some(reddb_types::Value::Integer(value)) => Some(*value),
         _ => None,
@@ -263,13 +258,13 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
-        let entity = crate::storage::UnifiedEntity::new(
-            crate::storage::EntityId::new(0),
-            crate::storage::EntityKind::TableRow {
+        let entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
                 table: std::sync::Arc::from(RUNTIME_INDEX_REGISTRY_COLLECTION),
                 row_id: 0,
             },
-            crate::storage::EntityData::Row(crate::storage::RowData {
+            EntityData::Row(RowData {
                 named: Some(Box::new(
                     [
                         (
@@ -320,13 +315,13 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(RUNTIME_INDEX_REGISTRY_COLLECTION);
-        let entity = crate::storage::UnifiedEntity::new(
-            crate::storage::EntityId::new(0),
-            crate::storage::EntityKind::TableRow {
+        let entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
                 table: std::sync::Arc::from(RUNTIME_INDEX_REGISTRY_COLLECTION),
                 row_id: 0,
             },
-            crate::storage::EntityData::Row(crate::storage::RowData {
+            EntityData::Row(RowData {
                 named: Some(Box::new(
                     [
                         (
@@ -368,7 +363,7 @@ impl RedDBRuntime {
 
     pub(super) fn reserve_index_scan(
         &self,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
         self.reserve_index_scan_with_limit(manager, self.index_read_bytes_max())
     }
@@ -381,7 +376,7 @@ impl RedDBRuntime {
 
     pub(super) fn reserve_index_scan_with_limit(
         &self,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
         read_bytes_max: usize,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
         let overlay_bytes = if manager.has_backing()
@@ -428,7 +423,7 @@ impl RedDBRuntime {
             || !store.is_paged()
             || self
                 .memory_accounting()
-                .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers)
+                .used_bytes(MemoryPool::QueryBuffers)
                 >= u64::try_from(scratch).unwrap_or(u64::MAX)
             || store.vault_publication_lock.is_owned_by_current_thread()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
@@ -467,7 +462,7 @@ impl RedDBRuntime {
     pub(super) fn build_cron_index(
         &self,
         query: &CreateIndexQuery,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
     ) -> RedDBResult<usize> {
         use super::index_store::cron::CronIndex;
         let [column] = query.columns.as_slice() else {
@@ -489,7 +484,7 @@ impl RedDBRuntime {
             RedDBError::query("USING CRON requires a non-unique index on a declared CRON column")
         );
         let (_scratch, read_bytes_max) = self.reserve_index_scan(manager)?;
-        let columns = std::collections::HashSet::from([column.clone()]);
+        let columns = HashSet::from([column.clone()]);
         let mut growth = 0u64;
         for_each_index_row(manager, &columns, read_bytes_max, |_, fields| {
             if let Some((_, value)) = fields.iter().find(|(name, _)| name == column) {
@@ -497,11 +492,8 @@ impl RedDBRuntime {
             }
             Ok(())
         })?;
-        let _reservation = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::IndexMemory,
-            "create CRON index",
-            growth,
-        )?;
+        let _reservation =
+            self.admit_non_evictable_growth(MemoryPool::IndexMemory, "create CRON index", growth)?;
         let mut index = CronIndex::default();
         for_each_index_row(manager, &columns, read_bytes_max, |id, fields| {
             if let Some((_, value)) = fields.iter().find(|(name, _)| name == column) {
@@ -519,7 +511,7 @@ impl RedDBRuntime {
     fn restore_index_collection(
         &self,
         collection: &str,
-        manager: &crate::storage::unified::SegmentManager,
+        manager: &SegmentManager,
         registered: Vec<super::index_store::RegisteredIndex>,
     ) -> RedDBResult<()> {
         let store = self.db().store();
@@ -533,7 +525,7 @@ impl RedDBRuntime {
                 (scratch, limit)
             };
         let _metadata = self.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::IndexMemory,
+            MemoryPool::IndexMemory,
             "index restoration metadata",
             (registered.len() as u64).saturating_mul(4096),
         )?;
@@ -608,7 +600,7 @@ impl RedDBRuntime {
             None => {
                 store.empty_page_cache();
                 self.admit_non_evictable_growth(
-                    crate::storage::memory_pools::MemoryPool::IndexMemory,
+                    MemoryPool::IndexMemory,
                     "index restoration entries",
                     growth,
                 )?
@@ -641,10 +633,7 @@ impl RedDBRuntime {
             return Ok(());
         };
         let (mut registry_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
-        let mut latest = std::collections::HashMap::<
-            _,
-            (u64, Option<super::index_store::RegisteredIndex>),
-        >::new();
+        let mut latest = HashMap::<_, (u64, Option<super::index_store::RegisteredIndex>)>::new();
         let mut retained_bytes = 0usize;
         let mut failure = None;
         manager.try_for_each_entity(read_bytes_max, |entity| {
@@ -654,7 +643,7 @@ impl RedDBRuntime {
                 ));
                 return false;
             }
-            if let crate::storage::EntityData::Row(row) = &entity.data {
+            if let EntityData::Row(row) = &entity.data {
                 if let Some(reddb_types::Value::Text(columns)) = row.get_field("columns") {
                     let expanded = columns
                         .split('\u{1f}')

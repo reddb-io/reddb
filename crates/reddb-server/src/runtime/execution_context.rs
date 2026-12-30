@@ -1,3 +1,7 @@
+use crate::auth::policies::ResourceRef;
+use crate::auth::store::AuthStore;
+use crate::runtime::within_clause::ScopeOverride;
+use crate::storage::unified::entity::UnifiedEntity;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -366,7 +370,7 @@ impl Drop for TxLocalTenantGuard {
 }
 
 thread_local! {
-    static SCOPE_OVERRIDES: std::cell::RefCell<Vec<crate::runtime::within_clause::ScopeOverride>> =
+    static SCOPE_OVERRIDES: std::cell::RefCell<Vec<ScopeOverride>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -380,7 +384,7 @@ pub(crate) fn pop_scope_override() {
     });
 }
 
-pub(crate) fn current_scope_override() -> Option<crate::runtime::within_clause::ScopeOverride> {
+pub(crate) fn current_scope_override() -> Option<ScopeOverride> {
     SCOPE_OVERRIDES.with(|cell| cell.borrow().last().cloned())
 }
 
@@ -410,7 +414,7 @@ pub(crate) struct ForTenantGuard {
 
 impl ForTenantGuard {
     pub(crate) fn install(tenant: &str) -> Self {
-        let scope = crate::runtime::within_clause::ScopeOverride {
+        let scope = ScopeOverride {
             tenant: crate::runtime::within_clause::FieldOverride::Set(tenant.to_owned()),
             ..current_scope_override().unwrap_or_default()
         };
@@ -662,7 +666,7 @@ pub(crate) fn current_kv_value(path: &str) -> Option<String> {
 }
 
 struct KvResolver {
-    store: Option<Arc<crate::auth::store::AuthStore>>,
+    store: Option<Arc<AuthStore>>,
     values: Option<HashMap<String, String>>,
     identity: Option<StatementCaller>,
 }
@@ -675,8 +679,7 @@ impl KvResolver {
         let Some((principal, role, tenant)) = &self.identity else {
             return true;
         };
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("kv".to_string(), key.to_string());
+        let mut resource = ResourceRef::new("kv".to_string(), key.to_string());
         if let Some(tenant) = tenant {
             resource = resource.with_tenant(tenant.clone());
         }
@@ -690,7 +693,7 @@ pub(crate) struct KvStoreGuard {
 }
 
 impl KvStoreGuard {
-    pub(super) fn install(store: Option<Arc<crate::auth::store::AuthStore>>) -> Self {
+    pub(super) fn install(store: Option<Arc<AuthStore>>) -> Self {
         let previous = CURRENT_KV_RESOLVER.with(|cell| {
             cell.replace(Some(KvResolver {
                 store,
@@ -1070,7 +1073,7 @@ fn insert_latest_config_value(
 
 struct ConfigResolver {
     db: Arc<RedDB>,
-    store: Option<Arc<crate::auth::store::AuthStore>>,
+    store: Option<Arc<AuthStore>>,
     identity: Option<StatementCaller>,
     anonymous: bool,
     values: Option<HashMap<String, Value>>,
@@ -1132,7 +1135,7 @@ fn config_resource_target(key: &str) -> String {
 }
 
 fn config_key_read_allowed(
-    store: Option<&Arc<crate::auth::store::AuthStore>>,
+    store: Option<&Arc<AuthStore>>,
     identity: Option<&StatementCaller>,
     anonymous: bool,
     key: &str,
@@ -1156,8 +1159,7 @@ fn config_key_read_allowed(
     let Some((principal, role, tenant)) = identity else {
         return !anonymous;
     };
-    let mut resource =
-        crate::auth::policies::ResourceRef::new("config".to_string(), config_resource_target(key));
+    let mut resource = ResourceRef::new("config".to_string(), config_resource_target(key));
     if let Some(tenant) = tenant {
         resource = resource.with_tenant(tenant.clone());
     }
@@ -1291,10 +1293,7 @@ pub(crate) struct ConfigSnapshotGuard {
 }
 
 impl ConfigSnapshotGuard {
-    pub(super) fn install(
-        db: Arc<RedDB>,
-        store: Option<Arc<crate::auth::store::AuthStore>>,
-    ) -> Self {
+    pub(super) fn install(db: Arc<RedDB>, store: Option<Arc<AuthStore>>) -> Self {
         let identity = statement_caller();
         let previous = CURRENT_CONFIG_RESOLVER.with(|cell| {
             cell.replace(Some(ConfigResolver {
@@ -1354,9 +1353,7 @@ impl Drop for CurrentSnapshotGuard {
 }
 
 #[inline]
-pub fn entity_visible_under_current_snapshot(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_visible_under_current_snapshot(entity: &UnifiedEntity) -> bool {
     if crate::runtime::ai::moderation::entity_moderation_hidden(entity) {
         return false;
     }
@@ -1489,9 +1486,6 @@ pub fn with_snapshot_bundle<R>(bundle: &SnapshotBundle, f: impl FnOnce() -> R) -
 }
 
 #[inline]
-pub fn entity_visible_with_context(
-    ctx: Option<&SnapshotContext>,
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_visible_with_context(ctx: Option<&SnapshotContext>, entity: &UnifiedEntity) -> bool {
     reddb_engine::storage::visibility::entity_visible_with_context(ctx, entity)
 }

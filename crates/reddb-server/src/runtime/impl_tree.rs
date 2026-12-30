@@ -1,5 +1,11 @@
 use crate::application::entity::json_to_metadata_value;
+use crate::application::{CreateEdgeInput, CreateNodeInput};
+use crate::physical::PhysicalTreeDefinition;
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::runtime::write_gate::WriteKind;
 use crate::storage::unified::{Metadata, MetadataValue};
+use crate::storage::SegmentManager;
 use reddb_rql::ast::{
     CreateTreeQuery, DropTreeQuery, PolicyAction, TreeCommand, TreeNodeSpec, TreePosition,
 };
@@ -54,7 +60,7 @@ struct TreeValidation {
 #[derive(Debug, Default)]
 struct TreeEdgeChanges {
     replaced: Vec<EntityId>,
-    edges: Vec<crate::application::CreateEdgeInput>,
+    edges: Vec<CreateEdgeInput>,
     places: Vec<(EntityId, usize)>,
 }
 
@@ -76,7 +82,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTreeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(WriteKind::Ddl)?;
         if query.default_max_children == 0 {
             return Err(RedDBError::Query(
                 "tree default max children must be positive".to_string(),
@@ -103,7 +109,7 @@ impl RedDBRuntime {
             )?;
             step();
             let now = current_tree_unix_ms();
-            let definition = crate::physical::PhysicalTreeDefinition {
+            let definition = PhysicalTreeDefinition {
                 collection: query.collection.clone(),
                 name: query.name.clone(),
                 root_id: root.id.raw(),
@@ -135,7 +141,7 @@ impl RedDBRuntime {
             return Err(RedDBError::Query(exists));
         };
         self.note_table_write(&query.collection);
-        self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::CreateIndex {
+        self.schema_vocabulary_apply(DdlEvent::CreateIndex {
             collection: query.collection.clone(),
             index: query.name.clone(),
             columns: Vec::new(),
@@ -170,7 +176,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTreeQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+        self.check_write(WriteKind::Drop)?;
         let dropped = self.change_tree(&query.collection, &query.name, |writer| {
             let Some((definition, state)) = self.find_tree(&query.collection, &query.name)? else {
                 return Ok(None);
@@ -201,7 +207,7 @@ impl RedDBRuntime {
             self.remove_tree_definition(&definition)?;
         }
         self.note_table_write(&query.collection);
-        self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
+        self.schema_vocabulary_apply(DdlEvent::DropIndex {
             collection: query.collection.clone(),
             index: query.name.clone(),
         });
@@ -218,7 +224,7 @@ impl RedDBRuntime {
         raw_query: &str,
         command: &TreeCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         let (TreeCommand::Insert { collection, .. }
         | TreeCommand::Move { collection, .. }
         | TreeCommand::Delete { collection, .. }
@@ -739,7 +745,7 @@ impl RedDBRuntime {
         tree_name: &str,
         node: &TreeNodeSpec,
         allow_max_children: bool,
-    ) -> RedDBResult<crate::application::CreateNodeInput> {
+    ) -> RedDBResult<CreateNodeInput> {
         if allow_max_children && node.max_children == Some(0) {
             return Err(RedDBError::Query(
                 "node max children must be positive".to_string(),
@@ -755,7 +761,7 @@ impl RedDBRuntime {
                 ));
             }
         }
-        Ok(crate::application::CreateNodeInput {
+        Ok(CreateNodeInput {
             collection: collection.to_string(),
             label: node.label.clone(),
             node_type: node.node_type.clone(),
@@ -772,8 +778,8 @@ impl RedDBRuntime {
         parent_id: EntityId,
         child_id: EntityId,
         child_index: usize,
-    ) -> crate::application::CreateEdgeInput {
-        crate::application::CreateEdgeInput {
+    ) -> CreateEdgeInput {
+        CreateEdgeInput {
             collection: collection.to_string(),
             label: TREE_CHILD_EDGE_LABEL.to_string(),
             from: parent_id,
@@ -809,7 +815,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         tree_name: &str,
-    ) -> RedDBResult<Option<(crate::physical::PhysicalTreeDefinition, TreeState)>> {
+    ) -> RedDBResult<Option<(PhysicalTreeDefinition, TreeState)>> {
         let mut without_root = None;
         let definitions = self
             .inner
@@ -838,7 +844,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         tree_name: &str,
-    ) -> RedDBResult<(crate::physical::PhysicalTreeDefinition, TreeState)> {
+    ) -> RedDBResult<(PhysicalTreeDefinition, TreeState)> {
         self.find_tree(collection, tree_name)?.ok_or_else(|| {
             RedDBError::NotFound(format!("tree '{}.{}' not found", collection, tree_name))
         })
@@ -871,10 +877,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn remove_tree_definition(
-        &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
-    ) -> RedDBResult<()> {
+    fn remove_tree_definition(&self, definition: &PhysicalTreeDefinition) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         db.remove_tree_definition(definition)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -884,13 +887,13 @@ impl RedDBRuntime {
 
     fn for_each_tree_row(
         &self,
-        manager: &crate::storage::SegmentManager,
+        manager: &SegmentManager,
         mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>),
     ) -> RedDBResult<()> {
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let store = self.inner.db.snapshot().store();
         store.for_each_stored_row(manager, |entity, metadata| {
-            if crate::storage::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
+            if SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
                 visit(entity, metadata);
             }
             true
@@ -900,7 +903,7 @@ impl RedDBRuntime {
 
     fn touch_tree_definition_timestamp(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
     ) -> RedDBResult<()> {
         let mut updated = definition.clone();
         updated.updated_at_unix_ms = current_tree_unix_ms();
@@ -917,7 +920,7 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn note_tree_change(&self, definition: &crate::physical::PhysicalTreeDefinition) {
+    fn note_tree_change(&self, definition: &PhysicalTreeDefinition) {
         if let Err(error) = self.touch_tree_definition_timestamp(definition) {
             tracing::warn!(%error, "the time of the last change of a tree was not saved");
         }
@@ -951,10 +954,7 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
-    fn load_tree_state(
-        &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
-    ) -> RedDBResult<TreeState> {
+    fn load_tree_state(&self, definition: &PhysicalTreeDefinition) -> RedDBResult<TreeState> {
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(&definition.collection) else {
             return Ok(TreeState {
@@ -1092,7 +1092,7 @@ impl RedDBRuntime {
 
     fn validate_tree_state(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
     ) -> TreeValidation {
         let mut issues = Vec::new();
@@ -1283,7 +1283,7 @@ impl RedDBRuntime {
 
     fn ensure_tree_operable(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
     ) -> RedDBResult<TreeValidation> {
         let mut validation = self.validate_tree_state(definition, state);
@@ -1336,7 +1336,7 @@ impl RedDBRuntime {
 
     fn require_tree_subtree(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
         action: PolicyAction,
         node_id: EntityId,
@@ -1359,7 +1359,7 @@ impl RedDBRuntime {
 
     fn require_tree_parent(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
         validation: &TreeValidation,
         parent_id: EntityId,
@@ -1394,7 +1394,7 @@ impl RedDBRuntime {
 
     fn hide_tree_issues(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
         issues: &mut Vec<TreeIssue>,
     ) -> RedDBResult<()> {
@@ -1549,7 +1549,7 @@ impl RedDBRuntime {
             after.set(TREE_METADATA_CHILD_INDEX, MetadataValue::Int(index as i64));
             writer.change_in_place(edge_id, before, after)?;
             self.cdc_emit(
-                crate::replication::cdc::ChangeOperation::Update,
+                ChangeOperation::Update,
                 collection,
                 edge_id.raw(),
                 "graph_edge",
@@ -1586,7 +1586,7 @@ impl RedDBRuntime {
 
     fn plan_tree_rebalance(
         &self,
-        definition: &crate::physical::PhysicalTreeDefinition,
+        definition: &PhysicalTreeDefinition,
         state: &TreeState,
     ) -> RedDBResult<Vec<TreeRebalancePlanRow>> {
         let validation = self.validate_tree_state(definition, state);
@@ -1668,10 +1668,7 @@ impl RedDBRuntime {
     }
 }
 
-fn tree_node_refused(
-    definition: &crate::physical::PhysicalTreeDefinition,
-    node_id: EntityId,
-) -> RedDBError {
+fn tree_node_refused(definition: &PhysicalTreeDefinition, node_id: EntityId) -> RedDBError {
     RedDBError::NotFound(format!(
         "node '{}' was not found in tree '{}.{}', or is not allowed",
         node_id.raw(),
@@ -1863,7 +1860,7 @@ fn validate_tree_cycles(
 }
 
 fn effective_max_children(
-    definition: &crate::physical::PhysicalTreeDefinition,
+    definition: &PhysicalTreeDefinition,
     state: &TreeState,
     node_id: EntityId,
 ) -> RedDBResult<usize> {

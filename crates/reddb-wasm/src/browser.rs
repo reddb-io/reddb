@@ -1,3 +1,5 @@
+use reddb_engine::query::local_database::LocalDatabase;
+use reddb_engine::query::local_read::ReadScope;
 use std::io::{self, SeekFrom};
 
 use js_sys::{Array, Error, Uint8Array};
@@ -325,7 +327,7 @@ impl BrowserDatabase {
                             )
                         })
                 };
-                Ok(reddb_engine::query::local_read::ReadScope {
+                Ok(ReadScope {
                     table: text("table")?,
                     field: text("field")?,
                     value: query_parameter(js_sys::Reflect::get(
@@ -353,16 +355,13 @@ impl BrowserDatabase {
     }
 
     pub fn open(handle: SyncFile, name: &str) -> Result<BrowserDatabase, JsValue> {
-        let database = reddb_engine::query::local_database::LocalDatabase::open(
-            BrowserFile::new(handle),
-            name,
-        )
-        .map_err(local_query_error)?;
+        let database =
+            LocalDatabase::open(BrowserFile::new(handle), name).map_err(local_query_error)?;
         Ok(Self { database })
     }
 
     pub fn create(handle: SyncFile, name: &str, now_ms: f64) -> Result<BrowserDatabase, JsValue> {
-        let database = reddb_engine::query::local_database::LocalDatabase::create(
+        let database = LocalDatabase::create(
             BrowserFile::new(handle),
             name,
             exact_integer(now_ms).map_err(js_error)?,

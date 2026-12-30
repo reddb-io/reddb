@@ -1,11 +1,13 @@
 use crate::application::entity::{CreateVectorInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::catalog::{EmbedPolicy, ModerateDegradedMode, ModeratePolicy, VisionPolicy};
+use crate::replication::cdc::ChangeEvent;
 use crate::replication::cdc::ChangeOperation;
 use crate::runtime::ai::moderation::{
     ModerationOutcome, MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING,
     MODERATION_STATUS_REJECTED,
 };
+use crate::runtime::ai::vision::VisionDetection;
 use crate::runtime::mutation::MutationRow;
 use crate::storage::{EntityData, EntityId};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
@@ -233,10 +235,7 @@ impl CdcEnrichmentConsumer {
     }
 }
 
-fn change_touches_embed_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &EmbedPolicy,
-) -> bool {
+fn change_touches_embed_fields(event: &ChangeEvent, policy: &EmbedPolicy) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {
@@ -256,10 +255,7 @@ fn change_touches_embed_fields(
     }
 }
 
-fn change_touches_vision_field(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &VisionPolicy,
-) -> bool {
+fn change_touches_vision_field(event: &ChangeEvent, policy: &VisionPolicy) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {
@@ -277,10 +273,7 @@ fn change_touches_vision_field(
     }
 }
 
-fn change_touches_moderate_fields(
-    event: &crate::replication::cdc::ChangeEvent,
-    policy: &ModeratePolicy,
-) -> bool {
+fn change_touches_moderate_fields(event: &ChangeEvent, policy: &ModeratePolicy) -> bool {
     match event.operation {
         ChangeOperation::Insert => true,
         ChangeOperation::Update => match &event.changed_columns {
@@ -550,9 +543,7 @@ fn row_text_field(data: &EntityData, field: &str) -> Option<String> {
     }
 }
 
-fn detections_to_json(
-    detections: &[crate::runtime::ai::vision::VisionDetection],
-) -> crate::serde_json::Value {
+fn detections_to_json(detections: &[VisionDetection]) -> crate::serde_json::Value {
     use crate::serde_json::{Map, Value as Sj};
     let items = detections
         .iter()

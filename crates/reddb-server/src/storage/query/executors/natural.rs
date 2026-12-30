@@ -1,3 +1,4 @@
+use crate::storage::engine::graph_store::StoredNode;
 use std::sync::Arc;
 
 use crate::storage::engine::graph_store::GraphStore;
@@ -275,11 +276,7 @@ impl NaturalExecutor {
         None
     }
 
-    fn node_matches_filters(
-        &self,
-        node: &crate::storage::engine::graph_store::StoredNode,
-        entities: &[ExtractedEntity],
-    ) -> bool {
+    fn node_matches_filters(&self, node: &StoredNode, entities: &[ExtractedEntity]) -> bool {
         for entity in entities {
             if let Some(ref value) = entity.value {
                 let matches = node.id.contains(value)

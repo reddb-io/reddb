@@ -1,4 +1,8 @@
 use super::*;
+use crate::application::SearchContextInput;
+use crate::runtime::ai::transport::AiTransport;
+use crate::runtime::authorized_search::AuthorizedSearch;
+use reddb_rql::ast::AskQuery;
 
 const RED_CONFIG_COLLECTION: &str = "red.config";
 const REDACTED: &str = crate::runtime::impl_login_protection::REDACTED_CONFIG_VALUE;
@@ -405,7 +409,7 @@ impl RedDBServer {
             let (status, message) = crate::server::transport::map_runtime_error(&error);
             return json_error(status, message);
         }
-        let context_input = crate::application::SearchContextInput {
+        let context_input = SearchContextInput {
             query: question.clone(),
             field: json_string_field(&payload, "field"),
             collections: crate::application::json_input::json_string_list_field(
@@ -419,10 +423,7 @@ impl RedDBServer {
 
         let steps = match payload.get("effort") {
             None => None,
-            Some(level) => match level
-                .as_str()
-                .and_then(reddb_rql::ast::AskQuery::effort_steps)
-            {
+            Some(level) => match level.as_str().and_then(AskQuery::effort_steps) {
                 Some(steps) => Some(steps),
                 None => {
                     return json_error(400, "ASK effort must be low, medium, high, xhigh or xxhigh")
@@ -431,7 +432,7 @@ impl RedDBServer {
         };
         let budget_microusd = match payload.get("budget_usd") {
             None => None,
-            Some(amount) => match amount.as_str().and_then(reddb_rql::ast::AskQuery::parse_budget_usd) {
+            Some(amount) => match amount.as_str().and_then(AskQuery::parse_budget_usd) {
                 Some(limit) => Some(limit),
                 None => return json_error(400, "ASK budget_usd must be a non-negative decimal string with up to six decimal places"),
             },
@@ -479,11 +480,7 @@ impl RedDBServer {
                 ..Default::default()
             })
         } else if scope.visible_collections.is_some() {
-            crate::runtime::authorized_search::AuthorizedSearch::execute_context(
-                &self.runtime,
-                &scope,
-                context_input,
-            )
+            AuthorizedSearch::execute_context(&self.runtime, &scope, context_input)
         } else {
             self.runtime.search_context(context_input)
         } {
@@ -499,7 +496,7 @@ impl RedDBServer {
             explicit_model.as_deref(),
         );
         if use_planner {
-            let ask = reddb_rql::ast::AskQuery {
+            let ask = AskQuery {
                 question,
                 provider: Some(provider.token().to_string()),
                 model: Some(model.clone()),
@@ -588,8 +585,7 @@ impl RedDBServer {
         let full_prompt = format!("{system_prompt}\n\nQuestion: {question}");
 
         crate::runtime::ask_progress::stage("synthesizing");
-        let transport =
-            crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime).for_ask();
+        let transport = AiTransport::from_runtime(&self.runtime).for_ask();
         let prompt_result = match provider {
             AiProvider::Anthropic => {
                 let request = crate::ai::AnthropicPromptRequest {
@@ -742,8 +738,7 @@ impl RedDBServer {
                 }
             }
             _ => {
-                let transport =
-                    crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime);
+                let transport = AiTransport::from_runtime(&self.runtime);
                 let request = crate::ai::OpenAiEmbeddingRequest {
                     api_key,
                     model: model.clone(),
@@ -1092,7 +1087,7 @@ impl RedDBServer {
         let anthropic_version = std::env::var("REDDB_ANTHROPIC_VERSION")
             .unwrap_or_else(|_| crate::ai::DEFAULT_ANTHROPIC_VERSION.to_string());
 
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime);
+        let transport = AiTransport::from_runtime(&self.runtime);
 
         let mut outputs = Vec::with_capacity(prompts.len());
         let mut saved = Vec::new();

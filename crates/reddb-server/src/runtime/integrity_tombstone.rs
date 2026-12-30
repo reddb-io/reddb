@@ -1,3 +1,4 @@
+use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::unified::UnifiedStore;
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
@@ -114,7 +115,7 @@ pub fn persist_ranges(store: &UnifiedStore, ranges: &[TombstoneRange]) -> RedDBR
     Ok(())
 }
 
-pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
+pub fn record_rid(record: &UnifiedRecord) -> Option<u64> {
     match record.get("rid")? {
         Value::Integer(v) if *v >= 0 => Some(*v as u64),
         Value::UnsignedInteger(v) => Some(*v),
@@ -122,10 +123,7 @@ pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Opt
     }
 }
 
-pub fn record_tombstoned(
-    ranges: &[TombstoneRange],
-    record: &crate::storage::query::unified::UnifiedRecord,
-) -> bool {
+pub fn record_tombstoned(ranges: &[TombstoneRange], record: &UnifiedRecord) -> bool {
     let Some(rid) = record_rid(record) else {
         return false;
     };

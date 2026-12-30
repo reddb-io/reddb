@@ -1,6 +1,13 @@
 use super::*;
+use crate::physical::CollectionContract;
+use crate::storage::primitives::count_min_sketch::CountMinSketch;
+use crate::storage::primitives::cuckoo_filter::CuckooFilter;
+use crate::storage::primitives::hyperloglog::HyperLogLog;
+use crate::storage::SegmentManager;
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reddb_types::encoding::hex;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 
 #[path = "vcs_probabilistic.rs"]
 mod vcs;
@@ -82,9 +89,9 @@ fn probabilistic_write<'a, T>(lock: &'a RwLock<T>, _name: &str) -> RwLockWriteGu
     lock.write()
 }
 
-fn sketches_state_collection_contract() -> crate::physical::CollectionContract {
+fn sketches_state_collection_contract() -> CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: SKETCHES_STATE_COLLECTION.to_string(),
         description: Some("Internal replicated state backing red.sketches (ADR 0087)".into()),
         declared_model: crate::catalog::CollectionModel::KV,
@@ -136,9 +143,7 @@ impl RedDBRuntime {
             let mut hlls =
                 probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
             for entry in entries {
-                let Some(hll) =
-                    crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(entry.bytes)
-                else {
+                let Some(hll) = HyperLogLog::from_bytes(entry.bytes) else {
                     crate::bail!(Internal, "invalid persisted HLL state for '{}'", entry.name);
                 };
                 self.mark_sketch_unsaved(PROB_WAL_KIND_HLL, &entry.name);
@@ -157,17 +162,13 @@ impl RedDBRuntime {
                 "probabilistic sketch store",
             );
             for entry in entries {
-                let sketch =
-                    crate::storage::primitives::count_min_sketch::CountMinSketch::from_bytes(
-                        &entry.bytes,
+                let sketch = CountMinSketch::from_bytes(&entry.bytes).ok_or_else(|| {
+                    crate::err!(
+                        Internal,
+                        "invalid persisted SKETCH state for '{}'",
+                        entry.name
                     )
-                    .ok_or_else(|| {
-                        crate::err!(
-                            Internal,
-                            "invalid persisted SKETCH state for '{}'",
-                            entry.name
-                        )
-                    })?;
+                })?;
                 self.mark_sketch_unsaved(PROB_WAL_KIND_SKETCH, &entry.name);
                 sketches.insert(entry.name, sketch);
             }
@@ -184,10 +185,7 @@ impl RedDBRuntime {
                 "probabilistic filter store",
             );
             for entry in entries {
-                let filter = crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(
-                    &entry.bytes,
-                )
-                .ok_or_else(|| {
+                let filter = CuckooFilter::from_bytes(&entry.bytes).ok_or_else(|| {
                     crate::err!(
                         Internal,
                         "invalid persisted FILTER state for '{}'",
@@ -206,14 +204,14 @@ impl RedDBRuntime {
     fn load_probabilistic_collection_states(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
-        let mut stored = std::collections::BTreeSet::new();
+        let mut stored = BTreeSet::new();
         if let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) {
             let mut latest_by_name: std::collections::BTreeMap<
                 String,
                 ((u64, u64, u64), String, Option<Vec<u8>>),
             > = std::collections::BTreeMap::new();
             manager.try_for_each_entity(usize::MAX, |entity| {
-                if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
+                if !SegmentManager::scan_entity_visible(None, entity) {
                     return true;
                 }
                 let EntityData::Row(row) = &entity.data else {
@@ -235,10 +233,10 @@ impl RedDBRuntime {
                 let order_key = (version, id & ((1u64 << 48) - 1), id);
                 let entry = latest_by_name.entry(name.to_string());
                 match entry {
-                    std::collections::btree_map::Entry::Vacant(slot) => {
+                    Entry::Vacant(slot) => {
                         slot.insert((order_key, kind.to_string(), payload));
                     }
-                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    Entry::Occupied(mut slot) => {
                         if order_key > slot.get().0 {
                             slot.insert((order_key, kind.to_string(), payload));
                         }
@@ -272,7 +270,7 @@ impl RedDBRuntime {
             };
             let mut latest: Option<((u64, u64, u64), String, Vec<u8>)> = None;
             manager.try_for_each_entity(usize::MAX, |entity| {
-                if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
+                if !SegmentManager::scan_entity_visible(None, entity) {
                     return true;
                 }
                 let EntityData::Row(row) = &entity.data else {
@@ -353,9 +351,7 @@ impl RedDBRuntime {
     fn install_probabilistic_state(&self, kind: &str, name: &str, bytes: Option<&[u8]>) {
         match (kind, bytes) {
             ("hll", Some(raw)) => {
-                if let Some(hll) =
-                    crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(raw.to_vec())
-                {
+                if let Some(hll) = HyperLogLog::from_bytes(raw.to_vec()) {
                     let mut hlls = probabilistic_write(
                         &self.inner.probabilistic.hlls,
                         "probabilistic HLL store",
@@ -369,9 +365,7 @@ impl RedDBRuntime {
                 hlls.remove(name);
             }
             ("sketch", Some(raw)) => {
-                if let Some(sketch) =
-                    crate::storage::primitives::count_min_sketch::CountMinSketch::from_bytes(raw)
-                {
+                if let Some(sketch) = CountMinSketch::from_bytes(raw) {
                     let mut sketches = probabilistic_write(
                         &self.inner.probabilistic.sketches,
                         "probabilistic sketch store",
@@ -387,9 +381,7 @@ impl RedDBRuntime {
                 sketches.remove(name);
             }
             ("filter", Some(raw)) => {
-                if let Some(filter) =
-                    crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(raw)
-                {
+                if let Some(filter) = CuckooFilter::from_bytes(raw) {
                     let mut filters = probabilistic_write(
                         &self.inner.probabilistic.filters,
                         "probabilistic filter store",
@@ -586,8 +578,7 @@ impl RedDBRuntime {
         else {
             return Ok(Vec::new());
         };
-        let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> =
-            std::collections::HashMap::new();
+        let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> = HashMap::new();
         manager.try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
                 return true;
@@ -1009,7 +1000,7 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .take_replayed_probabilistic_deltas();
-        let mut reset_at = std::collections::HashMap::new();
+        let mut reset_at = HashMap::new();
         for (index, (kind, operation, name, _)) in deltas.iter().enumerate() {
             if matches!(*operation, PROB_WAL_OP_SNAPSHOT | PROB_WAL_OP_DROP) {
                 reset_at.insert((*kind, name.clone()), index);
@@ -1063,7 +1054,7 @@ impl RedDBRuntime {
         if let Some(reason) = self.inner.probabilistic.left_out.lock().take() {
             return Err(RedDBError::Internal(reason));
         }
-        let mut touched = std::collections::BTreeSet::new();
+        let mut touched = BTreeSet::new();
         for (kind, _, name, _) in deltas {
             crate::bail_if!(
                 !matches!(
@@ -1090,8 +1081,7 @@ impl RedDBRuntime {
         match (kind, operation) {
             (PROB_WAL_KIND_HLL, PROB_WAL_OP_SNAPSHOT) => {
                 let bytes = single_probabilistic_operand(operands, "HLL snapshot")?;
-                let hll = crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(bytes)
-                    .ok_or_else(|| {
+                let hll = HyperLogLog::from_bytes(bytes).ok_or_else(|| {
                     crate::err!(Internal, "invalid WAL HLL snapshot for '{name}'")
                 })?;
                 let mut hlls =
@@ -1114,13 +1104,9 @@ impl RedDBRuntime {
             }
             (PROB_WAL_KIND_SKETCH, PROB_WAL_OP_SNAPSHOT) => {
                 let bytes = single_probabilistic_operand(operands, "SKETCH snapshot")?;
-                let sketch =
-                    crate::storage::primitives::count_min_sketch::CountMinSketch::from_bytes(
-                        &bytes,
-                    )
-                    .ok_or_else(|| {
-                        crate::err!(Internal, "invalid WAL SKETCH snapshot for '{name}'")
-                    })?;
+                let sketch = CountMinSketch::from_bytes(&bytes).ok_or_else(|| {
+                    crate::err!(Internal, "invalid WAL SKETCH snapshot for '{name}'")
+                })?;
                 let mut sketches = probabilistic_write(
                     &self.inner.probabilistic.sketches,
                     "probabilistic sketch store",
@@ -1146,11 +1132,9 @@ impl RedDBRuntime {
             }
             (PROB_WAL_KIND_FILTER, PROB_WAL_OP_SNAPSHOT) => {
                 let bytes = single_probabilistic_operand(operands, "FILTER snapshot")?;
-                let filter =
-                    crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(&bytes)
-                        .ok_or_else(|| {
-                            crate::err!(Internal, "invalid WAL FILTER snapshot for '{name}'")
-                        })?;
+                let filter = CuckooFilter::from_bytes(&bytes).ok_or_else(|| {
+                    crate::err!(Internal, "invalid WAL FILTER snapshot for '{name}'")
+                })?;
                 let mut filters = probabilistic_write(
                     &self.inner.probabilistic.filters,
                     "probabilistic filter store",
@@ -1336,10 +1320,7 @@ impl RedDBRuntime {
                     }
                     crate::bail!(Query, "HLL '{}' already exists", name);
                 }
-                let hll = crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
-                    *precision,
-                )
-                .ok_or_else(|| {
+                let hll = HyperLogLog::with_precision(*precision).ok_or_else(|| {
                     crate::err!(
                         Query,
                         "HLL precision must be between 4 and 18, got {precision}"
@@ -1431,10 +1412,7 @@ impl RedDBRuntime {
                         .get(first_name)
                         .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", first_name))?;
                     let expected_precision = first.precision();
-                    let mut merged =
-                        crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
-                            expected_precision,
-                        )
+                    let mut merged = HyperLogLog::with_precision(expected_precision)
                         .expect("loaded HLL precision is valid");
                     for name in names {
                         let hll = hlls
@@ -1475,10 +1453,7 @@ impl RedDBRuntime {
                     .get(first_src)
                     .ok_or_else(|| crate::err!(NotFound, "HLL '{}' not found", first_src))?;
                 let expected_precision = first.precision();
-                let mut merged =
-                    crate::storage::primitives::hyperloglog::HyperLogLog::with_precision(
-                        expected_precision,
-                    )
+                let mut merged = HyperLogLog::with_precision(expected_precision)
                     .expect("loaded HLL precision is valid");
                 for src in sources {
                     let hll = hlls
@@ -1609,9 +1584,7 @@ impl RedDBRuntime {
                     "collection '{}' already exists",
                     name
                 );
-                let sketch = crate::storage::primitives::count_min_sketch::CountMinSketch::new(
-                    *width, *depth,
-                );
+                let sketch = CountMinSketch::new(*width, *depth);
                 if persist_legacy {
                     self.append_probabilistic_snapshot_delta(
                         PROB_WAL_KIND_SKETCH,
@@ -1690,10 +1663,7 @@ impl RedDBRuntime {
                 let first_src = sketches
                     .get(&sources[0])
                     .ok_or_else(|| crate::err!(NotFound, "SKETCH '{}' not found", sources[0]))?;
-                let mut merged = crate::storage::primitives::count_min_sketch::CountMinSketch::new(
-                    first_src.width(),
-                    first_src.depth(),
-                );
+                let mut merged = CountMinSketch::new(first_src.width(), first_src.depth());
                 for src in sources {
                     let sketch = sketches
                         .get(src)
@@ -1821,8 +1791,7 @@ impl RedDBRuntime {
                     "collection '{}' already exists",
                     name
                 );
-                let filter =
-                    crate::storage::primitives::cuckoo_filter::CuckooFilter::new(*capacity);
+                let filter = CuckooFilter::new(*capacity);
                 if persist_legacy {
                     self.append_probabilistic_snapshot_delta(
                         PROB_WAL_KIND_FILTER,

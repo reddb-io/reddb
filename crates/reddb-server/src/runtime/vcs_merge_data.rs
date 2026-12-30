@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::CollectionModel;
 use crate::storage::unified::store::RowPublication;
 use crate::storage::unified::{Metadata, MetadataValue};
 use reddb_engine::storage::entity::compute_entity_field_bloom;
@@ -385,9 +386,7 @@ fn plan_contexts(
             .is_some_and(|contract| {
                 matches!(
                     contract.declared_model,
-                    crate::catalog::CollectionModel::KV
-                        | crate::catalog::CollectionModel::CONFIG
-                        | crate::catalog::CollectionModel::VAULT
+                    CollectionModel::KV | CollectionModel::CONFIG | CollectionModel::VAULT
                 )
             })
         {
@@ -574,9 +573,7 @@ fn validate_collection_result(
     };
     let native_retirement = matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::Queue
-            | crate::catalog::CollectionModel::METRICS
-            | crate::catalog::CollectionModel::TIME_SERIES
+        CollectionModel::Queue | CollectionModel::METRICS | CollectionModel::TIME_SERIES
     );
     crate::bail_if!(
         contract.append_only

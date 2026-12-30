@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::failure_domain::SpreadLevel;
 
 fn same_grpc_authority(left: &str, right: &str) -> bool {
     fn authority(addr: &str) -> &str {
@@ -452,10 +453,7 @@ impl LiveClusterCoordinator {
                 filter,
                 &attempted,
                 &self.failure_domains.read(),
-                self.config
-                    .spread_key
-                    .as_ref()
-                    .map(crate::cluster::failure_domain::SpreadLevel::as_key),
+                self.config.spread_key.as_ref().map(SpreadLevel::as_key),
             ) else {
                 return attempted.is_empty();
             };

@@ -3,6 +3,16 @@ use super::function_access::{
     check_function_access, is_checked, readable_names, sweepable_hypertables,
 };
 use super::join_filter::resolve_runtime_field;
+use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::storage::ml::classifier::{LogisticRegression, MultinomialNaiveBayes};
+use crate::storage::timeseries::continuous_aggregate::RefreshPoint;
+use crate::storage::unified::entity::{EntityData, RowData, UnifiedEntity};
+use reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost;
+use reddb_engine::query::runtime::expression::RuntimeExpressionHost;
+use reddb_engine::query::runtime::field_resolution::DocumentSource;
+use reddb_engine::query::runtime::value_functions::ValueFunctionHost;
+use reddb_rql::ast::Projection;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -105,14 +115,14 @@ pub(super) fn evaluate_runtime_expr_with_db(
 pub(super) fn try_evaluate_projection_function(
     db: Option<&RedDB>,
     name: &str,
-    arguments: &[reddb_rql::ast::Projection],
+    arguments: &[Projection],
     source: &UnifiedRecord,
     tables: TableNames<'_>,
 ) -> crate::RedDBResult<Option<Value>> {
     if is_embed(name) {
         return super::join_filter::try_evaluate_embed(arguments, source);
     }
-    let projection = reddb_rql::ast::Projection::Function(
+    let projection = Projection::Function(
         name.split(':').next().unwrap_or(name).to_string(),
         arguments.to_vec(),
     );
@@ -294,19 +304,13 @@ pub(super) fn has_odd_value(
     odd && reddb_engine::query::runtime::expression::constants_can_fit(expr)
 }
 
-impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
-    for NativeExpressionHost<'_>
-{
-    fn document_source(
-        &self,
-    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
-        Some(
-            reddb_engine::query::runtime::field_resolution::DocumentSource {
-                record: self.record,
-                table_name: self.table_name,
-                table_alias: self.table_alias,
-            },
-        )
+impl FallibleRuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
+        Some(DocumentSource {
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+        })
     }
     type Error = crate::RedDBError;
     fn unevaluated(
@@ -438,10 +442,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 )
             });
         }
-        let result =
-            reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
-                self, name, args,
-            );
+        let result = RuntimeExpressionHost::evaluate_function(self, name, args);
         if result.is_none() {
             let message = match name {
                 "JSON_BUILD_OBJECT" => {
@@ -537,17 +538,13 @@ struct NativeExpressionHost<'a> {
     in_condition: bool,
     wrong_type: Cell<bool>,
 }
-impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
-    fn document_source(
-        &self,
-    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
-        Some(
-            reddb_engine::query::runtime::field_resolution::DocumentSource {
-                record: self.record,
-                table_name: self.table_name,
-                table_alias: self.table_alias,
-            },
-        )
+impl RuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
+        Some(DocumentSource {
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+        })
     }
 
     fn secret_query_input(&self, value: Value) -> Option<Value> {
@@ -885,15 +882,11 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             use crate::storage::ml::classifier::IncrementalClassifier;
             let (class, probs) = match kind.as_str() {
                 "nb" | "naive_bayes" => {
-                    let m = crate::storage::ml::classifier::MultinomialNaiveBayes::from_json(
-                        weights_json,
-                    )?;
+                    let m = MultinomialNaiveBayes::from_json(weights_json)?;
                     (m.predict(&features), m.predict_proba(&features))
                 }
                 _ => {
-                    let m = crate::storage::ml::classifier::LogisticRegression::from_json(
-                        weights_json,
-                    )?;
+                    let m = LogisticRegression::from_json(weights_json)?;
                     (m.predict(&features), m.predict_proba(&features))
                 }
             };
@@ -978,9 +971,7 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         dimensions: None,
         api_base,
     };
-    let transport = crate::runtime::ai::transport::AiTransport::new(
-        crate::runtime::ai::transport::AiTransportConfig::default(),
-    );
+    let transport = AiTransport::new(AiTransportConfig::default());
     let response = crate::runtime::ai::block_on_ai(async move {
         crate::ai::openai_embeddings_async(&transport, request).await
     })
@@ -1283,11 +1274,7 @@ pub(super) fn dispatch_ca_function_public(db: &RedDB, name: &str, args: &[Value]
     dispatch_ca_function(db, name, args)
 }
 
-fn ca_row_field<'a>(
-    row: &'a crate::storage::unified::entity::RowData,
-    schema: Option<&[String]>,
-    name: &str,
-) -> Option<&'a Value> {
+fn ca_row_field<'a>(row: &'a RowData, schema: Option<&[String]>, name: &str) -> Option<&'a Value> {
     if let Some(val) = row.get_field(name) {
         return Some(val);
     }
@@ -1312,13 +1299,10 @@ fn ca_value_as_f64(val: &Value) -> Option<f64> {
     }
 }
 
-fn ca_entity_timestamp_ns(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-    schema: Option<&[String]>,
-) -> Option<u64> {
+fn ca_entity_timestamp_ns(entity: &UnifiedEntity, schema: Option<&[String]>) -> Option<u64> {
     match &entity.data {
-        crate::storage::unified::entity::EntityData::TimeSeries(ts) => Some(ts.timestamp_ns),
-        crate::storage::unified::entity::EntityData::Row(row) => ca_row_field(row, schema, "ts")
+        EntityData::TimeSeries(ts) => Some(ts.timestamp_ns),
+        EntityData::Row(row) => ca_row_field(row, schema, "ts")
             .or_else(|| ca_row_field(row, schema, "timestamp"))
             .and_then(ca_value_as_u64_ts),
         _ => None,
@@ -1326,12 +1310,12 @@ fn ca_entity_timestamp_ns(
 }
 
 fn ca_entity_numeric_field(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     schema: Option<&[String]>,
     source_column: &str,
 ) -> Option<f64> {
     match &entity.data {
-        crate::storage::unified::entity::EntityData::TimeSeries(ts) => {
+        EntityData::TimeSeries(ts) => {
             if source_column == "*" {
                 Some(1.0)
             } else if source_column.eq_ignore_ascii_case("value") {
@@ -1352,7 +1336,7 @@ fn ca_entity_numeric_field(
                     .and_then(ca_value_as_f64)
             }
         }
-        crate::storage::unified::entity::EntityData::Row(row) => {
+        EntityData::Row(row) => {
             if source_column == "*" {
                 Some(1.0)
             } else {
@@ -1524,17 +1508,14 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             };
             let store = db.store();
             let read_limit = 16 * 1024 * 1024usize;
-            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            let cancel = QueryCancellationHandle::capture();
             if cancel.check().is_err() {
                 return Some(Value::Null);
             }
             let scan_source = |spec: &ContinuousAggregateSpec,
                                start: u64,
                                end: u64|
-             -> Result<
-                Vec<crate::storage::timeseries::continuous_aggregate::RefreshPoint>,
-                (),
-            > {
+             -> Result<Vec<RefreshPoint>, ()> {
                 let mut out = Vec::new();
                 let Some(mgr) = store.get_collection(&spec.source) else {
                     return Ok(out);
@@ -1568,12 +1549,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                             values.insert(col.alias.clone(), f);
                         }
                     }
-                    out.push(
-                        crate::storage::timeseries::continuous_aggregate::RefreshPoint {
-                            ts_ns: ts,
-                            values,
-                        },
-                    );
+                    out.push(RefreshPoint { ts_ns: ts, values });
                     true
                 });
                 crate::bail_if!(cancelled || scan_res.is_err(), ());
@@ -1931,14 +1907,14 @@ fn collect_vcs_ancestors(
     }
 }
 
-fn row_text_field(row: &crate::storage::unified::entity::RowData, field: &str) -> Option<String> {
+fn row_text_field(row: &RowData, field: &str) -> Option<String> {
     match row.get_field(field)? {
         Value::Text(value) => Some(value.to_string()),
         _ => None,
     }
 }
 
-fn row_u64_field(row: &crate::storage::unified::entity::RowData, field: &str) -> Option<u64> {
+fn row_u64_field(row: &RowData, field: &str) -> Option<u64> {
     match row.get_field(field)? {
         Value::UnsignedInteger(value) => Some(*value),
         Value::Integer(value) if *value >= 0 => Some(*value as u64),
@@ -1946,10 +1922,7 @@ fn row_u64_field(row: &crate::storage::unified::entity::RowData, field: &str) ->
     }
 }
 
-fn row_string_list_field(
-    row: &crate::storage::unified::entity::RowData,
-    field: &str,
-) -> Vec<String> {
+fn row_string_list_field(row: &RowData, field: &str) -> Vec<String> {
     match row.get_field(field) {
         Some(Value::Array(items)) => items
             .iter()
@@ -1971,7 +1944,7 @@ fn dispatch_builtin_function(name: &str, args: &[Value]) -> Option<Value> {
 }
 
 struct NativeValueFunctionHost;
-impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for NativeValueFunctionHost {
+impl ValueFunctionHost for NativeValueFunctionHost {
     fn current_unix_ms(&self) -> i64 {
         super::sql_transaction_timestamp_ms()
     }

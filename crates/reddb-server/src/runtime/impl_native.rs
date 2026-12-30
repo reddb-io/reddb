@@ -1,4 +1,10 @@
 use super::*;
+use crate::physical::ManifestEventKind;
+use crate::storage::unified::devx::NativeVectorArtifactBatchInspection;
+use crate::storage::unified::devx::{NativeVectorArtifactInspection, PhysicalAuthorityStatus};
+use crate::storage::unified::store::{NativeMetadataStateSummary, NativeVectorArtifactPageSummary};
+use crate::storage::NativeHeaderRepairPolicy;
+use std::collections::BTreeMap;
 
 impl RedDBRuntime {
     pub fn snapshots(&self) -> RedDBResult<Vec<SnapshotDescriptor>> {
@@ -69,7 +75,7 @@ impl RedDBRuntime {
             .ok_or_else(|| RedDBError::NotFound("native physical header".into()))
     }
 
-    pub fn native_collection_roots(&self) -> RedDBResult<std::collections::BTreeMap<String, u64>> {
+    pub fn native_collection_roots(&self) -> RedDBResult<BTreeMap<String, u64>> {
         self.inner
             .db
             .snapshot()
@@ -119,7 +125,7 @@ impl RedDBRuntime {
 
     pub fn native_vector_artifact_pages(
         &self,
-    ) -> RedDBResult<Vec<crate::storage::unified::store::NativeVectorArtifactPageSummary>> {
+    ) -> RedDBResult<Vec<NativeVectorArtifactPageSummary>> {
         self.inner
             .db
             .snapshot()
@@ -131,7 +137,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         artifact_kind: Option<&str>,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactInspection> {
+    ) -> RedDBResult<NativeVectorArtifactInspection> {
         self.inner
             .db
             .snapshot()
@@ -149,7 +155,7 @@ impl RedDBRuntime {
         &self,
         collection: &str,
         artifact_kind: Option<&str>,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactInspection> {
+    ) -> RedDBResult<NativeVectorArtifactInspection> {
         self.inner
             .db
             .snapshot()
@@ -165,7 +171,7 @@ impl RedDBRuntime {
 
     pub fn inspect_native_vector_artifacts(
         &self,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactBatchInspection> {
+    ) -> RedDBResult<NativeVectorArtifactBatchInspection> {
         self.inner
             .db
             .snapshot()
@@ -181,7 +187,7 @@ impl RedDBRuntime {
 
     pub fn warmup_native_vector_artifacts(
         &self,
-    ) -> RedDBResult<crate::storage::unified::devx::NativeVectorArtifactBatchInspection> {
+    ) -> RedDBResult<NativeVectorArtifactBatchInspection> {
         self.inner
             .db
             .snapshot()
@@ -203,13 +209,9 @@ impl RedDBRuntime {
             .native_header_repair_policy()
             .ok_or_else(|| RedDBError::NotFound("native physical header repair policy".into()))?;
         Ok(match policy {
-            crate::storage::NativeHeaderRepairPolicy::InSync => "in_sync",
-            crate::storage::NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
-                "repair_native_from_metadata"
-            }
-            crate::storage::NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
-                "native_ahead_of_metadata"
-            }
+            NativeHeaderRepairPolicy::InSync => "in_sync",
+            NativeHeaderRepairPolicy::RepairNativeFromMetadata => "repair_native_from_metadata",
+            NativeHeaderRepairPolicy::NativeAheadOfMetadata => "native_ahead_of_metadata",
         }
         .to_string())
     }
@@ -222,13 +224,9 @@ impl RedDBRuntime {
             .repair_native_header_from_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(match policy {
-            crate::storage::NativeHeaderRepairPolicy::InSync => "in_sync",
-            crate::storage::NativeHeaderRepairPolicy::RepairNativeFromMetadata => {
-                "repair_native_from_metadata"
-            }
-            crate::storage::NativeHeaderRepairPolicy::NativeAheadOfMetadata => {
-                "native_ahead_of_metadata"
-            }
+            NativeHeaderRepairPolicy::InSync => "in_sync",
+            NativeHeaderRepairPolicy::RepairNativeFromMetadata => "repair_native_from_metadata",
+            NativeHeaderRepairPolicy::NativeAheadOfMetadata => "native_ahead_of_metadata",
         }
         .to_string())
     }
@@ -249,9 +247,7 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
 
-    pub fn native_metadata_state_summary(
-        &self,
-    ) -> RedDBResult<crate::storage::unified::store::NativeMetadataStateSummary> {
+    pub fn native_metadata_state_summary(&self) -> RedDBResult<NativeMetadataStateSummary> {
         self.inner
             .db
             .snapshot()
@@ -259,9 +255,7 @@ impl RedDBRuntime {
             .ok_or_else(|| RedDBError::NotFound("native metadata state".into()))
     }
 
-    pub fn physical_authority_status(
-        &self,
-    ) -> crate::storage::unified::devx::PhysicalAuthorityStatus {
+    pub fn physical_authority_status(&self) -> PhysicalAuthorityStatus {
         self.inner.db.snapshot().physical_authority_status()
     }
 
@@ -301,10 +295,10 @@ impl RedDBRuntime {
                     collection: event.collection,
                     object_key: event.object_key,
                     kind: match event.kind.as_str() {
-                        "insert" => crate::physical::ManifestEventKind::Insert,
-                        "update" => crate::physical::ManifestEventKind::Update,
-                        "remove" => crate::physical::ManifestEventKind::Remove,
-                        _ => crate::physical::ManifestEventKind::Checkpoint,
+                        "insert" => ManifestEventKind::Insert,
+                        "update" => ManifestEventKind::Update,
+                        "remove" => ManifestEventKind::Remove,
+                        _ => ManifestEventKind::Checkpoint,
                     },
                     block: crate::physical::BlockReference {
                         index: event.block_index,
@@ -332,10 +326,10 @@ impl RedDBRuntime {
             let kind = normalize_graph_token(kind);
             events.retain(|event| {
                 normalize_graph_token(match event.kind {
-                    crate::physical::ManifestEventKind::Insert => "insert",
-                    crate::physical::ManifestEventKind::Update => "update",
-                    crate::physical::ManifestEventKind::Remove => "remove",
-                    crate::physical::ManifestEventKind::Checkpoint => "checkpoint",
+                    ManifestEventKind::Insert => "insert",
+                    ManifestEventKind::Update => "update",
+                    ManifestEventKind::Remove => "remove",
+                    ManifestEventKind::Checkpoint => "checkpoint",
                 }) == kind
             });
         }
@@ -345,7 +339,7 @@ impl RedDBRuntime {
         Ok(events)
     }
 
-    pub fn collection_roots(&self) -> RedDBResult<std::collections::BTreeMap<String, u64>> {
+    pub fn collection_roots(&self) -> RedDBResult<BTreeMap<String, u64>> {
         if let Some(metadata) = self.inner.db.snapshot().physical_metadata() {
             return Ok(metadata.superblock.collection_roots);
         }

@@ -1,4 +1,6 @@
 use super::*;
+use crate::storage::query::evaluator::EvalError;
+use reddb_engine::query::runtime::projection::ProjectionHost;
 
 pub(in crate::runtime) fn project_runtime_record(
     source: &UnifiedRecord,
@@ -77,13 +79,13 @@ struct RuntimeProjectionHost<'a> {
     table_name: Option<&'a str>,
     table_alias: Option<&'a str>,
 }
-impl reddb_engine::query::runtime::projection::ProjectionHost for RuntimeProjectionHost<'_> {
+impl ProjectionHost for RuntimeProjectionHost<'_> {
     type Error = crate::RedDBError;
     fn evaluate_expression(
         &self,
         expression: &reddb_rql::ast::Expr,
         source: &UnifiedRecord,
-    ) -> Result<Value, crate::storage::query::evaluator::EvalError> {
+    ) -> Result<Value, EvalError> {
         let row = RecordRow {
             db: self.db,
             record: source,
@@ -141,12 +143,7 @@ impl reddb_engine::query::runtime::projection::ProjectionHost for RuntimeProject
         sensitive: bool,
     ) -> Self::Error {
         crate::RedDBError::Query(
-            if sensitive
-                && !matches!(
-                    &error,
-                    crate::storage::query::evaluator::EvalError::ReadLimitExceeded { .. }
-                )
-            {
+            if sensitive && !matches!(&error, EvalError::ReadLimitExceeded { .. }) {
                 "secret expression evaluation failed".into()
             } else {
                 error.to_string()

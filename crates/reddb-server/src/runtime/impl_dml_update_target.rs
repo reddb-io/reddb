@@ -1,6 +1,8 @@
 use super::impl_dml::{CompiledUpdatePlan, MaterializedUpdateAssignments};
 use super::impl_dml_update_analysis::expr_references_update_column;
 use super::*;
+use crate::catalog::SchemaMode;
+use crate::physical::{CollectionContract, ContractOrigin};
 use reddb_rql::ast::UpdateTarget;
 
 pub(super) fn ensure_graph_identity_update_target_allowed(query: &UpdateQuery) -> RedDBResult<()> {
@@ -104,15 +106,10 @@ pub(super) fn ensure_update_target_contract(
     )))
 }
 
-pub(super) fn update_target_contract_is_advisory(
-    contract: &crate::physical::CollectionContract,
-) -> bool {
+pub(super) fn update_target_contract_is_advisory(contract: &CollectionContract) -> bool {
     matches!(
         (&contract.origin, &contract.schema_mode),
-        (
-            crate::physical::ContractOrigin::Implicit,
-            crate::catalog::SchemaMode::Dynamic,
-        )
+        (ContractOrigin::Implicit, SchemaMode::Dynamic,)
     )
 }
 
@@ -169,10 +166,7 @@ pub(super) fn ensure_graph_insert_contract(
     if let Some(contract) = contract {
         let advisory_implicit_dynamic = matches!(
             (&contract.origin, &contract.schema_mode),
-            (
-                crate::physical::ContractOrigin::Implicit,
-                crate::catalog::SchemaMode::Dynamic,
-            )
+            (ContractOrigin::Implicit, SchemaMode::Dynamic,)
         );
         if advisory_implicit_dynamic
             || contract.declared_model == crate::catalog::CollectionModel::GRAPH
@@ -189,7 +183,7 @@ pub(super) fn ensure_graph_insert_contract(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    db.save_collection_contract(crate::physical::CollectionContract {
+    db.save_collection_contract(CollectionContract {
         name: collection.to_string(),
         declared_model: crate::catalog::CollectionModel::GRAPH,
         schema_mode: crate::catalog::SchemaMode::Dynamic,

@@ -1,6 +1,17 @@
+use crate::auth::registry::ConfigRegistryEntry;
+use crate::cluster::{BootstrapDisposition, VaultBootstrapPlan};
+use crate::runtime::config_watcher::ConfigWatcher;
+use crate::runtime::query_audit::QueryAuditConfig;
+use crate::storage::backend::AtomicHttpBackend;
+use crate::storage::backend::{HttpBackend, HttpBackendConfig, S3Backend, S3Config};
+use crate::storage::layout::LogDestination;
+use crate::storage::{DeployProfile, StoragePackaging};
+use crate::telemetry::operator_event::OperatorEvent;
+use crate::telemetry::{LogFormat, TelemetryConfig, TelemetryGuard};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -110,7 +121,7 @@ pub struct ServerCommandConfig {
     pub vault: bool,
     pub no_auth: bool,
     pub workers: Option<usize>,
-    pub telemetry: Option<crate::telemetry::TelemetryConfig>,
+    pub telemetry: Option<TelemetryConfig>,
     pub http_limits_cli: crate::server::HttpLimitsCliInput,
     pub ui: bool,
     pub ui_dir: Option<PathBuf>,
@@ -177,9 +188,7 @@ impl SystemdServiceConfig {
     }
 }
 
-pub fn default_telemetry_for_path(
-    path: Option<&std::path::Path>,
-) -> crate::telemetry::TelemetryConfig {
+pub fn default_telemetry_for_path(path: Option<&std::path::Path>) -> TelemetryConfig {
     let log_dir = match path {
         Some(p) => p
             .parent()
@@ -187,14 +196,14 @@ pub fn default_telemetry_for_path(
             .or_else(|| Some(std::path::PathBuf::from("./logs"))),
         None => None,
     };
-    crate::telemetry::TelemetryConfig {
+    TelemetryConfig {
         log_dir,
         file_prefix: "reddb.log".into(),
         level_filter: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
         format: if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-            crate::telemetry::LogFormat::Pretty
+            LogFormat::Pretty
         } else {
-            crate::telemetry::LogFormat::Json
+            LogFormat::Json
         },
         rotation_keep_days: 14,
         service_name: "reddb",
@@ -237,15 +246,12 @@ fn apply_server_volume_paths(options: &mut RedDBOptions) {
         return;
     }
     options.scratch_dir = Some(reddb_file::host::server_scratch_dir_for(&data_path));
-    let embedded_single_file = options.storage_profile.deploy_profile
-        == crate::storage::DeployProfile::Embedded
-        && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+    let embedded_single_file = options.storage_profile.deploy_profile == DeployProfile::Embedded
+        && options.storage_profile.packaging == StoragePackaging::SingleFile;
     if embedded_single_file && options.layout_overrides.logs.audit_log.is_none() {
-        options.layout_overrides.logs.audit_log = Some(
-            crate::storage::layout::LogDestination::File(reddb_file::layout::audit_log_path_in(
-                &reddb_file::layout::support_dir_for(&data_path),
-            )),
-        );
+        options.layout_overrides.logs.audit_log = Some(LogDestination::File(
+            reddb_file::layout::audit_log_path_in(&reddb_file::layout::support_dir_for(&data_path)),
+        ));
     }
 }
 
@@ -354,7 +360,7 @@ impl ServerCommandConfig {
         }
         if preset == PRESET_REGULATED {
             options.control_events.compliance_mode = true;
-            options.query_audit = crate::runtime::query_audit::QueryAuditConfig::regulated();
+            options.query_audit = QueryAuditConfig::regulated();
         }
         let backend = match crate::backup_bootstrap::from_env(|k| std::env::var(k).ok()) {
             Err(msg) => {
@@ -389,16 +395,15 @@ impl ServerCommandConfig {
         );
         let path_absent = self.path.as_ref().is_some_and(|path| !path.exists());
         let embedded_single_file = options.storage_profile.deploy_profile
-            == crate::storage::DeployProfile::Embedded
-            && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
+            == DeployProfile::Embedded
+            && options.storage_profile.packaging == StoragePackaging::SingleFile;
         if options.auth.vault_enabled && path_absent && embedded_single_file && create_if_missing {
             crate::bail_if!(!bootstrap_intent_present && options.supports_disk_residency(), "vault requires a paged database with an existing vault or explicit bootstrap credentials".into());
             if bootstrap_intent_present {
                 if !(options.bounded_disk_residency
                     || (options.automatic_disk_residency && options.supports_disk_residency()))
                 {
-                    options.storage_profile.packaging =
-                        crate::storage::StoragePackaging::OperationalDirectory;
+                    options.storage_profile.packaging = StoragePackaging::OperationalDirectory;
                 }
                 tracing::info!(
                     target: "reddb::bootstrap",
@@ -670,7 +675,7 @@ fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap
 
     #[cfg(feature = "backend-s3")]
     {
-        let s3_cfg = crate::storage::backend::S3Config {
+        let s3_cfg = S3Config {
             endpoint: cfg.endpoint.clone(),
             bucket: cfg.bucket.clone(),
             key_prefix: cfg.prefix.clone(),
@@ -679,7 +684,7 @@ fn apply_backup_config(options: &mut RedDBOptions, cfg: &crate::backup_bootstrap
             region: cfg.region.clone(),
             path_style: true,
         };
-        let mut backend = crate::storage::backend::S3Backend::new(s3_cfg);
+        let mut backend = S3Backend::new(s3_cfg);
         if let Some(path) = &cfg.credentials_file {
             backend = backend.with_credentials_file(path);
         }
@@ -742,7 +747,7 @@ fn spawn_backup_tasks_if_configured(
         .unwrap_or(0);
     options.remote_backend.as_ref()?;
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
     if pause_on_lag_secs > 0 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -853,7 +858,7 @@ fn spawn_backup_tasks_if_configured(
 }
 
 pub struct BackupTasksHandle {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     _checkpoint_handle: Option<thread::JoinHandle<()>>,
     _archiver_handle: Option<thread::JoinHandle<()>>,
     _lag_monitor_handle: Option<thread::JoinHandle<()>>,
@@ -861,18 +866,14 @@ pub struct BackupTasksHandle {
 
 impl Drop for BackupTasksHandle {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, Ordering::Release);
     }
 }
 
-fn periodic_loop<F: FnMut()>(
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    interval: Duration,
-    mut tick: F,
-) {
+fn periodic_loop<F: FnMut()>(stop: Arc<AtomicBool>, interval: Duration, mut tick: F) {
     let wake = Duration::from_secs(1);
     let mut elapsed = Duration::ZERO;
-    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) {
         thread::sleep(wake);
         elapsed += wake;
         if elapsed >= interval {
@@ -916,7 +917,7 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                     let remote_key = env_nonempty("RED_REMOTE_KEY")
                         .or_else(|| env_nonempty("REDDB_REMOTE_KEY"))
                         .unwrap_or_else(|| reddb_file::remote_database_key("clusters/dev"));
-                    let backend = Arc::new(crate::storage::backend::S3Backend::new(config));
+                    let backend = Arc::new(S3Backend::new(config));
                     options.remote_backend = Some(backend.clone());
                     options.remote_backend_atomic = Some(backend);
                     options.remote_key = Some(remote_key);
@@ -1010,8 +1011,7 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                     .or_else(|| env_nonempty("REDDB_HTTP_BACKEND_AUTH_HEADER"))
             };
 
-            let mut config =
-                crate::storage::backend::HttpBackendConfig::new(base_url).with_prefix(prefix);
+            let mut config = HttpBackendConfig::new(base_url).with_prefix(prefix);
             if let Some(auth) = auth_header {
                 config = config.with_auth_header(auth);
             }
@@ -1020,7 +1020,7 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 || env_truthy("REDDB_HTTP_BACKEND_CONDITIONAL_WRITES");
             config = config.with_conditional_writes(conditional_writes);
             if conditional_writes {
-                match crate::storage::backend::AtomicHttpBackend::try_new(config.clone()) {
+                match AtomicHttpBackend::try_new(config.clone()) {
                     Ok(atomic) => {
                         let atomic_arc = Arc::new(atomic);
                         options.remote_backend = Some(atomic_arc.clone());
@@ -1028,13 +1028,11 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "AtomicHttpBackend init failed; falling back to plain HTTP (no CAS)");
-                        options.remote_backend =
-                            Some(Arc::new(crate::storage::backend::HttpBackend::new(config)));
+                        options.remote_backend = Some(Arc::new(HttpBackend::new(config)));
                     }
                 }
             } else {
-                options.remote_backend =
-                    Some(Arc::new(crate::storage::backend::HttpBackend::new(config)));
+                options.remote_backend = Some(Arc::new(HttpBackend::new(config)));
             }
             options.remote_key = env_nonempty("RED_REMOTE_KEY")
                 .or_else(|| env_nonempty("REDDB_REMOTE_KEY"))
@@ -1070,7 +1068,7 @@ fn env_s3_secret(suffix: &str) -> Option<String> {
 }
 
 #[cfg(feature = "backend-s3")]
-fn s3_config_from_env() -> Option<crate::storage::backend::S3Config> {
+fn s3_config_from_env() -> Option<S3Config> {
     let endpoint = env_s3("ENDPOINT")?;
     let bucket = env_s3("BUCKET")?;
     let access_key = env_s3_secret("ACCESS_KEY")?;
@@ -1082,7 +1080,7 @@ fn s3_config_from_env() -> Option<crate::storage::backend::S3Config> {
     let path_style = env_s3("PATH_STYLE")
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(true);
-    Some(crate::storage::backend::S3Config {
+    Some(S3Config {
         endpoint,
         bucket,
         key_prefix,
@@ -1495,7 +1493,7 @@ async fn spawn_lifecycle_signal_handler(runtime: RedDBRuntime) {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "graceful shutdown failed");
-                        crate::telemetry::operator_event::OperatorEvent::ShutdownForced {
+                        OperatorEvent::ShutdownForced {
                             reason: format!("graceful shutdown failed: {err}"),
                         }
                         .emit_global();
@@ -1680,44 +1678,23 @@ fn resolve_wire_tls_config(
 fn build_runtime_and_auth_store(
     config: &ServerCommandConfig,
     db_options: RedDBOptions,
-) -> Result<
-    (
-        RedDBRuntime,
-        Arc<AuthStore>,
-        Option<crate::telemetry::TelemetryGuard>,
-    ),
-    String,
-> {
+) -> Result<(RedDBRuntime, Arc<AuthStore>, Option<TelemetryGuard>), String> {
     build_runtime_with_bootstrap(db_options, config.telemetry.clone(), &config.bootstrap)
 }
 
 pub(crate) fn build_runtime_with_telemetry(
     db_options: RedDBOptions,
-    cli_telemetry: Option<crate::telemetry::TelemetryConfig>,
-) -> Result<
-    (
-        RedDBRuntime,
-        Arc<AuthStore>,
-        Option<crate::telemetry::TelemetryGuard>,
-    ),
-    String,
-> {
+    cli_telemetry: Option<TelemetryConfig>,
+) -> Result<(RedDBRuntime, Arc<AuthStore>, Option<TelemetryGuard>), String> {
     let bootstrap = BootstrapConfig::default();
     build_runtime_with_bootstrap(db_options, cli_telemetry, &bootstrap)
 }
 
 fn build_runtime_with_bootstrap(
     db_options: RedDBOptions,
-    cli_telemetry: Option<crate::telemetry::TelemetryConfig>,
+    cli_telemetry: Option<TelemetryConfig>,
     bootstrap: &BootstrapConfig,
-) -> Result<
-    (
-        RedDBRuntime,
-        Arc<AuthStore>,
-        Option<crate::telemetry::TelemetryGuard>,
-    ),
-    String,
-> {
+) -> Result<(RedDBRuntime, Arc<AuthStore>, Option<TelemetryGuard>), String> {
     crate::utils::check_secret_files(false)?;
     crate::utils::check_protecting_switches()?;
     crate::utils::guarding_secret("RED_ADMIN_TOKEN");
@@ -1729,7 +1706,7 @@ fn build_runtime_with_bootstrap(
     let lease_boot = crate::runtime::lease_loop::prepare_lease_loop_if_required(&mut db_options)
         .map_err(|err| {
             let msg = err.to_string();
-            crate::telemetry::operator_event::OperatorEvent::StartupFailed {
+            OperatorEvent::StartupFailed {
                 phase: "lease_prepare".into(),
                 error: msg.clone(),
             }
@@ -1744,7 +1721,7 @@ fn build_runtime_with_bootstrap(
     let log_while_opening = crate::telemetry::log_while_opening(&telemetry);
     let runtime = RedDBRuntime::with_options(db_options.clone()).map_err(|err| {
         let msg = err.to_string();
-        crate::telemetry::operator_event::OperatorEvent::StartupFailed {
+        OperatorEvent::StartupFailed {
             phase: "runtime_construction".into(),
             error: msg.clone(),
         }
@@ -1753,7 +1730,7 @@ fn build_runtime_with_bootstrap(
     })?;
     crate::runtime::lease_loop::start_prepared_lease_loop(&runtime, lease_boot).map_err(|err| {
         let msg = err.to_string();
-        crate::telemetry::operator_event::OperatorEvent::StartupFailed {
+        OperatorEvent::StartupFailed {
             phase: "lease_loop".into(),
             error: msg.clone(),
         }
@@ -1777,11 +1754,8 @@ fn build_runtime_with_bootstrap(
     {
         let config_path = crate::runtime::config_overlay::config_file_path();
         let watcher_runtime = runtime.clone();
-        crate::runtime::config_watcher::ConfigWatcher::with_store_provider(
-            config_path,
-            move || watcher_runtime.db().store(),
-        )
-        .spawn();
+        ConfigWatcher::with_store_provider(config_path, move || watcher_runtime.db().store())
+            .spawn();
     }
     let merged = merge_telemetry_with_config(telemetry, &runtime);
     drop(log_while_opening);
@@ -1848,25 +1822,25 @@ fn build_runtime_with_bootstrap(
     )?;
     let vault_plan = crate::cluster::plan_vault_bootstrap(disposition);
     match disposition {
-        crate::cluster::BootstrapDisposition::SkipDevBypass => {
-            debug_assert_eq!(vault_plan, crate::cluster::VaultBootstrapPlan::SkipNoVault);
+        BootstrapDisposition::SkipDevBypass => {
+            debug_assert_eq!(vault_plan, VaultBootstrapPlan::SkipNoVault);
             eprintln!("{NO_AUTH_WARNING}");
             tracing::warn!("{NO_AUTH_WARNING}");
         }
-        crate::cluster::BootstrapDisposition::AlreadyComplete => {
+        BootstrapDisposition::AlreadyComplete => {
             debug_assert_eq!(
                 vault_plan,
-                crate::cluster::VaultBootstrapPlan::OpenClusterGlobalStore {
+                VaultBootstrapPlan::OpenClusterGlobalStore {
                     consume_secret_inputs: false,
                 }
             );
             apply_preset_from_config(&runtime, &auth_store, bootstrap)?;
             tracing::info!("bootstrap already completed, unsealing existing cluster auth store");
         }
-        crate::cluster::BootstrapDisposition::ProceedLocal => {
+        BootstrapDisposition::ProceedLocal => {
             debug_assert_eq!(
                 vault_plan,
-                crate::cluster::VaultBootstrapPlan::OpenClusterGlobalStore {
+                VaultBootstrapPlan::OpenClusterGlobalStore {
                     consume_secret_inputs: true,
                 }
             );
@@ -1880,9 +1854,7 @@ fn build_runtime_with_bootstrap(
     if !(auth_store.is_enabled() && auth_store.config().require_auth) {
         let path = crate::runtime::config_overlay::config_file_path();
         let store = runtime.db().store();
-        if disposition != crate::cluster::BootstrapDisposition::SkipDevBypass
-            && was_set_up_with_login(&store)
-        {
+        if disposition != BootstrapDisposition::SkipDevBypass && was_set_up_with_login(&store) {
             tracing::warn!("{LOGIN_NO_LONGER_REQUIRED_WARNING}");
         }
         if let Some((setting, place)) =
@@ -2571,8 +2543,8 @@ fn regulated_registry_entry(
     required_resource: &str,
     evidence_requirement: crate::auth::registry::EvidenceRequirement,
     updated_at_ms: u128,
-) -> crate::auth::registry::ConfigRegistryEntry {
-    crate::auth::registry::ConfigRegistryEntry {
+) -> ConfigRegistryEntry {
+    ConfigRegistryEntry {
         id: id.to_string(),
         version: 1,
         resource_type: resource_type.to_string(),
@@ -2619,7 +2591,7 @@ fn persist_bootstrap_state(
 pub(crate) fn merge_telemetry_with_config(
     mut cli: crate::telemetry::TelemetryConfig,
     runtime: &RedDBRuntime,
-) -> crate::telemetry::TelemetryConfig {
+) -> TelemetryConfig {
     use reddb_types::Value;
 
     let store = runtime.db().store();
@@ -2631,7 +2603,7 @@ pub(crate) fn merge_telemetry_with_config(
     }
     if !cli.format_explicit {
         if let Some(Value::Text(v)) = store.get_config("logging.format") {
-            if let Some(parsed) = crate::telemetry::LogFormat::parse(&v) {
+            if let Some(parsed) = LogFormat::parse(&v) {
                 cli.format = parsed;
             }
         }

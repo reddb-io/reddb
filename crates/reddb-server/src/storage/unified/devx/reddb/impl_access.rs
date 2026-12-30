@@ -1,4 +1,12 @@
 use super::*;
+use crate::runtime::vector_turbo_kind::TurboCollectionState;
+use crate::storage::doc_bitmap_cache::DocBitmapCache;
+use crate::storage::engine::vector_sq8::VectorSq8Cache;
+use crate::storage::engine::DistanceResult;
+use crate::storage::ml::{MlRuntime, SemanticCache, SemanticCacheConfig};
+use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine;
+use crate::storage::timeseries::HypertableRegistry;
+use std::collections::HashMap;
 
 pub(crate) struct NativeArtifactBuild {
     pub records: Vec<(NativeVectorArtifactSummary, Vec<u8>)>,
@@ -1295,7 +1303,7 @@ impl RedDB {
     fn hnsw_results_to_similar(
         &self,
         collection: &str,
-        results: &[crate::storage::engine::DistanceResult],
+        results: &[DistanceResult],
     ) -> Vec<SimilarResult> {
         results
             .iter()
@@ -1388,16 +1396,9 @@ impl RedDB {
 
     pub(crate) fn turbo_collections(
         &self,
-    ) -> &Arc<
-        parking_lot::Mutex<
-            std::collections::HashMap<
-                String,
-                Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>,
-            >,
-        >,
-    > {
+    ) -> &Arc<parking_lot::Mutex<HashMap<String, Arc<TurboCollectionState>>>> {
         self.turbo_collections
-            .get_or_init(|| Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())))
+            .get_or_init(|| Arc::new(parking_lot::Mutex::new(HashMap::new())))
     }
 
     pub(crate) fn refresh_turbo_vector(&self, collection: &str, entity: &UnifiedEntity) {
@@ -1413,10 +1414,7 @@ impl RedDB {
         }
     }
 
-    pub(crate) fn turbo_state(
-        &self,
-        collection: &str,
-    ) -> Option<Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>> {
+    pub(crate) fn turbo_state(&self, collection: &str) -> Option<Arc<TurboCollectionState>> {
         if !crate::runtime::vector_turbo_kind::is_turbo_for_db(self, collection) {
             return None;
         }
@@ -1432,8 +1430,7 @@ impl RedDB {
         let metric = contract
             .vector_metric
             .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine);
-        let state =
-            Arc::new(crate::runtime::vector_turbo_kind::TurboCollectionState::new(dim, metric));
+        let state = Arc::new(TurboCollectionState::new(dim, metric));
         let mut guard = map.lock();
         let inserted_now = !guard.contains_key(collection);
         let entry = guard
@@ -1461,30 +1458,24 @@ impl RedDB {
         Some(handle)
     }
 
-    pub fn ml_runtime(&self) -> &crate::storage::ml::MlRuntime {
-        self.ml_runtime.get_or_init(|| {
-            crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(|_handle| {
-                Ok(String::new())
-            }))
-        })
+    pub fn ml_runtime(&self) -> &MlRuntime {
+        self.ml_runtime
+            .get_or_init(|| MlRuntime::in_memory(std::sync::Arc::new(|_handle| Ok(String::new()))))
     }
 
-    pub fn semantic_cache(&self) -> &Arc<crate::storage::ml::SemanticCache> {
-        self.semantic_cache.get_or_init(|| {
-            Arc::new(crate::storage::ml::SemanticCache::new(
-                crate::storage::ml::SemanticCacheConfig::default(),
-            ))
-        })
+    pub fn semantic_cache(&self) -> &Arc<SemanticCache> {
+        self.semantic_cache
+            .get_or_init(|| Arc::new(SemanticCache::new(SemanticCacheConfig::default())))
     }
 
-    pub fn hypertables(&self) -> &Arc<crate::storage::timeseries::HypertableRegistry> {
+    pub fn hypertables(&self) -> &Arc<HypertableRegistry> {
         self.hypertables
-            .get_or_init(|| Arc::new(crate::storage::timeseries::HypertableRegistry::new()))
+            .get_or_init(|| Arc::new(HypertableRegistry::new()))
     }
 
-    pub fn doc_bitmap_cache(&self) -> &Arc<crate::storage::doc_bitmap_cache::DocBitmapCache> {
+    pub fn doc_bitmap_cache(&self) -> &Arc<DocBitmapCache> {
         self.doc_bitmap_cache
-            .get_or_init(|| Arc::new(crate::storage::doc_bitmap_cache::DocBitmapCache::new()))
+            .get_or_init(|| Arc::new(DocBitmapCache::new()))
     }
     #[inline]
     pub fn doc_bitmap_cache_bytes_in_use(&self) -> u64 {
@@ -1505,9 +1496,9 @@ impl RedDB {
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
 
-    pub fn vector_sq8_cache(&self) -> &Arc<crate::storage::engine::vector_sq8::VectorSq8Cache> {
+    pub fn vector_sq8_cache(&self) -> &Arc<VectorSq8Cache> {
         self.vector_sq8_cache
-            .get_or_init(|| Arc::new(crate::storage::engine::vector_sq8::VectorSq8Cache::new()))
+            .get_or_init(|| Arc::new(VectorSq8Cache::new()))
     }
     #[inline]
     pub fn vector_sq8_cache_bytes_in_use(&self) -> u64 {
@@ -1534,14 +1525,9 @@ impl RedDB {
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
 
-    pub fn continuous_aggregates(
-        &self,
-    ) -> &Arc<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine> {
-        self.continuous_aggregates.get_or_init(|| {
-            Arc::new(
-                crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine::new(),
-            )
-        })
+    pub fn continuous_aggregates(&self) -> &Arc<ContinuousAggregateEngine> {
+        self.continuous_aggregates
+            .get_or_init(|| Arc::new(ContinuousAggregateEngine::new()))
     }
 
     pub(crate) fn is_binary_dump(path: &Path) -> Result<bool, std::io::Error> {

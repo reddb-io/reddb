@@ -1,3 +1,19 @@
+use crate::application::query_payload::UnifiedSearchInput;
+use crate::application::ScanCollectionInput;
+use crate::auth::account_changes::AccountChange;
+use crate::auth::middleware::AuthSource;
+use crate::physical::PhysicalMetadataFile;
+use crate::replication::primary::{PrimaryReplication, ResumeMode};
+use crate::replication::FenceBoundary;
+use crate::replication::{FenceVerdict, ReplicationRole, StreamHandshake, TopologyAdvertiser};
+use reddb_rql::ast::{AskQuery, PolicyAction};
+use reddb_wire::replication::BaseBackupChunk;
+use reddb_wire::replication::BaseBackupManifestChunk;
+use reddb_wire::replication::CatchupMode;
+use reddb_wire::replication::CatchupModeReply;
+use reddb_wire::replication::WalStreamAck;
+use reddb_wire::replication::{WalStreamAckReply, WalStreamChunk, WalStreamOpen, WalStreamRecord};
+use std::collections::VecDeque;
 fn collection_access_status(error: crate::RedDBError) -> Status {
     match error {
         crate::RedDBError::NotFound(message) => Status::not_found(message),
@@ -31,7 +47,7 @@ impl GrpcRuntime {
         match none_if_empty(collection) {
             Some(collection) => self
                 .runtime
-                .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+                .check_collection_privilege(PolicyAction::Select, collection)
                 .map_err(collection_access_status),
             None => Ok(()),
         }
@@ -90,7 +106,7 @@ fn read_snapshot_sidecar(path: &std::path::Path) -> Result<Option<Vec<u8>>, Stat
 }
 
 fn attach_basebackup_snapshot_fields(
-    chunk: &mut reddb_wire::replication::BaseBackupChunk,
+    chunk: &mut BaseBackupChunk,
     manifest: &reddb_file::PrimaryReplicaBaseBackupManifest,
     parts_root: &std::path::Path,
     snapshot_offset: usize,
@@ -105,7 +121,7 @@ fn attach_basebackup_snapshot_fields(
     chunk.basebackup_chunks = manifest
         .chunks
         .iter()
-        .map(|part| reddb_wire::replication::BaseBackupManifestChunk {
+        .map(|part| BaseBackupManifestChunk {
             ordinal: part.ordinal,
             snapshot_offset: part.snapshot_offset,
             bytes: part.bytes,
@@ -157,15 +173,11 @@ fn replication_snapshot_token_lsn(token: &str) -> Option<u64> {
     None
 }
 
-fn file_catchup_mode_to_wire(
-    mode: reddb_file::ReplicaCatchupMode,
-) -> reddb_wire::replication::CatchupMode {
+fn file_catchup_mode_to_wire(mode: reddb_file::ReplicaCatchupMode) -> CatchupMode {
     match mode {
-        reddb_file::ReplicaCatchupMode::WalOnly => reddb_wire::replication::CatchupMode::Wal,
-        reddb_file::ReplicaCatchupMode::BaseBackupThenWal => {
-            reddb_wire::replication::CatchupMode::BaseBackupThenWal
-        }
-        reddb_file::ReplicaCatchupMode::Reclone => reddb_wire::replication::CatchupMode::Reclone,
+        reddb_file::ReplicaCatchupMode::WalOnly => CatchupMode::Wal,
+        reddb_file::ReplicaCatchupMode::BaseBackupThenWal => CatchupMode::BaseBackupThenWal,
+        reddb_file::ReplicaCatchupMode::Reclone => CatchupMode::Reclone,
     }
 }
 
@@ -248,17 +260,14 @@ fn ask_reply_from_runtime_result(result: &RuntimeQueryResult) -> Result<AskReply
     })
 }
 
-fn ask_query_from_request(
-    request: AskRequest,
-    stream: bool,
-) -> Result<reddb_rql::ast::AskQuery, Status> {
+fn ask_query_from_request(request: AskRequest, stream: bool) -> Result<AskQuery, Status> {
     if request.question.trim().is_empty() {
         return Err(Status::invalid_argument(
             "field 'question' must be a non-empty string",
         ));
     }
 
-    Ok(reddb_rql::ast::AskQuery {
+    Ok(AskQuery {
         question: request.question,
         provider: request.provider,
         model: request.model,
@@ -310,7 +319,7 @@ const WAL_STREAM_VERSION: u32 = 1;
 const DEFAULT_WAL_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 struct PreparedWalPull {
-    primary: Arc<crate::replication::primary::PrimaryReplication>,
+    primary: Arc<PrimaryReplication>,
     replica_id: Option<String>,
     since_lsn: u64,
     max_count: usize,
@@ -320,7 +329,7 @@ struct PreparedWalPull {
     partial_resync_count: u64,
     needs_rebootstrap: bool,
     invalidation_reason: Option<String>,
-    catchup: Option<reddb_wire::replication::CatchupModeReply>,
+    catchup: Option<CatchupModeReply>,
 }
 
 async fn prepare_wal_pull(
@@ -332,26 +341,26 @@ async fn prepare_wal_pull(
         .runtime
         .primary_replication()
         .ok_or_else(|| Status::failed_precondition("this instance is not a replication primary"))?;
-    let handshake = crate::replication::StreamHandshake::new(
+    let handshake = StreamHandshake::new(
         open.replica_id.as_deref().unwrap_or("<anonymous>"),
         open.term,
     );
     match grpc
         .runtime
         .term_fence()
-        .classify(crate::replication::FenceBoundary::Handshake, handshake.term)
+        .classify(FenceBoundary::Handshake, handshake.term)
         .map_err(|err| crate::grpc::control_support::internal_status(&err))?
     {
-        crate::replication::FenceVerdict::Fenced(err) => {
+        FenceVerdict::Fenced(err) => {
             return Err(Status::failed_precondition(err.to_string()));
         }
-        crate::replication::FenceVerdict::Adopt { new_term } => {
+        FenceVerdict::Adopt { new_term } => {
             return Err(Status::failed_precondition(format!(
                 "replication stream term {new_term} is ahead of primary term {}",
                 grpc.runtime.current_replication_term()
             )));
         }
-        crate::replication::FenceVerdict::Admit { .. } => {}
+        FenceVerdict::Admit { .. } => {}
     }
 
     let mut since_lsn = open.since_lsn;
@@ -383,7 +392,7 @@ async fn prepare_wal_pull(
             grpc.runtime.register_routing_endpoints(id, endpoints);
         }
         match primary.plan_replica_resume(id, since_lsn, oldest_available_lsn) {
-            crate::replication::primary::ResumeMode::FullRebootstrap { cause } => {
+            ResumeMode::FullRebootstrap { cause } => {
                 primary.set_replica_rebootstrapping(id, true);
                 let available_from_lsn = oldest_available_lsn.unwrap_or(current_lsn);
                 let partial_resync_count = primary.partial_resync_count();
@@ -391,7 +400,7 @@ async fn prepare_wal_pull(
                     .runtime
                     .primary_replica_catchup_mode(available_from_lsn, since_lsn)
                     .map_err(to_status)?
-                    .map(|mode| reddb_wire::replication::CatchupModeReply {
+                    .map(|mode| CatchupModeReply {
                         mode: file_catchup_mode_to_wire(mode),
                         available_from_lsn: Some(available_from_lsn),
                         replica_lsn: Some(since_lsn),
@@ -411,7 +420,7 @@ async fn prepare_wal_pull(
                     catchup,
                 });
             }
-            crate::replication::primary::ResumeMode::PartialResync { resume_lsn } => {
+            ResumeMode::PartialResync { resume_lsn } => {
                 since_lsn = resume_lsn;
                 partial_resync = true;
             }
@@ -447,7 +456,7 @@ async fn prepare_wal_pull(
 }
 
 fn try_read_wal_records_from_ram(
-    primary: &crate::replication::primary::PrimaryReplication,
+    primary: &PrimaryReplication,
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
@@ -468,7 +477,7 @@ fn try_read_wal_records_from_ram(
 }
 
 fn read_wal_records_bounded(
-    primary: &crate::replication::primary::PrimaryReplication,
+    primary: &PrimaryReplication,
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
@@ -501,7 +510,7 @@ fn read_wal_records_bounded(
 
 async fn read_wal_records_fast_or_blocking(
     runtime: &RedDBRuntime,
-    primary: &Arc<crate::replication::primary::PrimaryReplication>,
+    primary: &Arc<PrimaryReplication>,
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
@@ -557,7 +566,7 @@ fn grpc_wal_record_encoded_len(lsn: u64, payload_len: usize) -> usize {
 
 fn take_wal_stream_chunk(
     metadata: &GrpcWalStreamChunk,
-    records: &mut std::collections::VecDeque<(u64, bytes::Bytes)>,
+    records: &mut VecDeque<(u64, bytes::Bytes)>,
     max_chunk_bytes: usize,
     max_message_bytes: usize,
 ) -> Result<GrpcWalStreamChunk, Status> {
@@ -587,9 +596,7 @@ fn take_wal_stream_chunk(
     Ok(chunk)
 }
 
-fn grpc_wal_catchup(
-    catchup: Option<&reddb_wire::replication::CatchupModeReply>,
-) -> Option<GrpcWalCatchup> {
+fn grpc_wal_catchup(catchup: Option<&CatchupModeReply>) -> Option<GrpcWalCatchup> {
     catchup.map(|catchup| GrpcWalCatchup {
         mode: catchup.mode.as_str().to_string(),
         available_from_lsn: catchup.available_from_lsn,
@@ -600,12 +607,12 @@ fn grpc_wal_catchup(
 
 pub(crate) fn wire_wal_catchup(
     catchup: Option<GrpcWalCatchup>,
-) -> Result<Option<reddb_wire::replication::CatchupModeReply>, Status> {
+) -> Result<Option<CatchupModeReply>, Status> {
     catchup
         .map(|catchup| {
-            let mode = reddb_wire::replication::CatchupMode::parse(&catchup.mode)
+            let mode = CatchupMode::parse(&catchup.mode)
                 .ok_or_else(|| Status::data_loss("primary returned an unknown catchup mode"))?;
-            Ok(reddb_wire::replication::CatchupModeReply {
+            Ok(CatchupModeReply {
                 mode,
                 available_from_lsn: catchup.available_from_lsn,
                 replica_lsn: catchup.replica_lsn,
@@ -635,7 +642,7 @@ async fn start_wal_stream_sender(
 ) -> Result<
     (
         tokio::sync::mpsc::Receiver<Result<GrpcWalStreamChunk, Status>>,
-        Arc<crate::replication::primary::PrimaryReplication>,
+        Arc<PrimaryReplication>,
         Option<String>,
     ),
     Status,
@@ -668,7 +675,7 @@ async fn start_wal_stream_sender(
     let await_data = request.await_data;
     let await_timeout = std::time::Duration::from_millis(request.await_timeout_ms.clamp(1, 30_000));
     let open_term = request.term;
-    let open = reddb_wire::replication::WalStreamOpen {
+    let open = WalStreamOpen {
         since_lsn: request.since_lsn,
         max_count,
         replica_id: request.replica_id.filter(|id| !id.is_empty()),
@@ -723,7 +730,7 @@ async fn start_wal_stream_sender(
         )
         .await?
     };
-    let mut pending = std::collections::VecDeque::from(first_records);
+    let mut pending = VecDeque::from(first_records);
     let first_chunk = take_wal_stream_chunk(
         &metadata_probe,
         &mut pending,
@@ -773,7 +780,7 @@ async fn start_wal_stream_sender(
                         return;
                     }
                 };
-                pending = std::collections::VecDeque::from(fetched);
+                pending = VecDeque::from(fetched);
                 if pending.is_empty() {
                     if !await_data {
                         return;
@@ -824,7 +831,7 @@ async fn start_wal_stream_sender(
                                 .primary_replica_catchup_mode(available_from_lsn, since_lsn)
                                 .ok()
                                 .flatten()
-                                .map(|mode| reddb_wire::replication::CatchupModeReply {
+                                .map(|mode| CatchupModeReply {
                                     mode: file_catchup_mode_to_wire(mode),
                                     available_from_lsn: Some(available_from_lsn),
                                     replica_lsn: Some(since_lsn),
@@ -855,7 +862,7 @@ async fn start_wal_stream_sender(
                             return;
                         }
                     };
-                    pending = std::collections::VecDeque::from(fetched);
+                    pending = VecDeque::from(fetched);
                     if pending.is_empty() {
                         return;
                     }
@@ -1047,7 +1054,7 @@ impl RedDb for GrpcRuntime {
             return Err(Status::invalid_argument("collection and key are required"));
         }
         self.runtime
-            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, &req.collection)
+            .check_collection_privilege(PolicyAction::Select, &req.collection)
             .map_err(to_status)?;
 
         let runtime = self.runtime.clone();
@@ -1078,10 +1085,7 @@ impl RedDb for GrpcRuntime {
                             runtime.kv_watch_batch_since(&collection, &key, cursor, BATCH)
                         }?;
                         runtime
-                            .check_collection_privilege(
-                                reddb_rql::ast::PolicyAction::Select,
-                                &collection,
-                            )
+                            .check_collection_privilege(PolicyAction::Select, &collection)
                             .map(|()| batch)
                     });
                 let (events, scanned_through) = match batch {
@@ -2299,7 +2303,7 @@ impl RedDb for GrpcRuntime {
         let request = request.into_inner();
         let runtime = self.runtime.clone();
         let page = grpc_spawn_blocking(&self.runtime, move || {
-            runtime.scan(crate::application::ScanCollectionInput {
+            runtime.scan(ScanCollectionInput {
                 collection: request.collection,
                 offset: request.offset as usize,
                 limit: request.limit.max(1) as usize,
@@ -2515,7 +2519,7 @@ impl RedDb for GrpcRuntime {
         let input = crate::application::query_payload::parse_unified_search_input(&payload)
             .map_err(to_status)?;
         let (result, selection) = match input {
-            crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
+            UnifiedSearchInput::Hybrid(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -2525,7 +2529,7 @@ impl RedDb for GrpcRuntime {
                     selection,
                 )
             }
-            crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
+            UnifiedSearchInput::Multimodal(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -2537,7 +2541,7 @@ impl RedDb for GrpcRuntime {
                     selection,
                 )
             }
-            crate::application::query_payload::UnifiedSearchInput::Index(input) => {
+            UnifiedSearchInput::Index(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -3248,7 +3252,7 @@ impl RedDb for GrpcRuntime {
             None => (Vec::new(), 0, 0),
         };
         let lag = crate::replication::LagConfig::from_now();
-        let topology = crate::replication::TopologyAdvertiser::advertise(
+        let topology = TopologyAdvertiser::advertise(
             &replicas,
             &auth,
             epoch,
@@ -3274,10 +3278,10 @@ impl RedDb for GrpcRuntime {
         );
 
         match role {
-            crate::replication::ReplicationRole::Standalone => {
+            ReplicationRole::Standalone => {
                 map.insert("role".into(), JsonValue::String("standalone".into()));
             }
-            crate::replication::ReplicationRole::Primary => {
+            ReplicationRole::Primary => {
                 map.insert("role".into(), JsonValue::String("primary".into()));
                 map.insert("is_leader".into(), JsonValue::Bool(true));
                 map.insert("leader".into(), JsonValue::String(self.runtime.node_id()));
@@ -3378,7 +3382,7 @@ impl RedDb for GrpcRuntime {
                     }
                 }
             }
-            crate::replication::ReplicationRole::Replica { primary_addr } => {
+            ReplicationRole::Replica { primary_addr } => {
                 map.insert("role".into(), JsonValue::String("replica".into()));
                 map.insert("is_leader".into(), JsonValue::Bool(false));
                 map.insert("leader".into(), JsonValue::String(primary_addr.clone()));
@@ -3506,28 +3510,28 @@ impl RedDb for GrpcRuntime {
 
         let payload = request.into_inner().payload_json;
         let (open, routing_endpoints) =
-            reddb_wire::replication::WalStreamOpen::decode_json_with_endpoints(payload.as_bytes())
+            WalStreamOpen::decode_json_with_endpoints(payload.as_bytes())
                 .map_err(|err| Status::invalid_argument(err.to_string()))?;
-        let handshake = crate::replication::StreamHandshake::new(
+        let handshake = StreamHandshake::new(
             open.replica_id.as_deref().unwrap_or("<anonymous>"),
             open.term,
         );
         match self
             .runtime
             .term_fence()
-            .classify(crate::replication::FenceBoundary::Handshake, handshake.term)
+            .classify(FenceBoundary::Handshake, handshake.term)
             .map_err(|err| crate::grpc::control_support::internal_status(&err))?
         {
-            crate::replication::FenceVerdict::Fenced(err) => {
+            FenceVerdict::Fenced(err) => {
                 return Err(Status::failed_precondition(err.to_string()));
             }
-            crate::replication::FenceVerdict::Adopt { new_term } => {
+            FenceVerdict::Adopt { new_term } => {
                 return Err(Status::failed_precondition(format!(
                     "replication stream term {new_term} is ahead of primary term {}",
                     self.runtime.current_replication_term()
                 )));
             }
-            crate::replication::FenceVerdict::Admit { .. } => {}
+            FenceVerdict::Admit { .. } => {}
         }
         let mut since_lsn = open.since_lsn;
         let max_count = open.max_count;
@@ -3554,20 +3558,20 @@ impl RedDb for GrpcRuntime {
                 self.runtime.register_routing_endpoints(id, endpoints);
             }
             match repl.plan_replica_resume(id, since_lsn, oldest_available_lsn) {
-                crate::replication::primary::ResumeMode::FullRebootstrap { cause } => {
+                ResumeMode::FullRebootstrap { cause } => {
                     repl.set_replica_rebootstrapping(id, true);
                     let available_from_lsn = oldest_available_lsn.unwrap_or(current_lsn);
                     let catchup = self
                         .runtime
                         .primary_replica_catchup_mode(available_from_lsn, since_lsn)
                         .map_err(to_status)?
-                        .map(|mode| reddb_wire::replication::CatchupModeReply {
+                        .map(|mode| CatchupModeReply {
                             mode: file_catchup_mode_to_wire(mode),
                             available_from_lsn: Some(available_from_lsn),
                             replica_lsn: Some(since_lsn),
                             reason: Some(cause.as_str().to_string()),
                         });
-                    let chunk = reddb_wire::replication::WalStreamChunk {
+                    let chunk = WalStreamChunk {
                         records: Vec::new(),
                         current_lsn,
                         oldest_available_lsn,
@@ -3583,7 +3587,7 @@ impl RedDb for GrpcRuntime {
                             .unwrap_or_else(|_| "{}".to_string()),
                     }));
                 }
-                crate::replication::primary::ResumeMode::PartialResync { resume_lsn } => {
+                ResumeMode::PartialResync { resume_lsn } => {
                     since_lsn = resume_lsn;
                     partial_resync = true;
                 }
@@ -3623,7 +3627,7 @@ impl RedDb for GrpcRuntime {
                 break;
             }
             response_bytes += bytes;
-            entries.push(reddb_wire::replication::WalStreamRecord {
+            entries.push(WalStreamRecord {
                 lsn: *lsn,
                 data: data.as_ref().to_vec(),
             });
@@ -3636,7 +3640,7 @@ impl RedDb for GrpcRuntime {
             repl.note_replica_pull(id, max_sent_lsn);
         }
 
-        let chunk = reddb_wire::replication::WalStreamChunk {
+        let chunk = WalStreamChunk {
             records: entries,
             current_lsn,
             oldest_available_lsn,
@@ -3669,10 +3673,8 @@ impl RedDb for GrpcRuntime {
             Status::failed_precondition("this instance is not a replication primary")
         })?;
 
-        let ack = reddb_wire::replication::WalStreamAck::decode_json(
-            request.into_inner().payload_json.as_bytes(),
-        )
-        .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        let ack = WalStreamAck::decode_json(request.into_inner().payload_json.as_bytes())
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
         let replica_id = ack.replica_id;
         if let Some(authenticated_replica_id) = &authenticated_replica_id {
             if replica_id != *authenticated_replica_id {
@@ -3702,15 +3704,13 @@ impl RedDb for GrpcRuntime {
         })
         .await?;
 
-        let reply = reddb_wire::replication::WalStreamAckReply::from_ack(
-            &reddb_wire::replication::WalStreamAck {
-                replica_id: effective_replica_id,
-                applied_lsn,
-                durable_lsn,
-                apply_errors_total,
-                divergence_total,
-            },
-        );
+        let reply = WalStreamAckReply::from_ack(&WalStreamAck {
+            replica_id: effective_replica_id,
+            applied_lsn,
+            durable_lsn,
+            apply_errors_total,
+            divergence_total,
+        });
         Ok(Response::new(PayloadReply {
             ok: true,
             payload: String::from_utf8(reply.encode_json()).unwrap_or_else(|_| "{}".to_string()),
@@ -3802,10 +3802,7 @@ impl RedDb for GrpcRuntime {
                     }
                     _ => None,
                 };
-                let mut chunk = reddb_wire::replication::BaseBackupChunk::new(
-                    replica_id.clone(),
-                    slot_restart_lsn,
-                );
+                let mut chunk = BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
                 chunk.snapshot_lsn = Some(piece.snapshot_lsn);
                 chunk.snapshot_checksum = piece.checksum.map(u64::from);
                 if let (Some(manifest), Some(plan)) = (&basebackup_manifest, &file_plan) {
@@ -3881,8 +3878,7 @@ impl RedDb for GrpcRuntime {
                     .map_err(to_status)?
             };
 
-            let mut chunk =
-                reddb_wire::replication::BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
+            let mut chunk = BaseBackupChunk::new(replica_id.clone(), slot_restart_lsn);
             chunk.snapshot_lsn = Some(snapshot_lsn);
             if let Some(manifest) = &basebackup_manifest {
                 if let Some(plan) = runtime.primary_replica_file_plan() {
@@ -3963,11 +3959,10 @@ impl RedDb for GrpcRuntime {
                 }
                 if image_only || snapshot_max_bytes.is_none() {
                     chunk.metadata_binary = read_snapshot_sidecar(
-                        &crate::physical::PhysicalMetadataFile::metadata_binary_path_for(path),
+                        &PhysicalMetadataFile::metadata_binary_path_for(path),
                     )?;
-                    chunk.metadata_json = read_snapshot_sidecar(
-                        &crate::physical::PhysicalMetadataFile::metadata_path_for(path),
-                    )?;
+                    chunk.metadata_json =
+                        read_snapshot_sidecar(&PhysicalMetadataFile::metadata_path_for(path))?;
                 }
             }
             drop(publication);
@@ -4017,10 +4012,7 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<JsonPayloadRequest>,
     ) -> Result<Response<PayloadReply>, Status> {
-        if !matches!(
-            self.runtime.replication_role(),
-            crate::replication::ReplicationRole::Primary
-        ) {
+        if !matches!(self.runtime.replication_role(), ReplicationRole::Primary) {
             return Err(Status::failed_precondition(
                 "ASK side effects can only be submitted to a replication primary",
             ));
@@ -4379,7 +4371,7 @@ impl RedDb for GrpcRuntime {
                 .authorize_account_change(
                     &actor,
                     actor_role,
-                    crate::auth::account_changes::AccountChange::PasswordWithOldOne,
+                    AccountChange::PasswordWithOldOne,
                     &target,
                 )
                 .map_err(Status::permission_denied)?;
@@ -4426,9 +4418,9 @@ impl RedDb for GrpcRuntime {
                 }
                 map.insert("role".into(), JsonValue::String(role.as_str().to_string()));
                 let method = match source {
-                    crate::auth::middleware::AuthSource::Password => "token",
-                    crate::auth::middleware::AuthSource::ClientCert => "client_cert",
-                    crate::auth::middleware::AuthSource::Oauth => "oauth",
+                    AuthSource::Password => "token",
+                    AuthSource::ClientCert => "client_cert",
+                    AuthSource::Oauth => "oauth",
                 };
                 map.insert("auth_method".into(), JsonValue::String(method.to_string()));
             }
@@ -4510,7 +4502,7 @@ impl RedDb for GrpcRuntime {
     ) -> Result<Response<PayloadReply>, Status> {
         let collection = &request.into_inner().collection;
         self.runtime
-            .check_collection_privilege(reddb_rql::ast::PolicyAction::Select, collection)
+            .check_collection_privilege(PolicyAction::Select, collection)
             .map_err(collection_access_status)?;
         let store = self.runtime.db().store();
 

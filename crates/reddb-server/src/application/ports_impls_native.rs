@@ -1,27 +1,26 @@
 use super::*;
+use crate::application::native::RuntimeReadiness;
+use crate::health::HealthReport;
 use crate::RedDBError;
 impl RuntimeNativePort for RedDBRuntime {
-    fn health_report(&self) -> crate::health::HealthReport {
+    fn health_report(&self) -> HealthReport {
         self.health()
     }
 
     fn health_report_from_catalog(
         &self,
         catalog: &crate::catalog::CatalogModelSnapshot,
-    ) -> crate::health::HealthReport {
+    ) -> HealthReport {
         self.health_from_catalog(catalog)
     }
 
-    fn readiness_from_health(
-        &self,
-        report: &crate::health::HealthReport,
-    ) -> crate::application::native::RuntimeReadiness {
+    fn readiness_from_health(&self, report: &HealthReport) -> RuntimeReadiness {
         let database = self.db();
         let (query, write, repair) = database.readiness_flags_from_health(report);
         let (query_serverless, write_serverless, repair_serverless) =
             database.readiness_flags_from_health_serverless(report);
         let replica = self.is_replica();
-        crate::application::native::RuntimeReadiness {
+        RuntimeReadiness {
             query,
             query_serverless,
             write: write && !replica,

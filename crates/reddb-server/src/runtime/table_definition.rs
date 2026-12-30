@@ -2,6 +2,7 @@ use super::index_store::{IndexMethodKind, RegisteredIndex};
 use super::*;
 use crate::catalog::{CollectionModel, SchemaMode};
 use crate::physical::{CollectionContract, DeclaredColumnContract};
+use crate::storage::timeseries::HypertableSpec;
 use reddb_rql::renderer::render_identifier;
 use reddb_types::{ConstraintType, DataType, SqlTypeName, TypeModifier};
 
@@ -228,11 +229,7 @@ impl TableDefinition {
     }
 }
 
-fn create_hypertable(
-    name: &str,
-    spec: &crate::storage::timeseries::HypertableSpec,
-    contract: &CollectionContract,
-) -> String {
+fn create_hypertable(name: &str, spec: &HypertableSpec, contract: &CollectionContract) -> String {
     let ms = |ns: u64| ns / 1_000_000;
     let mut create = format!(
         "CREATE HYPERTABLE {name} TIME_COLUMN {} CHUNK_INTERVAL '{}ms'",

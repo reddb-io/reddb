@@ -1,3 +1,4 @@
+use crate::runtime::agent_tools::{ToolParseMode, ToolSurface};
 use std::collections::BTreeSet;
 
 use crate::api::{RedDBError, RedDBResult};
@@ -156,7 +157,7 @@ where
 }
 
 pub fn ask_tool_definitions() -> Vec<crate::ai::AiToolDefinition> {
-    crate::runtime::agent_tools::definitions(crate::runtime::agent_tools::ToolSurface::Ask)
+    crate::runtime::agent_tools::definitions(ToolSurface::Ask)
         .into_iter()
         .map(|definition| crate::ai::AiToolDefinition {
             name: definition.name.to_string(),
@@ -345,20 +346,11 @@ fn parse_tool_call(value: &crate::json::Value) -> RedDBResult<Option<PlannerTool
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| crate::json::Value::Object(crate::json::Map::new()));
-    crate::runtime::agent_tools::parse_call(
-        name,
-        &arguments,
-        crate::runtime::agent_tools::ToolParseMode::AskLegacy,
-    )
-    .map(Some)
+    crate::runtime::agent_tools::parse_call(name, &arguments, ToolParseMode::AskLegacy).map(Some)
 }
 
 fn parse_native_tool_call(call: &crate::ai::AiToolCall) -> RedDBResult<PlannerToolCall> {
-    crate::runtime::agent_tools::parse_call(
-        &call.name,
-        &call.arguments,
-        crate::runtime::agent_tools::ToolParseMode::AskNative,
-    )
+    crate::runtime::agent_tools::parse_call(&call.name, &call.arguments, ToolParseMode::AskNative)
 }
 
 fn parse_suggestions(items: &[crate::json::Value]) -> Vec<RawSuggestion> {

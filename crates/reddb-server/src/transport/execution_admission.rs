@@ -1,3 +1,6 @@
+use crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator;
+use crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeMetricsSnapshot;
+use crate::utils::AutoTuningPlan;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -332,7 +335,7 @@ impl TransactionAdmissionGate {
         }
     }
 
-    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+    pub(crate) fn from_tuning_plan(plan: &AutoTuningPlan) -> Self {
         let active_max = plan.io_execution_workers.clamp(8, 128);
         let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
         let admin_reserve = (plan.tokio_workers / 2).clamp(4, 8);
@@ -704,7 +707,7 @@ impl PreAuthAdmission {
         }
     }
 
-    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+    pub(crate) fn from_tuning_plan(plan: &AutoTuningPlan) -> Self {
         let active_max = plan.io_execution_workers.clamp(8, 64);
         let queued_max = plan.io_execution_workers.saturating_mul(4).clamp(32, 256);
         Self::new(active_max, queued_max)
@@ -962,9 +965,7 @@ struct Inner {
     txn_gate: TransactionAdmissionGate,
     pre_auth: PreAuthAdmission,
     state: Mutex<State>,
-    dashboard_dedupe: parking_lot::RwLock<
-        Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>>,
-    >,
+    dashboard_dedupe: parking_lot::RwLock<Option<Arc<DashboardDedupeCoordinator>>>,
 }
 
 #[derive(Default)]
@@ -1167,7 +1168,7 @@ impl ExecutionAdmission {
         Self::new(cores.min(total), total.saturating_sub(cores))
     }
 
-    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+    pub(crate) fn from_tuning_plan(plan: &AutoTuningPlan) -> Self {
         let active = plan.io_execution_workers.max(1);
         let queued = plan.http_max_handlers.saturating_sub(active);
         assert!(
@@ -1241,16 +1242,11 @@ impl ExecutionAdmission {
         self.inner.pre_auth.set_disabled(disabled);
     }
 
-    pub(crate) fn attach_dashboard_dedupe(
-        &self,
-        coordinator: Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>,
-    ) {
+    pub(crate) fn attach_dashboard_dedupe(&self, coordinator: Arc<DashboardDedupeCoordinator>) {
         *self.inner.dashboard_dedupe.write() = Some(coordinator);
     }
 
-    pub(crate) fn dashboard_dedupe(
-        &self,
-    ) -> Option<Arc<crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeCoordinator>> {
+    pub(crate) fn dashboard_dedupe(&self) -> Option<Arc<DashboardDedupeCoordinator>> {
         self.inner.dashboard_dedupe.read().clone()
     }
 
@@ -1542,8 +1538,7 @@ impl ExecutionAdmission {
         match dedupe_coord {
             Some(coord) => coord.render_metrics(body),
             None => crate::runtime::query_exec::dashboard_dedupe::render_metrics_snapshot(
-                crate::runtime::query_exec::dashboard_dedupe::DashboardDedupeMetricsSnapshot::default(
-                ),
+                DashboardDedupeMetricsSnapshot::default(),
                 body,
             ),
         }

@@ -1,5 +1,8 @@
 use super::*;
+use crate::runtime::execution_watchdog::OverdueExecution;
 use crate::runtime::lifecycle::Phase;
+use crate::storage::wal::PointInTimeRecovery;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn runtime_state_path(data_path: &Path) -> PathBuf {
@@ -178,10 +181,9 @@ impl RedDBServer {
                 Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
             }
         };
-        let recovery =
-            crate::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
-                .with_head_key(db.options().default_backup_head_key())
-                .allow_incomplete(allow_incomplete);
+        let recovery = PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
+            .with_head_key(db.options().default_backup_head_key())
+            .allow_incomplete(allow_incomplete);
         match recovery.restore_to(target_time_ms, &local_path) {
             Ok(report) => {
                 let mut details = crate::json_map!({
@@ -221,10 +223,7 @@ impl RedDBServer {
         }
     }
 
-    pub(crate) fn handle_admin_backup(
-        &self,
-        _query: &std::collections::BTreeMap<String, String>,
-    ) -> HttpResponse {
+    pub(crate) fn handle_admin_backup(&self, _query: &BTreeMap<String, String>) -> HttpResponse {
         match self.runtime.trigger_backup() {
             Ok(result) => {
                 let mut details = crate::json_map!({
@@ -485,7 +484,7 @@ impl RedDBServer {
 
     pub(crate) fn handle_admin_blob_cache_stats(
         &self,
-        _query: &std::collections::BTreeMap<String, String>,
+        _query: &BTreeMap<String, String>,
     ) -> HttpResponse {
         let s = self.runtime.result_blob_cache().stats();
         json_response(
@@ -561,7 +560,7 @@ impl RedDBServer {
 
     pub(crate) fn handle_admin_audit_query(
         &self,
-        query: &std::collections::BTreeMap<String, String>,
+        query: &BTreeMap<String, String>,
     ) -> HttpResponse {
         use crate::runtime::audit_log::Outcome;
         use crate::runtime::audit_query::{
@@ -868,12 +867,7 @@ fn is_replica_resyncing_state(state: &str) -> bool {
     )
 }
 
-fn overdue_executions_json(
-    (count, listed): (
-        usize,
-        Vec<crate::runtime::execution_watchdog::OverdueExecution>,
-    ),
-) -> JsonValue {
+fn overdue_executions_json((count, listed): (usize, Vec<OverdueExecution>)) -> JsonValue {
     crate::json!({
         "count": count as f64,
         "longest_running": JsonValue::Array(

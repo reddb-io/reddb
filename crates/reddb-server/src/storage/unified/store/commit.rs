@@ -1,7 +1,16 @@
 use super::*;
 use crate::api::DurabilityMode;
+use crate::storage::embedded::{
+    EmbeddedCommitSession, EmbeddedSnapshotFence, PendingEmbeddedAppend,
+};
+use crate::storage::engine::pager::PageOwnershipRecorder;
+use crate::storage::wal::reader::WalIterator;
 use crate::storage::wal::{WalReader, WalRecord, WalWriter};
+use crate::storage::EmbeddedRdbArtifact;
 use reddb_engine::storage::resident_file::EMBEDDED_WAL_HEADROOM_LIMIT;
+use reddb_engine::storage::store_wal::StoreReplayTarget;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 const EMBEDDED_WAL_DYNAMIC_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const EMBEDDED_WAL_BURST_WINDOW: Duration = Duration::from_secs(5);
@@ -107,7 +116,7 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
 }
 
 fn validate_incomplete_wal_tail(
-    records: &mut crate::storage::wal::reader::WalIterator,
+    records: &mut WalIterator,
     ownership_journal: &[u8],
 ) -> io::Result<()> {
     if ownership_journal.is_empty() {
@@ -127,7 +136,7 @@ struct NativeReplayTarget<'a> {
     update_btrees: bool,
 }
 
-impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<'_> {
+impl StoreReplayTarget for NativeReplayTarget<'_> {
     fn set_aux_metadata(&self, bytes: &[u8]) -> Result<(), StoreError> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -294,13 +303,11 @@ impl DeferredStoreWalActions {
 
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
-    session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
+    session: Option<&'a EmbeddedCommitSession>,
 }
 
 impl<'a> StoreWalCaptureGuard<'a> {
-    pub(crate) fn begin(
-        session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
-    ) -> Self {
+    pub(crate) fn begin(session: Option<&'a EmbeddedCommitSession>) -> Self {
         assert!(
             !deferred_store_wal_capture_active(),
             "store WAL captures cannot nest"
@@ -346,7 +353,7 @@ impl DeferredStoreWalActions {
     pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
         let mut inserted = self.take_inserted();
         inserted.retain(|(collection, _)| collection != keep);
-        let mut added = std::collections::HashMap::<&str, std::collections::HashSet<u64>>::new();
+        let mut added = HashMap::<&str, std::collections::HashSet<u64>>::new();
         for (collection, ids) in &inserted {
             let ids = ids.iter().map(|id| id.raw());
             added.entry(collection).or_default().extend(ids);
@@ -843,7 +850,7 @@ struct WalLane {
     fsync_count: Arc<CachePaddedAtomicU64>,
     durable_commit_seq: Arc<CachePaddedAtomicU64>,
     background_flusher_started: std::sync::atomic::AtomicBool,
-    async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+    async_mode_flag: Arc<AtomicBool>,
     async_window_ms: Arc<AtomicU64>,
 }
 
@@ -877,7 +884,7 @@ pub(crate) struct StoreCommitCoordinator {
     window: Duration,
     has_background_flusher: std::sync::atomic::AtomicBool,
     has_collection_async_overrides: std::sync::atomic::AtomicBool,
-    collection_async_windows: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
+    collection_async_windows: parking_lot::RwLock<HashMap<String, u64>>,
     prealloc_target_bytes: Option<u64>,
     wal_path: PathBuf,
     lanes: Vec<WalLane>,
@@ -942,7 +949,7 @@ impl StoreOwnershipRecorder {
     }
 }
 
-impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipRecorder {
+impl PageOwnershipRecorder for StoreOwnershipRecorder {
     fn needs_page_image(&self, page_id: u32) -> io::Result<bool> {
         if page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE {
             return Ok(false);
@@ -1075,10 +1082,7 @@ impl StoreCommitCoordinator {
         let predictor = Arc::new(reddb_file::BurstLingerPredictor::new());
         let fsync_count = Arc::new(CachePaddedAtomicU64::new(0));
         let durable_commit_seq = Arc::new(CachePaddedAtomicU64::new(0));
-        let async_mode_flag = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
-            mode,
-            DurabilityMode::Async
-        )));
+        let async_mode_flag = Arc::new(AtomicBool::new(matches!(mode, DurabilityMode::Async)));
         let async_window_ms = Arc::new(AtomicU64::new(if matches!(mode, DurabilityMode::Async) {
             config.window_ms
         } else {
@@ -1336,7 +1340,7 @@ impl StoreCommitCoordinator {
             window,
             has_background_flusher: std::sync::atomic::AtomicBool::new(has_background_flusher),
             has_collection_async_overrides: std::sync::atomic::AtomicBool::new(false),
-            collection_async_windows: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            collection_async_windows: parking_lot::RwLock::new(HashMap::new()),
             prealloc_target_bytes,
             wal_path,
             lanes,
@@ -3146,7 +3150,7 @@ impl StoreCommitCoordinator {
             Err(err) => return Err(err),
         };
 
-        let mut tx_states = std::collections::HashMap::<u64, bool>::new();
+        let mut tx_states = HashMap::<u64, bool>::new();
         let mut has_page_writes = false;
         let mut max_replayed_tx_id = 0u64;
         let mut ownership_journal = Vec::new();
@@ -3500,7 +3504,7 @@ impl StoreCommitCoordinator {
             }
         }
 
-        let mut tx_states = std::collections::HashMap::<u64, bool>::new();
+        let mut tx_states = HashMap::<u64, bool>::new();
         let mut has_page_writes = false;
         let mut ownership_journal = Vec::new();
         let mut latest_ownership_epoch = 0u64;
@@ -4134,7 +4138,7 @@ impl StoreCommitCoordinator {
         predictor: Arc<reddb_file::BurstLingerPredictor>,
         fsync_count: Arc<CachePaddedAtomicU64>,
         durable_commit_seq: Arc<CachePaddedAtomicU64>,
-        async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+        async_mode_flag: Arc<AtomicBool>,
         async_window_ms: Arc<AtomicU64>,
         window: Duration,
         max_statements: usize,
@@ -4400,7 +4404,7 @@ struct PendingPagedAppend {
 }
 
 enum PendingGroupedBackend {
-    Embedded(Option<crate::storage::embedded::PendingEmbeddedAppend>),
+    Embedded(Option<PendingEmbeddedAppend>),
     Paged(Option<PendingPagedAppend>),
 }
 
@@ -4656,7 +4660,7 @@ impl UnifiedStore {
         } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             session.set_live_durability(mode, window_ms);
             if !matches!(mode, DurabilityMode::Async) {
                 self.flush_embedded_async_buffer(path)?;
@@ -4677,7 +4681,7 @@ impl UnifiedStore {
         } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             session.set_collection_async_window_ms(canonical, window_ms);
         }
     }
@@ -4743,12 +4747,10 @@ impl UnifiedStore {
         Ok(())
     }
 
-    pub(crate) fn begin_embedded_snapshot_fence(
-        &self,
-    ) -> crate::storage::embedded::EmbeddedSnapshotFence {
+    pub(crate) fn begin_embedded_snapshot_fence(&self) -> EmbeddedSnapshotFence {
         match self.embedded_commit_session.get() {
             Some(session) => session.begin_snapshot_fence(),
-            None => crate::storage::embedded::EmbeddedSnapshotFence::none(),
+            None => EmbeddedSnapshotFence::none(),
         }
     }
 
@@ -4817,7 +4819,7 @@ impl UnifiedStore {
         if payloads.is_empty() {
             return Ok(());
         }
-        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)
+        let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)
             .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         match self.append_embedded_payloads(path, payloads) {
             Ok(_) => Ok(()),
@@ -4948,12 +4950,11 @@ impl UnifiedStore {
                         &extra_actions,
                     )?;
                     let payloads = vec![tx_payload];
-                    let session = self.embedded_commit_session.get_or_init(|| {
-                        crate::storage::EmbeddedRdbArtifact::group_commit_session(path)
-                    });
-                    let encoded_len =
-                        crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                            .map_err(|err| StoreError::Io(io::Error::other(err.to_string())))?;
+                    let session = self
+                        .embedded_commit_session
+                        .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
+                    let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                        .map_err(|err| StoreError::Io(io::Error::other(err.to_string())))?;
                     let window_override = if mode == DurabilityMode::Async {
                         None
                     } else {
@@ -5368,10 +5369,9 @@ impl UnifiedStore {
         let result = if let Some(window_override) = async_window_override {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let encoded_len =
-                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
+            let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
             match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
                 Ok(None) => Ok(()),
                 Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
@@ -5429,7 +5429,7 @@ impl UnifiedStore {
                 Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
             }
         }
-        struct CheckpointFence<'a>(Option<&'a crate::storage::embedded::EmbeddedCommitSession>);
+        struct CheckpointFence<'a>(Option<&'a EmbeddedCommitSession>);
         impl Drop for CheckpointFence<'_> {
             fn drop(&mut self) {
                 if let Some(session) = self.0 {
@@ -5460,10 +5460,9 @@ impl UnifiedStore {
             previous_wal_region_bytes,
             self.config.resident_memory_bytes_max,
         );
-        let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
-            path, &snapshot, capacity,
-        )
-        .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        let checkpoint =
+            EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(path, &snapshot, capacity)
+                .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
         snap_fence.commit_snapshot();
         if let Some(session) = self.embedded_commit_session.get() {
             session.record_wal_overflow_checkpoint(
@@ -5498,7 +5497,7 @@ impl UnifiedStore {
     ) -> crate::RedDBResult<crate::storage::EmbeddedRdbOpen> {
         let session = self
             .embedded_commit_session
-            .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
         let options = StoreCommitCoordinator::synced_options(
             self.config.durability_mode,
             self.config.group_commit,
@@ -5552,7 +5551,7 @@ impl UnifiedStore {
             }
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             let _publication = self.vault_publication_lock.lock();
             let prior = session
                 .drain_async_payloads()
@@ -5644,7 +5643,7 @@ impl UnifiedStore {
             }
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             let _publication = self.vault_publication_lock.lock();
             let prior = session
                 .drain_async_payloads()
@@ -5814,10 +5813,9 @@ impl UnifiedStore {
         let result = if let Some(window_override) = async_window_override {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let encoded_len =
-                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
+            let encoded_len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
             match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
                 Ok(None) => Ok(()),
                 Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(

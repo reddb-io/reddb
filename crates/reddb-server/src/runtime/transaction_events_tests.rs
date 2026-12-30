@@ -1,6 +1,7 @@
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::json::Value as JsonValue;
 use crate::replication::cdc::ChangeOperation;
+use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
@@ -238,15 +239,11 @@ fn a_replica_gets_the_delete_and_its_event() {
     let records = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
         .expect("")
         .records;
-    let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+    let applier = LogicalChangeApplier::new(0);
     for record in records {
         let change = crate::replication::cdc::ChangeRecord::decode(&record.payload).expect("");
         applier
-            .apply(
-                replica.db().as_ref(),
-                &change,
-                crate::replication::logical::ApplyMode::Replica,
-            )
+            .apply(replica.db().as_ref(), &change, ApplyMode::Replica)
             .expect("");
     }
     for rt in [&primary, &replica] {

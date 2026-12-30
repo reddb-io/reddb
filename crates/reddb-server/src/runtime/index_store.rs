@@ -1,5 +1,11 @@
+use crate::catalog::CollectionModel;
+use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
+use crate::storage::transaction::snapshot::Snapshot;
+use crate::storage::unified::hash_index::{HashCandidates, ShardedHashIndex};
+use crate::storage::{EntityData, EntityKind, RedDB, StoreError, UnifiedEntity};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -87,7 +93,7 @@ impl SortedColumnIndex {
             }
         }
         let entry = self.entries.entry(key);
-        if let std::collections::btree_map::Entry::Vacant(ref entry) = entry {
+        if let Entry::Vacant(ref entry) = entry {
             self.entry_memory_bytes += btree_entry_bytes(std::iter::once(entry.key()), 0);
         }
         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
@@ -642,7 +648,7 @@ impl SortedCompositeIndex {
                         map,
                     } if *ef0 == f0 && *ef1 == f1 => {
                         let entry = map.entry((o0, o1));
-                        if matches!(entry, std::collections::btree_map::Entry::Vacant(_)) {
+                        if matches!(entry, Entry::Vacant(_)) {
                             self.entry_memory_bytes += PAIR_SCALAR_ENTRY_BYTES;
                         }
                         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
@@ -658,7 +664,7 @@ impl SortedCompositeIndex {
             unreachable!("promoted to generic");
         };
         let entry = map.entry(key);
-        if let std::collections::btree_map::Entry::Vacant(ref entry) = entry {
+        if let Entry::Vacant(ref entry) = entry {
             self.entry_memory_bytes += btree_entry_bytes(entry.key().iter(), 0);
         }
         self.entry_memory_bytes += std::mem::size_of::<EntityId>();
@@ -2590,10 +2596,7 @@ impl Publications {
         self.ended.notify_all();
     }
 
-    fn await_visible(
-        &self,
-        snapshot: Option<&crate::storage::transaction::snapshot::Snapshot>,
-    ) -> bool {
+    fn await_visible(&self, snapshot: Option<&Snapshot>) -> bool {
         if self.count.load(Ordering::Acquire) == 0 {
             return true;
         }
@@ -2787,7 +2790,7 @@ impl IndexStore {
         }
     }
 
-    pub(super) fn bind_uuid_columns(&self, collection: &str, db: &crate::storage::RedDB) {
+    pub(super) fn bind_uuid_columns(&self, collection: &str, db: &RedDB) {
         let names = declared_uuid_columns(db, collection);
         let mut columns = self.uuid_columns.write();
         if names.is_empty() {
@@ -2798,7 +2801,7 @@ impl IndexStore {
         drop(columns);
         let is_document = db
             .collection_contract(collection)
-            .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+            .is_some_and(|c| c.declared_model == CollectionModel::Document);
         let mut docs = self.document_collections.write();
         if is_document {
             docs.insert(collection.to_owned());
@@ -2921,7 +2924,7 @@ impl IndexStore {
     pub(crate) fn await_insert_publications(
         &self,
         collection: &str,
-        snapshot: Option<&crate::storage::transaction::snapshot::Snapshot>,
+        snapshot: Option<&Snapshot>,
     ) -> bool {
         let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
             return true;
@@ -2929,11 +2932,7 @@ impl IndexStore {
         state.inserting.await_visible(snapshot)
     }
 
-    pub(crate) fn await_update_publications(
-        &self,
-        collection: &str,
-        snapshot: &crate::storage::transaction::snapshot::Snapshot,
-    ) -> bool {
+    pub(crate) fn await_update_publications(&self, collection: &str, snapshot: &Snapshot) -> bool {
         let state = self.collection_mutations.read().get(collection).cloned();
         state.is_none_or(|state| state.updating.await_visible(Some(snapshot)))
     }
@@ -3246,8 +3245,7 @@ impl IndexStore {
                 .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
         let mut growth = 0u64;
         if needs_auto_id {
-            growth =
-                std::mem::size_of::<crate::storage::unified::hash_index::ShardedHashIndex>() as u64;
+            growth = std::mem::size_of::<ShardedHashIndex>() as u64;
             for fields in rows.clone() {
                 if let Some(value) = index_field_value(fields, "id") {
                     growth = growth.saturating_add(estimate_index_entry_bytes(value.as_ref()));
@@ -3312,8 +3310,8 @@ impl IndexStore {
         manager.try_for_each_entity(read_bytes_max, |entity| {
             if !matches!(
                 entity.kind,
-                crate::storage::EntityKind::TableRow { .. }
-                    | crate::storage::EntityKind::TimeSeriesPoint(_)
+                EntityKind::TableRow { .. }
+                    | EntityKind::TimeSeriesPoint(_)
             ) {
                 return true;
             }
@@ -3324,7 +3322,7 @@ impl IndexStore {
                     return false;
                 }
             }
-            if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+            if let EntityData::TimeSeries(point) = &entity.data {
                 row_count += 1;
                 for index in &relevant {
                     let columns = index.columns.iter();
@@ -3339,7 +3337,7 @@ impl IndexStore {
                 }
                 return true;
             }
-            let crate::storage::EntityData::Row(row) = &entity.data else {
+            let EntityData::Row(row) = &entity.data else {
                 return true;
             };
             row_count += 1;
@@ -3447,7 +3445,7 @@ impl IndexStore {
         }
         let mut points = false;
         manager.try_for_each_entity(read_bytes_max, |entity| {
-            points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
+            points = matches!(entity.kind, EntityKind::TimeSeriesPoint(_));
             false
         })?;
         if points {
@@ -3495,7 +3493,7 @@ impl IndexStore {
                             if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
                                 if !matches!(
                                     entity.kind,
-                                    crate::storage::EntityKind::TableRow { .. }
+                                    EntityKind::TableRow { .. }
                                 ) {
                                     return true;
                                 }
@@ -3507,7 +3505,7 @@ impl IndexStore {
                                         return false;
                                     }
                                 }
-                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                let EntityData::Row(row) = &entity.data else {
                                     return true;
                                 };
                                 let Some(raw_val) = resolve_direct_row_field(
@@ -3557,7 +3555,7 @@ impl IndexStore {
                             if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
                                 if !matches!(
                                     entity.kind,
-                                    crate::storage::EntityKind::TableRow { .. }
+                                    EntityKind::TableRow { .. }
                                 ) {
                                     return true;
                                 }
@@ -3569,7 +3567,7 @@ impl IndexStore {
                                         return false;
                                     }
                                 }
-                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                let EntityData::Row(row) = &entity.data else {
                                     return true;
                                 };
                                 let Some(raw_val) = resolve_direct_row_field(
@@ -3613,7 +3611,7 @@ impl IndexStore {
                     if !found {
                         let mut any_row_has_col = false;
                         manager.try_for_each_entity(read_bytes_max, |entity| {
-                            if let crate::storage::EntityData::Row(row) = &entity.data {
+                            if let EntityData::Row(row) = &entity.data {
                                 if resolve_direct_row_field(row, primary_schema.as_ref(), col, slot)
                                     .is_some()
                                 {
@@ -3641,7 +3639,7 @@ impl IndexStore {
                             if let Err(err) = manager.try_for_each_entity(read_bytes_max, |entity| {
                                 if !matches!(
                                     entity.kind,
-                                    crate::storage::EntityKind::TableRow { .. }
+                                    EntityKind::TableRow { .. }
                                 ) {
                                     return true;
                                 }
@@ -3653,7 +3651,7 @@ impl IndexStore {
                                         return false;
                                     }
                                 }
-                                let crate::storage::EntityData::Row(row) = &entity.data else {
+                                let EntityData::Row(row) = &entity.data else {
                                     return true;
                                 };
                                 let Some(raw0) = resolve_direct_row_field(
@@ -3696,7 +3694,7 @@ impl IndexStore {
                     let mut failure: Option<crate::api::RedDBError> = None;
                     let mut stack = [0u8; 16];
                     manager.try_for_each_entity(read_bytes_max, |entity| {
-                        if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. }) {
+                        if !matches!(entity.kind, EntityKind::TableRow { .. }) {
                             return true;
                         }
                         if check_row_bytes {
@@ -3707,7 +3705,7 @@ impl IndexStore {
                                 return false;
                             }
                         }
-                        let crate::storage::EntityData::Row(row) = &entity.data else {
+                        let EntityData::Row(row) = &entity.data else {
                             return true;
                         };
                         let Some(raw_val) =
@@ -3757,8 +3755,7 @@ impl IndexStore {
                 .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
         let mut growth = 0u64;
         if needs_auto_id {
-            growth =
-                std::mem::size_of::<crate::storage::unified::hash_index::ShardedHashIndex>() as u64;
+            growth = std::mem::size_of::<ShardedHashIndex>() as u64;
             if let Some(slot) = id_slot {
                 for row in rows {
                     if let Some(value) = row.get(slot) {
@@ -3809,7 +3806,7 @@ impl IndexStore {
         &self,
         collection: &str,
         before: &[(String, Value)],
-        entity: &crate::storage::UnifiedEntity,
+        entity: &UnifiedEntity,
         versioned: bool,
     ) -> u64 {
         let registry = self.registry.read();
@@ -3820,7 +3817,7 @@ impl IndexStore {
         if indexes.peek().is_none() {
             return 0;
         }
-        let crate::storage::EntityData::Row(row) = &entity.data else {
+        let EntityData::Row(row) = &entity.data else {
             return 0;
         };
         let after: Vec<_> = row
@@ -4152,7 +4149,7 @@ impl IndexStore {
         collection: &str,
         index_name: &str,
         key: &[u8],
-    ) -> Result<crate::storage::unified::hash_index::HashCandidates, String> {
+    ) -> Result<HashCandidates, String> {
         self.hash
             .lookup_owned(collection, index_name, key)
             .map_err(|err| err.to_string())
@@ -4795,7 +4792,7 @@ impl IndexStore {
     pub fn index_entity_delete_batch(
         &self,
         collection: &str,
-        entities: &[crate::storage::UnifiedEntity],
+        entities: &[UnifiedEntity],
     ) -> Result<(), String> {
         if entities.is_empty() {
             return Ok(());
@@ -4832,7 +4829,7 @@ impl IndexStore {
         }
 
         fn entity_col_value<'e>(
-            entity: &'e crate::storage::UnifiedEntity,
+            entity: &'e UnifiedEntity,
             col: &str,
             cached_schema: &mut Option<(*const Vec<String>, Option<usize>)>,
         ) -> Option<&'e Value> {
@@ -5007,7 +5004,7 @@ impl IndexStore {
         }
         let has_uuid = self.uuid_columns.read().contains_key(collection);
         if has_uuid || self.is_document_collection(collection) {
-            let entities: Vec<crate::storage::UnifiedEntity> =
+            let entities: Vec<UnifiedEntity> =
                 ids.iter().filter_map(|&id| manager.get(id)).collect();
             return self.index_entity_delete_batch(collection, &entities);
         }
@@ -5037,13 +5034,13 @@ impl IndexStore {
         });
         if unsupported {
             drop(registry);
-            let entities: Vec<crate::storage::UnifiedEntity> =
+            let entities: Vec<UnifiedEntity> =
                 ids.iter().filter_map(|&id| manager.get(id)).collect();
             return self.index_entity_delete_batch(collection, &entities);
         }
 
         fn entity_col_value<'e>(
-            entity: &'e crate::storage::UnifiedEntity,
+            entity: &'e UnifiedEntity,
             col: &str,
             cached_schema: &mut Option<(*const Vec<String>, Option<usize>)>,
         ) -> Option<&'e Value> {
@@ -5215,8 +5212,7 @@ impl IndexStore {
             return Ok(());
         }
         drop(registry);
-        let entities: Vec<crate::storage::UnifiedEntity> =
-            ids.iter().filter_map(|&id| manager.get(id)).collect();
+        let entities: Vec<UnifiedEntity> = ids.iter().filter_map(|&id| manager.get(id)).collect();
         self.index_entity_delete_batch(collection, &entities)
     }
 
@@ -5988,7 +5984,7 @@ impl Default for IndexStore {
     }
 }
 
-impl crate::cluster::range_causal_wait::IndexedWatermarkProvider for IndexStore {
+impl IndexedWatermarkProvider for IndexStore {
     fn collection_indexed_lsn(&self, collection: &str) -> u64 {
         IndexStore::collection_indexed_lsn(self, collection)
     }
@@ -6150,10 +6146,8 @@ pub(crate) fn index_field_value_of_point<'a>(
     }
 }
 
-pub(crate) fn index_fields_snapshot(
-    entity: &crate::storage::UnifiedEntity,
-) -> Vec<(String, Value)> {
-    let crate::storage::EntityData::TimeSeries(point) = &entity.data else {
+pub(crate) fn index_fields_snapshot(entity: &UnifiedEntity) -> Vec<(String, Value)> {
+    let EntityData::TimeSeries(point) = &entity.data else {
         return crate::application::ports::entity_row_fields_snapshot(entity);
     };
     let own = ["metric", "timestamp_ns", "timestamp", "time", "value"];
@@ -6343,7 +6337,7 @@ pub(crate) fn bounded_hash_index_key(
     columns: &[String],
     fields: &[(String, Value)],
     bytes_max: usize,
-) -> Result<Option<Vec<u8>>, crate::storage::StoreError> {
+) -> Result<Option<Vec<u8>>, StoreError> {
     bounded_hash_index_key_from(columns, bytes_max, |column| {
         index_field_value(fields, column)
     })
@@ -6353,7 +6347,7 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
     columns: &[String],
     bytes_max: usize,
     mut value_for: impl FnMut(&str) -> Option<Cow<'a, Value>>,
-) -> Result<Option<Vec<u8>>, crate::storage::StoreError> {
+) -> Result<Option<Vec<u8>>, StoreError> {
     if columns.is_empty() {
         return Ok(None);
     }
@@ -6370,16 +6364,14 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
         let component = value_to_bytes_len(value.as_ref());
         crate::bail_if!(
             composite && component > u32::MAX as u64,
-            crate::storage::StoreError::Serialization(
-                "HASH component exceeds its canonical length prefix".into(),
-            )
+            StoreError::Serialization("HASH component exceeds its canonical length prefix".into(),)
         );
         bytes = bytes
             .saturating_add(component)
             .saturating_add(if composite { 4 } else { 0 });
         crate::bail_if!(
             bytes > bytes_max as u64,
-            crate::storage::StoreError::ReadLimitExceeded {
+            StoreError::ReadLimitExceeded {
                 required_bytes: usize::try_from(bytes).unwrap_or(usize::MAX),
                 limit_bytes: bytes_max,
             }
@@ -6436,13 +6428,10 @@ fn is_enforced_unique(collection: &str, index: &RegisteredIndex) -> bool {
         && matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
 }
 
-pub(super) fn declared_uuid_columns(
-    db: &crate::storage::RedDB,
-    table: &str,
-) -> std::sync::Arc<[String]> {
+pub(super) fn declared_uuid_columns(db: &RedDB, table: &str) -> std::sync::Arc<[String]> {
     db.collection_contract_arc(table)
         .iter()
-        .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
+        .filter(|c| c.declared_model == CollectionModel::TABLE)
         .flat_map(|c| &c.declared_columns)
         .filter(|c| {
             reddb_types::knowledge::resolve_type_name(&c.data_type)

@@ -1,7 +1,11 @@
 use super::*;
+use crate::application::query_payload::UnifiedSearchInput;
+use crate::runtime::integrity_tombstone::{TombstoneRange, VerifyMode};
 use crate::runtime::query_request::{
     PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
+use crate::runtime::{QueryExecutionMetadataScope, RuntimeQueryResult};
+use crate::storage::query::unified::UnifiedRecord;
 use std::collections::VecDeque;
 
 const HTTP_PREPARED_CACHE_CAPACITY: usize = 512;
@@ -243,8 +247,7 @@ impl RedDBServer {
 
         let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
             .then(std::time::Instant::now);
-        let metadata_scope =
-            crate::runtime::QueryExecutionMetadataScope::enter(request_options.clone());
+        let metadata_scope = QueryExecutionMetadataScope::enter(request_options.clone());
         let executor =
             QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
 
@@ -669,7 +672,7 @@ impl RedDBServer {
         };
 
         match input {
-            crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
+            UnifiedSearchInput::Hybrid(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -691,7 +694,7 @@ impl RedDBServer {
                     Err(err) => json_error(400, err.to_string()),
                 }
             }
-            crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
+            UnifiedSearchInput::Multimodal(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -713,7 +716,7 @@ impl RedDBServer {
                     Err(err) => json_error(400, err.to_string()),
                 }
             }
-            crate::application::query_payload::UnifiedSearchInput::Index(input) => {
+            UnifiedSearchInput::Index(input) => {
                 let selection = crate::presentation::query_view::search_selection_json(
                     &input.entity_types,
                     &input.capabilities,
@@ -1179,8 +1182,7 @@ impl RedDBServer {
             .is_enabled()
             .then(crate::server::output_stream::PrefixHasher::new);
         let mut expected_digest: Option<String> = None;
-        let mut committed_ranges =
-            Vec::<crate::runtime::integrity_tombstone::TombstoneRange>::new();
+        let mut committed_ranges = Vec::<TombstoneRange>::new();
 
         let mut producer = ChunkProducer::new(&config, &clock);
         {
@@ -1194,9 +1196,7 @@ impl RedDBServer {
                  committed_rid: &mut u64,
                  row_count: &mut u64,
                  chunk_seq: &mut u64,
-                 committed_ranges: &mut Vec<
-                    crate::runtime::integrity_tombstone::TombstoneRange,
-                >|
+                 committed_ranges: &mut Vec<TombstoneRange>|
                  -> Result<(), (String, String)> {
                     if rows.is_empty() {
                         return Ok(());
@@ -1882,7 +1882,7 @@ fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -
     }
 }
 
-pub(crate) fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
+pub(crate) fn record_rid(record: &UnifiedRecord) -> Option<u64> {
     use reddb_types::types::Value;
     match record.get("rid")? {
         Value::Integer(v) if *v >= 0 => Some(*v as u64),
@@ -1965,7 +1965,7 @@ pub(crate) fn parse_open_frame(line: &[u8]) -> Result<(String, Vec<String>), Str
 pub(crate) fn parse_open_verify(
     line: &[u8],
     default: crate::runtime::integrity_tombstone::VerifyMode,
-) -> crate::runtime::integrity_tombstone::VerifyMode {
+) -> VerifyMode {
     let Ok(value) = crate::json::from_slice::<crate::json::Value>(line) else {
         return default;
     };
@@ -1974,7 +1974,7 @@ pub(crate) fn parse_open_verify(
         .and_then(|open| open.get("verify"))
         .and_then(crate::json::Value::as_str)
     {
-        Some(token) => crate::runtime::integrity_tombstone::VerifyMode::parse(token),
+        Some(token) => VerifyMode::parse(token),
         None => default,
     }
 }
@@ -1988,20 +1988,14 @@ pub(crate) fn parse_client_end_digest(line: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
-fn retain_integrity_rid(
-    ranges: &mut Vec<crate::runtime::integrity_tombstone::TombstoneRange>,
-    table: &str,
-    rid: u64,
-) {
+fn retain_integrity_rid(ranges: &mut Vec<TombstoneRange>, table: &str, rid: u64) {
     if let Some(last) = ranges.last_mut() {
         if last.table == table && last.hi.checked_add(1) == Some(rid) {
             last.hi = rid;
             return;
         }
     }
-    ranges.push(crate::runtime::integrity_tombstone::TombstoneRange::new(
-        table, rid, rid,
-    ));
+    ranges.push(TombstoneRange::new(table, rid, rid));
 }
 
 pub(crate) fn parse_row_frame(
@@ -2220,7 +2214,7 @@ fn flush_sse_frames<W: std::io::Write>(body: &[u8], writer: &mut W) -> io::Resul
     Ok(())
 }
 
-fn ask_sse_response(result: &crate::runtime::RuntimeQueryResult) -> HttpResponse {
+fn ask_sse_response(result: &RuntimeQueryResult) -> HttpResponse {
     match ask_sse_body(result) {
         Some(body) => HttpResponse {
             status: 200,
@@ -2261,7 +2255,7 @@ fn ask_sse_error_response(err: &crate::api::RedDBError) -> HttpResponse {
     }
 }
 
-fn ask_sse_body(result: &crate::runtime::RuntimeQueryResult) -> Option<String> {
+fn ask_sse_body(result: &RuntimeQueryResult) -> Option<String> {
     use crate::runtime::ai::sse_frame_encoder::{
         encode, AuditSummary, Frame, SourceRow, ValidationWarning,
     };
@@ -2333,7 +2327,7 @@ fn ask_sse_body(result: &crate::runtime::RuntimeQueryResult) -> Option<String> {
 }
 
 fn ask_sse_validation_frame(
-    result: &crate::runtime::RuntimeQueryResult,
+    result: &RuntimeQueryResult,
 ) -> Option<crate::runtime::ai::sse_frame_encoder::Frame> {
     use crate::runtime::ai::sse_frame_encoder::{AuditSummary, Frame, ValidationWarning};
 
@@ -2380,9 +2374,7 @@ fn reddb_error_to_io(err: crate::api::RedDBError) -> io::Error {
     io::Error::other(err.to_string())
 }
 
-fn ask_answer_tokens(
-    record: &crate::storage::query::unified::UnifiedRecord,
-) -> Option<Vec<String>> {
+fn ask_answer_tokens(record: &UnifiedRecord) -> Option<Vec<String>> {
     let value = schema_json_field(record, "answer_tokens")?;
     let tokens = value
         .as_array()?
@@ -2392,19 +2384,13 @@ fn ask_answer_tokens(
     (!tokens.is_empty()).then_some(tokens)
 }
 
-fn schema_field<'a>(
-    record: &'a crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<&'a Value> {
+fn schema_field<'a>(record: &'a UnifiedRecord, name: &str) -> Option<&'a Value> {
     record
         .iter_fields()
         .find_map(|(key, value)| (key.as_ref() == name).then_some(value))
 }
 
-fn schema_text_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<String> {
+fn schema_text_field(record: &UnifiedRecord, name: &str) -> Option<String> {
     match schema_field(record, name)? {
         Value::Text(s) => Some(s.to_string()),
         Value::Email(s) | Value::Url(s) | Value::NodeRef(s) | Value::EdgeRef(s) => Some(s.clone()),
@@ -2412,10 +2398,7 @@ fn schema_text_field(
     }
 }
 
-fn schema_u32_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<u32> {
+fn schema_u32_field(record: &UnifiedRecord, name: &str) -> Option<u32> {
     match schema_field(record, name)? {
         Value::Integer(n) => (*n >= 0).then_some((*n).min(u32::MAX as i64) as u32),
         Value::UnsignedInteger(n) => Some((*n).min(u32::MAX as u64) as u32),
@@ -2429,20 +2412,14 @@ fn schema_u32_field(
     }
 }
 
-fn schema_bool_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<bool> {
+fn schema_bool_field(record: &UnifiedRecord, name: &str) -> Option<bool> {
     match schema_field(record, name)? {
         Value::Boolean(value) => Some(*value),
         _ => None,
     }
 }
 
-fn schema_json_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<JsonValue> {
+fn schema_json_field(record: &UnifiedRecord, name: &str) -> Option<JsonValue> {
     match schema_field(record, name)? {
         Value::Json(bytes) => crate::document_body::decode_container_to_json(bytes)
             .or_else(|| crate::json::from_slice(bytes).ok()),

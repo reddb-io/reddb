@@ -1,3 +1,5 @@
+use crate::query::runtime::field_resolution::DocumentSource;
+use reddb_rql::ast::QueryExpr;
 use std::sync::Arc;
 
 use super::runtime::text::{regex_is_match, RegexCache};
@@ -11,9 +13,7 @@ use reddb_types::rounding::OUT_OF_RANGE;
 use reddb_types::{DataType, Value};
 
 pub trait Row {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
 
@@ -29,7 +29,7 @@ pub trait Row {
 
     fn evaluate_exists(
         &self,
-        _query: &reddb_rql::ast::QueryExpr,
+        _query: &QueryExpr,
         _parameters: &[Value],
     ) -> Result<bool, EvalError> {
         Err(EvalError::ExistsFailed(
@@ -813,11 +813,7 @@ impl Row for DocumentInputRow<'_> {
         self.row.regex_cache()
     }
 
-    fn evaluate_exists(
-        &self,
-        query: &reddb_rql::ast::QueryExpr,
-        parameters: &[Value],
-    ) -> Result<bool, EvalError> {
+    fn evaluate_exists(&self, query: &QueryExpr, parameters: &[Value]) -> Result<bool, EvalError> {
         self.row.evaluate_exists(query, parameters)
     }
 }

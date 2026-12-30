@@ -1,4 +1,5 @@
 use crate::query::parameters::bind_available_parameters;
+use reddb_rql::ast::Filter;
 use reddb_rql::ast::{
     BinOp, DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
     JoinQuery, NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter,
@@ -1120,14 +1121,11 @@ fn bind_path_query(query: &PathQuery, binds: &[Value]) -> Option<PathQuery> {
     })
 }
 
-fn parameterize_filter(
-    filter: &reddb_rql::ast::Filter,
-    next_index: &mut usize,
-) -> reddb_rql::ast::Filter {
+fn parameterize_filter(filter: &Filter, next_index: &mut usize) -> Filter {
     expr_to_filter(&parameterize_expr(&filter_to_expr(filter), next_index))
 }
 
-fn bind_filter(filter: &reddb_rql::ast::Filter, binds: &[Value]) -> Option<reddb_rql::ast::Filter> {
+fn bind_filter(filter: &Filter, binds: &[Value]) -> Option<Filter> {
     Some(expr_to_filter(&bind_expr(&filter_to_expr(filter), binds)?))
 }
 

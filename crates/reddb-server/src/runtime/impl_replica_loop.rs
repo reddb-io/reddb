@@ -4,8 +4,17 @@ use super::impl_primary_replica_file::NewCopyError;
 use super::replica_saves::{waves, SavesOfReplica};
 use super::*;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
+use crate::replication::logical::{ApplyErrorKind, ApplyOutcome, LogicalApplyError};
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
+use crate::replication::lsn_wait::LsnWatermark;
+use crate::replication::request_auth::ReplicaRequestAuth;
 use crate::storage::unified::DeferredStoreWalActions;
+use crate::telemetry::operator_event::OperatorEvent;
+use reddb_wire::replication::CatchupMode;
+use reddb_wire::replication::{CatchupModeReply, WalStreamChunk, WalStreamOpen, WalStreamRecord};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::mpsc::{SyncSender, TryRecvError, TrySendError};
 
 #[cfg(test)]
 thread_local! {
@@ -36,7 +45,7 @@ impl ReplicaReplayWatermark {
 #[derive(Clone)]
 struct ReplicaHealthPublisher {
     pending: tokio::sync::watch::Sender<bool>,
-    published_healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    published_healthy: std::sync::Arc<AtomicBool>,
 }
 
 impl ReplicaHealthPublisher {
@@ -50,7 +59,7 @@ impl ReplicaHealthPublisher {
 
 struct ReplicaHealthWriter {
     pending: tokio::sync::watch::Sender<bool>,
-    published_healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    published_healthy: std::sync::Arc<AtomicBool>,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -78,7 +87,7 @@ impl ReplicaHealthWriter {
         });
         Self {
             pending,
-            published_healthy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            published_healthy: std::sync::Arc::new(AtomicBool::new(false)),
             write_lock,
             task,
         }
@@ -215,14 +224,14 @@ const REPLICA_UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 #[cfg(all(test, not(target_family = "wasm")))]
 static TEST_REPLICA_DNS_OVERRIDES: std::sync::OnceLock<
-    parking_lot::RwLock<std::collections::HashMap<String, String>>,
+    parking_lot::RwLock<HashMap<String, String>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(not(target_family = "wasm"))]
 fn resolve_replica_endpoint(endpoint: &str) -> String {
     #[cfg(test)]
     if let Some(mapped) = TEST_REPLICA_DNS_OVERRIDES
-        .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+        .get_or_init(|| parking_lot::RwLock::new(HashMap::new()))
         .read()
         .get(endpoint)
         .cloned()
@@ -274,7 +283,7 @@ struct ActiveBinaryWalStream {
 #[allow(clippy::too_many_arguments)]
 async fn acknowledge_replica_cursor(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    request_auth: &ReplicaRequestAuth,
     runtime: &RedDBRuntime,
     replica_id: &str,
     applied_lsn: u64,
@@ -285,12 +294,7 @@ async fn acknowledge_replica_cursor(
     let apply_errors_total = apply_errors.iter().map(|(_, count)| *count).sum::<u64>();
     let divergence_total = apply_errors
         .iter()
-        .find(|(kind, _)| {
-            matches!(
-                kind,
-                crate::replication::logical::ApplyErrorKind::Divergence
-            )
-        })
+        .find(|(kind, _)| matches!(kind, ApplyErrorKind::Divergence))
         .map(|(_, count)| *count)
         .unwrap_or(0);
     if let Some(ack_tx) = bidi_ack_tx {
@@ -519,7 +523,7 @@ enum StageWalMsg {
         oldest_available_lsn: Option<u64>,
         ack_tx: tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>,
     },
-    Drain(std::sync::mpsc::SyncSender<Result<u64, String>>),
+    Drain(SyncSender<Result<u64, String>>),
     Shutdown {
         truncate_if_clean: bool,
     },
@@ -528,8 +532,8 @@ enum StageWalMsg {
 #[cfg(not(target_family = "wasm"))]
 struct ReplicaStageWalWorker {
     tx: std::sync::mpsc::SyncSender<StageWalMsg>,
-    shared_staged_lsn: Arc<std::sync::atomic::AtomicU64>,
-    has_error: Arc<std::sync::atomic::AtomicBool>,
+    shared_staged_lsn: Arc<AtomicU64>,
+    has_error: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -540,14 +544,14 @@ impl ReplicaStageWalWorker {
         runtime: RedDBRuntime,
         wal: Arc<parking_lot::Mutex<super::impl_primary_replica_file::ReplicaStageWal>>,
         pipelined_tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
-        shared_applied_lsn: Arc<std::sync::atomic::AtomicU64>,
-        shared_safe_reset_lsn: Arc<std::sync::atomic::AtomicU64>,
+        shared_applied_lsn: Arc<AtomicU64>,
+        shared_safe_reset_lsn: Arc<AtomicU64>,
         health_publisher: ReplicaHealthPublisher,
         initial_staged_lsn: u64,
     ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<StageWalMsg>(64);
-        let shared_staged_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_staged_lsn));
-        let has_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared_staged_lsn = Arc::new(AtomicU64::new(initial_staged_lsn));
+        let has_error = Arc::new(AtomicBool::new(false));
         let worker_staged = Arc::clone(&shared_staged_lsn);
         let worker_has_error = Arc::clone(&has_error);
         let join = std::thread::Builder::new()
@@ -616,8 +620,7 @@ impl ReplicaStageWalWorker {
                                         stage_terms.extend(more_terms);
                                         batch_max_lsn = batch_max_lsn.max(more_max);
                                         primary_lsn = primary_lsn.max(more_primary);
-                                        oldest_available_lsn =
-                                            more_oldest.or(oldest_available_lsn);
+                                        oldest_available_lsn = more_oldest.or(oldest_available_lsn);
                                         ack_tx = more_ack;
                                     }
                                     Ok(StageWalMsg::Drain(reply)) => {
@@ -659,10 +662,7 @@ impl ReplicaStageWalWorker {
                                         let divergence_total = apply_errors
                                             .iter()
                                             .find(|(kind, _)| {
-                                                matches!(
-                                                    kind,
-                                                    crate::replication::logical::ApplyErrorKind::Divergence
-                                                )
+                                                matches!(kind, ApplyErrorKind::Divergence)
                                             })
                                             .map(|(_, count)| *count)
                                             .unwrap_or(0);
@@ -680,9 +680,9 @@ impl ReplicaStageWalWorker {
                                             Err(tokio::sync::mpsc::error::TrySendError::Full(
                                                 frame,
                                             )) => ack_tx.blocking_send(frame).is_ok(),
-                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
-                                                _,
-                                            )) => false,
+                                            Err(
+                                                tokio::sync::mpsc::error::TrySendError::Closed(_),
+                                            ) => false,
                                         };
                                         let apply_msg = StageApplyMsg::Batch {
                                             decoded_changes,
@@ -802,7 +802,7 @@ enum StageApplyMsg {
         oldest_available_lsn: Option<u64>,
         bidi_ack_tx: Option<tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
     },
-    Drain(std::sync::mpsc::SyncSender<Result<u64, String>>),
+    Drain(SyncSender<Result<u64, String>>),
     Shutdown,
 }
 
@@ -818,8 +818,8 @@ fn stage_ends(start: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
 #[cfg(not(target_family = "wasm"))]
 struct PipelinedReplicaApplier {
     tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
-    shared_applied_lsn: Arc<std::sync::atomic::AtomicU64>,
-    shared_safe_reset_lsn: Arc<std::sync::atomic::AtomicU64>,
+    shared_applied_lsn: Arc<AtomicU64>,
+    shared_safe_reset_lsn: Arc<AtomicU64>,
     last_error: Arc<parking_lot::Mutex<Option<String>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -835,9 +835,8 @@ impl PipelinedReplicaApplier {
         initial_applied_lsn: u64,
     ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(512);
-        let shared_applied_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
-        let shared_safe_reset_lsn =
-            Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
+        let shared_applied_lsn = Arc::new(AtomicU64::new(initial_applied_lsn));
+        let shared_safe_reset_lsn = Arc::new(AtomicU64::new(initial_applied_lsn));
         let last_error = Arc::new(parking_lot::Mutex::new(None::<String>));
         let worker_applied = Arc::clone(&shared_applied_lsn);
         let worker_safe_reset = Arc::clone(&shared_safe_reset_lsn);
@@ -1065,7 +1064,7 @@ impl PipelinedReplicaApplier {
                                         saw_shutdown = true;
                                         break;
                                     }
-                                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                    Err(TryRecvError::Empty) => {
                                         let pending_max_lsn =
                                             changes.last().map(|c| c.lsn).unwrap_or(0);
                                         if changes.len() >= STAGE2_COALESCE_TARGET
@@ -1136,7 +1135,7 @@ impl PipelinedReplicaApplier {
                                             Err(_) => break,
                                         }
                                     }
-                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                                    Err(TryRecvError::Disconnected) => break,
                                 }
                             }
                             let mut wave_start_offset = stage_start_offset;
@@ -1262,14 +1261,10 @@ impl PipelinedReplicaApplier {
     }
 }
 
-fn catchup_mode_from_wire(
-    catchup: Option<&reddb_wire::replication::CatchupModeReply>,
-) -> reddb_file::ReplicaCatchupMode {
+fn catchup_mode_from_wire(catchup: Option<&CatchupModeReply>) -> reddb_file::ReplicaCatchupMode {
     match catchup.map(|reply| reply.mode) {
-        Some(reddb_wire::replication::CatchupMode::Reclone) => {
-            reddb_file::ReplicaCatchupMode::Reclone
-        }
-        Some(reddb_wire::replication::CatchupMode::Wal) => reddb_file::ReplicaCatchupMode::WalOnly,
+        Some(CatchupMode::Reclone) => reddb_file::ReplicaCatchupMode::Reclone,
+        Some(CatchupMode::Wal) => reddb_file::ReplicaCatchupMode::WalOnly,
         _ => reddb_file::ReplicaCatchupMode::BaseBackupThenWal,
     }
 }
@@ -1298,7 +1293,7 @@ fn decode_grpc_wal_chunk(
     chunk: crate::grpc::proto::WalStreamChunk,
 ) -> Result<
     (
-        reddb_wire::replication::WalStreamChunk,
+        WalStreamChunk,
         Option<reddb_wire::routing::RoutingEndpoints>,
     ),
     tonic::Status,
@@ -1312,11 +1307,11 @@ fn decode_grpc_wal_chunk(
     let endpoints = crate::grpc::validated_routing_endpoints(chunk.primary_endpoints);
     let endpoints = (!endpoints.is_empty()).then_some(endpoints);
     Ok((
-        reddb_wire::replication::WalStreamChunk {
+        WalStreamChunk {
             records: chunk
                 .records
                 .into_iter()
-                .map(|record| reddb_wire::replication::WalStreamRecord {
+                .map(|record| WalStreamRecord {
                     lsn: record.lsn,
                     data: record.data.to_vec(),
                 })
@@ -1336,7 +1331,7 @@ fn decode_grpc_wal_chunk(
 #[cfg(not(target_family = "wasm"))]
 async fn cancellable_sleep(
     duration: std::time::Duration,
-    stopped: &std::sync::atomic::AtomicBool,
+    stopped: &AtomicBool,
     shutdown_notify: &tokio::sync::Notify,
 ) -> bool {
     if stopped.load(AtomicOrdering::Acquire) {
@@ -1354,13 +1349,13 @@ async fn cancellable_sleep(
 
 #[cfg(not(target_family = "wasm"))]
 fn merge_wal_chunk_into(
-    target: &mut reddb_wire::replication::WalStreamChunk,
+    target: &mut WalStreamChunk,
     target_endpoints: &mut Option<reddb_wire::routing::RoutingEndpoints>,
     extra: reddb_wire::replication::WalStreamChunk,
     extra_endpoints: Option<reddb_wire::routing::RoutingEndpoints>,
     max_count: usize,
 ) -> Option<(
-    reddb_wire::replication::WalStreamChunk,
+    WalStreamChunk,
     Option<reddb_wire::routing::RoutingEndpoints>,
 )> {
     if target.needs_rebootstrap
@@ -1424,13 +1419,13 @@ async fn wait_if_held(endpoint: &str) {
 
 #[cfg(not(target_family = "wasm"))]
 async fn coalesce_buffered_stream_chunks(
-    chunk: &mut reddb_wire::replication::WalStreamChunk,
+    chunk: &mut WalStreamChunk,
     endpoints: &mut Option<reddb_wire::routing::RoutingEndpoints>,
     active_stream: &mut Option<ActiveBinaryWalStream>,
     prefetched: &mut Option<
         Result<
             (
-                reddb_wire::replication::WalStreamChunk,
+                WalStreamChunk,
                 Option<reddb_wire::routing::RoutingEndpoints>,
             ),
             tonic::Status,
@@ -1485,15 +1480,15 @@ async fn coalesce_buffered_stream_chunks(
 #[cfg(not(target_family = "wasm"))]
 async fn pull_wal_chunk(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
-    open: &reddb_wire::replication::WalStreamOpen,
+    request_auth: &ReplicaRequestAuth,
+    open: &WalStreamOpen,
     routing_endpoints: &reddb_wire::routing::RoutingEndpoints,
     binary_stream_supported: &mut Option<bool>,
     bidi_stream_supported: &mut Option<bool>,
     active_stream: &mut Option<ActiveBinaryWalStream>,
 ) -> Result<
     (
-        reddb_wire::replication::WalStreamChunk,
+        WalStreamChunk,
         Option<reddb_wire::routing::RoutingEndpoints>,
     ),
     tonic::Status,
@@ -1632,10 +1627,8 @@ async fn pull_wal_chunk(
     let response = tokio::time::timeout(rpc_timeout, client.pull_wal_records(request))
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("primary pull_wal_records timed out"))??;
-    reddb_wire::replication::WalStreamChunk::decode_json_with_endpoints(
-        response.into_inner().payload.as_bytes(),
-    )
-    .map_err(|error| tonic::Status::data_loss(error.to_string()))
+    WalStreamChunk::decode_json_with_endpoints(response.into_inner().payload.as_bytes())
+        .map_err(|error| tonic::Status::data_loss(error.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3576,13 +3569,11 @@ impl RedDBRuntime {
     pub(super) fn publish_replica_watermark(&self, watermark: Option<ReplicaReplayWatermark>) {
         self.inner
             .replica_watermark_signal
-            .publish(
-                watermark.map(|wm| crate::replication::lsn_wait::LsnWatermark {
-                    term: wm.term,
-                    first_lsn: wm.first_lsn,
-                    last_lsn: wm.last_lsn,
-                }),
-            );
+            .publish(watermark.map(|wm| LsnWatermark {
+                term: wm.term,
+                first_lsn: wm.first_lsn,
+                last_lsn: wm.last_lsn,
+            }));
     }
 
     pub(crate) fn mark_replica_rejoin_rewind_confirmed(
@@ -3663,7 +3654,7 @@ impl RedDBRuntime {
     pub(crate) fn run_replica_loop(
         &self,
         primary_addr: String,
-        stopped: Arc<std::sync::atomic::AtomicBool>,
+        stopped: Arc<AtomicBool>,
         shutdown_notify: Arc<tokio::sync::Notify>,
     ) {
         let endpoint = match reddb_wire::grpc_endpoint(&primary_addr) {
@@ -3689,7 +3680,7 @@ impl RedDBRuntime {
             .options()
             .replication
             .max_batch_size;
-        let request_auth = match crate::replication::request_auth::ReplicaRequestAuth::from_env() {
+        let request_auth = match ReplicaRequestAuth::from_env() {
             Ok(auth) => auth,
             Err(message) => {
                 self.persist_replication_health("auth_error", message, None, None);
@@ -4001,7 +3992,7 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                let open = reddb_wire::replication::WalStreamOpen {
+                let open = WalStreamOpen {
                     since_lsn,
                     max_count,
                     replica_id: Some(replica_id.clone()),
@@ -4752,7 +4743,7 @@ impl RedDBRuntime {
                                     };
                                     let enqueued = match sw.tx.try_send(msg) {
                                         Ok(()) => true,
-                                        Err(std::sync::mpsc::TrySendError::Full(msg)) => {
+                                        Err(TrySendError::Full(msg)) => {
                                             let tx_bg = sw.tx.clone();
                                             tokio::task::spawn_blocking(move || {
                                                 tx_bg.send(msg).is_ok()
@@ -4760,7 +4751,7 @@ impl RedDBRuntime {
                                             .await
                                             .unwrap_or(false)
                                         }
-                                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                        Err(TrySendError::Disconnected(_)) => {
                                             false
                                         }
                                     };
@@ -4960,7 +4951,7 @@ impl RedDBRuntime {
                             for record in chunk.records.iter().take(replay_count) {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
-                                        crate::replication::logical::ApplyErrorKind::Decode,
+                                        ApplyErrorKind::Decode,
                                     );
                                     refuse_record(
                                         "apply_error",
@@ -5010,7 +5001,7 @@ impl RedDBRuntime {
                                     range_authority.as_ref(),
                                     publisher,
                                 ) {
-                                    Ok(crate::replication::logical::ApplyOutcome::Applied) => {
+                                    Ok(ApplyOutcome::Applied) => {
                                         self.sync_replicated_aux_state(
                                             &change.collection,
                                             change.entity_id,
@@ -5029,8 +5020,8 @@ impl RedDBRuntime {
                                         replayed_wal = Some(next_watermark);
                                     }
                                     Ok(
-                                        crate::replication::logical::ApplyOutcome::Idempotent
-                                        | crate::replication::logical::ApplyOutcome::Skipped,
+                                        ApplyOutcome::Idempotent
+                                        | ApplyOutcome::Skipped,
                                     ) => {}
                                     Err(err) if progress_publication == Some(false) => {
                                         sync_progress_error = Some(err.to_string());
@@ -5039,24 +5030,24 @@ impl RedDBRuntime {
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
                                         match &err {
-                                            crate::replication::logical::LogicalApplyError::Divergence { lsn, .. } => {
-                                                crate::telemetry::operator_event::OperatorEvent::Divergence {
+                                            LogicalApplyError::Divergence { lsn, .. } => {
+                                                OperatorEvent::Divergence {
                                                     peer: "primary".to_string(),
                                                     leader_lsn: *lsn,
                                                     follower_lsn: since_lsn,
                                                 }
                                                 .emit_global();
                                             }
-                                            crate::replication::logical::LogicalApplyError::Gap { last, next } => {
-                                                crate::telemetry::operator_event::OperatorEvent::ReplicationBroken {
+                                            LogicalApplyError::Gap { last, next } => {
+                                                OperatorEvent::ReplicationBroken {
                                                     peer: "primary".to_string(),
                                                     reason: format!("stalled gap last={last} next={next}"),
                                                 }
                                                 .emit_global();
                                             }
-                                            crate::replication::logical::LogicalApplyError::RangeFenced { range_id, lsn, .. } => {
+                                            LogicalApplyError::RangeFenced { range_id, lsn, .. } => {
                                                 if let Some(authority) = range_authority {
-                                                    crate::telemetry::operator_event::OperatorEvent::ReplicaAuthorityDivergence {
+                                                    OperatorEvent::ReplicaAuthorityDivergence {
                                                         range_identity: format!("system.global/{range_id}"),
                                                         expected_term: authority.min_term,
                                                         expected_ownership_epoch: authority.min_ownership_epoch,
@@ -5070,10 +5061,10 @@ impl RedDBRuntime {
                                             _ => {}
                                         }
                                         let kind = match &err {
-                                            crate::replication::logical::LogicalApplyError::Gap { .. } => "stalled_gap",
-                                            crate::replication::logical::LogicalApplyError::Divergence { .. } => "divergence",
-                                            crate::replication::logical::LogicalApplyError::StaleTermFenced { .. } => "stale_term_fenced",
-                                            crate::replication::logical::LogicalApplyError::RangeFenced { .. } => "authority_divergence",
+                                            LogicalApplyError::Gap { .. } => "stalled_gap",
+                                            LogicalApplyError::Divergence { .. } => "divergence",
+                                            LogicalApplyError::StaleTermFenced { .. } => "stale_term_fenced",
+                                            LogicalApplyError::RangeFenced { .. } => "authority_divergence",
                                             _ => "apply_error",
                                         };
                                         refuse_record(
@@ -5227,7 +5218,7 @@ impl RedDBRuntime {
                                             }
                                         });
                                     }
-                                    let next_open = reddb_wire::replication::WalStreamOpen {
+                                    let next_open = WalStreamOpen {
                                         since_lsn,
                                         installed_snapshot_token: installed_snapshot_token.clone(),
                                         term: self.current_replication_term(),

@@ -1,4 +1,9 @@
+use crate::replication::quorum::QuorumMode;
+use crate::runtime::schema_vocabulary::SchemaVocabulary;
+use crate::runtime::write_gate::LeaseGateState;
+use crate::storage::cache::result::MaterializedViewCache;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::replication::fence::{FileTermStore, SharedTermStore, TermFence};
@@ -11,15 +16,14 @@ const ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT: std::time::Duration = std::time::Durat
 const ONLINE_REBOOTSTRAP_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 pub(super) struct ReplicaLoopHandle {
-    stopped: Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ReplicaLoopHandle {
     fn stop_and_join(&mut self) {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         if let Some(handle) = self.thread.take() {
             handle.thread().unpark();
@@ -179,7 +183,7 @@ impl RedDBRuntime {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn start_replica_loop(&self, primary_addr: String) {
         self.stop_replica_loop();
-        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let worker_stopped = Arc::clone(&stopped);
         let worker_notify = Arc::clone(&shutdown_notify);
@@ -278,7 +282,7 @@ impl RedDBRuntime {
         self.inner.cdc.set_current_lsn(floor_lsn);
         self.inner
             .logical_allocated_lsn
-            .store(floor_lsn, std::sync::atomic::Ordering::Release);
+            .store(floor_lsn, Ordering::Release);
         primary.wal_buffer.set_current_lsn(floor_lsn);
         if let Some(spool) = &primary.logical_wal_spool {
             spool.restore_lsn_floor(floor_lsn);
@@ -472,10 +476,10 @@ impl RedDBRuntime {
             acked.sort_unstable_by(|a, b| b.cmp(a));
             if let Some(quorum) = self.quorum_coordinator() {
                 match &quorum.config().mode {
-                    crate::replication::quorum::QuorumMode::Async => {
+                    QuorumMode::Async => {
                         return acked.first().copied().unwrap_or(0);
                     }
-                    crate::replication::quorum::QuorumMode::Sync { min_replicas } => {
+                    QuorumMode::Sync { min_replicas } => {
                         if *min_replicas == 0 {
                             return acked.first().copied().unwrap_or(0);
                         }
@@ -484,7 +488,7 @@ impl RedDBRuntime {
                             .copied()
                             .unwrap_or(0);
                     }
-                    crate::replication::quorum::QuorumMode::Regions { .. } => {
+                    QuorumMode::Regions { .. } => {
                         return acked.last().copied().unwrap_or(0);
                     }
                 }
@@ -501,14 +505,11 @@ impl RedDBRuntime {
     pub fn fence_supervisor_lease_loss(&self) {
         self.inner
             .write_gate
-            .set_lease_state(crate::runtime::write_gate::LeaseGateState::NotHeld);
+            .set_lease_state(LeaseGateState::NotHeld);
     }
 
     pub fn supervisor_lease_remaining_ms(&self) -> u64 {
-        if matches!(
-            self.inner.write_gate.lease_state(),
-            crate::runtime::write_gate::LeaseGateState::Held
-        ) {
+        if matches!(self.inner.write_gate.lease_state(), LeaseGateState::Held) {
             self.inner.write_gate.lease_remaining().as_millis() as u64
         } else {
             0
@@ -731,7 +732,7 @@ impl RedDBRuntime {
             blob_entries.6 = 0;
             self.inner
                 .result_cache_revision
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                .fetch_add(1, Ordering::SeqCst);
             let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty();
             if ask_empty
                 && !self
@@ -741,7 +742,7 @@ impl RedDBRuntime {
             {
                 self.inner
                     .result_cache_populated
-                    .store(false, std::sync::atomic::Ordering::Release);
+                    .store(false, Ordering::Release);
             }
         }
         self.inner.sealed_series.write().clear();
@@ -750,19 +751,15 @@ impl RedDBRuntime {
         self.inner.integrity_tombstones.lock().clear();
         self.inner
             .integrity_tombstones_state
-            .store(0, std::sync::atomic::Ordering::Release);
+            .store(0, Ordering::Release);
         self.inner.views.write().clear();
-        *self.inner.materialized_views.write() =
-            crate::storage::cache::result::MaterializedViewCache::default();
+        *self.inner.materialized_views.write() = MaterializedViewCache::default();
         self.inner.tenant_tables.write().clear();
         self.inner.rls_policies.write().clear();
         self.inner.rls_enabled_tables.write().clear();
-        self.inner
-            .rls_enabled_count
-            .store(0, std::sync::atomic::Ordering::Release);
+        self.inner.rls_enabled_count.store(0, Ordering::Release);
         self.inner.rls_requires_policy.write().clear();
-        *self.inner.schema_vocabulary.write() =
-            crate::runtime::schema_vocabulary::SchemaVocabulary::new();
+        *self.inner.schema_vocabulary.write() = SchemaVocabulary::new();
         self.inner.kv_tag_index.clear();
         self.inner.probabilistic.clear();
         self.inner.index_store.clear_all();
@@ -791,9 +788,7 @@ impl RedDBRuntime {
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;
         fresh_db.store().reserve_user_id_floor();
-        self.inner
-            .ddl_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.publish_replica_watermark(None);
         Ok(())
     }

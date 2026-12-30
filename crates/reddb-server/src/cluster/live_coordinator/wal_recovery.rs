@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::{EntityData, EntityKind, RedDB, UnifiedEntity};
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
 use reddb_wire::replication::ChangeRecordJsonValue;
@@ -1182,7 +1183,7 @@ pub(crate) fn decode_and_verify_sibling_tail_delta(
 fn apply_sibling_tail_delta_with_records(
     plan: &SiblingTailFetchPlan,
     delta: Option<&SiblingTailDelta>,
-    candidate_db: &crate::storage::RedDB,
+    candidate_db: &RedDB,
     candidate_applier: &LogicalChangeApplier,
 ) -> Result<(SiblingTailFetchOutcome, Vec<ChangeRecord>), SiblingTailFetchError> {
     match plan {
@@ -1297,7 +1298,7 @@ fn apply_sibling_tail_delta_with_records(
 pub(crate) fn apply_sibling_tail_delta(
     plan: &SiblingTailFetchPlan,
     delta: Option<&SiblingTailDelta>,
-    candidate_db: &crate::storage::RedDB,
+    candidate_db: &RedDB,
     candidate_applier: &LogicalChangeApplier,
 ) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
     let (outcome, _) =
@@ -1308,39 +1309,26 @@ pub(crate) fn apply_sibling_tail_delta(
 pub(super) fn fetch_and_apply_sibling_tail(
     plan: &SiblingTailFetchPlan,
     donor_wal: &RecoveryWal,
-    candidate_db: &crate::storage::RedDB,
+    candidate_db: &RedDB,
     candidate_applier: &LogicalChangeApplier,
 ) -> Result<SiblingTailFetchOutcome, SiblingTailFetchError> {
     let delta = donor_wal.frame_sibling_tail_delta(plan)?;
     apply_sibling_tail_delta(plan, delta.as_ref(), candidate_db, candidate_applier)
 }
 
-fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
+fn entity_kind_matches_data(entity: &UnifiedEntity) -> bool {
     matches!(
         (&entity.kind, &entity.data),
-        (
-            crate::storage::EntityKind::TableRow { .. },
-            crate::storage::EntityData::Row(_)
-        ) | (
-            crate::storage::EntityKind::TimeSeriesPoint(_),
-            crate::storage::EntityData::TimeSeries(_)
-        ) | (
-            crate::storage::EntityKind::Vector { .. },
-            crate::storage::EntityData::Vector(_)
-        ) | (
-            crate::storage::EntityKind::GraphNode(_),
-            crate::storage::EntityData::Node(_)
-        ) | (
-            crate::storage::EntityKind::GraphEdge(_),
-            crate::storage::EntityData::Edge(_)
-        ) | (
-            crate::storage::EntityKind::QueueMessage { .. },
-            crate::storage::EntityData::QueueMessage(_)
-        )
+        (EntityKind::TableRow { .. }, EntityData::Row(_))
+            | (EntityKind::TimeSeriesPoint(_), EntityData::TimeSeries(_))
+            | (EntityKind::Vector { .. }, EntityData::Vector(_))
+            | (EntityKind::GraphNode(_), EntityData::Node(_))
+            | (EntityKind::GraphEdge(_), EntityData::Edge(_))
+            | (EntityKind::QueueMessage { .. }, EntityData::QueueMessage(_))
     )
 }
 
-fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> bool {
+fn plain_entity(entity: &UnifiedEntity, collection: &str) -> bool {
     if entity.kind.collection() != collection
         || !entity_kind_matches_data(entity)
         || entity.logical_id() != entity.id
@@ -1349,7 +1337,7 @@ fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> boo
     {
         return false;
     }
-    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+    if let EntityData::TimeSeries(point) = &entity.data {
         if point.tags.contains_key("__reddb_kind") {
             return false;
         }
@@ -1357,12 +1345,12 @@ fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> boo
     true
 }
 
-fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
+fn plain_row(row: &ChangeRecord, version: u32) -> Option<UnifiedEntity> {
     let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
     if entity.id.raw() != row.entity_id || !plain_entity(&entity, &row.collection) {
         return None;
     }
-    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+    if let EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
         }
@@ -1390,7 +1378,7 @@ fn digests(
 
 fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
     runtime: &RedDBRuntime,
-    rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
+    rows: impl Iterator<Item = Option<(UnifiedEntity, M)>>,
     inserted: &BTreeSet<u64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut sorted = BTreeMap::new();
@@ -1416,7 +1404,7 @@ fn row_hash(
     if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
         return None;
     }
-    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+    if let EntityData::TimeSeries(point) = &entity.data {
         if point.series_id.is_some() {
             return None;
         }
@@ -1911,7 +1899,7 @@ impl LiveClusterCoordinator {
             {
                 return None;
             }
-            if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+            if let EntityData::TimeSeries(point) = &mut entity.data {
                 if let Some(series_id) = point.series_id.take() {
                     if point.tags.is_empty() {
                         let map = match &series_tags {
@@ -1988,7 +1976,7 @@ impl LiveClusterCoordinator {
                     {
                         return None;
                     }
-                    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+                    if let EntityData::TimeSeries(point) = &entity.data {
                         if point.series_id.is_some() || point.tags.contains_key("__reddb_kind") {
                             return None;
                         }
@@ -1999,7 +1987,7 @@ impl LiveClusterCoordinator {
                         return None;
                     }
                     if entity.logical_id() != entity.id {
-                        if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { .. })
+                        if !matches!(&entity.kind, EntityKind::TableRow { .. })
                             || store
                                 .try_get(&wire.collection, entity.id, usize::MAX)
                                 .ok()?

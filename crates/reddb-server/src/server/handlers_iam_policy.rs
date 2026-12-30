@@ -1,5 +1,7 @@
 use super::*;
 use crate::auth::account_changes::AccountChange;
+use crate::auth::policies::Effect;
+use crate::auth::store::PrincipalRef;
 use std::collections::BTreeMap;
 
 struct IamPolicyCaller {
@@ -411,10 +413,7 @@ impl RedDBServer {
         }
         let uid = decode_user_arg(user);
         let _answers = self.runtime.forget_answers_after();
-        match store.attach_policy(
-            crate::auth::store::PrincipalRef::User(uid.clone()),
-            policy_id,
-        ) {
+        match store.attach_policy(PrincipalRef::User(uid.clone()), policy_id) {
             Ok(()) => {
                 self.iam_audit(
                     headers,
@@ -445,10 +444,7 @@ impl RedDBServer {
         }
         let uid = decode_user_arg(user);
         let _answers = self.runtime.forget_answers_after();
-        match store.detach_policy(
-            crate::auth::store::PrincipalRef::User(uid.clone()),
-            policy_id,
-        ) {
+        match store.detach_policy(PrincipalRef::User(uid.clone()), policy_id) {
             Ok(()) => {
                 self.iam_audit(
                     headers,
@@ -548,10 +544,7 @@ impl RedDBServer {
             return response;
         }
         let _answers = self.runtime.forget_answers_after();
-        match store.attach_policy(
-            crate::auth::store::PrincipalRef::Group(group.to_string()),
-            policy_id,
-        ) {
+        match store.attach_policy(PrincipalRef::Group(group.to_string()), policy_id) {
             Ok(()) => {
                 self.iam_audit(
                     headers,
@@ -581,10 +574,7 @@ impl RedDBServer {
             return response;
         }
         let _answers = self.runtime.forget_answers_after();
-        match store.detach_policy(
-            crate::auth::store::PrincipalRef::Group(group.to_string()),
-            policy_id,
-        ) {
+        match store.detach_policy(PrincipalRef::Group(group.to_string()), policy_id) {
             Ok(()) => {
                 self.iam_audit(
                     headers,
@@ -750,8 +740,8 @@ impl RedDBServer {
                     "effect".to_string(),
                     JsonValue::String(
                         match t.effect {
-                            crate::auth::policies::Effect::Allow => "allow",
-                            crate::auth::policies::Effect::Deny => "deny",
+                            Effect::Allow => "allow",
+                            Effect::Deny => "deny",
                         }
                         .to_string(),
                     ),

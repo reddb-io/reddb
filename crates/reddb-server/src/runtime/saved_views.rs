@@ -4,6 +4,8 @@ use super::execution_context::{
     anonymous_request_active, current_auth_identity, current_auth_principal,
 };
 use super::*;
+use crate::storage::UnifiedStore;
+use crate::telemetry::operator_event::OperatorEvent;
 use reddb_rql::ast::CreateViewQuery;
 use std::collections::BTreeMap;
 
@@ -108,14 +110,14 @@ fn same_body(left: &QueryExpr, right: &QueryExpr) -> bool {
 }
 
 fn report(collection: &str, detail: String) {
-    crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
+    OperatorEvent::SchemaCorruption {
         collection: collection.to_string(),
         detail,
     }
     .emit_global();
 }
 
-fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, SavedView>> {
+fn stored(store: &UnifiedStore) -> RedDBResult<BTreeMap<String, SavedView>> {
     let unreadable = || RedDBError::internal("the saved views are unreadable");
     match store.try_get_storage_metadata(DEFINITIONS_KEY)? {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
@@ -124,11 +126,7 @@ fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, 
     }
 }
 
-pub(super) fn save(
-    store: &crate::storage::UnifiedStore,
-    name: &str,
-    change: &ViewChange,
-) -> RedDBResult<()> {
+pub(super) fn save(store: &UnifiedStore, name: &str, change: &ViewChange) -> RedDBResult<()> {
     let mut views = stored(store)?;
     match change {
         ViewChange::Defined(view) => views.insert(name.to_string(), view.clone()),
@@ -141,7 +139,7 @@ pub(super) fn save(
 }
 
 pub(super) fn follow(
-    store: &crate::storage::UnifiedStore,
+    store: &UnifiedStore,
     runtime: Option<&RedDBRuntime>,
     name: &str,
     change: &ViewChange,

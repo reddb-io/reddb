@@ -1,10 +1,9 @@
+use crate::storage::transaction::IsolationLevel;
 use reddb_engine::transaction::state::SavepointError;
 pub(crate) use reddb_engine::transaction::state::TransactionState;
 
 impl super::RedDBRuntime {
-    pub(crate) fn transaction_characteristics(
-        &self,
-    ) -> Option<(crate::storage::transaction::IsolationLevel, bool)> {
+    pub(crate) fn transaction_characteristics(&self) -> Option<(IsolationLevel, bool)> {
         self.inner
             .transaction_state
             .characteristics(super::execution_context::current_connection_id())

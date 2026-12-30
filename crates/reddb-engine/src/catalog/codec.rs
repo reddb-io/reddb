@@ -1,4 +1,11 @@
 use super::*;
+use crate::catalog::AiPolicy;
+use crate::catalog::AnalyticalStorageConfig;
+use crate::catalog::AnalyticsViewDescriptor;
+use crate::catalog::SchemaMode;
+use crate::catalog::StreamCleanupPolicy;
+use crate::catalog::{StreamConfig, SubscriptionDescriptor, SubscriptionTargetKind};
+use reddb_types::catalog::{ColumnMaskingFunction, VectorIndexStrategy};
 use reddb_types::encoding::hex;
 use reddb_types::json::Value as JsonValue;
 use std::io;
@@ -41,8 +48,8 @@ pub fn collection_contract_to_persisted(
             .map(distance_metric_as_str)
             .map(str::to_string),
         vector_index_strategy: match contract.vector_index_strategy {
-            reddb_types::catalog::VectorIndexStrategy::Standard => None,
-            reddb_types::catalog::VectorIndexStrategy::Turbo => Some("turbo".to_string()),
+            VectorIndexStrategy::Standard => None,
+            VectorIndexStrategy::Turbo => Some("turbo".to_string()),
         },
         context_index_fields: contract.context_index_fields.clone(),
         declared_columns: contract
@@ -114,8 +121,8 @@ pub fn collection_contract_from_persisted(
         contract.declared_profile.as_deref(),
     )?;
     let vector_index_strategy = match contract.vector_index_strategy.as_deref() {
-        None => reddb_types::catalog::VectorIndexStrategy::Standard,
-        Some(raw) => reddb_types::catalog::VectorIndexStrategy::from_str(raw).ok_or_else(|| {
+        None => VectorIndexStrategy::Standard,
+        Some(raw) => VectorIndexStrategy::from_str(raw).ok_or_else(|| {
             invalid_data(format!(
                 "unsupported vector index strategy in collection contract: {raw}"
             ))
@@ -190,23 +197,21 @@ pub fn collection_contract_from_persisted(
     Ok(decoded)
 }
 
-pub fn analytical_storage_to_json(cfg: &crate::catalog::AnalyticalStorageConfig) -> JsonValue {
+pub fn analytical_storage_to_json(cfg: &AnalyticalStorageConfig) -> JsonValue {
     file_json_to_core_json(
         reddb_file::encode_physical_analytical_storage_json(&analytical_storage_to_persisted(cfg))
             .expect("reddb-file must encode physical analytical storage JSON"),
     )
 }
 
-pub fn analytical_storage_from_json(
-    value: &JsonValue,
-) -> io::Result<crate::catalog::AnalyticalStorageConfig> {
+pub fn analytical_storage_from_json(value: &JsonValue) -> io::Result<AnalyticalStorageConfig> {
     let persisted = reddb_file::decode_physical_analytical_storage_json(&value.to_string_compact())
         .map_err(|err| invalid_data(format!("decode physical analytical storage: {err}")))?;
     Ok(analytical_storage_from_persisted(persisted))
 }
 
 pub fn analytical_storage_to_persisted(
-    cfg: &crate::catalog::AnalyticalStorageConfig,
+    cfg: &AnalyticalStorageConfig,
 ) -> reddb_file::PhysicalAnalyticalStorageConfig {
     reddb_file::PhysicalAnalyticalStorageConfig {
         columnar: cfg.columnar,
@@ -217,15 +222,15 @@ pub fn analytical_storage_to_persisted(
 
 pub fn analytical_storage_from_persisted(
     cfg: reddb_file::PhysicalAnalyticalStorageConfig,
-) -> crate::catalog::AnalyticalStorageConfig {
-    crate::catalog::AnalyticalStorageConfig {
+) -> AnalyticalStorageConfig {
+    AnalyticalStorageConfig {
         columnar: cfg.columnar,
         time_key: cfg.time_key,
         order_by_key: cfg.order_by_key,
     }
 }
 
-pub fn ai_policy_to_persisted(policy: &crate::catalog::AiPolicy) -> reddb_file::PhysicalAiPolicy {
+pub fn ai_policy_to_persisted(policy: &AiPolicy) -> reddb_file::PhysicalAiPolicy {
     reddb_file::PhysicalAiPolicy {
         embed: policy
             .embed
@@ -259,9 +264,9 @@ pub fn ai_policy_to_persisted(policy: &crate::catalog::AiPolicy) -> reddb_file::
     }
 }
 
-pub fn ai_policy_from_persisted(policy: reddb_file::PhysicalAiPolicy) -> crate::catalog::AiPolicy {
+pub fn ai_policy_from_persisted(policy: reddb_file::PhysicalAiPolicy) -> AiPolicy {
     use crate::catalog::{ModerateDegradedMode, ModerateRejectAction};
-    crate::catalog::AiPolicy {
+    AiPolicy {
         embed: policy.embed.map(|embed| crate::catalog::EmbedPolicy {
             fields: embed.fields,
             provider: embed.provider,
@@ -301,9 +306,7 @@ pub fn collection_contract_from_json(value: &JsonValue) -> io::Result<Collection
     collection_contract_from_persisted(contract).map_err(|error| decode_error(error.to_string()))
 }
 
-pub fn subscription_descriptor_to_json(
-    subscription: &crate::catalog::SubscriptionDescriptor,
-) -> JsonValue {
+pub fn subscription_descriptor_to_json(subscription: &SubscriptionDescriptor) -> JsonValue {
     file_json_to_core_json(
         reddb_file::encode_physical_subscription_descriptor_json(
             &subscription_descriptor_to_persisted(subscription),
@@ -312,9 +315,7 @@ pub fn subscription_descriptor_to_json(
     )
 }
 
-pub fn stream_config_to_persisted(
-    cfg: &crate::catalog::StreamConfig,
-) -> reddb_file::PhysicalStreamConfig {
+pub fn stream_config_to_persisted(cfg: &StreamConfig) -> reddb_file::PhysicalStreamConfig {
     reddb_file::PhysicalStreamConfig {
         partitions: cfg.partitions,
         max_events: cfg.max_events,
@@ -326,7 +327,7 @@ pub fn stream_config_to_persisted(
 
 pub fn stream_config_from_persisted(
     cfg: reddb_file::PhysicalStreamConfig,
-) -> io::Result<crate::catalog::StreamConfig> {
+) -> io::Result<StreamConfig> {
     if cfg.partitions == 0 || cfg.partitions > crate::catalog::STREAM_PARTITIONS_MAX {
         return Err(invalid_data(format!(
             "invalid stream partition count in catalog: {}",
@@ -334,16 +335,16 @@ pub fn stream_config_from_persisted(
         )));
     }
     let cleanup_policy = if cfg.cleanup_policy.is_empty() {
-        crate::catalog::StreamCleanupPolicy::Delete
+        StreamCleanupPolicy::Delete
     } else {
-        crate::catalog::StreamCleanupPolicy::from_str(&cfg.cleanup_policy).ok_or_else(|| {
+        StreamCleanupPolicy::from_str(&cfg.cleanup_policy).ok_or_else(|| {
             invalid_data(format!(
                 "unsupported stream cleanup policy in catalog: {}",
                 cfg.cleanup_policy
             ))
         })?
     };
-    Ok(crate::catalog::StreamConfig {
+    Ok(StreamConfig {
         partitions: cfg.partitions,
         max_events: cfg.max_events,
         max_bytes: cfg.max_bytes,
@@ -353,15 +354,15 @@ pub fn stream_config_from_persisted(
 }
 
 pub fn subscription_descriptor_to_persisted(
-    subscription: &crate::catalog::SubscriptionDescriptor,
+    subscription: &SubscriptionDescriptor,
 ) -> reddb_file::PhysicalSubscriptionDescriptor {
     reddb_file::PhysicalSubscriptionDescriptor {
         name: subscription.name.clone(),
         source: subscription.source.clone(),
         target_queue: subscription.target_queue.clone(),
         target_kind: match subscription.target_kind {
-            crate::catalog::SubscriptionTargetKind::Queue => None,
-            crate::catalog::SubscriptionTargetKind::Stream => Some("stream".to_string()),
+            SubscriptionTargetKind::Queue => None,
+            SubscriptionTargetKind::Stream => Some("stream".to_string()),
         },
         ops_filter: subscription
             .ops_filter
@@ -377,7 +378,7 @@ pub fn subscription_descriptor_to_persisted(
 
 pub fn subscription_descriptor_from_persisted(
     subscription: reddb_file::PhysicalSubscriptionDescriptor,
-) -> io::Result<crate::catalog::SubscriptionDescriptor> {
+) -> io::Result<SubscriptionDescriptor> {
     let ops_filter = subscription
         .ops_filter
         .iter()
@@ -390,15 +391,15 @@ pub fn subscription_descriptor_from_persisted(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let target_kind = match subscription.target_kind.as_deref() {
-        None => crate::catalog::SubscriptionTargetKind::Queue,
-        Some(raw) => crate::catalog::SubscriptionTargetKind::from_str(raw).ok_or_else(|| {
+        None => SubscriptionTargetKind::Queue,
+        Some(raw) => SubscriptionTargetKind::from_str(raw).ok_or_else(|| {
             invalid_data(format!(
                 "unsupported subscription target_kind in catalog: {raw}"
             ))
         })?,
     };
 
-    Ok(crate::catalog::SubscriptionDescriptor {
+    Ok(SubscriptionDescriptor {
         name: subscription.name,
         source: subscription.source,
         target_queue: subscription.target_queue,
@@ -411,9 +412,7 @@ pub fn subscription_descriptor_from_persisted(
     })
 }
 
-pub fn subscription_descriptor_from_json(
-    value: &JsonValue,
-) -> io::Result<crate::catalog::SubscriptionDescriptor> {
+pub fn subscription_descriptor_from_json(value: &JsonValue) -> io::Result<SubscriptionDescriptor> {
     let subscription =
         reddb_file::decode_physical_subscription_descriptor_json(&value.to_string_compact())
             .map_err(|err| {
@@ -422,9 +421,7 @@ pub fn subscription_descriptor_from_json(
     subscription_descriptor_from_persisted(subscription)
 }
 
-pub fn analytics_view_descriptor_to_json(
-    view: &crate::catalog::AnalyticsViewDescriptor,
-) -> JsonValue {
+pub fn analytics_view_descriptor_to_json(view: &AnalyticsViewDescriptor) -> JsonValue {
     file_json_to_core_json(
         reddb_file::encode_physical_analytics_view_descriptor_json(
             &analytics_view_descriptor_to_persisted(view),
@@ -434,7 +431,7 @@ pub fn analytics_view_descriptor_to_json(
 }
 
 pub fn analytics_view_descriptor_to_persisted(
-    view: &crate::catalog::AnalyticsViewDescriptor,
+    view: &AnalyticsViewDescriptor,
 ) -> reddb_file::PhysicalAnalyticsViewDescriptor {
     reddb_file::PhysicalAnalyticsViewDescriptor {
         output: view.output.as_str().to_string(),
@@ -447,14 +444,14 @@ pub fn analytics_view_descriptor_to_persisted(
 
 pub fn analytics_view_descriptor_from_persisted(
     view: reddb_file::PhysicalAnalyticsViewDescriptor,
-) -> io::Result<crate::catalog::AnalyticsViewDescriptor> {
+) -> io::Result<AnalyticsViewDescriptor> {
     let output = crate::catalog::AnalyticsOutput::from_str(&view.output).ok_or_else(|| {
         invalid_data(format!(
             "analytics_view_descriptor.output has unsupported value: {}",
             view.output
         ))
     })?;
-    Ok(crate::catalog::AnalyticsViewDescriptor {
+    Ok(AnalyticsViewDescriptor {
         output,
         algorithm: view.algorithm,
         resolution: view.resolution,
@@ -465,7 +462,7 @@ pub fn analytics_view_descriptor_from_persisted(
 
 pub fn analytics_view_descriptor_from_json(
     value: &JsonValue,
-) -> io::Result<crate::catalog::AnalyticsViewDescriptor> {
+) -> io::Result<AnalyticsViewDescriptor> {
     let view =
         reddb_file::decode_physical_analytics_view_descriptor_json(&value.to_string_compact())
             .map_err(|err| {
@@ -502,10 +499,7 @@ pub fn declared_column_contract_to_persisted(
             .check
             .as_ref()
             .map(|expression| expression.source().to_string()),
-        masking: column
-            .masking
-            .as_ref()
-            .map(reddb_types::catalog::ColumnMaskingFunction::to_spec),
+        masking: column.masking.as_ref().map(ColumnMaskingFunction::to_spec),
         compress: column.compress,
         unique: column.unique,
         primary_key: column.primary_key,
@@ -543,7 +537,7 @@ pub fn declared_column_contract_from_persisted(
         masking: column
             .masking
             .as_deref()
-            .map(reddb_types::catalog::ColumnMaskingFunction::from_spec)
+            .map(ColumnMaskingFunction::from_spec)
             .transpose()
             .map_err(invalid_data)?,
         compress: column.compress,
@@ -743,17 +737,17 @@ pub fn distance_metric_from_str(value: &str) -> io::Result<reddb_types::distance
 
 pub fn schema_mode_as_str(mode: crate::catalog::SchemaMode) -> &'static str {
     match mode {
-        crate::catalog::SchemaMode::Strict => "strict",
-        crate::catalog::SchemaMode::SemiStructured => "semi_structured",
-        crate::catalog::SchemaMode::Dynamic => "dynamic",
+        SchemaMode::Strict => "strict",
+        SchemaMode::SemiStructured => "semi_structured",
+        SchemaMode::Dynamic => "dynamic",
     }
 }
 
-pub fn schema_mode_from_str(value: &str) -> io::Result<crate::catalog::SchemaMode> {
+pub fn schema_mode_from_str(value: &str) -> io::Result<SchemaMode> {
     match value {
-        "strict" => Ok(crate::catalog::SchemaMode::Strict),
-        "semi_structured" => Ok(crate::catalog::SchemaMode::SemiStructured),
-        "dynamic" => Ok(crate::catalog::SchemaMode::Dynamic),
+        "strict" => Ok(SchemaMode::Strict),
+        "semi_structured" => Ok(SchemaMode::SemiStructured),
+        "dynamic" => Ok(SchemaMode::Dynamic),
         other => Err(invalid_data(format!(
             "unsupported collection contract schema mode: {other}"
         ))),

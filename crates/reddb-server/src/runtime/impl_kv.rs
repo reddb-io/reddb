@@ -1,8 +1,21 @@
+use crate::application::entity::CreateKvInput;
 use crate::application::ports::RuntimeEntityPort;
+use crate::auth::policies::ResourceRef;
 use crate::catalog::CollectionModel;
+use crate::physical::CollectionContract;
+use crate::replication::cdc::KvWatchEvent;
+use crate::runtime::audit_log::{AuditAuthSource, AuditEvent, AuditFieldEscaper};
+use crate::runtime::control_events::EventKind;
+use crate::runtime::mvcc_lifecycle::ReplacedVersion;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::memory_pools::MemoryPool;
 use crate::storage::unified::{Metadata, MetadataValue};
+use crate::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity, UnifiedStore};
 use reddb_rql::ast::PolicyAction;
+use reddb_rql::ast::QueryExpr;
+use reddb_rql::modes::QueryMode;
 use reddb_types::encoding::hex;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::authz::policy_columns::runtime_iam_context;
 use super::execution_context::caller_account;
@@ -19,8 +32,8 @@ pub(super) struct PendingVaultWrite {
     metadata: Metadata,
     tenant: Option<String>,
     key: String,
-    base_id: Option<crate::storage::EntityId>,
-    previous_id: Option<crate::storage::EntityId>,
+    base_id: Option<EntityId>,
+    previous_id: Option<EntityId>,
     writer_xid: u64,
     applied: bool,
 }
@@ -128,7 +141,7 @@ impl<'a> KvAtomicOps<'a> {
         Self { runtime, tenant }
     }
 
-    fn vault_row_in_scope(&self, row: &crate::storage::RowData) -> bool {
+    fn vault_row_in_scope(&self, row: &RowData) -> bool {
         let tenant = row
             .get_field("_vault_tenant")
             .and_then(|value| match value {
@@ -146,7 +159,7 @@ impl<'a> KvAtomicOps<'a> {
         value: reddb_types::Value,
         ttl_ms: Option<u64>,
         if_not_exists: bool,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         self.set_with_tags_for_model(model, collection, key, value, ttl_ms, &[], if_not_exists)
     }
 
@@ -158,7 +171,7 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
         tags: &[String],
         if_not_exists: bool,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         self.set_with_tags_for_model(
             crate::catalog::CollectionModel::KV,
             collection,
@@ -179,7 +192,7 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
         tags: &[String],
         if_not_exists: bool,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         self.set_with_tags_and_metadata_for_model(
             model,
             collection,
@@ -201,7 +214,7 @@ impl<'a> KvAtomicOps<'a> {
         tags: &[String],
         if_not_exists: bool,
         metadata: Vec<(String, MetadataValue)>,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         self.set_with_tags_and_metadata_for_model(
             crate::catalog::CollectionModel::KV,
             collection,
@@ -216,7 +229,7 @@ impl<'a> KvAtomicOps<'a> {
 
     fn with_kv_txn_wal_capture<T>(&self, f: impl FnOnce() -> RedDBResult<T>) -> RedDBResult<T> {
         if self.runtime.current_xid().is_some()
-            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            && !UnifiedStore::deferred_store_wal_capture_active()
         {
             self.runtime.with_deferred_store_wal_if_transaction(f)
         } else {
@@ -234,7 +247,7 @@ impl<'a> KvAtomicOps<'a> {
         tags: &[String],
         if_not_exists: bool,
         metadata: Vec<(String, MetadataValue)>,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         reject_red_config_kv(collection)?;
         self.runtime.checkpoint_before_statement_for(
             super::memory_admission::WritePaceScope::Collection(collection),
@@ -281,7 +294,7 @@ impl<'a> KvAtomicOps<'a> {
         tags: &[String],
         if_not_exists: bool,
         metadata: Vec<(String, MetadataValue)>,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         let vault_model = model == crate::catalog::CollectionModel::VAULT;
         let _latest = (!vault_model)
             .then(|| self.read_latest())
@@ -329,7 +342,7 @@ impl<'a> KvAtomicOps<'a> {
         tags: &[String],
         if_not_exists: bool,
         mut metadata: Vec<(String, MetadataValue)>,
-    ) -> RedDBResult<(bool, crate::storage::EntityId)> {
+    ) -> RedDBResult<(bool, EntityId)> {
         if model == crate::catalog::CollectionModel::KV {
             super::kv_write::check_may_write_keys(self.runtime, collection, !if_not_exists)?;
         }
@@ -409,7 +422,7 @@ impl<'a> KvAtomicOps<'a> {
             metadata.push(tags_metadata);
         }
 
-        let create_input = crate::application::entity::CreateKvInput {
+        let create_input = CreateKvInput {
             collection: collection.to_string(),
             key: key.to_string(),
             value,
@@ -442,7 +455,7 @@ impl<'a> KvAtomicOps<'a> {
                 let epoch = self.runtime.vcs_writer_epoch(collection)?;
                 let previous_xmax = epoch.map_or(prior.xmax, |epoch| prior.branch_xmax(epoch));
                 let old_id = prior.id;
-                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&prior, epoch);
+                let replaced = ReplacedVersion::of(&prior, epoch);
                 self.tombstone_version(collection, prior, version_xid)?;
                 if in_txn {
                     self.runtime.record_pending_versioned_update(
@@ -623,7 +636,7 @@ impl<'a> KvAtomicOps<'a> {
     fn remove_rows(
         &self,
         collection: &str,
-        rows: Vec<crate::storage::UnifiedEntity>,
+        rows: Vec<UnifiedEntity>,
         versioned: bool,
     ) -> RedDBResult<bool> {
         if !versioned {
@@ -650,7 +663,7 @@ impl<'a> KvAtomicOps<'a> {
             let previous_xmax = epoch.map_or(entity.xmax, |epoch| entity.branch_xmax(epoch));
             if !in_txn
                 && self.runtime.primary_replication().is_some()
-                && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+                && !UnifiedStore::deferred_store_wal_capture_active()
             {
                 self.runtime.tombstone_kv_entity_autocommit_atomic(
                     collection,
@@ -660,7 +673,7 @@ impl<'a> KvAtomicOps<'a> {
                     epoch,
                 )?;
             } else {
-                let replaced = crate::runtime::mvcc_lifecycle::ReplacedVersion::of(&entity, epoch);
+                let replaced = ReplacedVersion::of(&entity, epoch);
                 self.tombstone_version(collection, entity, xid)?;
                 if in_txn {
                     self.runtime.record_pending_tombstone(
@@ -942,7 +955,7 @@ impl<'a> KvAtomicOps<'a> {
             meta_vec.push(tags_metadata);
         }
 
-        let input = crate::application::entity::CreateKvInput {
+        let input = CreateKvInput {
             collection: collection.to_string(),
             key: key.to_string(),
             value: reddb_types::Value::Integer(next),
@@ -1055,11 +1068,10 @@ impl<'a> KvAtomicOps<'a> {
         let bytes = super::memory_admission::estimate_row_growth(&fields(last))
             .saturating_mul(deltas.len() as u64);
         self.runtime.check_memory_line(collection, bytes)?;
-        let Ok(_reservation) = self.runtime.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
-            collection,
-            bytes,
-        ) else {
+        let Ok(_reservation) =
+            self.runtime
+                .admit_non_evictable_growth(MemoryPool::SegmentArena, collection, bytes)
+        else {
             return Ok(None);
         };
         let mut entities = Vec::with_capacity(deltas.len());
@@ -1206,7 +1218,7 @@ impl<'a> KvAtomicOps<'a> {
 
         let output_id = super::kv_write::create_returning_id(
             self.runtime,
-            crate::application::entity::CreateKvInput {
+            CreateKvInput {
                 collection: collection.to_string(),
                 key: key.to_string(),
                 value: new_value.clone(),
@@ -1243,7 +1255,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
         change: impl FnOnce(&Value) -> Result<Value, E>,
-    ) -> RedDBResult<Option<Result<crate::storage::EntityId, E>>> {
+    ) -> RedDBResult<Option<Result<EntityId, E>>> {
         let model = CollectionModel::KV;
         reject_red_config_kv(collection)?;
         super::kv_write::check_may_write_keys(self.runtime, collection, true)?;
@@ -1295,16 +1307,14 @@ impl<'a> KvAtomicOps<'a> {
 
     pub fn invalidate_tags(&self, collection: &str, tags: &[String]) -> RedDBResult<usize> {
         reject_red_config_kv(collection)?;
-        self.runtime
-            .check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.runtime.check_write(WriteKind::Dml)?;
         self.runtime.check_kv_invalidate_policy(collection)?;
-        self.runtime
-            .authorize_statement(&reddb_rql::ast::QueryExpr::KvCommand(
-                reddb_rql::ast::KvCommand::InvalidateTags {
-                    collection: collection.to_string(),
-                    tags: tags.to_vec(),
-                },
-            ))?;
+        self.runtime.authorize_statement(&QueryExpr::KvCommand(
+            reddb_rql::ast::KvCommand::InvalidateTags {
+                collection: collection.to_string(),
+                tags: tags.to_vec(),
+            },
+        ))?;
         self.ensure_kv_collection(collection)?;
         if tags.is_empty() {
             return Ok(0);
@@ -1358,7 +1368,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut removed = 0usize;
         let in_txn = self.runtime.current_xid().is_some();
         if versioned || in_txn {
-            let mut seen_keys = std::collections::HashSet::with_capacity(entries.len());
+            let mut seen_keys = HashSet::with_capacity(entries.len());
             for (key, _) in entries {
                 if !seen_keys.insert(key.clone()) {
                     continue;
@@ -1373,8 +1383,8 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(removed);
         }
 
-        let mut seen_ids = std::collections::HashSet::with_capacity(entries.len());
-        let mut eligible: Vec<(String, crate::storage::EntityId, Option<reddb_types::Value>)> =
+        let mut seen_ids = HashSet::with_capacity(entries.len());
+        let mut eligible: Vec<(String, EntityId, Option<reddb_types::Value>)> =
             Vec::with_capacity(entries.len());
         for (key, id) in entries {
             if !seen_ids.insert(id) {
@@ -1531,7 +1541,7 @@ impl<'a> KvAtomicOps<'a> {
         model: crate::catalog::CollectionModel,
         collection: &str,
         key: &str,
-    ) -> RedDBResult<Option<(reddb_types::Value, crate::storage::EntityId)>> {
+    ) -> RedDBResult<Option<(reddb_types::Value, EntityId)>> {
         let resolver =
             super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?;
         Ok(resolver
@@ -1585,7 +1595,7 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         key: &str,
         action: PolicyAction,
-    ) -> RedDBResult<Vec<crate::storage::UnifiedEntity>> {
+    ) -> RedDBResult<Vec<UnifiedEntity>> {
         super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?
             .rows_to_remove(key, action)
     }
@@ -1595,7 +1605,7 @@ impl<'a> KvAtomicOps<'a> {
         model: crate::catalog::CollectionModel,
         collection: &str,
         key: &str,
-    ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+    ) -> RedDBResult<Option<UnifiedEntity>> {
         super::kv_read::KvReadResolver::for_keyed_model(self.runtime, model, collection)?
             .owned_entity(key)
     }
@@ -1605,12 +1615,12 @@ impl<'a> KvAtomicOps<'a> {
         collection: &str,
         prefix: Option<&str>,
         entries_max: usize,
-    ) -> RedDBResult<Vec<(String, crate::storage::UnifiedEntity)>> {
+    ) -> RedDBResult<Vec<(String, UnifiedEntity)>> {
         self.ensure_declared_model(crate::catalog::CollectionModel::KV, collection)?;
         let _row_policies = self
             .runtime
             .prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
-        let visible = |entity: &crate::storage::UnifiedEntity| {
+        let visible = |entity: &UnifiedEntity| {
             super::rls_injection::admitted(super::rls_injection::entity_passes_rls_action(
                 self.runtime,
                 collection,
@@ -1643,8 +1653,7 @@ impl<'a> KvAtomicOps<'a> {
         }
 
         if !has_scheduled_expiry {
-            let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
-                std::collections::BTreeMap::new();
+            let mut entries: std::collections::BTreeMap<String, UnifiedEntity> = BTreeMap::new();
             super::function_budget::try_scan(
                 |visit| manager.try_scan_for_each(Some(&snapshot), usize::MAX, visit),
                 |entity| {
@@ -1682,7 +1691,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(entries.into_iter().collect());
         }
 
-        let mut live_results: Vec<(String, crate::storage::UnifiedEntity)> = Vec::new();
+        let mut live_results: Vec<(String, UnifiedEntity)> = Vec::new();
         let mut lower_bound: Option<String> = None;
         let mut pass = 0usize;
 
@@ -1698,10 +1707,8 @@ impl<'a> KvAtomicOps<'a> {
                 remaining.max(32)
             };
             pass = pass.saturating_add(1);
-            let mut candidates: std::collections::BTreeMap<
-                String,
-                (crate::storage::UnifiedEntity, bool),
-            > = std::collections::BTreeMap::new();
+            let mut candidates: std::collections::BTreeMap<String, (UnifiedEntity, bool)> =
+                BTreeMap::new();
             let mut saw_more_keys = false;
             let mut budget_error: Option<RedDBError> = None;
 
@@ -1857,7 +1864,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut found = false;
         for record in records {
             let (entity, metadata) = record?;
-            let crate::storage::EntityData::Row(row) = entity.data else {
+            let EntityData::Row(row) = entity.data else {
                 continue;
             };
             if !self.vault_row_in_scope(&row) {
@@ -1919,10 +1926,10 @@ impl<'a> KvAtomicOps<'a> {
             .transpose()?
             .into_iter()
             .flatten();
-        let mut latest = std::collections::BTreeMap::new();
+        let mut latest = BTreeMap::new();
         for record in records {
             let (entity, metadata) = record?;
-            let crate::storage::EntityData::Row(row) = entity.data else {
+            let EntityData::Row(row) = entity.data else {
                 continue;
             };
             if !self.vault_row_in_scope(&row) {
@@ -1958,7 +1965,7 @@ impl<'a> KvAtomicOps<'a> {
                 }
             }
         }
-        let mut pending_keys = std::collections::HashSet::new();
+        let mut pending_keys = HashSet::new();
         self.visit_pending_vault_entries(collection, None, |entry| {
             if prefix.is_some_and(|prefix| !entry.key.starts_with(prefix)) {
                 return;
@@ -2062,15 +2069,15 @@ impl<'a> KvAtomicOps<'a> {
         if let Some(tenant) = &self.tenant {
             fields.push(("_vault_tenant".into(), Value::text(tenant.clone())));
         }
-        let mut row = crate::storage::RowData::new(Vec::new());
+        let mut row = RowData::new(Vec::new());
         row.named = Some(Box::new(fields.into_iter().collect()));
-        let entity = crate::storage::UnifiedEntity::new(
+        let entity = UnifiedEntity::new(
             self.runtime.inner.db.snapshot().store().next_entity_id(),
-            crate::storage::EntityKind::TableRow {
+            EntityKind::TableRow {
                 table: std::sync::Arc::from(collection),
                 row_id: 0,
             },
-            crate::storage::EntityData::Row(row),
+            EntityData::Row(row),
         );
         let stored = self.stage_or_store_vault_version(
             collection,
@@ -2148,7 +2155,7 @@ impl RedDBRuntime {
             let (entity, metadata) = record?;
             records.push((
                 entity.id,
-                hex::encode(crate::storage::UnifiedStore::serialize_entity_record(
+                hex::encode(UnifiedStore::serialize_entity_record(
                     &entity,
                     metadata.as_ref(),
                     store.format_version(),
@@ -2204,12 +2211,9 @@ impl RedDBRuntime {
             let bytes = hex::decode(record)
                 .map_err(|_| RedDBError::query("invalid native vault dump record"))?;
             let (mut entity, metadata) =
-                crate::storage::UnifiedStore::deserialize_vault_entity_record(
-                    &bytes,
-                    format_version,
-                )
-                .map_err(RedDBError::query)?;
-            let crate::storage::EntityData::Row(row) = &entity.data else {
+                UnifiedStore::deserialize_vault_entity_record(&bytes, format_version)
+                    .map_err(RedDBError::query)?;
+            let EntityData::Row(row) = &entity.data else {
                 return Err(RedDBError::query("vault dump requires rows"));
             };
             let Some(version) =
@@ -2226,10 +2230,10 @@ impl RedDBRuntime {
                     });
                 self.unseal_vault_value_for_tenant(collection, &version.value, tenant)?;
             }
-            entity.id = crate::storage::EntityId::new(0);
+            entity.id = EntityId::new(0);
             entity.set_xmin(0);
             entity.set_xmax(0);
-            entity.kind = crate::storage::EntityKind::TableRow {
+            entity.kind = EntityKind::TableRow {
                 table: std::sync::Arc::from(collection),
                 row_id: 0,
             };
@@ -2375,7 +2379,7 @@ impl RedDBRuntime {
                 None,
             );
             self.emit_vault_control_event(
-                crate::runtime::control_events::EventKind::VaultUse,
+                EventKind::VaultUse,
                 crate::runtime::control_events::Outcome::Denied,
                 "vault:use",
                 collection,
@@ -2418,7 +2422,7 @@ impl RedDBRuntime {
             entry.as_ref(),
         );
         self.emit_vault_control_event(
-            crate::runtime::control_events::EventKind::VaultUse,
+            EventKind::VaultUse,
             crate::runtime::control_events::Outcome::Allowed,
             "vault:use",
             collection,
@@ -2439,7 +2443,7 @@ impl RedDBRuntime {
             "value".into(),
             "status".into(),
         ]);
-        let mut default_keys = std::collections::HashSet::new();
+        let mut default_keys = HashSet::new();
         for collection in self.inner.db.snapshot().store().list_collections() {
             let model = self
                 .inner
@@ -2695,10 +2699,8 @@ impl RedDBRuntime {
         let tenant = current_tenant();
         let principal_id = caller_account(&principal);
         let resource_of = |key: &str| {
-            let mut resource = crate::auth::policies::ResourceRef::new(
-                "vault",
-                Self::vault_target_resource(collection, key),
-            );
+            let mut resource =
+                ResourceRef::new("vault", Self::vault_target_resource(collection, key));
             if let Some(owner_tenant) = owner_tenant {
                 resource = resource.with_tenant(owner_tenant.to_string());
             } else if tenant.is_some() {
@@ -2756,9 +2758,9 @@ impl RedDBRuntime {
     ) {
         let actor = Self::current_vault_actor();
         let request_id = Self::vault_request_id();
-        let mut builder = crate::runtime::audit_log::AuditEvent::builder("vault/reveal")
+        let mut builder = AuditEvent::builder("vault/reveal")
             .principal(actor.clone())
-            .source(crate::runtime::audit_log::AuditAuthSource::Password)
+            .source(AuditAuthSource::Password)
             .resource(format!(
                 "vault:{}",
                 Self::vault_target_resource(collection, key)
@@ -2766,30 +2768,21 @@ impl RedDBRuntime {
             .outcome(outcome)
             .correlation_id(request_id.clone())
             .fields([
-                crate::runtime::audit_log::AuditFieldEscaper::field("actor", actor),
-                crate::runtime::audit_log::AuditFieldEscaper::field("collection", collection),
-                crate::runtime::audit_log::AuditFieldEscaper::field("key", key),
-                crate::runtime::audit_log::AuditFieldEscaper::field(
-                    "target",
-                    Self::vault_target_resource(collection, key),
-                ),
-                crate::runtime::audit_log::AuditFieldEscaper::field("reason", reason),
-                crate::runtime::audit_log::AuditFieldEscaper::field("request_id", request_id),
-                crate::runtime::audit_log::AuditFieldEscaper::field(
-                    "connection_id",
-                    current_connection_id(),
-                ),
+                AuditFieldEscaper::field("actor", actor),
+                AuditFieldEscaper::field("collection", collection),
+                AuditFieldEscaper::field("key", key),
+                AuditFieldEscaper::field("target", Self::vault_target_resource(collection, key)),
+                AuditFieldEscaper::field("reason", reason),
+                AuditFieldEscaper::field("request_id", request_id),
+                AuditFieldEscaper::field("connection_id", current_connection_id()),
             ]);
         if let Some(tenant) = current_tenant() {
             builder = builder.tenant(tenant);
         }
         if let Some(entry) = entry {
             builder = builder.fields([
-                crate::runtime::audit_log::AuditFieldEscaper::field("entity_id", entry.id.raw()),
-                crate::runtime::audit_log::AuditFieldEscaper::field(
-                    "sequence_id",
-                    entry.sequence_id,
-                ),
+                AuditFieldEscaper::field("entity_id", entry.id.raw()),
+                AuditFieldEscaper::field("sequence_id", entry.sequence_id),
             ]);
         }
         self.audit_log().record_event(builder.build());
@@ -2806,42 +2799,32 @@ impl RedDBRuntime {
     ) {
         let actor = Self::current_vault_actor();
         let request_id = Self::vault_request_id();
-        let mut builder =
-            crate::runtime::audit_log::AuditEvent::builder(format!("vault/{operation}"))
-                .principal(actor.clone())
-                .source(crate::runtime::audit_log::AuditAuthSource::Password)
-                .resource(format!(
-                    "vault:{}",
-                    Self::vault_target_resource(collection, key)
-                ))
-                .outcome(outcome)
-                .correlation_id(request_id.clone())
-                .fields([
-                    crate::runtime::audit_log::AuditFieldEscaper::field("actor", actor),
-                    crate::runtime::audit_log::AuditFieldEscaper::field("collection", collection),
-                    crate::runtime::audit_log::AuditFieldEscaper::field("key", key),
-                    crate::runtime::audit_log::AuditFieldEscaper::field(
-                        "target",
-                        Self::vault_target_resource(collection, key),
-                    ),
-                    crate::runtime::audit_log::AuditFieldEscaper::field("reason", reason),
-                    crate::runtime::audit_log::AuditFieldEscaper::field("request_id", request_id),
-                    crate::runtime::audit_log::AuditFieldEscaper::field(
-                        "connection_id",
-                        current_connection_id(),
-                    ),
-                ]);
+        let mut builder = AuditEvent::builder(format!("vault/{operation}"))
+            .principal(actor.clone())
+            .source(AuditAuthSource::Password)
+            .resource(format!(
+                "vault:{}",
+                Self::vault_target_resource(collection, key)
+            ))
+            .outcome(outcome)
+            .correlation_id(request_id.clone())
+            .fields([
+                AuditFieldEscaper::field("actor", actor),
+                AuditFieldEscaper::field("collection", collection),
+                AuditFieldEscaper::field("key", key),
+                AuditFieldEscaper::field("target", Self::vault_target_resource(collection, key)),
+                AuditFieldEscaper::field("reason", reason),
+                AuditFieldEscaper::field("request_id", request_id),
+                AuditFieldEscaper::field("connection_id", current_connection_id()),
+            ]);
         if let Some(tenant) = current_tenant() {
             builder = builder.tenant(tenant);
         }
         if let Some(entry) = entry {
             builder = builder.fields([
-                crate::runtime::audit_log::AuditFieldEscaper::field("entity_id", entry.id.raw()),
-                crate::runtime::audit_log::AuditFieldEscaper::field("version", entry.version),
-                crate::runtime::audit_log::AuditFieldEscaper::field(
-                    "sequence_id",
-                    entry.sequence_id,
-                ),
+                AuditFieldEscaper::field("entity_id", entry.id.raw()),
+                AuditFieldEscaper::field("version", entry.version),
+                AuditFieldEscaper::field("sequence_id", entry.sequence_id),
             ]);
         }
         self.audit_log().record_event(builder.build());
@@ -2881,7 +2864,7 @@ impl RedDBRuntime {
         };
 
         let target = Self::vault_target_resource(collection, key);
-        let mut fields = std::collections::HashMap::new();
+        let mut fields = HashMap::new();
         fields.insert("path".to_string(), Sensitivity::raw(target.clone()));
         fields.insert("collection".to_string(), Sensitivity::raw(collection));
         fields.insert("key".to_string(), Sensitivity::raw(key));
@@ -2957,7 +2940,7 @@ impl RedDBRuntime {
                 entry.as_ref(),
             );
             self.emit_vault_control_event(
-                crate::runtime::control_events::EventKind::VaultReveal,
+                EventKind::VaultReveal,
                 crate::runtime::control_events::Outcome::Denied,
                 "vault:reveal",
                 collection,
@@ -2978,7 +2961,7 @@ impl RedDBRuntime {
                 None,
             );
             self.emit_vault_control_event(
-                crate::runtime::control_events::EventKind::VaultReveal,
+                EventKind::VaultReveal,
                 crate::runtime::control_events::Outcome::Denied,
                 "vault:reveal",
                 collection,
@@ -2999,7 +2982,7 @@ impl RedDBRuntime {
                 Some(&entry),
             );
             self.emit_vault_control_event(
-                crate::runtime::control_events::EventKind::VaultReveal,
+                EventKind::VaultReveal,
                 crate::runtime::control_events::Outcome::Denied,
                 "vault:reveal",
                 collection,
@@ -3020,7 +3003,7 @@ impl RedDBRuntime {
                     Some(&entry),
                 );
                 self.emit_vault_control_event(
-                    crate::runtime::control_events::EventKind::VaultReveal,
+                    EventKind::VaultReveal,
                     crate::runtime::control_events::Outcome::Allowed,
                     "vault:reveal",
                     collection,
@@ -3041,7 +3024,7 @@ impl RedDBRuntime {
                     Some(&entry),
                 );
                 self.emit_vault_control_event(
-                    crate::runtime::control_events::EventKind::VaultReveal,
+                    EventKind::VaultReveal,
                     crate::runtime::control_events::Outcome::Error,
                     "vault:reveal",
                     collection,
@@ -3185,7 +3168,7 @@ impl RedDBRuntime {
                 collection: collection.to_string(),
                 key: key.to_string(),
             };
-            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let res = self.execute_prepared_query("", QueryExpr::KvCommand(cmd))?;
             let Some(rec) = res.result.records.first() else {
                 return Ok(None);
             };
@@ -3257,7 +3240,7 @@ impl RedDBRuntime {
                 tags: Vec::new(),
                 if_not_exists,
             };
-            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let res = self.execute_prepared_query("", QueryExpr::KvCommand(cmd))?;
             let created = res
                 .result
                 .records
@@ -3267,7 +3250,7 @@ impl RedDBRuntime {
             return Ok(created);
         }
         self.check_transaction_write()?;
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        self.check_write(WriteKind::Dml)?;
         let ops = KvAtomicOps::new(self);
         let (created, _id) = ops.set_with_tags_for_model(
             CollectionModel::KV,
@@ -3312,7 +3295,7 @@ impl RedDBRuntime {
                 collection: collection.to_string(),
                 key: key.to_string(),
             };
-            let res = self.execute_prepared_query("", reddb_rql::ast::QueryExpr::KvCommand(cmd))?;
+            let res = self.execute_prepared_query("", QueryExpr::KvCommand(cmd))?;
             let deleted = res
                 .result
                 .records
@@ -3322,7 +3305,7 @@ impl RedDBRuntime {
             return Ok(deleted);
         }
         self.check_transaction_write()?;
-        self.check_write(crate::runtime::write_gate::WriteKind::Delete)?;
+        self.check_write(WriteKind::Delete)?;
         let ops = KvAtomicOps::new(self);
         let deleted = ops.delete(CollectionModel::KV, collection, key)?;
         self.invalidate_result_cache();
@@ -3369,7 +3352,7 @@ impl RedDBRuntime {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
                 }
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let (created, id) = ops.set_with_tags_for_model(
                     *model,
                     collection,
@@ -3399,7 +3382,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     if *model == crate::catalog::CollectionModel::VAULT {
                         "vault_put"
                     } else {
@@ -3433,7 +3416,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_invalidate_tags",
                     "kv",
                     result,
@@ -3450,7 +3433,7 @@ impl RedDBRuntime {
             } => {
                 self.check_system_vault_capability("vault:write", collection, key)
                     .map_err(RedDBError::Query)?;
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let entry = ops.append_vault_version(
                     collection,
                     key,
@@ -3476,7 +3459,7 @@ impl RedDBRuntime {
                     Some(&entry),
                 );
                 self.emit_vault_control_event(
-                    crate::runtime::control_events::EventKind::VaultRotate,
+                    EventKind::VaultRotate,
                     crate::runtime::control_events::Outcome::Allowed,
                     "vault:rotate",
                     collection,
@@ -3534,7 +3517,7 @@ impl RedDBRuntime {
                         ) {
                             Ok(()) => {
                                 self.emit_vault_control_event(
-                                    crate::runtime::control_events::EventKind::VaultMetadataRead,
+                                    EventKind::VaultMetadataRead,
                                     crate::runtime::control_events::Outcome::Allowed,
                                     "vault:read_metadata",
                                     collection,
@@ -3547,7 +3530,7 @@ impl RedDBRuntime {
                             }
                             Err(reason) => {
                                 self.emit_vault_control_event(
-                                    crate::runtime::control_events::EventKind::VaultMetadataRead,
+                                    EventKind::VaultMetadataRead,
                                     crate::runtime::control_events::Outcome::Denied,
                                     "vault:read_metadata",
                                     collection,
@@ -3568,7 +3551,7 @@ impl RedDBRuntime {
                     }
                     Ok(RuntimeQueryResult::select(
                         raw_query.to_string(),
-                        reddb_rql::modes::QueryMode::Sql,
+                        QueryMode::Sql,
                         "vault_list",
                         "vault",
                         result,
@@ -3643,7 +3626,7 @@ impl RedDBRuntime {
                         }
                         Ok(RuntimeQueryResult::select(
                             raw_query.to_string(),
-                            reddb_rql::modes::QueryMode::Sql,
+                            QueryMode::Sql,
                             "kv_list",
                             "kv",
                             result,
@@ -3658,7 +3641,7 @@ impl RedDBRuntime {
                     self.check_vault_capability("vault:read_metadata", collection, key)
                 {
                     self.emit_vault_control_event(
-                        crate::runtime::control_events::EventKind::VaultMetadataRead,
+                        EventKind::VaultMetadataRead,
                         crate::runtime::control_events::Outcome::Denied,
                         "vault:read_metadata",
                         collection,
@@ -3673,7 +3656,7 @@ impl RedDBRuntime {
                     super::keyed_spine::history_versions(ops.vault_versions(collection, key)?);
                 let result = vault_history_result(collection, key, &versions);
                 self.emit_vault_control_event(
-                    crate::runtime::control_events::EventKind::VaultMetadataRead,
+                    EventKind::VaultMetadataRead,
                     crate::runtime::control_events::Outcome::Allowed,
                     "vault:read_metadata",
                     collection,
@@ -3684,7 +3667,7 @@ impl RedDBRuntime {
                 )?;
                 Ok(RuntimeQueryResult::select(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "vault_history",
                     "vault",
                     result,
@@ -3703,7 +3686,7 @@ impl RedDBRuntime {
                         entry.as_ref(),
                     );
                     self.emit_vault_control_event(
-                        crate::runtime::control_events::EventKind::VaultPurge,
+                        EventKind::VaultPurge,
                         crate::runtime::control_events::Outcome::Denied,
                         "vault:purge",
                         collection,
@@ -3714,7 +3697,7 @@ impl RedDBRuntime {
                     )?;
                     return Err(RedDBError::Query(reason));
                 }
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let purged = ops.purge_vault_versions(collection, key)?;
                 self.audit_vault_lifecycle(
                     "purge",
@@ -3725,7 +3708,7 @@ impl RedDBRuntime {
                     entry.as_ref(),
                 );
                 self.emit_vault_control_event(
-                    crate::runtime::control_events::EventKind::VaultPurge,
+                    EventKind::VaultPurge,
                     crate::runtime::control_events::Outcome::Allowed,
                     "vault:purge",
                     collection,
@@ -3751,7 +3734,7 @@ impl RedDBRuntime {
                 result.push(record);
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "vault_purge",
                     "vault",
                     result,
@@ -3771,7 +3754,7 @@ impl RedDBRuntime {
                         self.check_vault_capability("vault:read_metadata", collection, key)
                     {
                         self.emit_vault_control_event(
-                            crate::runtime::control_events::EventKind::VaultMetadataRead,
+                            EventKind::VaultMetadataRead,
                             crate::runtime::control_events::Outcome::Denied,
                             "vault:read_metadata",
                             collection,
@@ -3786,7 +3769,7 @@ impl RedDBRuntime {
                     let result =
                         vault_metadata_result(collection, key, entry.as_ref(), key_available);
                     self.emit_vault_control_event(
-                        crate::runtime::control_events::EventKind::VaultMetadataRead,
+                        EventKind::VaultMetadataRead,
                         crate::runtime::control_events::Outcome::Allowed,
                         "vault:read_metadata",
                         collection,
@@ -3797,7 +3780,7 @@ impl RedDBRuntime {
                     )?;
                     return Ok(RuntimeQueryResult::select(
                         raw_query.to_string(),
-                        reddb_rql::modes::QueryMode::Sql,
+                        QueryMode::Sql,
                         "vault_get",
                         "vault",
                         result,
@@ -3852,7 +3835,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::select(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_get",
                     "kv",
                     result,
@@ -3904,7 +3887,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_watch",
                     keyed_model_name(*model),
                     result,
@@ -3930,7 +3913,7 @@ impl RedDBRuntime {
                     (Some(_), _) => "vault:reveal_history",
                     _ => "vault:reveal",
                 };
-                let event_kind = crate::runtime::control_events::EventKind::VaultReveal;
+                let event_kind = EventKind::VaultReveal;
                 if let Err(reason) = self.check_vault_capability(action, collection, key) {
                     self.audit_vault_unseal(
                         collection,
@@ -4024,7 +4007,7 @@ impl RedDBRuntime {
                         result.push(record);
                         Ok(RuntimeQueryResult::select(
                             raw_query.to_string(),
-                            reddb_rql::modes::QueryMode::Sql,
+                            QueryMode::Sql,
                             "vault_reveal",
                             "vault",
                             result,
@@ -4061,7 +4044,7 @@ impl RedDBRuntime {
                 by,
                 ttl_ms,
             } => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let new_value = ops.incr(*model, collection, key, *by, *ttl_ms)?;
 
                 let mut result = UnifiedResult::with_columns(vec![
@@ -4079,7 +4062,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_incr",
                     "kv",
                     result,
@@ -4096,7 +4079,7 @@ impl RedDBRuntime {
                 new_value,
                 ttl_ms,
             } => {
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let (ok, current) = ops.cas(
                     *model,
                     collection,
@@ -4121,7 +4104,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_cas",
                     "kv",
                     result,
@@ -4138,7 +4121,7 @@ impl RedDBRuntime {
                 if *model == crate::catalog::CollectionModel::VAULT {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
-                    self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                    self.check_write(WriteKind::Dml)?;
                     let entry = ops.append_vault_version(
                         collection,
                         key,
@@ -4173,7 +4156,7 @@ impl RedDBRuntime {
                         1,
                     ));
                 }
-                self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+                self.check_write(WriteKind::Dml)?;
                 let deleted = ops.delete(*model, collection, key)?;
 
                 let mut result = UnifiedResult::with_columns(vec![
@@ -4191,7 +4174,7 @@ impl RedDBRuntime {
 
                 Ok(RuntimeQueryResult::new(
                     raw_query.to_string(),
-                    reddb_rql::modes::QueryMode::Sql,
+                    QueryMode::Sql,
                     "kv_delete",
                     "kv",
                     result,
@@ -4208,7 +4191,7 @@ impl RedDBRuntime {
         key: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> Vec<crate::replication::cdc::KvWatchEvent> {
+    ) -> Vec<KvWatchEvent> {
         super::rls_injection::admitted(
             self.kv_watch_events_since(collection, key, since_lsn, max_count),
         )
@@ -4229,7 +4212,7 @@ impl RedDBRuntime {
         prefix: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> Vec<crate::replication::cdc::KvWatchEvent> {
+    ) -> Vec<KvWatchEvent> {
         super::rls_injection::admitted(
             self.kv_watch_events_since_prefix(collection, prefix, since_lsn, max_count),
         )
@@ -4263,8 +4246,7 @@ impl RedDBRuntime {
 
         let tenant = crate::runtime::impl_core::current_tenant();
         let principal = caller_account(&username);
-        let mut resource =
-            crate::auth::policies::ResourceRef::new("kv".to_string(), collection.to_string());
+        let mut resource = ResourceRef::new("kv".to_string(), collection.to_string());
         if let Some(tenant) = tenant.clone() {
             resource = resource.with_tenant(tenant);
         }
@@ -4291,7 +4273,7 @@ fn current_unix_ms_u64() -> u64 {
 fn ttl_metadata(ttl_ms: Option<u64>) -> Option<Metadata> {
     let ttl_ms = ttl_ms?;
     let expires_at_ms = current_unix_ms_u64().saturating_add(ttl_ms);
-    let mut fields = std::collections::HashMap::with_capacity(2);
+    let mut fields = HashMap::with_capacity(2);
     fields.insert(
         "_ttl_ms".to_string(),
         if ttl_ms <= i64::MAX as u64 {
@@ -4504,7 +4486,7 @@ fn vault_tags_json(metadata: &Metadata) -> crate::json::Value {
     }
 }
 
-fn vault_tags_metadata(tags: &[String]) -> std::collections::HashMap<String, MetadataValue> {
+fn vault_tags_metadata(tags: &[String]) -> HashMap<String, MetadataValue> {
     [(
         "tags".to_string(),
         MetadataValue::Array(
@@ -4517,9 +4499,7 @@ fn vault_tags_metadata(tags: &[String]) -> std::collections::HashMap<String, Met
     .collect()
 }
 
-fn vault_filter_watch_event(
-    mut event: crate::replication::cdc::KvWatchEvent,
-) -> crate::replication::cdc::KvWatchEvent {
+fn vault_filter_watch_event(mut event: crate::replication::cdc::KvWatchEvent) -> KvWatchEvent {
     event.before = event.before.and_then(vault_metadata_json_only);
     event.after = event.after.and_then(vault_metadata_json_only);
     event
@@ -4650,8 +4630,8 @@ fn kv_tags_value(tags: &[String]) -> Value {
     Value::Json(crate::json::to_vec(&json).unwrap_or_default())
 }
 
-pub(super) fn kv_value_from_entity(entity: &crate::storage::UnifiedEntity) -> Option<Value> {
-    if let crate::storage::EntityData::Row(ref row) = entity.data {
+pub(super) fn kv_value_from_entity(entity: &UnifiedEntity) -> Option<Value> {
+    if let EntityData::Row(ref row) = entity.data {
         return row.get_field("value").cloned();
     }
     None
@@ -4724,9 +4704,9 @@ fn kv_list_json_result(
     }
 }
 
-fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
+fn kv_collection_contract(name: &str) -> CollectionContract {
     let now = current_unix_ms();
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: name.to_string(),
         declared_model: crate::catalog::CollectionModel::KV,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
@@ -7229,10 +7209,7 @@ mod tests {
     }
 }
 
-pub(super) fn kv_tag_index_shed_for_backed(
-    store: &crate::storage::UnifiedStore,
-    collection: &str,
-) -> bool {
+pub(super) fn kv_tag_index_shed_for_backed(store: &UnifiedStore, collection: &str) -> bool {
     store.config().resident_memory_bytes_max.is_some()
         && store
             .get_collection(collection)
@@ -7241,9 +7218,9 @@ pub(super) fn kv_tag_index_shed_for_backed(
 
 pub(super) fn restore_kv_tag_index_for_entity(
     runtime: &RedDBRuntime,
-    store: &crate::storage::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
 ) {
     if kv_tag_index_shed_for_backed(store, collection) {
         return;
@@ -7288,10 +7265,7 @@ fn vault_value_aad(collection: &str, tenant: Option<&str>) -> String {
     }
 }
 
-fn vault_watch_in_scope(
-    event: &crate::replication::cdc::KvWatchEvent,
-    tenant: Option<&str>,
-) -> bool {
+fn vault_watch_in_scope(event: &KvWatchEvent, tenant: Option<&str>) -> bool {
     let stored_tenant = event
         .after
         .as_ref()

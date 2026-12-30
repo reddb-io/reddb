@@ -1,6 +1,9 @@
 use super::*;
+use crate::physical::{ManifestEventKind, SnapshotDescriptor};
+use crate::storage::unified::metadata::Metadata;
 use crate::storage::unified::store::PHYSICAL_METADATA_KEY;
 use crate::storage::unified::SegmentManager;
+use crate::storage::{DeployProfile, StoragePackaging, UnifiedEntity};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CatalogPublication {
@@ -173,11 +176,7 @@ impl RedDB {
                 })
     }
 
-    pub fn entity_visible_at_read(
-        &self,
-        collection: &str,
-        entity: &crate::storage::UnifiedEntity,
-    ) -> bool {
+    pub fn entity_visible_at_read(&self, collection: &str, entity: &UnifiedEntity) -> bool {
         self.store.get_collection(collection).is_none_or(|manager| {
             self.entity_visible_in_collection_at_read(collection, &manager, entity)
         }) && crate::runtime::masking::stored_row_admitted(self, collection, entity)
@@ -187,7 +186,7 @@ impl RedDB {
         &self,
         collection: &str,
         manager: &SegmentManager,
-        entity: &crate::storage::UnifiedEntity,
+        entity: &UnifiedEntity,
     ) -> bool {
         if let Some(contract) = self.collection_contract_arc(collection) {
             if contract.retention_column.is_some()
@@ -216,7 +215,7 @@ impl RedDB {
     pub(crate) fn try_entity_expired_at(
         &self,
         collection: &str,
-        entity: &crate::storage::UnifiedEntity,
+        entity: &UnifiedEntity,
         now_ms: u64,
     ) -> Result<bool, crate::storage::StoreError> {
         let Some(manager) = self.store.get_collection(collection) else {
@@ -227,7 +226,7 @@ impl RedDB {
 
     fn try_entity_expired_in_collection_at(
         manager: &SegmentManager,
-        entity: &crate::storage::UnifiedEntity,
+        entity: &UnifiedEntity,
         now_ms: u64,
     ) -> Result<bool, crate::storage::StoreError> {
         let Some(metadata) = manager.try_get_metadata(entity.id, usize::MAX)? else {
@@ -238,8 +237,8 @@ impl RedDB {
     }
 
     pub(crate) fn entity_metadata_expired_at(
-        entity: &crate::storage::UnifiedEntity,
-        metadata: &crate::storage::unified::metadata::Metadata,
+        entity: &UnifiedEntity,
+        metadata: &Metadata,
         now_ms: u64,
     ) -> bool {
         reddb_engine::storage::manager::metadata_expiry_deadline_ms(entity, metadata)
@@ -520,9 +519,8 @@ impl RedDB {
             }
         }
         self.load_collection_ttl_defaults_from_metadata(boot_metadata.as_ref());
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             self.seed_contract_cache_from_store_aux()?;
@@ -634,7 +632,7 @@ impl RedDB {
             let mut seen = BTreeSet::new();
             for event in previous.manifest_events.iter().rev() {
                 if seen.insert(event.collection.as_str())
-                    && matches!(&event.kind, crate::physical::ManifestEventKind::Remove)
+                    && matches!(&event.kind, ManifestEventKind::Remove)
                     && absent(&event.collection)
                 {
                     removed.insert(event.collection.as_str());
@@ -897,10 +895,10 @@ impl RedDB {
                         collection: event.collection.clone(),
                         object_key: event.object_key.clone(),
                         kind: match event.kind.as_str() {
-                            "insert" => crate::physical::ManifestEventKind::Insert,
-                            "update" => crate::physical::ManifestEventKind::Update,
-                            "remove" => crate::physical::ManifestEventKind::Remove,
-                            _ => crate::physical::ManifestEventKind::Checkpoint,
+                            "insert" => ManifestEventKind::Insert,
+                            "update" => ManifestEventKind::Update,
+                            "remove" => ManifestEventKind::Remove,
+                            _ => ManifestEventKind::Checkpoint,
                         },
                         block: crate::physical::BlockReference {
                             index: event.block_index,
@@ -1018,7 +1016,7 @@ impl RedDB {
                     recovery
                         .snapshots
                         .iter()
-                        .map(|snapshot| crate::physical::SnapshotDescriptor {
+                        .map(|snapshot| SnapshotDescriptor {
                             snapshot_id: snapshot.snapshot_id,
                             created_at_unix_ms: snapshot.created_at_unix_ms,
                             superblock_sequence: snapshot.superblock_sequence,
@@ -1030,7 +1028,7 @@ impl RedDB {
             })
             .or_else(|| previous.map(|metadata| metadata.snapshots.clone()))
             .unwrap_or_else(|| {
-                vec![crate::physical::SnapshotDescriptor {
+                vec![SnapshotDescriptor {
                     snapshot_id: native_state.header.sequence,
                     created_at_unix_ms: now,
                     superblock_sequence: native_state.header.sequence,
@@ -1420,7 +1418,7 @@ impl RedDB {
     pub(crate) fn snapshots_from_native_state(
         &self,
         native_state: &NativePhysicalState,
-    ) -> Vec<crate::physical::SnapshotDescriptor> {
+    ) -> Vec<SnapshotDescriptor> {
         let snapshots: Vec<_> = native_state
             .recovery
             .as_ref()
@@ -1428,7 +1426,7 @@ impl RedDB {
                 recovery
                     .snapshots
                     .iter()
-                    .map(|snapshot| crate::physical::SnapshotDescriptor {
+                    .map(|snapshot| SnapshotDescriptor {
                         snapshot_id: snapshot.snapshot_id,
                         created_at_unix_ms: snapshot.created_at_unix_ms,
                         superblock_sequence: snapshot.superblock_sequence,
@@ -1460,7 +1458,7 @@ impl RedDB {
                 (catalog.total_collections, catalog.total_entities)
             });
 
-        vec![crate::physical::SnapshotDescriptor {
+        vec![SnapshotDescriptor {
             snapshot_id: native_state.header.sequence,
             created_at_unix_ms: now,
             superblock_sequence: native_state.header.sequence,
@@ -1561,8 +1559,8 @@ impl RedDB {
     fn is_one_file_without_pages(&self) -> bool {
         let profile = &self.options.storage_profile;
         !self.paged_mode
-            && profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && profile.packaging == crate::storage::StoragePackaging::SingleFile
+            && profile.deploy_profile == DeployProfile::Embedded
+            && profile.packaging == StoragePackaging::SingleFile
     }
 
     fn metadata_of_one_file(&self) -> Result<PhysicalMetadataFile, Box<dyn std::error::Error>> {

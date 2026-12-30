@@ -1,4 +1,15 @@
+use crate::catalog::{AnalyticalStorageConfig, CollectionModel};
+use crate::physical::CollectionContract;
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::timeseries::chunk::{PrunedColumnScan, SealedChunkStorage};
+use crate::storage::timeseries::retention::DownsamplePolicy;
+use crate::storage::timeseries::ChunkId;
+use crate::storage::timeseries::{ChunkMeta, HypertableRegistry, HypertableSpec, TimeSeriesChunk};
+use crate::storage::unified::UnifiedStore;
+use crate::storage::RowData;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use super::*;
@@ -106,13 +117,13 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_write(WriteKind::Ddl)?;
         crate::bail_if!(
             super::impl_ddl::is_system_schema_name(&query.name),
             RedDBError::query("system schema is read-only")
         );
         for spec in &query.downsample_policies {
-            crate::storage::timeseries::retention::DownsamplePolicy::parse(spec)
+            DownsamplePolicy::parse(spec)
                 .ok_or_else(|| crate::err!(Query, "invalid downsample policy '{}'", spec))?;
         }
 
@@ -152,7 +163,7 @@ impl RedDBRuntime {
 
         let spec = match &query.hypertable {
             Some(ht) => {
-                let mut spec = crate::storage::timeseries::HypertableSpec::new(
+                let mut spec = HypertableSpec::new(
                     query.name.clone(),
                     ht.time_column.clone(),
                     ht.chunk_interval_ns,
@@ -164,7 +175,7 @@ impl RedDBRuntime {
                 spec
             }
             None => {
-                let mut spec = crate::storage::timeseries::HypertableSpec::new(
+                let mut spec = HypertableSpec::new(
                     query.name.clone(),
                     "timestamp",
                     DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
@@ -189,14 +200,12 @@ impl RedDBRuntime {
             .as_ref()
             .map(|ht| vec![ht.time_column.clone()])
             .unwrap_or_else(|| vec!["metric".to_string(), "value".to_string()]);
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: query.name.clone(),
-                columns,
-                type_tags: Vec::new(),
-                description: None,
-            },
-        );
+        self.schema_vocabulary_apply(DdlEvent::CreateCollection {
+            collection: query.name.clone(),
+            columns,
+            type_tags: Vec::new(),
+            description: None,
+        });
 
         let noun = if query.hypertable.is_some() {
             "hypertable"
@@ -228,7 +237,7 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
+        self.check_write(WriteKind::Drop)?;
         let locks = self.locks_to_change(&query.name);
         let _held = locks.lock();
         let store = self.inner.db.snapshot().store();
@@ -251,11 +260,9 @@ impl RedDBRuntime {
             &query.name,
             &self.inner.db.snapshot(),
         )?;
-        if actual != crate::catalog::CollectionModel::TIME_SERIES
-            && actual != crate::catalog::CollectionModel::TABLE
-        {
+        if actual != CollectionModel::TIME_SERIES && actual != CollectionModel::TABLE {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-                crate::catalog::CollectionModel::TIME_SERIES,
+                CollectionModel::TIME_SERIES,
                 actual,
             )?;
         }
@@ -286,11 +293,9 @@ impl RedDBRuntime {
             .snapshot()
             .persist_metadata()
             .map_err(RedDBError::internal)?;
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
-                collection: query.name.clone(),
-            },
-        );
+        self.schema_vocabulary_apply(DdlEvent::DropCollection {
+            collection: query.name.clone(),
+        });
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!("timeseries '{}' dropped", query.name),
@@ -311,7 +316,7 @@ impl RedDBRuntime {
                 None => db.store().get_collection(&name).is_none(),
                 Some(contract) => {
                     contract.origin == crate::physical::ContractOrigin::Explicit
-                        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+                        && contract.declared_model == CollectionModel::TABLE
                         && contract.table_def.is_some()
                         && contract.version == 1
                         && contract.updated_at_unix_ms == contract.created_at_unix_ms
@@ -444,7 +449,7 @@ impl RedDBRuntime {
                     {
                         return Ok(None);
                     }
-                    let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+                    let mut chunk = TimeSeriesChunk::with_max_points(
                         collection.to_string(),
                         HashMap::new(),
                         points.len().max(1),
@@ -479,9 +484,7 @@ impl RedDBRuntime {
             if let Some(pages) = &mut pages {
                 let mut blocks = Vec::new();
                 for (routed, _) in built.iter().flatten() {
-                    if let crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) =
-                        routed
-                    {
+                    if let SealedChunkStorage::Columnar(bytes) = routed {
                         blocks.push(bytes.as_slice());
                     }
                 }
@@ -495,7 +498,7 @@ impl RedDBRuntime {
                     continue;
                 };
                 match routed {
-                    crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
+                    SealedChunkStorage::Columnar(bytes) => {
                         let page = locations.next().unwrap_or_else(|| {
                             let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                             crate::storage::engine::PageLocation::new(0, 0, length)
@@ -507,7 +510,7 @@ impl RedDBRuntime {
                         registry.seal_shared_block(&meta.id, page, block);
                         outcome.columnar_chunks_sealed += 1;
                     }
-                    crate::storage::timeseries::chunk::SealedChunkStorage::Row => {
+                    SealedChunkStorage::Row => {
                         registry.seal_chunk(&meta.id);
                     }
                 }
@@ -595,7 +598,7 @@ impl RedDBRuntime {
         changed
     }
 
-    pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
+    pub(super) fn find_wanted_value_types(&self, stopped: &AtomicBool) {
         let db = self.db();
         let registry = db.hypertables();
         let mut found = false;
@@ -628,7 +631,7 @@ impl RedDBRuntime {
         &self,
         name: &str,
         projection: &SqlProjection,
-        stopped: &std::sync::atomic::AtomicBool,
+        stopped: &AtomicBool,
     ) -> Option<SealedValueTypes> {
         let store = self.db().store();
         let manager = store.get_collection(name)?;
@@ -686,7 +689,7 @@ impl RedDBRuntime {
         if self.vcs_is_versioned(collection).ok()? {
             return None;
         }
-        let id = crate::storage::timeseries::ChunkId {
+        let id = ChunkId {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
@@ -708,11 +711,11 @@ impl RedDBRuntime {
         chunk_start_ns: u64,
         start_ns: u64,
         end_ns: u64,
-    ) -> Option<crate::storage::timeseries::chunk::PrunedColumnScan> {
+    ) -> Option<PrunedColumnScan> {
         if self.vcs_is_versioned(collection).ok()? {
             return None;
         }
-        let id = crate::storage::timeseries::ChunkId {
+        let id = ChunkId {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
@@ -725,11 +728,11 @@ impl RedDBRuntime {
         collection: &str,
         chunk_start_ns: u64,
         target: f64,
-    ) -> Option<crate::storage::timeseries::chunk::PrunedColumnScan> {
+    ) -> Option<PrunedColumnScan> {
         if self.vcs_is_versioned(collection).ok()? {
             return None;
         }
-        let id = crate::storage::timeseries::ChunkId {
+        let id = ChunkId {
             hypertable: collection.to_string(),
             start_ns: chunk_start_ns,
         };
@@ -864,7 +867,7 @@ struct CollectionSeriesCache {
 impl TimeseriesBatchInterner {
     pub(crate) fn intern(
         &mut self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
         metric: &str,
         tags: &HashMap<String, String>,
@@ -952,7 +955,7 @@ impl TimeseriesBatchInterner {
                         table: Arc::from(TIMESERIES_SERIES_COLLECTION),
                         row_id: 0,
                     },
-                    EntityData::Row(crate::storage::RowData {
+                    EntityData::Row(RowData {
                         named: Some(Box::new(fields)),
                         ..Default::default()
                     }),
@@ -977,7 +980,7 @@ impl TimeseriesBatchInterner {
 
     fn maintain_tag_index(
         &mut self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
         series_id: u64,
         tags: &HashMap<String, String>,
@@ -1051,7 +1054,7 @@ impl TimeseriesBatchInterner {
                     table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
                     row_id: 0,
                 },
-                EntityData::Row(crate::storage::RowData {
+                EntityData::Row(RowData {
                     named: Some(Box::new(fields)),
                     ..Default::default()
                 }),
@@ -1203,7 +1206,7 @@ impl TimeseriesSeriesCache {
 }
 
 pub(crate) fn intern_timeseries_series(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     metric: &str,
     tags: &HashMap<String, String>,
@@ -1212,7 +1215,7 @@ pub(crate) fn intern_timeseries_series(
 }
 
 pub(super) fn intern_timeseries_insert(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     metric: &str,
     tags: &HashMap<String, String>,
@@ -1226,7 +1229,7 @@ pub(super) fn intern_timeseries_insert(
         &encoded
     };
     if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
-        let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+        let stamp = UnifiedStore::collection_stamp(&manager);
         if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
             if cache.stamp == stamp {
                 if let Some(series) = key.as_ref().and_then(|key| key.series.as_ref()) {
@@ -1257,7 +1260,7 @@ pub(super) fn intern_timeseries_insert(
         .get_collection(TIMESERIES_SERIES_COLLECTION)
         .ok_or_else(|| RedDBError::internal("timeseries series dictionary missing"))?;
     let _publication = store.vault_publication_lock.lock();
-    let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+    let stamp = UnifiedStore::collection_stamp(&manager);
     let (next_id, current_count) = {
         let mut cache_guard = store.timeseries_series_cache.write();
         let needs_rebuild = cache_guard
@@ -1312,7 +1315,7 @@ pub(super) fn intern_timeseries_insert(
                     table: Arc::from(TIMESERIES_SERIES_COLLECTION),
                     row_id: 0,
                 },
-                EntityData::Row(crate::storage::RowData {
+                EntityData::Row(RowData {
                     named: Some(Box::new(fields)),
                     ..Default::default()
                 }),
@@ -1321,7 +1324,7 @@ pub(super) fn intern_timeseries_insert(
         .map_err(RedDBError::internal)?;
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
-    let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+    let post_stamp = UnifiedStore::collection_stamp(&manager);
     let mut cache_guard = store.timeseries_series_cache.write();
     if let Some(cache) = cache_guard.as_mut() {
         let entry = cache.collections.entry(collection.to_string()).or_default();
@@ -1340,7 +1343,7 @@ pub(super) fn intern_timeseries_insert(
 }
 
 pub(crate) fn timeseries_tag_index_series_candidates(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     filter: &Filter,
 ) -> Option<HashSet<u64>> {
@@ -1413,7 +1416,7 @@ pub(crate) fn strip_indexed_timeseries_tag_filter(filter: &Filter) -> Option<Fil
 }
 
 fn maintain_timeseries_tag_index(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     series_id: u64,
     tags: &HashMap<String, String>,
@@ -1473,7 +1476,7 @@ fn maintain_timeseries_tag_index(
                         table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
                         row_id: 0,
                     },
-                    EntityData::Row(crate::storage::RowData {
+                    EntityData::Row(RowData {
                         named: Some(Box::new(fields)),
                         ..Default::default()
                     }),
@@ -1519,10 +1522,7 @@ struct SeriesTags {
     by_key: HashMap<String, HashMap<String, Vec<u64>>>,
 }
 
-fn cached_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) -> Option<Arc<SeriesTags>> {
+fn cached_series_tags(store: &UnifiedStore, collection: &str) -> Option<Arc<SeriesTags>> {
     const MAX_SERIES: usize = 8192;
     const MAX_LABELS: usize = 16384;
     const MAX_BYTES: usize = 1024 * 1024;
@@ -1612,7 +1612,7 @@ fn cached_series_tags(
 }
 
 fn lookup_timeseries_tag_index(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     tag_key: &str,
     tag_values: &[String],
@@ -1733,14 +1733,14 @@ fn series_ids_from_value(value: &Value) -> Vec<u64> {
         .collect()
 }
 
-fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
+fn set_row_field(row: &mut RowData, name: &str, value: Value) {
     if let Some(named) = &mut row.named {
         named.insert(name.to_string(), value);
     }
 }
 
 pub(crate) fn hydrate_timeseries_entity_ref<'a>(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     entity: &'a UnifiedEntity,
 ) -> std::borrow::Cow<'a, UnifiedEntity> {
     let EntityData::TimeSeries(point) = &entity.data else {
@@ -1765,7 +1765,7 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
 const KEPT_SERIES_MAX: usize = 4096;
 
 pub(crate) fn kept_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     series_id: u64,
 ) -> Option<HashMap<String, String>> {
@@ -1812,7 +1812,7 @@ pub(crate) fn kept_series_tags(
 }
 
 pub(crate) fn load_timeseries_series_tags_map(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
 ) -> RedDBResult<HashMap<u64, HashMap<String, String>>> {
     let mut map = HashMap::new();
@@ -1838,7 +1838,7 @@ pub(crate) fn load_timeseries_series_tags_map(
 }
 
 pub(crate) fn resolve_timeseries_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     series_id: u64,
 ) -> Option<HashMap<String, String>> {
@@ -1890,14 +1890,14 @@ fn encoded_tags_from_value(value: &Value) -> Option<HashMap<String, String>> {
     )
 }
 
-fn row_text<'a>(row: &'a crate::storage::RowData, field: &str) -> Option<&'a str> {
+fn row_text<'a>(row: &'a RowData, field: &str) -> Option<&'a str> {
     match row.get_field(field) {
         Some(Value::Text(value)) => Some(value.as_ref()),
         _ => None,
     }
 }
 
-fn row_u64(row: &crate::storage::RowData, field: &str) -> Option<u64> {
+fn row_u64(row: &RowData, field: &str) -> Option<u64> {
     match row.get_field(field) {
         Some(Value::UnsignedInteger(value)) => Some(*value),
         Some(Value::Integer(value)) if *value >= 0 => Some(*value as u64),
@@ -1905,17 +1905,14 @@ fn row_u64(row: &crate::storage::RowData, field: &str) -> Option<u64> {
     }
 }
 
-fn timeseries_max_series_per_collection(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) -> usize {
+fn timeseries_max_series_per_collection(store: &UnifiedStore, collection: &str) -> usize {
     let collection_key = format!("storage.time_series.collections.{collection}.max_series");
     latest_usize_config(store, &collection_key)
         .or_else(|| latest_usize_config(store, TIMESERIES_MAX_SERIES_GLOBAL_CONFIG))
         .unwrap_or(DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION)
 }
 
-fn latest_usize_config(store: &crate::storage::unified::UnifiedStore, key: &str) -> Option<usize> {
+fn latest_usize_config(store: &UnifiedStore, key: &str) -> Option<usize> {
     let manager = store.get_collection("red.config")?;
     let mut newest: Option<(u64, usize)> = None;
     manager.for_each_entity(|entity| {
@@ -1951,7 +1948,7 @@ fn value_as_usize(value: &Value) -> Option<usize> {
 fn stored_point<'a>(
     entity: &'a UnifiedEntity,
     time_col: &str,
-) -> Option<(u64, Option<&'a crate::storage::RowData>, Option<f64>)> {
+) -> Option<(u64, Option<&'a RowData>, Option<f64>)> {
     match &entity.data {
         EntityData::Row(row) => {
             let ts = row.get_field(time_col).and_then(field_as_u64)?;
@@ -1991,10 +1988,10 @@ enum TimeBlock<T> {
 fn build_time_blocks<T>(
     manager: &crate::storage::unified::SegmentManager,
     time_col: &str,
-    metas: &[crate::storage::timeseries::ChunkMeta],
+    metas: &[ChunkMeta],
     buffer_points: usize,
-    mut observe: impl FnMut(&crate::storage::RowData),
-    mut build: impl FnMut(&crate::storage::timeseries::ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
+    mut observe: impl FnMut(&RowData),
+    mut build: impl FnMut(&ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
 ) -> RedDBResult<(Vec<T>, usize)> {
     let mut build = |meta, mut points: Vec<(u64, f64)>| {
         points.sort_by_key(|(ts, _)| *ts);
@@ -2091,9 +2088,9 @@ fn build_time_blocks<T>(
 
 fn projection_seal(
     image: (u32, [u8; 32]),
-    spec: &crate::storage::timeseries::HypertableSpec,
-    sealed_chunks: &[&crate::storage::timeseries::ChunkMeta],
-    contract: &crate::physical::CollectionContract,
+    spec: &HypertableSpec,
+    sealed_chunks: &[&ChunkMeta],
+    contract: &CollectionContract,
     proof: &SqlProjection,
 ) -> Option<ProjectionSeal> {
     let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
@@ -2142,11 +2139,11 @@ fn projection_seal(
 
 fn verified_projection(
     runtime: &RedDBRuntime,
-    registry: &crate::storage::timeseries::HypertableRegistry,
-    spec: &crate::storage::timeseries::HypertableSpec,
-    chunks: &[crate::storage::timeseries::ChunkMeta],
+    registry: &HypertableRegistry,
+    spec: &HypertableSpec,
+    chunks: &[ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
-    contract: &crate::physical::CollectionContract,
+    contract: &CollectionContract,
     phase: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
@@ -2155,8 +2152,7 @@ fn verified_projection(
     } else {
         None
     };
-    let mut sealed_chunks: Vec<&crate::storage::timeseries::ChunkMeta> =
-        Vec::with_capacity(chunks.len());
+    let mut sealed_chunks: Vec<&ChunkMeta> = Vec::with_capacity(chunks.len());
     let mut unsealed_windows: Vec<(u64, u64)> = Vec::new();
     for chunk in chunks {
         if chunk.sealed && chunk.columnar_page.is_some() {
@@ -2284,11 +2280,8 @@ fn verified_projection(
             }
             let block = proof.blocks.get(block_idx)?.upgrade()?;
             block_idx += 1;
-            let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                spec.name.clone(),
-                HashMap::new(),
-                n,
-            );
+            let mut expected =
+                TimeSeriesChunk::with_max_points(spec.name.clone(), HashMap::new(), n);
             for &(ts, value) in &remaining[..n] {
                 expected.append(ts, value);
             }
@@ -2353,7 +2346,7 @@ fn field_as_f64(value: &Value) -> Option<f64> {
 }
 
 fn save_timeseries_metadata(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     query: &CreateTimeSeriesQuery,
 ) -> RedDBResult<()> {
     remove_timeseries_metadata(store, &query.name);
@@ -2400,7 +2393,7 @@ fn save_timeseries_metadata(
                     table: Arc::from(TIMESERIES_META_COLLECTION),
                     row_id: 0,
                 },
-                EntityData::Row(crate::storage::RowData {
+                EntityData::Row(RowData {
                     named: Some(Box::new(fields)),
                     ..Default::default()
                 }),
@@ -2411,16 +2404,13 @@ fn save_timeseries_metadata(
     Ok(())
 }
 
-pub(super) fn remove_timeseries_records(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) {
+pub(super) fn remove_timeseries_records(store: &UnifiedStore, collection: &str) {
     remove_timeseries_metadata(store, collection);
     remove_timeseries_series_dictionary(store, collection);
     remove_timeseries_tag_index(store, collection);
 }
 
-fn remove_timeseries_metadata(store: &crate::storage::unified::UnifiedStore, series: &str) {
+fn remove_timeseries_metadata(store: &UnifiedStore, series: &str) {
     let Some(manager) = store.get_collection(TIMESERIES_META_COLLECTION) else {
         return;
     };
@@ -2436,10 +2426,7 @@ fn remove_timeseries_metadata(store: &crate::storage::unified::UnifiedStore, ser
     }
 }
 
-fn remove_timeseries_series_dictionary(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) {
+fn remove_timeseries_series_dictionary(store: &UnifiedStore, collection: &str) {
     let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) else {
         return;
     };
@@ -2456,7 +2443,7 @@ fn remove_timeseries_series_dictionary(
     *store.timeseries_series_cache.write() = None;
 }
 
-fn remove_timeseries_tag_index(store: &crate::storage::unified::UnifiedStore, collection: &str) {
+fn remove_timeseries_tag_index(store: &UnifiedStore, collection: &str) {
     let Some(manager) = store.get_collection(TIMESERIES_TAG_INDEX_COLLECTION) else {
         return;
     };
@@ -2472,27 +2459,22 @@ fn remove_timeseries_tag_index(store: &crate::storage::unified::UnifiedStore, co
     }
 }
 
-fn analytical_storage_for(
-    columnar: bool,
-    time_key: &str,
-) -> Option<crate::catalog::AnalyticalStorageConfig> {
-    columnar.then(|| crate::catalog::AnalyticalStorageConfig {
+fn analytical_storage_for(columnar: bool, time_key: &str) -> Option<AnalyticalStorageConfig> {
+    columnar.then(|| AnalyticalStorageConfig {
         columnar: true,
         time_key: time_key.to_string(),
         order_by_key: None,
     })
 }
 
-fn hypertable_collection_contract(
-    query: &CreateTimeSeriesQuery,
-) -> crate::physical::CollectionContract {
+fn hypertable_collection_contract(query: &CreateTimeSeriesQuery) -> CollectionContract {
     let now = current_unix_ms();
     let time_key = query
         .hypertable
         .as_ref()
         .map(|ht| ht.time_column.as_str())
         .unwrap_or("timestamp");
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: query.name.clone(),
         declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
@@ -2509,11 +2491,9 @@ fn hypertable_collection_contract(
     }
 }
 
-fn timeseries_collection_contract(
-    query: &CreateTimeSeriesQuery,
-) -> crate::physical::CollectionContract {
+fn timeseries_collection_contract(query: &CreateTimeSeriesQuery) -> CollectionContract {
     let now = current_unix_ms();
-    crate::physical::CollectionContract {
+    CollectionContract {
         name: query.name.clone(),
         declared_model: crate::catalog::CollectionModel::TIME_SERIES,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
