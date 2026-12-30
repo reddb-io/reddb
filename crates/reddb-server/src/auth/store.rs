@@ -4223,25 +4223,43 @@ impl AuthStore {
         }
         self.persist_iam_to_kv()
     }
-    fn collect_user_policies(&self, user: &UserId, include_public: bool) -> Vec<Arc<Policy>> {
-        let (Ok(policies), Ok(ua), Ok(ga)) = (
-            self.policies.read(),
-            self.user_attachments.read(),
-            self.group_attachments.read(),
-        ) else {
-            return Vec::new();
-        };
-        let mut groups = self.user_attributes(user).groups;
+    fn collect_user_policies(
+        &self,
+        user: &UserId,
+        include_public: bool,
+        cache_effective: bool,
+    ) -> Arc<[Arc<Policy>]> {
+        let policies = self.policies.read();
+        let ua = self.user_attachments.read();
+        let ga = self.group_attachments.read();
+        let attrs = self.user_attributes.read();
+        let mut groups = attrs
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get(user).map(|a| a.groups.clone()))
+            .unwrap_or_default();
         if include_public {
             groups.insert(0, PUBLIC_IAM_GROUP.to_string());
         }
-        groups
-            .iter()
-            .filter_map(|g| ga.get(g))
-            .chain(ua.get(user))
-            .flatten()
-            .filter_map(|id| policies.get(id).cloned())
-            .collect()
+        let out: Arc<[Arc<Policy>]> = match (policies.as_ref(), ua.as_ref(), ga.as_ref()) {
+            (Ok(policies), Ok(ua), Ok(ga)) => groups
+                .iter()
+                .filter_map(|g| ga.get(g))
+                .chain(ua.get(user))
+                .flatten()
+                .filter_map(|id| policies.get(id).cloned())
+                .collect::<Vec<_>>()
+                .into(),
+            _ => Arc::default(),
+        };
+        if cache_effective {
+            #[cfg(test)]
+            tests::rights_were_read("policies");
+            if let Ok(mut cache) = self.iam_effective_cache.write() {
+                cache.insert(user.clone(), out.clone());
+            }
+        }
+        out
     }
     pub fn effective_policies(&self, user: &UserId) -> Arc<[Arc<Policy>]> {
         use crate::runtime::execution_context::{VisitorInsert, VISITOR_GROUP};
@@ -4260,16 +4278,10 @@ impl AuthStore {
         {
             return hit;
         }
-        let out: Arc<[Arc<Policy>]> = self.collect_user_policies(user, true).into();
-        #[cfg(test)]
-        tests::rights_were_read("policies");
-        if let Ok(mut cache) = self.iam_effective_cache.write() {
-            cache.insert(user.clone(), out.clone());
-        }
-        out
+        self.collect_user_policies(user, true, true)
     }
     pub(super) fn own_policies(&self, user: &UserId) -> Vec<Arc<Policy>> {
-        self.collect_user_policies(user, false)
+        self.collect_user_policies(user, false, false).to_vec()
     }
     pub(crate) fn may_replicate(&self, principal: &UserId, action: &str) -> bool {
         principal.tenant.is_none()

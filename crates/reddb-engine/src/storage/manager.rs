@@ -1995,7 +1995,8 @@ impl SegmentManager {
         if let Some(res) = attempt(None) {
             return Ok(res);
         }
-        if let Some(seg_id) = self.entity_segment.read().get(&id).copied() {
+        let seg_id = self.entity_segment.read().get(&id).copied();
+        if let Some(seg_id) = seg_id {
             if let Some(res) = attempt(Some(seg_id)) {
                 return Ok(res);
             }

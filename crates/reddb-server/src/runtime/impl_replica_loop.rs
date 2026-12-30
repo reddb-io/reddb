@@ -1471,7 +1471,8 @@ fn hold_before_joining(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 async fn wait_if_held(endpoint: &str) {
-    if let Some(held) = HELD_REPLICA.lock().take_if(|h| h.endpoint == endpoint) {
+    let held = HELD_REPLICA.lock().take_if(|h| h.endpoint == endpoint);
+    if let Some(held) = held {
         held.reached.add_permits(1);
         if let Ok(Ok(permit)) =
             tokio::time::timeout(Duration::from_secs(90), held.go_on.acquire()).await

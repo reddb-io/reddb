@@ -1373,10 +1373,8 @@ impl RedDBRuntime {
             return None;
         }
         let mut columns = None;
-        if let (Some(auth_store), Some((username, role))) = (
-            self.inner.auth_store.read().clone(),
-            current_auth_identity(),
-        ) {
+        let auth_store = self.inner.auth_store.read().clone();
+        if let (Some(auth_store), Some((username, role))) = (auth_store, current_auth_identity()) {
             if auth_store.iam_authorization_enabled() {
                 let (tenant, principal) = (current_tenant(), caller_account(&username));
                 if collection_verdict(

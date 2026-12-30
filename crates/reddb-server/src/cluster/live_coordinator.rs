@@ -3680,7 +3680,8 @@ impl LiveClusterCoordinator {
     }
     fn remove_peer_state(&self, node_id: &str) {
         self.draining_peers.write().remove(node_id);
-        if let Some(peer) = self.peers.write().remove(node_id) {
+        let removed = self.peers.write().remove(node_id);
+        if let Some(peer) = removed {
             self.mirror_shippers.write().remove(&peer.grpc_addr);
         }
         self.remove_failure_domain(node_id);

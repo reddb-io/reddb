@@ -2616,7 +2616,8 @@ impl IndexStore {
     }
     #[cfg(test)]
     pub(crate) fn mutation_test_hook(&self, collection: &str, phase: MutationTestPhase) {
-        if let Some(hook) = self.mutation_hook.lock().clone() {
+        let hook = self.mutation_hook.lock().clone();
+        if let Some(hook) = hook {
             hook(collection, phase);
         }
     }
@@ -3096,8 +3097,11 @@ impl IndexStore {
         entities: &[(EntityId, Vec<(String, Value)>)],
     ) -> Result<usize, String> {
         #[cfg(test)]
-        if let Some(hook) = self.before_build.lock().clone() {
-            hook();
+        {
+            let hook = self.before_build.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         let is_document = self.is_document_collection(collection);
         let col = columns.first().map(|s| s.as_str()).unwrap_or("");
@@ -3210,8 +3214,11 @@ impl IndexStore {
         F: FnMut(&mut dyn FnMut(EntityId, Option<&Value>, Option<&Value>)),
     {
         #[cfg(test)]
-        if let Some(hook) = self.before_build.lock().clone() {
-            hook();
+        {
+            let hook = self.before_build.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         match method {
             IndexMethodKind::BTree if columns.len() == 2 => {
