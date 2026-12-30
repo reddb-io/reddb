@@ -8001,15 +8001,12 @@ mod indexed_lsn_tests {
         store.record_collection_indexed_lsn("orders", 7);
         assert_eq!(store.collection_indexed_lsn("orders"), 7);
         assert_eq!(store.collection_indexed_lsn("users"), 0);
-
         store.record_collection_indexed_lsn("orders", 5);
         assert_eq!(store.collection_indexed_lsn("orders"), 7);
-
         let prepared = IndexStore::new();
         prepared.record_collection_indexed_lsn("orders", 14);
         store.replace_collection_from("orders", prepared);
         assert_eq!(store.collection_indexed_lsn("orders"), 14);
-
         let provider: &dyn IndexedWatermarkProvider = &store;
         assert_eq!(provider.collection_indexed_lsn("orders"), 14);
         assert_eq!(provider.collection_indexed_lsn("users"), 0);

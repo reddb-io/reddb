@@ -1618,7 +1618,6 @@ mod tests {
         tracker.record_indexed_lsn("orders", 7, 7);
 
         let min_bookmark = make_bookmark(3, "orders", 7, 1, 10);
-
         let direct_request = CausalReadWaitRequest {
             collection: "orders".to_owned(),
             range_id: 7,
@@ -1642,7 +1641,6 @@ mod tests {
                 },
             }
         );
-
         let waiter = RangeCausalWaiter::new(tracker.clone());
         let indexed_request = CausalReadWaitRequest {
             collection: "orders".to_owned(),
@@ -1655,13 +1653,11 @@ mod tests {
         };
         let wait_task =
             tokio::spawn(async move { waiter.wait_for_bookmark(&indexed_request).await });
-
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(
             !wait_task.is_finished(),
             "causal read with requires_index=true must wait while indexed_lsn=7 < 10"
         );
-
         let wake_start = Instant::now();
         tracker.record_indexed_lsn("orders", 7, 10);
         let indexed_outcome = wait_task
@@ -1692,7 +1688,6 @@ mod tests {
 
         let min_bookmark = make_bookmark(4, "orders", 9, 1, 10);
         let waiter = RangeCausalWaiter::new(tracker);
-
         let forward_request = CausalReadWaitRequest {
             collection: "orders".to_owned(),
             range_id: 9,
@@ -1722,7 +1717,6 @@ mod tests {
                 requires_index: true,
             }
         );
-
         let fail_closed_request = CausalReadWaitRequest {
             collection: "orders".to_owned(),
             range_id: 9,
@@ -1765,11 +1759,9 @@ mod tests {
             provider.clone(),
         ));
         tracker.attach_turbo_state("agent_memories", Arc::clone(&turbo));
-
         tracker.record_applied_lsn("agent_memories", 4, 10);
         provider.advance("agent_memories", 10);
         assert_eq!(turbo.advance_indexed_lsn(7), 7);
-
         assert_eq!(tracker.indexed_lsn("agent_memories", 4), 7);
 
         let wire_token = make_bookmark(6, "agent_memories", 4, 1, 10).encode_token();
@@ -1812,7 +1804,6 @@ mod tests {
                 },
             }
         );
-
         let legacy_ready = waiter
             .wait_for_raw_bookmark(
                 "agent_memories",

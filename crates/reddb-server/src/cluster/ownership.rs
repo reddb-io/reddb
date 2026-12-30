@@ -2869,10 +2869,8 @@ mod tests {
             .route_ordered_key(&metrics, b"us:0000")
             .expect("invariant: us lower bound is inclusive");
         assert_eq!(us_hit.range_id(), RangeId::new(2));
-
         assert!(catalog.route_ordered_key(&metrics, b"eu:9999").is_none());
         assert!(catalog.route_ordered_key(&metrics, b"ap:0001").is_none());
-
         let legacy = collection("legacy_orders");
         let shard_key = b"tenant:99";
         catalog
@@ -2888,7 +2886,6 @@ mod tests {
             .expect("invariant: legacy hash collection routes via hash slot fallback");
         assert_eq!(legacy_hit.range_id(), RangeId::new(7));
         assert_eq!(legacy_hit.owner(), &ident("CN=node-h"));
-
         assert!(catalog
             .route_ordered_key(&collection("missing"), b"any")
             .is_none());
@@ -2912,23 +2909,18 @@ mod tests {
                 .apply_update(entry)
                 .expect("invariant: disjoint explicit ranges insert");
         }
-
         let only_mid = catalog.ranges_overlapping_bounds(&events, &bounds(b"g", b"m"));
         let only_mid_ids: Vec<u64> = only_mid.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(only_mid_ids, vec![20]);
-
         let all_three = catalog.ranges_overlapping_bounds(&events, &bounds(b"f", b"n"));
         let all_three_ids: Vec<u64> = all_three.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(all_three_ids, vec![30, 20, 10]);
-
         let full = catalog.ranges_overlapping_bounds(&events, &RangeBounds::full());
         let full_ids: Vec<u64> = full.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(full_ids, vec![30, 20, 10]);
-
         assert!(catalog
             .ranges_overlapping_bounds(&events, &bounds(b"z", b"zz"))
             .is_empty());
-
         let hash_only = collection("hash_only");
         catalog
             .apply_update(hash_range(
@@ -2951,7 +2943,6 @@ mod tests {
         let scattered = catalog.ranges_overlapping_bounds(&hash_only, &bounds(b"a", b"b"));
         let scattered_ids: Vec<u64> = scattered.iter().map(|r| r.range_id().value()).collect();
         assert_eq!(scattered_ids, vec![1, 2]);
-
         let ordered = collection("ordered_logs");
         catalog
             .apply_update(RangeOwnership::establish(
@@ -2989,7 +2980,6 @@ mod tests {
         catalog
             .apply_update(r1.clone())
             .expect("invariant: first explicit range inserts");
-
         let r2_bad = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
             .with_range_bounds(bounds(b"k", b"z"));
         assert_eq!(
@@ -3000,13 +2990,11 @@ mod tests {
                 attempted: RangeId::new(2),
             })
         );
-
         let r2_ok = hash_range(&metrics, 2, bounds(&[0x20, 0x00], &[0x40, 0x00]), "CN=b")
             .with_range_bounds(bounds(b"m", b"z"));
         catalog
             .apply_update(r2_ok)
             .expect("invariant: disjoint explicit range 2 inserts");
-
         let r1_widened = r1
             .update_replicas([ident("CN=replica-2")])
             .with_range_bounds(bounds(b"a", b"n"));
@@ -3018,7 +3006,6 @@ mod tests {
                 attempted: RangeId::new(1),
             })
         );
-
         let r1_shrunk = r1
             .update_replicas([ident("CN=replica-2")])
             .with_range_bounds(bounds(b"a", b"f"));

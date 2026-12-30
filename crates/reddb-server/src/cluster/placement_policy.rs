@@ -2227,12 +2227,10 @@ mod tests {
         assert_eq!(eff.min_regions, 2);
         assert_eq!(eff.replication_factor(), 3);
         assert_eq!(eff.spread_level(), Some(SpreadLevel::Zone));
-
         assert!(matches!(
             store.set_colocate_with("prod", "accounts", "accounts"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
         let known = regions(&["accounts", "ai_credit_ledger", "settlements"]);
         store
             .set_colocate_with_validated("prod", "ai_credit_ledger", "accounts", &known)
@@ -2247,12 +2245,10 @@ mod tests {
                 .expect("invariant: resolves root"),
             Some("accounts".to_owned())
         );
-
         assert!(matches!(
             store.set_colocate_with("prod", "accounts", "ai_credit_ledger"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
         store
             .set_collection_policy("prod", "settlements", coll_layer)
             .expect("invariant: settlements policy accepted");
@@ -2275,7 +2271,6 @@ mod tests {
             store.set_colocate_with("prod", "accounts", "settlements"),
             Err(PolicyViolation::ColocationCycle { .. })
         ));
-
         assert_eq!(
             store.set_colocate_with_validated("prod", "ai_credit_ledger", "ghost_table", &known),
             Err(PolicyViolation::ColocationTargetNotFound {
@@ -2293,7 +2288,6 @@ mod tests {
                 target_collection: "accounts".to_owned(),
             })
         );
-
         let diff_rf = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west"])),
             replica_regions: Some(regions(&["us-east", "eu-west"])),
@@ -2341,7 +2335,6 @@ mod tests {
             store.set_colocate_with("prod", "tri_region", "accounts"),
             Err(PolicyViolation::IncompatibleColocationPolicy { .. })
         ));
-
         let bumped_parent = PlacementPolicyLayer {
             owner_regions: Some(regions(&["us-east", "eu-west"])),
             replica_regions: Some(regions(&["us-east", "eu-west"])),
@@ -2390,7 +2383,6 @@ mod tests {
         store_a
             .set_colocate_with("alpha", "ai_credit_ledger", "accounts")
             .expect("invariant: colocate");
-
         let mut store_b = PlacementPolicyStore::default();
         store_b
             .set_database_policy("beta", base_db.clone())
@@ -2413,7 +2405,6 @@ mod tests {
         let decoded = PlacementPolicyStore::decode_json_bytes(&bytes_a)
             .expect("invariant: decode round-trips cleanly");
         assert_eq!(decoded, store_a);
-
         let cyclic_json = br#"{
             "schema_version": 1,
             "databases": {},
@@ -2427,7 +2418,6 @@ mod tests {
                 PolicyViolation::ColocationCycle { .. }
             ))
         ));
-
         let bad_version = br#"{
             "schema_version": 99,
             "databases": {},
@@ -2495,7 +2485,6 @@ mod tests {
             plan.replica_regions_covered,
             regions(&["us-east", "eu-west", "ap-south"])
         );
-
         let parent = PlacementPolicyLayer {
             required_regions: Some(regions(&["us-east", "eu-west"])),
             min_regions: Some(2),

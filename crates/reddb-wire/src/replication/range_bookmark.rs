@@ -882,7 +882,6 @@ mod tests {
                 fixed_entry(3, 9, 1, 33),
             ]
         );
-
         let conflicting = RangeCausalBookmark::single(16, fixed_entry(1, 5, 3, 200))
             .expect("invariant: valid conflicting bookmark");
         let err = merge_bookmarks(&left, &conflicting)
@@ -896,7 +895,6 @@ mod tests {
                 right_epoch: 3,
             }
         );
-
         let cap_u64 = u64::try_from(RANGE_BOOKMARK_ENTRIES_MAX).expect("invariant: cap fits u64");
         let mut full_entries = Vec::with_capacity(RANGE_BOOKMARK_ENTRIES_MAX);
         for range_id in 1..=cap_u64 {
@@ -927,13 +925,11 @@ mod tests {
             decode_bookmark_compat(&sharded_token).expect("rbm2 decodes"),
             DecodedBookmark::Sharded(expected_sharded)
         );
-
         let legacy_token = super::super::bookmark::CausalBookmark::new(4, 0x2a).encode();
         assert_eq!(
             decode_bookmark_compat(&legacy_token).expect("rbm1 decodes to LegacyLsn"),
             DecodedBookmark::LegacyLsn(0x2a)
         );
-
         assert_eq!(
             decode_bookmark_compat("0").expect("zero numeric LSN decodes"),
             DecodedBookmark::LegacyLsn(0)
@@ -946,7 +942,6 @@ mod tests {
             decode_bookmark_compat(&u64::MAX.to_string()).expect("u64::MAX decodes"),
             DecodedBookmark::LegacyLsn(u64::MAX)
         );
-
         assert_eq!(
             decode_bookmark_compat("").expect_err("empty token rejected"),
             RangeBookmarkError::InvalidFormat
@@ -993,7 +988,6 @@ mod tests {
             decode_bookmark_compat("rbm3.0000000000000001").expect_err("unknown prefix rejected"),
             RangeBookmarkError::InvalidPrefix
         );
-
         let oversized = "9".repeat(RANGE_BOOKMARK_TOKEN_MAX_BYTES + 1);
         assert_eq!(
             decode_bookmark_compat(&oversized).expect_err("oversized token rejected"),

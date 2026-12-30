@@ -2548,7 +2548,6 @@ mod tests {
                 .region(),
             Some("us-east")
         );
-
         let without_eu: Vec<MemberLayoutView> = members
             .iter()
             .cloned()
@@ -2693,7 +2692,6 @@ mod tests {
                 parent_range.logical_partition_id()
             );
         }
-
         let mem_specs = vec![PlannedRangeSpec::new(
             RangeId::new(20),
             ShardKeyMode::Ordered,
@@ -2733,7 +2731,6 @@ mod tests {
         let account_specs = two_range_account_specs(10, 11);
         let ledger_specs = two_range_account_specs(110, 111);
         let mut ownership = ShardOwnershipCatalog::new();
-
         assert_eq!(
             plan_collection_placement_with_policy(
                 "prod",
@@ -2763,7 +2760,6 @@ mod tests {
                 .apply_update(entry.clone())
                 .expect("invariant: admit parent range");
         }
-
         assert_eq!(
             plan_collection_placement_with_policy(
                 "prod",
@@ -2780,7 +2776,6 @@ mod tests {
                 actual: 1,
             })
         );
-
         let shifted_specs = vec![
             PlannedRangeSpec::new(
                 RangeId::new(110),

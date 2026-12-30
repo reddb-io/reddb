@@ -376,15 +376,12 @@ mod tests {
     async fn turbo_wait_for_indexed_lsn_wakes_immediately_and_times_out_when_lagging() {
         let state = Arc::new(TurboCollectionState::new(4, DistanceMetric::Cosine));
         assert_eq!(state.advance_indexed_lsn(7), 7);
-
         assert!(state.wait_for_indexed_lsn(7, Duration::ZERO).await);
-
         assert!(
             !state
                 .wait_for_indexed_lsn(10, Duration::from_millis(20))
                 .await
         );
-
         let writer = Arc::clone(&state);
         let updater = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;

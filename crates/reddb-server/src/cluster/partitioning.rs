@@ -3079,7 +3079,6 @@ mod tests {
 
     fn build_oracle_catalog() -> PartitionCatalog {
         let mut catalog = PartitionCatalog::multi_collection();
-
         let hash_bindings = uniform_slot_bindings(4, 100, &["n1".to_owned(), "n2".to_owned()], 3)
             .expect("invariant: hash bindings");
         let hash_ranges: Vec<PartitionRangeMapping> = hash_bindings
@@ -3096,7 +3095,6 @@ mod tests {
                 hash_ranges,
             )
             .expect("invariant: register hash_accounts");
-
         let range_no_null = vec![
             PartitionRangeMapping::for_int_range(
                 200,
@@ -3161,7 +3159,6 @@ mod tests {
                 range_with_null,
             )
             .expect("invariant: register range_events_nullable");
-
         let list_ranges = vec![
             PartitionRangeMapping::for_list_group(
                 300,
@@ -3203,7 +3200,6 @@ mod tests {
                 list_ranges,
             )
             .expect("invariant: register list_customers");
-
         let comp_scheme = CompositePartitionScheme::new(vec![
             PartitionLevel::List {
                 column: "region".to_owned(),
@@ -3723,7 +3719,6 @@ mod tests {
             }],
         };
         assert!(zero_epoch.encode().is_err());
-
         let single_catalog = build_metrics_catalog(Some(0));
         let mut deep = ScatterPredicate::Unbounded;
         for _ in 0..=SCATTER_PREDICATE_MAX_DEPTH {
