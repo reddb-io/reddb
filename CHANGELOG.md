@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.64.2
+
+### Patch Changes
+
+- [#4469](https://github.com/reddb-io/reddb/pull/4469) [`7cea2c4`](https://github.com/reddb-io/reddb/commit/7cea2c4d8b9c98b7844014955331bcbf43e222d4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce query memory by retaining only the best matching rows during filtered table scans with column ordering and a small limit. ASK now samples 10 rows when an exploratory SELECT omits its limit. Explicit samples remain capped at 20.
+
 ## 1.64.1
 
 ## 1.64.0
