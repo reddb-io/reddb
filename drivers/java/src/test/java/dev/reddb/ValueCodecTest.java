@@ -153,7 +153,7 @@ class ValueCodecTest {
         );
     }
     private static JsonNode readFixtureManifest() throws IOException {
-        Path path = Path.of("..", "..", "testdata", "conformance", "redwire", "params", "manifest.json");
+        Path path = Path.of("..", "..", "tests", "fixtures", "conformance", "redwire", "params", "manifest.json");
         return MAPPER.readTree(Files.readString(path));
     }
     private static Object fixtureValue(String name) {

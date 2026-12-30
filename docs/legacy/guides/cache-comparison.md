@@ -1,7 +1,7 @@
 # Cache vs KV vs Redis: which RedDB surface fits
 
 Status: 2026-11-09 — current server behavior. Companion to
-[ADR 0006 — Tiered Blob Cache](../../../.red/adr/0006-tiered-blob-cache.md).
+[Blob Cache](../engine/cache.md#blob-cache).
 
 RedDB exposes several cache-shaped surfaces. They are not interchangeable
 and they exist for different reasons. This guide answers two questions:
@@ -51,8 +51,8 @@ back" workloads.
 Semantic Cache keys by *embedding similarity*, not by exact key. It
 exists for prompt / RAG response caching where two equivalent prompts
 should hit the same entry even though their byte representation differs.
-ADR 0006 leaves the door open for Semantic Cache to use Blob Cache as
-its durable exact-key backend, but its lookup surface stays similarity.
+Semantic Cache could use Blob Cache for exact-key storage while continuing
+to look up entries by similarity.
 
 The runtime SQL result cache stores small `SELECT` results in Blob Cache,
 keyed by statement shape and scope and invalidated through table dependencies.
@@ -67,9 +67,7 @@ older payload formats and results made obsolete by any intervening data write
 are recomputed.
 
 Page Cache and Entity Cache are internal acceleration structures.
-They are listed here only so readers stop trying to use them as
-application caches — see ADR 0005 for entity cache and ADR 0006 for the
-page cache / Blob Cache split.
+Only Blob Cache exposes the application-facing cache interface described here.
 
 ---
 
@@ -247,14 +245,13 @@ namespaces still need separate instances or application-level quotas.
 Each server maintains its own L1. Invalidation is *per-node* — the write
 path that issues `invalidate_dependencies(...)` issues it on the node
 that processed the write. Cluster-wide invalidation propagation is
-explicitly out of scope for the first cut and will be its own ADR
-(see "Out of scope").
+out of scope for the first cut.
 
 In practice this means: in a single-writer / read-replica topology,
 invalidation works the way you expect because writes go through one
 node. In a multi-writer or split-brain-tolerant topology, you should
 treat each node's Blob Cache as a separate cache for correctness
-purposes until the cluster invalidation ADR lands.
+purposes.
 
 **Backup and restore.** The server L2 is an internal collection in the primary
 `.rdb`, so normal single-file snapshots and restores carry it with the database.
@@ -302,9 +299,7 @@ Listing them here so nobody has to re-derive the boundary later:
   If your design point is "everything fits in RAM
   and p99 must be sub-millisecond", Redis already wins that and we are
   not chasing it.
-- **Cluster-wide invalidation propagation.** First cut is per-node
-  invalidation. Cluster-wide propagation will be its own ADR; do not
-  assume it.
+- **Cluster-wide invalidation propagation.** Invalidation is local to each node.
 - **Public SQL surface.** Blob Cache is intentionally not queryable through
   SQL; use the HTTP/SDK exact-key API.
 
@@ -330,17 +325,14 @@ The Blob Cache exposes itself through **two surfaces, by design**:
   code burden + protobuf schema drift without solving any problem the
   SDK + HTTP combination doesn't already solve.
 
-Decision lives here (not in a standalone ADR) so the reader who asks
-"how do I call the cache?" finds the answer next to the comparison
-narrative and the migration discussion. Bench evidence at
+See the benchmarks in
 [`docs/perf/blob-cache-bench-2026-05-06.md`](../perf/blob-cache-bench-2026-05-06.md).
 
 ---
 
 ## Where to go next
 
-- Architectural rationale and the full Interface sketch:
-  [ADR 0006 — Tiered Blob Cache](../../../.red/adr/0006-tiered-blob-cache.md).
+- [Blob Cache storage layers](../engine/cache.md#blob-cache).
 - L2 storage primitive spike:
   [`docs/perf/blob-cache-l2-spike.md`](../perf/blob-cache-l2-spike.md).
 - Performance methodology:

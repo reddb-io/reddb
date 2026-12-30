@@ -264,7 +264,7 @@ engine, no embedded backend, just transports:
 | `memory:` / `file://` | rejected (exit 2, points to `red`) |
 
 `red_client` is guarded by [`SIZE_BUDGET`](./SIZE_BUDGET) (stripped
-release bytes); CI runs `./scripts/check-red-client-size.sh` on
+release bytes); CI runs `./scripts/ci/check-red-client-size.sh` on
 every PR to catch accidental engine re-linkage.
 
 ## Module layout
@@ -282,10 +282,10 @@ every PR to catch accidental engine re-linkage.
 ## References
 
 - [Connection strings][conn-strings]
-- [ADR 0001 — RedWire][adr-0001]
+- [RedWire protocol][redwire]
 - [Workspace migration guide](../../docs/migration/workspace-split.md)
 
-[adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
+[redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md
 [rw]: ../reddb-wire
 [sdk]: ../../docs/legacy/clients/sdk-compatibility.md
@@ -293,7 +293,7 @@ every PR to catch accidental engine re-linkage.
 <!-- contract-matrix:begin -->
 ## Public-surface support
 
-> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
+> Generated from [`docs/legacy/conformance/public-surface-contract-matrix.json`](/docs/legacy/conformance/public-surface-contract-matrix.json) by `scripts/docs/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — run `node scripts/docs/gen-docs-from-matrix.mjs --write`. The matrix is the source of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.
 >
 > Driver-helper (SDK Helper Spec v1.0) support for every public promise. A helper not marked supported here is not promised by this driver.
 

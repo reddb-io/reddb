@@ -3,11 +3,7 @@
 RedDB ships three distinct event-flow primitives. The boundary
 between them is intentional — collapsing them into one overloaded
 abstraction would force users to opt out of behavior they didn't
-ask for. See
-[ADR 0028](../../../.red/adr/0028-live-queue-notification-stream-boundaries.md)
-and
-[ADR 0090](../../../.red/adr/0090-durable-streams-architecture.md)
-for the architectural rationale.
+ask for. See [Event workflow](event-workflow.md) for the delivery guarantees.
 
 | Primitive                  | Replay | ACK / DLQ | Consumer offsets | Per-message state              | Typical use                                  |
 | -------------------------- | :----: | :-------: | :--------------: | ------------------------------ | -------------------------------------------- |
@@ -15,8 +11,8 @@ for the architectural rationale.
 | **Durable stream**         |   Y    |     N     |        Y         | Partitioned append-only log    | Event sourcing, continuous pipelines, CDC    |
 | **Ephemeral notification** |   N    |     N     |        N         | None — fire and forget         | Live UI hints, "deployed", "config reloaded" |
 
-Durable streams unify RedDB's `CollectionModel::Stream` (ADR 0087) with a
-WAL-persisted, replicated, multi-partition log engine (ADR 0090 / issue #2344):
+Durable streams unify RedDB's `CollectionModel::Stream` with a
+WAL-persisted, replicated, multi-partition log engine (issue #2344):
 
 - **Partitioned monotonic offsets** (`1..N` per partition) that survive restarts and
   are never renumbered by retention or log compaction.
@@ -47,7 +43,7 @@ CREATE STREAM order_events
     DEDUP_WINDOW 5 m
     DESCRIPTION 'Canonical order lifecycle stream';
 
--- Polymorphic ADR 0087 syntax creates the exact same CollectionModel::Stream contract
+-- Polymorphic syntax creates the exact same CollectionModel::Stream contract
 CREATE COLLECTION app_events KIND stream;
 
 -- Scale partitions up or update policies online (partition shrinking is rejected)

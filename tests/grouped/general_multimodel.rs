@@ -113,7 +113,7 @@ mod integration_persistent_grimms_scale;
 #[path = "runtime_persistence/integration_persistent_multimodel.rs"]
 mod integration_persistent_multimodel;
 
-#[path = "../integration_tree.rs"]
+#[path = "multimodel_query/integration_tree.rs"]
 mod integration_tree;
 
 #[path = "dml_updates/unit_hot_update.rs"]

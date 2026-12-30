@@ -432,7 +432,7 @@ The repository ships several compose topologies under `examples/`:
 - `examples/docker-compose.cluster.yml`: three symmetric cluster-shape members
 
 `examples/` is for manual usage and documentation. The automated test harness uses a separate
-test-only compose tree under `testdata/compose/`.
+test-only compose tree under `tests/compose/`.
 
 There is also a shared local harness for bringing up those test environments and validating them:
 

@@ -252,7 +252,7 @@ Nextest's separate execution budget uses its documented [environment override](h
 Each test-bearing source file belongs to one grouped harness. Cross-domain selection uses filters instead of including the same file in another binary. CI checks this and the curated target/module names with:
 
 ```bash
-node --test scripts/build_workflow_contract.test.mjs
+node --test tests/contracts/build_workflow_contract.test.mjs
 ```
 
 Cargo's automatic cache cleanup covers downloaded sources, not accumulated build artifacts. The default workflow preserves incremental reuse and does not remove caches automatically. Package-scoped cleanup is explicit:

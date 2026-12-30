@@ -20,7 +20,8 @@ NOT_PROGRAM = re.compile(
     r"|\.md$|^packages/(docs-site|browser-example)/|^crates/unreliable-libc/"
 )
 TESTED = re.compile(
-    r"^(crates|src|tests|testdata|vendor)/(?!.*\.md$)|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.(config|cargo)/"
+    r"^(crates/|src/|vendor/|tests/(?!(contracts|tooling|system|cluster-chaos|primitive_compat)/))(?!.*\.md$)"
+    r"|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.(config|cargo)/"
     r"|^scripts/nextest-e2e-shard\.sh$|^\.github/workflows/tests\.yml$|^\.github/scripts/integration_shard\.py$"
 )
 KILL = re.compile(
@@ -60,11 +61,11 @@ def routes(changes):
         elif path == ".github/workflows/quick-checks.yml":
             selected.add("primitives")
         elif not (path.endswith(".md") or path.startswith((
-            "bench/", "reports/", ".changeset/", ".red/", ".github/workflows/",
+            "bench/", ".changeset/", ".github/workflows/",
         )) or path in {
-            ".github/scripts/pr_rules.py", ".github/scripts/test_pr_rules.py",
-            ".github/scripts/test_runner_policy.py", ".github/scripts/quick-check.py",
-            "scripts/ci-contract.test.mjs", "scripts/release_tooling_contract.test.mjs",
+            ".github/scripts/pr_rules.py", "tests/tooling/test_pr_rules.py",
+            "tests/tooling/test_runner_policy.py", ".github/scripts/quick-check.py",
+            "tests/contracts/ci-contract.test.mjs", "tests/contracts/release_tooling_contract.test.mjs",
         }):
             selected.update(("compile", "primitives"))
     return selected

@@ -5,7 +5,7 @@ use std::process::Command;
 fn jepsen_black_box_harness_self_test_exercises_replay_artifacts_and_checkers() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let output = Command::new("python3")
-        .arg(repo.join("scripts/jepsen_black_box_cluster.py"))
+        .arg(repo.join("tests/system/jepsen_black_box_cluster.py"))
         .arg("--self-test")
         .output()
         .expect("");

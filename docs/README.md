@@ -38,7 +38,7 @@ For a runnable type example, put a fenced block with the info string `sql run Re
 
 ## Types and functions
 
-The docs name every column type and SQL function in the engine. [A quick check](../scripts/docs-coverage.test.mjs) reads the names from the parser and fails when one is missing.
+The docs name every column type and SQL function in the engine. [A quick check](../tests/contracts/docs-coverage.test.mjs) reads the names from the parser and fails when one is missing.
 
 - **New type:** add a level-two heading to its page in [legacy/types/](legacy/types/). Add other accepted names to [type-names.mjs](../packages/docs-site/type-names.mjs).
 - **New function:** add a call, a short description and its result to [functions.mjs](../packages/docs-site/functions.mjs). The reader test runs the call and compares the result.
@@ -65,7 +65,7 @@ The fare chart queries its local native time series and computes the three-quote
 
 ## Consent
 
-The landing site and docs use a vendored Svelte component and consent store. To update both vendored files and their receipt, run `node scripts/vendor-docs-consent.mjs <source-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
+The landing site and docs use a vendored Svelte component and consent store. To update both vendored files and their receipt, run `node scripts/docs/vendor-docs-consent.mjs <source-checkout> <full-commit-sha>`. Make component and persistence changes upstream. The docs configure analytics-only consent and load their GTM container after opt-in.
 
 ## Preview
 

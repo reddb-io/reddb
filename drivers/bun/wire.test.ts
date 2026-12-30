@@ -40,7 +40,7 @@ try {
   assert.deepEqual((await db.queryParsed('SELECT id,name FROM wire_rows', [])).result.records.map((record: any) => record.values), bound.result.records.map((record: any) => record.values))
   assert.deepEqual((await db.queryParsed('SELECT id FROM wire_rows WHERE id=2')).result.records, [])
   await assert.rejects(db.query('SELECT * FROM absent_wire_table'))
-  const numbers = JSON.parse(readFileSync(resolve(import.meta.dir, '../../testdata/conformance/results/numbers.json'), 'utf8'))
+  const numbers = JSON.parse(readFileSync(resolve(import.meta.dir, '../../tests/fixtures/conformance/results/numbers.json'), 'utf8'))
   for (const statement of numbers.setup) await db.query(statement)
   const rows = (await db.queryParsed(numbers.select)).result.records.map((record: any) => record.values)
   assert.equal(rows.length, numbers.rows.length)

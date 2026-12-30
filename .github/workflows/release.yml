@@ -347,11 +347,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.plan.outputs.package_version }}
           MATRIX: ${{ needs.platforms.outputs.matrix_build }}
-        run: python3 scripts/release_artifacts.py plan
+        run: python3 scripts/release/release_artifacts.py plan
 
       - name: Check workspace version consistency
         if: steps.plan.outputs.should_skip != 'true'
-        run: bash scripts/check-versions.sh
+        run: bash scripts/release/check-versions.sh
 
       - name: Public-surface contract matrix gate (release-blocking)
         # Issue #567 — refuse to cut a release when any public promise is
@@ -360,23 +360,23 @@ jobs:
         # here blocks GitHub/npm/cargo/docker/python publishing. Release-policy
         # owner: @filipeforattini (.github/CODEOWNERS).
         if: steps.plan.outputs.should_skip != 'true'
-        run: node scripts/verify-contract-matrix.mjs
+        run: node scripts/ci/verify-contract-matrix.mjs
 
       - name: Four deployment modes matrix gate (release-blocking)
         # ADR 0081 — every official language facade must account for
         # serverless, embedded, server+replicas and cluster. Readiness may only
         # become true once all four executable journeys are qualified.
         if: steps.plan.outputs.should_skip != 'true'
-        run: node scripts/verify-deployment-mode-matrix.mjs
+        run: node scripts/ci/verify-deployment-mode-matrix.mjs
 
       - name: Public docs match the contract matrix (release-blocking)
         # Issue #568 — refuse to cut a release when README/docs/driver READMEs
         # drift from the contract matrix (i.e. a doc could promise a feature the
         # matrix does not mark supported). Runs in `plan` alongside the matrix
         # gate, so it also blocks publishing even when CI is skipped for a
-        # docs-only change. Regenerate with `node scripts/gen-docs-from-matrix.mjs --write`.
+        # docs-only change. Regenerate with `node scripts/docs/gen-docs-from-matrix.mjs --write`.
         if: steps.plan.outputs.should_skip != 'true'
-        run: node scripts/gen-docs-from-matrix.mjs --check
+        run: node scripts/docs/gen-docs-from-matrix.mjs --check
 
     needs:
       - platforms
@@ -401,7 +401,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.plan.outputs.package_version }}
           MATRIX: ${{ needs.platforms.outputs.matrix_build }}
-        run: python3 scripts/release_artifacts.py record
+        run: python3 scripts/release/release_artifacts.py record
 
   build:
     name: Build ${{ matrix.asset_name }}${{ matrix.part == 'ffi' && ' (FFI)' || '' }}
@@ -460,8 +460,8 @@ jobs:
             VERSION="${VERSION%.*}.${GITHUB_RUN_ID}"
           fi
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
 
       - &restore-native
         name: Restore approved archive by ID and verify SHA-256
@@ -471,7 +471,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARCHIVES: ${{ needs.plan.outputs.archives }}
           ARCHIVE_NAME: ${{ matrix.asset_name }}
-        run: python scripts/release_artifacts.py restore
+        run: python scripts/release/release_artifacts.py restore
 
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         if: needs.plan.outputs.archives == ''
@@ -906,7 +906,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARCHIVES: ${{ needs.plan.outputs.archives }}
           ARCHIVE_NAME: addon-${{ matrix.asset_name }}
-        run: python scripts/release_artifacts.py restore
+        run: python scripts/release/release_artifacts.py restore
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         if: needs.plan.outputs.archives == ''
         with:
@@ -1058,7 +1058,7 @@ jobs:
           path: release
       - name: Measure the release matrix binary
         continue-on-error: true
-        run: bash scripts/artifact-size.sh binary release/red-linux-x86_64-static
+        run: bash scripts/release/artifact-size.sh binary release/red-linux-x86_64-static
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -1509,7 +1509,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
-        run: bash scripts/verify-release-assets.sh "$RELEASE_TAG"
+        run: bash scripts/release/verify-release-assets.sh "$RELEASE_TAG"
 
   publish-npm-platforms:
     # ADR 0007 (amendment, alternative D): the `red` binary ships to npm as
@@ -1532,7 +1532,7 @@ jobs:
       - name: Enable pnpm
         run: corepack enable
       - name: Verify npm platform executable packaging
-        run: node --test scripts/npm-platform-packages.test.mjs
+        run: node --test tests/contracts/npm-platform-packages.test.mjs
       - name: Build platform packages from release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1542,7 +1542,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/assets"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern 'reddb-node-*.node' --pattern SHA256SUMS
-          node scripts/npm-platform-packages.mjs build \
+          node scripts/release/npm-platform-packages.mjs build \
             --version "$VERSION" --assets "$RUNNER_TEMP/assets" --out "$RUNNER_TEMP/platform-packages" \
             | tee "$RUNNER_TEMP/platform-dirs.txt"
       - name: Publish
@@ -1584,10 +1584,10 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Add platform packages as optionalDependencies
-        run: node scripts/npm-platform-packages.mjs inject --version "${{ needs.plan.outputs.package_version }}" package.json
+        run: node scripts/release/npm-platform-packages.mjs inject --version "${{ needs.plan.outputs.package_version }}" package.json
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -1618,8 +1618,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Publish workspace crates
         env:
           # cargo reads CARGO_REGISTRY_TOKEN from the environment directly,
@@ -1689,10 +1689,10 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Add platform packages as optionalDependencies
-        run: node scripts/npm-platform-packages.mjs inject --version "${{ needs.plan.outputs.package_version }}" drivers/js/package.json
+        run: node scripts/release/npm-platform-packages.mjs inject --version "${{ needs.plan.outputs.package_version }}" drivers/js/package.json
       - name: Verify pack
         working-directory: drivers/js
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
@@ -1729,7 +1729,7 @@ jobs:
         run: |
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
           addon_package="$(node -p '"@reddb-io/red-addon-" + process.platform + "-" + process.arch')"
-          bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package" "$addon_package"
+          bash scripts/release/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package" "$addon_package"
           # Metadata may precede the tarballs. Share ten minutes with the metadata
           # check above, leaving two minutes for the final install and native query.
           for ((install_attempt = 1; ; install_attempt++)); do
@@ -1748,7 +1748,7 @@ jobs:
             echo "SDK tarball or $addon_package unavailable on attempt $install_attempt; retrying in 15s"
             sleep 15
           done
-          cp scripts/test-published-sdk.mjs "$consumer/"
+          cp tests/system/test-published-sdk.mjs "$consumer/"
           node "$consumer/test-published-sdk.mjs" "$VERSION"
 
   publish-browser:
@@ -1890,8 +1890,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Verify pack
         working-directory: drivers/js-client
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
@@ -1925,12 +1925,12 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Verify the version-matched JavaScript client is on npm
         env:
           VERSION: ${{ needs.plan.outputs.package_version }}
-        run: bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/client
+        run: bash scripts/release/wait-for-npm-package.sh "$VERSION" @reddb-io/client
       - name: Verify pack
         working-directory: drivers/bun
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
@@ -1964,8 +1964,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - name: Verify pack
         working-directory: packages/mcp
         run: pnpm pack --pack-destination "$RUNNER_TEMP"
@@ -2014,8 +2014,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
 
       - name: Prepare release binaries for Docker
         run: |
@@ -2089,7 +2089,7 @@ jobs:
       - name: Boot the candidate and check that data survives a restart
         env:
           IMAGE: ghcr.io/${{ github.repository }}@${{ needs.build-server-image.outputs.digest }}
-        run: python3 scripts/test-container-data-path.py "$IMAGE"
+        run: python3 tests/system/test-container-data-path.py "$IMAGE"
       - uses: ./.github/actions/check-images
         with:
           image: ghcr.io/${{ github.repository }}@${{ needs.build-server-image.outputs.digest }}
@@ -2174,8 +2174,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
 
       - name: Prepare release binaries for Docker
         run: |
@@ -2329,12 +2329,12 @@ jobs:
               images+=("$platform=$RUNNER_TEMP/images/$image-${platform#linux/}.tar")
             done
           done
-          python3 scripts/check_images.py "${images[@]}"
+          python3 scripts/ci/check_images.py "${images[@]}"
       - name: Boot the server and check that data survives a restart
         if: env.ENABLE_LINUX_X64 == 'true'
         run: |
           docker load --input "$RUNNER_TEMP/images/server-amd64.tar"
-          python3 scripts/test-container-data-path.py reddb-server:amd64
+          python3 tests/system/test-container-data-path.py reddb-server:amd64
 
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.
@@ -2370,8 +2370,8 @@ jobs:
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: drivers/python
@@ -2461,8 +2461,8 @@ jobs:
         run: |
           RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version='${RC_VERSION}';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
 
       - name: Patch workspace dep version requirements for RC
         # Cargo does not match pre-release versions against range requirements like "^1.0".
@@ -2627,8 +2627,8 @@ jobs:
         run: |
           RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
           node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version='${RC_VERSION}';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
+          node scripts/release/sync-version.js
+          bash scripts/release/check-versions.sh
 
       - name: Build platform packages from RC release assets
         env:
@@ -2638,10 +2638,10 @@ jobs:
           gh release download "${{ needs.rc-plan.outputs.rc_tag }}" --repo "$GITHUB_REPOSITORY" \
             --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern SHA256SUMS
           # RCs only build linux-x86_64, hence --allow-missing.
-          node scripts/npm-platform-packages.mjs build --allow-missing \
+          node scripts/release/npm-platform-packages.mjs build --allow-missing \
             --version "${{ needs.rc-plan.outputs.rc_version }}" --assets "$RUNNER_TEMP/assets" \
             --out "$RUNNER_TEMP/platform-packages" | tee "$RUNNER_TEMP/platform-dirs.txt"
-          node scripts/npm-platform-packages.mjs inject \
+          node scripts/release/npm-platform-packages.mjs inject \
             --version "${{ needs.rc-plan.outputs.rc_version }}" package.json drivers/js/package.json
 
       - name: Publish all public packages

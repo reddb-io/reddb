@@ -319,7 +319,7 @@ fn issue_1706_documents_docs_do_not_teach_reserved_body_field_names() {
     assert!(documents_walkthrough
         .contains("`rid`, `collection`, `kind`, `tenant`, `created_at`, and `updated_at`"));
     assert!(documents_walkthrough.contains("rejected at write time"));
-    assert!(documents_walkthrough.contains("ADR 0066"));
+    assert!(documents_walkthrough.contains("rename that field before inserting"));
 }
 
 #[test]

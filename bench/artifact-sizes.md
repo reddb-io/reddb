@@ -1,6 +1,6 @@
 # Artifact Sizes
 
-Placeholder. Run `scripts/artifact-size.sh` to populate.
+Placeholder. Run `scripts/release/artifact-size.sh` to populate.
 
 PLAN.md B2 gate targets:
 - Static Linux binary < 30 MB

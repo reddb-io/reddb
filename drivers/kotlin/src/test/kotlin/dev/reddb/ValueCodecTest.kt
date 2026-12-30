@@ -150,7 +150,7 @@ class ValueCodecTest {
     @Test
     fun sharedParameterFixturesMatchManifest() {
         val manifest = mapper.readTree(
-            Files.readString(Path.of("..", "..", "testdata", "conformance", "redwire", "params", "manifest.json")),
+            Files.readString(Path.of("..", "..", "tests", "fixtures", "conformance", "redwire", "params", "manifest.json")),
         )
         for (fixture in manifest["values"]) {
             val name = fixture["name"].asText()

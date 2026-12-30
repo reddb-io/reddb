@@ -6,10 +6,10 @@
 > Every promise is a row; every public surface (`sql`, `http`, `redwire`,
 > `grpc`, `driver_helpers`) is a column. A cell marked `supported` or `partial`
 > **must** name at least one automated test that exists on disk. The release
-> gate [`scripts/verify-contract-matrix.mjs`](../../../scripts/verify-contract-matrix.mjs)
+> gate [`scripts/ci/verify-contract-matrix.mjs`](../../../scripts/ci/verify-contract-matrix.mjs)
 > enforces this and **blocks the release** otherwise (wired into both
 > `.github/workflows/ci.yml` and the `plan` job of `.github/workflows/release.yml`).
-> Run it locally with `node scripts/verify-contract-matrix.mjs`.
+> Run it locally with `node scripts/ci/verify-contract-matrix.mjs`.
 >
 > The prose tables below are the human-facing ledger and feedback-coverage map;
 > when they disagree with the JSON, **the JSON wins** because it is the gated
@@ -187,18 +187,18 @@ the same change so the release gate keeps the promise honest:
    conformance test, wire fixture, etc.). The path is relative to the repo
    root. If you don't have a test yet, write one first — that is the point of
    the gate; you cannot mark a cell supported on a promise alone.
-4. **Run the gate locally:** `node scripts/verify-contract-matrix.mjs` must
-   exit 0, and `node --test scripts/contract_matrix_contract.test.mjs` must
+4. **Run the gate locally:** `node scripts/ci/verify-contract-matrix.mjs` must
+   exit 0, and `node --test tests/contracts/contract_matrix_contract.test.mjs` must
    pass. Update the prose tables above if the new promise belongs in the
    human-facing ledger.
-5. **Regenerate the docs:** `node scripts/gen-docs-from-matrix.mjs --write`
+5. **Regenerate the docs:** `node scripts/docs/gen-docs-from-matrix.mjs --write`
    (see below) so the public docs reflect the new promise, and commit the
    result in the same change.
 
 ## Generating and checking docs against the matrix
 
 The matrix is also the source of truth for what the **public docs** may claim
-(issue #568). [`scripts/gen-docs-from-matrix.mjs`](../../../scripts/gen-docs-from-matrix.mjs)
+(issue #568). [`scripts/docs/gen-docs-from-matrix.mjs`](../../../scripts/docs/gen-docs-from-matrix.mjs)
 projects the matrix into a marker-delimited **"Public-surface support"** block
 inside every public doc, so a doc can never present a surface as more-supported
 than the matrix says — the block content is computed entirely from the JSON.
@@ -215,17 +215,17 @@ Covered docs:
 
 Workflow:
 
-- **Regenerate:** `node scripts/gen-docs-from-matrix.mjs --write` rewrites the
+- **Regenerate:** `node scripts/docs/gen-docs-from-matrix.mjs --write` rewrites the
   managed block (between `<!-- contract-matrix:begin -->` and
   `<!-- contract-matrix:end -->`) in each doc. Never edit between the markers
   by hand.
-- **Check:** `node scripts/gen-docs-from-matrix.mjs --check` (the default)
+- **Check:** `node scripts/docs/gen-docs-from-matrix.mjs --check` (the default)
   exits non-zero when any doc's block is out of date or missing. It runs in the
   `docs-matrix` job of [`ci.yml`](../../../.github/workflows/ci.yml) and in the
   release-blocking `plan` job of
   [`release.yml`](../../../.github/workflows/release.yml), so a doc that drifts
   from the matrix fails CI and blocks the release.
-- **Contract test:** `node --test scripts/docs_matrix_contract.test.mjs`.
+- **Contract test:** `node --test tests/contracts/docs_matrix_contract.test.mjs`.
 
 ## Removing a promised feature
 
@@ -237,13 +237,13 @@ Removing or relaxing a promise is a release-policy decision (see below):
    the docs no longer claim, and vice versa.
 2. If the **entire promise is retired**, delete the row from the JSON and the
    corresponding prose rows, and remove the public claim from its `source`.
-3. Re-run `node scripts/verify-contract-matrix.mjs`. Removing coverage never
+3. Re-run `node scripts/ci/verify-contract-matrix.mjs`. Removing coverage never
    fails the gate, but leaving a `supported` cell with a now-deleted test
    will — so deletions and matrix edits land in one commit.
 
 ## Release-blocking policy and ownership (HITL)
 
-The matrix is a **release-blocking** control. `scripts/verify-contract-matrix.mjs`
+The matrix is a **release-blocking** control. `scripts/ci/verify-contract-matrix.mjs`
 runs in the `contract-matrix` job of `ci.yml` and, critically, in the `plan`
 job of `release.yml`; every `publish-*` job depends on `plan`, so a violation
 stops GitHub, npm, crates.io, Docker, and PyPI publishing.

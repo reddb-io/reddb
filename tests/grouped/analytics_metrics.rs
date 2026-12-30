@@ -17,7 +17,7 @@ mod e2e_analytics_v0_smoke;
 #[path = "docs_kv_queue/e2e_document_sql_analytics.rs"]
 mod e2e_document_sql_analytics;
 
-#[path = "../e2e_issue_1241_query_latency_histogram.rs"]
+#[path = "timeseries_metrics/e2e_issue_1241_query_latency_histogram.rs"]
 mod e2e_issue_1241_query_latency_histogram;
 
 #[path = "timeseries_remaining/e2e_issue_747_red_typed_timeseries_metrics.rs"]

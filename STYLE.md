@@ -3,9 +3,8 @@
 House engineering style for reddb, adapted from TigerBeetle's
 [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
 We adopt a deliberately-scoped subset — what fits a correctness-first, general-purpose
-database engine written in Rust. The rules we consciously **rejected** (and why) are
-recorded in [ADR 0056](.red/adr/0056-tigerstyle-house-style.md); read it before assuming a
-TigerBeetle rule applies here.
+database engine written in Rust. The [house style summary](docs/legacy/dev/house-style.md#consciously-rejected)
+explains which TigerBeetle rules we left out and why.
 
 Design goals, in order: **safety, performance, developer experience.** Good style advances
 these goals; readability is table stakes, not the end in itself.
@@ -81,7 +80,7 @@ multiplies by the unit. Including the unit in the name (rule 4) is what makes th
   offsets. A cast lint (ratcheted) surfaces truncating casts.
 
 Note: we keep `usize` for indexing and lengths — it is the correct Rust type. TigerBeetle's
-"avoid `usize`" rule does **not** apply here (see ADR 0056).
+"avoid `usize`" rule does **not** apply here.
 
 ## 6. Performance: design-time first
 
@@ -93,13 +92,11 @@ back-of-the-envelope performance sketches is the root of all evil."
   how often it runs (a frequent memory miss can cost as much as one disk fsync).
 - Separate the **control plane** from the **data plane**; **batch** the data plane so the CPU
   gets large, predictable chunks of work instead of zig-zagging per event.
-- On hot paths, don't allocate per operation — pre-size, pool, and reuse buffers (the
-  transferable half of TigerBeetle's static-allocation rule; the wholesale rule is rejected, see
-  ADR 0056). The storage data-plane ratchet is measured by the
-  [no-malloc hot-path manifest](docs/legacy/perf/no-malloc-hot-paths.md), which is the mechanical form of
-  ADR 0073 section 3. The control plane stays idiomatic.
+- On hot paths, pre-size, pool, and reuse buffers to avoid allocating per operation.
+  The [no-malloc hot-path manifest](docs/legacy/perf/no-malloc-hot-paths.md) tracks
+  allocation limits in the storage data plane. The control plane stays idiomatic.
 
-**Requirement:** a PRD or ADR that changes the **data plane** (WAL, pager, query execution)
+**Requirement:** a design that changes the **data plane** (WAL, pager, query execution)
 must carry a one-line back-of-the-envelope sketch (e.g. "N rows × fsync latency = …"). It is
 nearly free and it is the single highest-leverage habit here.
 

@@ -1,7 +1,7 @@
 {
   "comment": [
-    "Historical contexts from ADR 0059. The manual ci.yml workflow still",
-    "produces these names. scripts/ci-contract.test.mjs verifies them.",
+    "The nightly and manual ci.yml workflow",
+    "produces these names. tests/contracts/ci-contract.test.mjs verifies them.",
     "Quick checks is the automatic PR workflow, including docs-only changes."
   ],
   "required_contexts": [
@@ -12,7 +12,6 @@
     "Contract Matrix Gate",
     "Docs Match Contract Matrix",
     "Helm Chart",
-    "AFK Validation Sidecar",
     "RQL Conformance (sqllogictest)",
     "Drivers / Python (cargo check)",
     "Feature Matrix (no-default)",

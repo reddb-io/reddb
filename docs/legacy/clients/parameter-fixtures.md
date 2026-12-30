@@ -1,6 +1,6 @@
 # Parameter Fixture Conformance
 
-`testdata/conformance/redwire/params/manifest.json` is the canonical
+`tests/fixtures/conformance/redwire/params/manifest.json` is the canonical
 fixture manifest for RedWire `QueryWithParams` and gRPC `QueryValue`
 parameter encoding.
 

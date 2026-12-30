@@ -15,14 +15,14 @@
   },
   "packageManager": "pnpm@9.15.0",
   "scripts": {
-    "test": "node scripts/docs-analytics-boundaries.test.mjs && node --test scripts/connection-quality.test.mjs && node drivers/js/test/smoke.test.mjs",
+    "test": "node tests/contracts/docs-analytics-boundaries.test.mjs && node --test tests/contracts/connection-quality.test.mjs && node drivers/js/test/smoke.test.mjs",
     "typecheck": "cargo check --workspace --locked",
     "lint": "cargo fmt --all -- --check && cargo clippy --workspace --locked -- -D warnings",
     "build": "cargo build --workspace --locked",
     "changeset": "changeset",
-    "release:version": "changeset version && node scripts/sync-version.js",
+    "release:version": "changeset version && node scripts/release/sync-version.js",
     "release:publish": "changeset publish",
-    "version": "node scripts/sync-version.js"
+    "version": "node scripts/release/sync-version.js"
   },
   "keywords": [
     "database",

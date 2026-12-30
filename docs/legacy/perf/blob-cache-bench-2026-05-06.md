@@ -15,7 +15,7 @@ cache and Redis"*.
 
 Parent issue: #139.
 
-ADR: [`0006-tiered-blob-cache.md`](../../../.red/adr/0006-tiered-blob-cache.md).
+Cache layout in [Blob Cache](../engine/cache.md#blob-cache).
 Spike doc: [`blob-cache-l2-spike.md`](blob-cache-l2-spike.md).
 
 Cited session id: `sess-2026-05-11-redis-baseline`.

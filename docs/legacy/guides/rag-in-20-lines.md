@@ -93,9 +93,8 @@ Example shape:
 }
 ```
 
-See [ADR 0013](../../../.red/adr/0013-ask-grounding-citations.md), from tracker
-[#392](https://github.com/reddb-io/reddb/issues/392), for the citation and URN
-contract behind this shape.
+See [Grounding and citations](../guides/ask-your-database.md#grounding-and-citations)
+for the citation and URN contract tracked in [#392](https://github.com/reddb-io/reddb/issues/392).
 
 ## Caching the answer
 

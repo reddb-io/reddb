@@ -5,7 +5,7 @@ Generated: 2026-04-26T01:20:59Z
 Host: `Linux 6.17.0-22-generic x86_64`
 Toolchain: `rustc 1.95.0 (59807616e 2026-04-14)`
 
-Source: `examples/cold_start_bench.rs` driven by `scripts/cold-start-bench.sh`.
+Source: `examples/cold_start_bench.rs` driven by `scripts/bench/cold-start-bench.sh`.
 Iterations per cell: 20 (+ 2 warmup discarded).
 
 ## PLAN.md B1 targets

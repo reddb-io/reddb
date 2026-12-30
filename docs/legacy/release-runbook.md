@@ -37,7 +37,7 @@ and write a one-line summary. Commit the generated
    will refresh the PR.
 4. **Merge the Release PR.** That re-fires the changesets workflow,
    which now sees zero pending changesets and therefore:
-   - runs [`scripts/changesets-tag-release.sh`](../../scripts/changesets-tag-release.sh),
+   - runs [`scripts/release/changesets-tag-release.sh`](../../scripts/release/changesets-tag-release.sh),
      which creates and pushes `v<version>`, then dispatches the publisher
      on that immutable tag. The synchronized manifests and changelog were
      already generated in the release PR by `pnpm release:version`.
@@ -70,22 +70,22 @@ If the Changesets bot is unavailable or you need an emergency cut, use
 the guarded local cutter instead of running the steps by hand:
 
 ```bash
-make minor   # or: make patch / make major   (./scripts/release.sh <type>)
+make minor   # or: make patch / make major   (./scripts/release/release.sh <type>)
 make release-push
 make release-verify VERSION=v1.4.0 WAIT=--wait
 ```
 
-`scripts/release.sh` does the error-prone parts safely:
+`scripts/release/release.sh` does the error-prone parts safely:
 
 1. **Preflight** — refuses to run on a dirty tree, off `main`, or on a
    `main` that drifted from `origin/main`. Cutting from a stale `main`
    is exactly what produced past version drift; it is now a hard stop.
-2. **Bump** — drives `changeset version` + `scripts/sync-version.js`, so
+2. **Bump** — drives `changeset version` + `scripts/release/sync-version.js`, so
    every lock-stepped manifest moves together. (If `changeset version`
    can't render the GitHub changelog locally — it needs a PR context it
    doesn't have outside CI — the script falls back to the basic
    changelog automatically and restores the config afterward.)
-3. **Gate** — runs `scripts/check-versions.sh` and **aborts before
+3. **Gate** — runs `scripts/release/check-versions.sh` and **aborts before
    tagging** if any file disagrees. No tag is ever cut from an
    inconsistent tree.
 4. **Tag** — commits `chore(release): version packages` and creates
@@ -93,7 +93,7 @@ make release-verify VERSION=v1.4.0 WAIT=--wait
    fires the pipeline as a separate, conscious step.
 
 After the workflow runs, `make release-verify VERSION=v<version>`
-(`scripts/verify-release.sh`) confirms the tag, the published GitHub
+(`scripts/release/verify-release.sh`) confirms the tag, the published GitHub
 Release, every downloadable binary asset (it actually downloads one),
 and the npm version are all in sync — the "published to npm with no
 matching Release" window (#418) becomes a failed check, not a surprise.
@@ -102,7 +102,7 @@ Add `WAIT=--wait` to poll `release.yml` to completion first.
 ### Verifying lock-step
 
 ```bash
-bash scripts/check-versions.sh
+bash scripts/release/check-versions.sh
 ```
 
 All lock-stepped targets must report the same version.
@@ -120,8 +120,8 @@ RedDB publishes under two registry conventions:
 Run this local invariant before changing release or driver manifests:
 
 ```bash
-node scripts/check-registry-names.mjs
-node scripts/check-contract-authorities.mjs
+node scripts/release/check-registry-names.mjs
+node scripts/ci/check-contract-authorities.mjs
 ```
 
 ### npm
@@ -163,7 +163,7 @@ fail with an org/team permission error.
 Apply the team owner to all existing crates:
 
 ```bash
-bash scripts/configure-crates-owners.sh
+bash scripts/release/configure-crates-owners.sh
 ```
 
 Crates that do not exist yet will be reported as pending. Add the same team
@@ -193,7 +193,7 @@ Some packages were published under names that pre-date the `@reddb-io/*`
 migration. After 1.0.0 ships, mark them deprecated so new users land on
 the canonical packages.
 
-`scripts/deprecate-legacy-npm.sh` deprecates the legacy `reddb-cli` package,
+`scripts/release/deprecate-legacy-npm.sh` deprecates the legacy `reddb-cli` package,
 pointing users at `@reddb-io/cli`. It is **operator-triggered only** — not
 wired into `release.yml`, because a CI-driven deprecate-on-every-release
 loop is too easy to misfire.
@@ -202,7 +202,7 @@ Run once, after `@reddb-io/cli` 1.0.0 has been published:
 
 ```bash
 # logged in as a maintainer of `reddb-cli`
-bash scripts/deprecate-legacy-npm.sh
+bash scripts/release/deprecate-legacy-npm.sh
 ```
 
 The script is idempotent — re-running just rewrites the same deprecation
@@ -233,8 +233,8 @@ fallback.
 Probe the current state at any time:
 
 ```bash
-node scripts/check-registry-names.mjs   # local invariants
-node scripts/check-contract-authorities.mjs
+node scripts/release/check-registry-names.mjs   # local invariants
+node scripts/ci/check-contract-authorities.mjs
 node -e "fetch('https://crates.io/api/v1/crates/reddb-io').then(r=>r.json()).then(j=>console.log(j.crate&&j.crate.max_version||'NONE'))"
 curl -fsSL https://pypi.org/pypi/reddb/json | jq -r .info.version
 curl -fsSL https://pypi.org/pypi/reddb-asyncio/json | jq -r .info.version
@@ -283,7 +283,7 @@ cargo publish -p reddb-io-client-connector
 cargo publish -p reddb-io-server
 cargo publish -p reddb-io-client
 cargo publish -p reddb-io
-bash scripts/configure-crates-owners.sh                  # set team owner
+bash scripts/release/configure-crates-owners.sh                  # set team owner
 ```
 
 **PyPI (`reddb`).** Built by the existing PyPI wheel job in
@@ -342,7 +342,7 @@ flipping the switch.
 Every `v<x.y.z>` stable GitHub Release **must** carry the following
 binary assets before any npm package at the same version may
 ship. The npm `@reddb-io/red-<os>-<cpu>[-musl]` platform packages are built
-from these assets by `scripts/npm-platform-packages.mjs` (the `PLATFORMS`
+from these assets by `scripts/release/npm-platform-packages.mjs` (the `PLATFORMS`
 table there is the source of truth), plus the `red_client` thin-client
 variant of each:
 
@@ -440,12 +440,12 @@ The release workflow enforces the contract automatically:
   publication. The registry jobs wait for the GitHub release. Bun publication
   also waits for the matching JavaScript client to be available on npm.
 - `.github/workflows/release.yml` → job `verify-release-assets` runs
-  `scripts/verify-release-assets.sh "$RELEASE_TAG"` after
+  `scripts/release/verify-release-assets.sh "$RELEASE_TAG"` after
   `publish-github` finishes uploading. Every `publish-js-*` job
   (`@reddb-io/sdk`, `@reddb-io/client`, `@reddb-io/client-bun`) and
   `publish-npm` (`@reddb-io/cli`) depends on it, so a missing asset
   blocks every Node-side publish at the gate.
-- `scripts/verify-release-assets.sh` queries `gh release view --json
+- `scripts/release/verify-release-assets.sh` queries `gh release view --json
   assets`, asserts that each required binary, native addon, shared ABI archive,
   Browser package, documentation archive,
   `checksums.txt`, `SHA256SUMS`, `red-vX.Y.Z.spdx.json`, and
@@ -453,7 +453,7 @@ The release workflow enforces the contract automatically:
   missing list on failure. Run it locally against any past tag to audit:
 
   ```bash
-  GH_TOKEN="$(gh auth token)" scripts/verify-release-assets.sh v1.0.5
+  GH_TOKEN="$(gh auth token)" scripts/release/verify-release-assets.sh v1.0.5
   ```
 
 - After npm publication, each native runner waits for the registry to serve
@@ -467,7 +467,7 @@ The release workflow enforces the contract automatically:
 install failed to get a binary and had to fall back to `REDDB_BIN`.
 The recovery playbook for any future repeat:
 
-1. Run `scripts/verify-release-assets.sh v<x.y.z>` to enumerate
+1. Run `scripts/release/verify-release-assets.sh v<x.y.z>` to enumerate
    exactly which assets are missing.
 2. If the asset can be reproduced from the matching tag, re-run the
    release workflow's `build` job for that tag via
@@ -504,14 +504,14 @@ images. One number, locked in step.
 ### Source of truth + propagation
 
 - Root `package.json` `version` is the source of truth.
-- `scripts/sync-version.js` propagates it to every manifest (root + crate
+- `scripts/release/sync-version.js` propagates it to every manifest (root + crate
   `Cargo.toml`s, `Cargo.lock` path versions, `drivers/python/{Cargo,pyproject}.toml`,
   `drivers/bun`, `packages/internal-*`). It runs automatically via `release:version`.
 - The **container** tag is not a committed file: `release.yml` tags
   `ghcr.io/reddb-io/reddb:v<package_version>` from the same resolved version, and
   the post-build smoke test runs `docker run … version` to confirm the binary
   reports it.
-- `scripts/check-versions.sh` verifies all of the above match, and is run by the
+- `scripts/release/check-versions.sh` verifies all of the above match, and is run by the
   `version-integrity` CI job on every PR/push **and** as a hard gate in `release.yml`.
 
 ### Cutting a release — the ONLY supported path

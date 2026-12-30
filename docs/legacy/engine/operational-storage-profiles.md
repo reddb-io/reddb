@@ -31,13 +31,9 @@ not write the historical operational layout described below.
 
 
 > [!NOTE]
-> This page describes a **target storage design**, not the current shipped
-> on-disk format. The decisions below come from ADRs 0038–0045, all of which are
-> currently **proposed**. What ships today is the single-file `.rdb` page format
-> with sidecar shadows documented in
-> [`.rdb` File Format](file-format.md); the zoned, directory, and segment-pack
-> layouts here are the planned evolution, surfaced so deployment docs and
-> operators can reason about where each profile is headed.
+> The following sections describe the **original storage design** for each
+> profile. For current behavior, see the storage policy correction above and
+> [`.rdb` File Format](file-format.md).
 
 RedDB does not assume one physical packaging for every deployment. The target
 model separates a small set of **storage profiles** so embedded portability,
@@ -48,15 +44,12 @@ manifest/checkpoint boundaries.
 
 ## Profile matrix
 
-The profile distinction is the core decision in
-[ADR 0040 — Operational Storage Profiles](../../../.red/adr/0040-operational-storage-profiles.md).
-
 | Profile | Packaging | Notes |
 |---|---|---|
-| Embedded | Single zoned `.rdb` file | SQLite-like one-file artifact; self-contained, no mandatory sidecars (target). ADR 0038. |
-| Serverless | `.rdb` plus a derived segment pack | `.rdb` stays canonical; a manifest + immutable parts + delta WAL segments support object storage, multipart copy, and hot boot. ADR 0039. |
-| Primary-replica | Single-file for dev/small; **operational directory** for production | Operational layout becomes required once replicas, managed backup, or WAL retention are enabled. ADR 0040/0044. |
-| Cluster | **Operational directory**, range-oriented | Always directory layout; physical files are organized by shard/range. ADR 0040/0045. |
+| Embedded | Single zoned `.rdb` file | SQLite-like one-file artifact; self-contained, no mandatory sidecars (target). |
+| Serverless | `.rdb` plus a derived segment pack | `.rdb` stays canonical; a manifest + immutable parts + delta WAL segments support object storage, multipart copy, and hot boot. |
+| Primary-replica | Single-file for dev/small; **operational directory** for production | Operational layout becomes required once replicas, managed backup, or WAL retention are enabled. |
+| Cluster | **Operational directory**, range-oriented | Always directory layout; physical files are organized by shard/range. |
 
 Two product rules follow from this matrix:
 
@@ -70,7 +63,7 @@ Two product rules follow from this matrix:
 
 ## Embedded: single-file zoned `.rdb`
 
-[ADR 0038](../../../.red/adr/0038-embedded-single-file-zoned-rdb.md) targets a single
+The embedded profile targets a single
 `.rdb` file that carries all required durable state, internally zoned for
 superblock copies, manifest/catalog state, a circular WAL region, page/grid
 storage, free-space metadata, and checksums. The design borrows TigerBeetle-style
@@ -84,7 +77,7 @@ that ship today are documented in [`.rdb` File Format](file-format.md#companion-
 
 ## Serverless: derived segment pack
 
-[ADR 0039](../../../.red/adr/0039-serverless-rdb-segment-pack.md) keeps `.rdb` as the
+The serverless profile keeps `.rdb` as the
 one canonical database artifact and lets a runtime export it to — and hydrate it
 from — a derived *segment pack*: a manifest plus immutable parts and delta WAL
 segments. The pack exists to support object-storage caching, multipart copy, and
@@ -95,14 +88,13 @@ reason about separately, and it does not weaken embedded single-file semantics.
 
 ## Operational directory layout
 
-Primary-replica production and all cluster deployments use an operational
-directory rather than a single file. The directory model is split across several
-ADRs:
+The proposed layout used an operational directory for primary-replica production
+and all cluster deployments.
 
 ### Forking an embedded single-file store
 
-Store forks (ADR 0070) require the operational directory substrate because the
-fork manifest shares immutable artifacts with the parent and hydrates mutable
+The original fork design required an operational directory. In that design,
+the fork manifest shares immutable artifacts with the parent and hydrates mutable
 collection files lazily on first write. An embedded single-file `.rdb` has no
 shared-segment substrate, so RedDB rejects direct fork attempts on that profile
 instead of silently copying the file.
@@ -129,10 +121,9 @@ let fork = operational.fork_store("experiment")?;
 Calling `fork_store` on the original embedded single-file runtime returns a
 didactic error that points back to this export path.
 
-### Collection layouts (ADR 0041)
+### Collection layouts
 
-[ADR 0041](../../../.red/adr/0041-operational-collection-layouts.md) gives mutable and
-append-only collections different physical shapes:
+Mutable and append-only collections use different physical layouts.
 
 - **Mutable collections** use stable object files such as `collection_id.rdb` and
   `collection_index_id.rdb` (WiredTiger/Postgres-style file separation).
@@ -150,11 +141,10 @@ append-only collections different physical shapes:
   range, transaction, and LSN identity; replicas and range movement consume a
   *derived logical stream*, not the physical WAL.
 
-### Manifest and DDL recovery (ADR 0042)
+### Manifest and DDL recovery
 
-[ADR 0042](../../../.red/adr/0042-operational-manifest-and-ddl-recovery.md) makes
-`red.manifest` the authoritative map from logical objects (collection, index,
-range, segment) to physical files, plus the checkpoint boundary. Key rules:
+`red.manifest` maps each logical object (collection, index, range, segment)
+to its physical files and records the checkpoint boundary.
 
 - Physical files are identified by stable internal IDs (globally unique
   `file_id`s), not human names, so renames do not move files.
@@ -166,10 +156,9 @@ range, segment) to physical files, plus the checkpoint boundary. Key rules:
   from the manifest move to `lost+found/` with recovery metadata, never auto-
   deleted or auto-attached.
 
-### Backup and restore boundary (ADR 0043)
+### Backup and restore boundary
 
-[ADR 0043](../../../.red/adr/0043-operational-backup-restore-boundary.md) defines a
-local/primary-replica backup contract: a backup starts from a consistent
+For local and primary-replica stores, a backup starts from a consistent
 checkpoint, copies the manifest plus covered data/index/segment files, and retains
 WAL from the checkpoint boundary forward. Restore loads the checkpoint, validates
 the manifest and file checksums, then replays WAL to a target LSN before opening
@@ -180,9 +169,8 @@ protocol.
 
 ## Cluster: range-oriented operations, cold erasure shards & physical range backup
 
-[ADR 0045](../../../.red/adr/0045-cluster-range-file-layout.md) sets the
-range-oriented storage model for multi-writer clusters so ownership, repair,
-movement, archival, and recovery share one operational unit.
+Multi-writer clusters use the range as the operational unit for ownership,
+repair, movement, archival, and recovery.
 
 **What ships in the live cluster runtime today:**
 
@@ -210,9 +198,9 @@ movement, archival, and recovery share one operational unit.
   binary+zstd (`RDCB`) snapshot of one range before transitioning ownership or
   catching up a lagging/restarted hot mirror.
 
-**Planned follow-on under ADR 0045:** splitting the hot-tier mutable `.rdb`
-store itself into separate per-range data/index files on disk (today hot-tier
-rows share one node `.rdb` with range-scoped eviction, backup, and repair).
+The planned layout splits the hot-tier mutable `.rdb` store into per-range
+data and index files. Today, hot-tier rows share one node `.rdb` with
+range-scoped eviction, backup, and repair.
 
 The cluster routing, ownership-catalog, and cross-range model that sits above this
 layout is documented in [Cluster Sharding](../architecture/cluster-sharding.md).
@@ -230,7 +218,7 @@ replication, and recovery tooling can reason across them:
 
 This is why a logical replication stream — not the physical WAL — is the
 replication and range-movement contract across primary-replica and cluster
-profiles (ADR 0041/0044).
+profiles.
 
 ## See also
 

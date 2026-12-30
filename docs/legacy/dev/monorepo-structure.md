@@ -52,8 +52,7 @@ crate may depend on the keystone, but nothing depends back on `reddb-server`.
   bottom of the graph. It owns the logical type vocabulary — `Value`,
   `DataType`, `SqlTypeName`, `TypeModifier`, `TypeCategory`, `ValueError`, `Row`
   — plus the `value_codec` serialization those types delegate to. It depends on
-  no other workspace crate; every other authority crate depends on it. See
-  ADR 0052.
+  no other workspace crate. Every other authority crate depends on it.
 - `crates/reddb-rql` (`reddb-io-rql`) owns the **RQL language front-end** and the
   **conformance corpus**: lexer, parser, AST, the mode translators (SQL,
   Gremlin, Cypher, SPARQL, Path, Natural, vector extensions), analyzer,
@@ -62,33 +61,29 @@ crate may depend on the keystone, but nothing depends back on `reddb-server`.
   execute queries. Its sqllogictest-format conformance suite (truth from the
   public SQLite corpus plus RedDB-authored goldens) is the correctness
   specification CI runs against the server engine. Depends only on
-  `reddb-io-types`. See ADR 0053.
+  `reddb-io-types`.
 - `crates/reddb-crypto` (`reddb-io-crypto`) owns the **per-page
   encryption-at-rest envelope**: the canonical `encrypt_page` / `decrypt_page`
   byte-format (AES-256-GCM), the fixed `params` (key/nonce/tag sizes, overhead,
   AEAD name), and key parsing (`parse_key`, hex or base64). The page-0
   "is-this-database-encrypted" header (`RDBE` marker, salt, key-check) stays in
-  `reddb-file`. See ADR 0054.
-- `crates/reddb-wire` (`reddb-io-wire`) owns **communication contracts**: RedWire
-  frames, payloads, topology advertisements, connection strings, sanitizers, and
-  replication wire messages.
-- `crates/reddb-file` (`reddb-io-file`) owns **persistence contracts**: file
-  names, layouts, manifests, WAL envelopes, snapshots, checkpoints, the page-0
-  paged-encryption header, and recovery metadata.
+  `reddb-file`.
 - `crates/reddb-engine` (`reddb-io-engine`) shares storage-independent query
   operators and page/cache/freelist implementations between native and WASM
   runtimes. Persisted encodings stay in `reddb-file`; pager I/O, MVCC and
-  storage-backed orchestration remain in `reddb-server`. See ADR 0077.
+  storage-backed orchestration remain in `reddb-server`.
 - `crates/reddb-grpc-proto` (`reddb-io-grpc-proto`) owns the **generated gRPC
   stubs** (tonic server + client), reusing canonical wire/topology types where
   applicable.
 
-Runtime code may adapt these contracts, but should not redeclare protocol, file,
-type, query, or crypto shapes locally. `reddb-server` keeps thin delegating
-facades over each authority crate (for example `crypto::page_encryption`, which
-re-exports the envelope and adds the server-only `key_from_env`); per ADR 0046 a
-facade carries no second format. See ADR 0046 for the umbrella authority rule and
-ADRs 0052–0054 for the type, query, and crypto crates respectively.
+### File/protocol ownership boundary
+
+- `reddb-file` is the authority for file contracts. It owns file names, paths, sidecars, manifests, superblocks, WAL artifacts, checkpoint artifacts, and recovery metadata.
+- `reddb-wire` is the authority for communication contracts. It owns frames, codecs, payloads, topology, connection strings, sanitizers, and replication wire messages.
+- `reddb-server` orchestrates runtime, SQL, auth, storage engine policy, and replication. It must not introduce new persistent file formats or protocol payload formats directly.
+
+Server adapters delegate to the authority crates. For example,
+`crypto::page_encryption` re-exports the envelope and adds the server-only `key_from_env`.
 
 ### Reviewing authority concepts
 
@@ -118,7 +113,7 @@ runtime:
 - `packages/internal-*` contains private npm helper packages for release asset
   fetching, binary resolution, and version comparison.
 
-Adapters should consume shared fixtures from `testdata/conformance` when the
+Adapters should consume shared fixtures from `tests/fixtures/conformance` when the
 contract is also consumed outside Rust. Avoid creating driver-local copies of
 wire, file, RQL, or value fixtures.
 
@@ -138,14 +133,14 @@ normalization should prefer `packages/js/*` for npm packages while preserving
 
 ## Shared Fixtures
 
-`testdata/conformance` is the stable fixture root for cross-language contract
-tests. For example, `testdata/conformance/redwire/params/manifest.json` is read
+`tests/fixtures/conformance` is the stable fixture root for cross-language contract
+tests. For example, `tests/fixtures/conformance/redwire/params/manifest.json` is read
 by `reddb-wire`, the Rust client gRPC tests, and the official language drivers.
 
 Use this rule of thumb:
 
 - crate-private behavior: keep fixtures under the crate's own tests.
-- cross-driver contract behavior: put fixtures under `testdata/conformance`.
+- cross-driver contract behavior: put fixtures under `tests/fixtures/conformance`.
 - public support promises: describe them in `docs/conformance` and gate them
   with the contract matrix.
 

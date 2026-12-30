@@ -180,7 +180,7 @@ database does not unseal another database.
 | Standalone / embedded file | Supported with `--no-auth` or `--dev`; this disables vault and skips presets. | Supported through `red bootstrap --vault` on the real file/volume, or `red server --vault` plus `REDDB_BOOTSTRAP_PRESET=production` and admin env. | Supported. |
 | Serverless writer | Same as standalone; serverless is a standalone process role with serverless storage/remote backend contract. | Supported on the single writer. Bootstrap the local writer volume before remote backup/restore, or use first-start `REDDB_BOOTSTRAP_PRESET=production` and capture the emitted certificate. | Supported for one writer. |
 | Primary-replica | Supported on the primary; replicas should not create local admins. | Supported on the primary only. Replicas must receive replicated auth state from the primary and must not receive bootstrap env. | Supported for the primary-replica writer path. |
-| Cluster | Supported only as today's cluster-shaped storage/discovery contract with standalone process roles. | Authority model selected: cluster auth/vault/config/policy first boot uses the reserved global system range owner. Runtime support is still incomplete, so `mode=cluster` continues to reject `auth.enabled=true`, and `red server` continues to reject bootstrap env when the resolved shape is cluster unless `--no-auth` or `--dev` is explicit. | Design accepted in [ADR 0058](../../../.red/adr/0058-cluster-bootstrap-authority.md); implementation remains tracked by [PRD #1227](https://github.com/reddb-io/reddb/issues/1227). |
+| Cluster | Supported only as today's cluster-shaped storage/discovery contract with standalone process roles. | Authority model selected: cluster auth/vault/config/policy first boot uses the reserved global system range owner. Runtime support is still incomplete, so `mode=cluster` continues to reject `auth.enabled=true`, and `red server` continues to reject bootstrap env when the resolved shape is cluster unless `--no-auth` or `--dev` is explicit. | [Cluster bootstrap authority](#cluster-bootstrap-authority) is tracked by [PRD #1227](https://github.com/reddb-io/reddb/issues/1227). |
 
 ## Cluster Bootstrap Authority
 
@@ -201,7 +201,7 @@ Anonymous `--no-auth` / `--dev` cluster-shaped boot remains an explicit developm
 
 The Helm chart (`charts/reddb`) and the Compose example
 (`examples/docker-compose.cluster.yml`) render this contract directly, and
-`scripts/verify-helm-chart.sh` asserts it on every render:
+`scripts/ci/verify-helm-chart.sh` asserts it on every render:
 
 - **No-auth cluster (supported today).** Both deliveries render cluster members
   as symmetric non-owners with *no* bootstrap credentials

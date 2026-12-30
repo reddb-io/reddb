@@ -16,7 +16,7 @@ fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
         redwire_hex: String,
     }
     let cases: Vec<Case> = serde_json::from_str(include_str!(
-        "../../../../../../testdata/conformance/redwire/params/pgwire.json"
+        "../../../../../../tests/fixtures/conformance/redwire/params/pgwire.json"
     ))
     .unwrap();
     assert!(!cases.is_empty());

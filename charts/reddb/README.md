@@ -257,9 +257,9 @@ Copy-paste-ready manifests (without Helm) for all four modes live under [`exampl
 ## Verification
 
 ```bash
-./scripts/verify-helm-chart.sh
+./scripts/ci/verify-helm-chart.sh
 # Boot real processes with the release image ENV plus the rendered pod env:
-python3 scripts/test-helm-release-boot.py --binary target/debug/red --rounds 5
+python3 tests/system/test-helm-release-boot.py --binary target/debug/red --rounds 5
 ```
 
 ## Uninstall

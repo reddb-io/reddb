@@ -53,7 +53,7 @@ jobs:
           cache: pnpm
 
       - name: Verify tag and publisher recovery
-        run: python3 scripts/test-changesets-tag-release.py
+        run: python3 tests/tooling/test-changesets-tag-release.py
 
       - name: Verify standalone driver Cargo lockfiles before tagging
         run: |
@@ -73,14 +73,14 @@ jobs:
         if: vars.AUTOMATIC_RELEASES == 'on'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/changesets-tag-release.sh
+        run: bash scripts/release/changesets-tag-release.sh
 
       - name: Create release PR or tag the release
         id: changesets
         uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1.9.0
         with:
           # Run via pnpm so root-package `release:version` chains
-          # `changeset version` + `node scripts/sync-version.js`. This is
+          # `changeset version` + `node scripts/release/sync-version.js`. This is
           # what propagates the new npm version into Cargo.toml, the workspace
           # crates, drivers/python/{Cargo,pyproject}.toml, packages/internal-*,
           # and drivers/bun/package.json.
@@ -88,7 +88,7 @@ jobs:
           # When all changesets have been consumed (i.e. the Version Packages
           # PR has been merged) the action runs this script. We use it to push
           # the version tag and dispatch release.yml on that immutable ref.
-          publish: bash scripts/changesets-tag-release.sh
+          publish: bash scripts/release/changesets-tag-release.sh
           # The version commit and the tag get the name set above.
           setupGitUser: false
           commit: 'chore(release): version packages'
@@ -109,7 +109,7 @@ jobs:
           && steps.changesets.outputs.hasChangesets == 'true' && steps.changesets.outputs.pullRequestNumber == ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/changesets-tag-release.sh
+        run: bash scripts/release/changesets-tag-release.sh
 
       - name: Merge the version when its checks are green and release it
         if: vars.AUTOMATIC_RELEASES == 'on' && steps.changesets.outputs.pullRequestNumber != ''
@@ -118,7 +118,7 @@ jobs:
           # GitHub names the owner of the token as the author of the merge.
           MERGE_TOKEN: ${{ secrets.RELEASE_PAT || github.token }}
           VERSION_PR: ${{ steps.changesets.outputs.pullRequestNumber }}
-        run: bash scripts/release-next-version.sh "$VERSION_PR"
+        run: bash scripts/release/release-next-version.sh "$VERSION_PR"
 
       - name: Open or close the issue
         if: vars.AUTOMATIC_RELEASES == 'on' && !cancelled()

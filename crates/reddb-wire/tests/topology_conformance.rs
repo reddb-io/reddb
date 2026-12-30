@@ -4,7 +4,7 @@ use reddb_wire::topology::{decode_topology, encode_topology};
 #[test]
 fn shared_topology_contract_fixtures() {
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../testdata/conformance/topology/manifest.json"
+        "../../../tests/fixtures/conformance/topology/manifest.json"
     ))
     .expect("");
     assert_eq!(manifest["metadata_key"], TOPOLOGY_TRANSPORT_METADATA_KEY);

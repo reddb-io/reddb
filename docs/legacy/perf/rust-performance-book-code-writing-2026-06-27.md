@@ -8,9 +8,8 @@ needs a follow-up, and what should not be reopened without new evidence.
 
 These are local, targeted measurements from repo harnesses. They are not
 canonical product benchmark claims. Product-facing performance claims still go
-through the scenario-specific gate in
-[ADR 0009](../../../.red/adr/0009-performance-gate-scope.md), `rdb-benchmark`,
-and the `wins.md` / `when-not-reddb.md` methodology.
+require scenario-specific evidence from `rdb-benchmark` using the methodology
+in [Wins](wins.md) and [When not to use RedDB](when-not-reddb.md).
 
 ## Shipped code-writing wins
 

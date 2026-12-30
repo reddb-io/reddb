@@ -32,7 +32,7 @@ exists so callers can vary how they find candidates without varying what "visibl
 
 - Define the MVCC read resolver as the shared visibility seam for SQL table rows.
 - Keep the first slice aligned with [#507](https://github.com/reddb-io/reddb/issues/507) and
-  [ADR 0014](../../../.red/adr/0014-mvcc-history-store-and-transaction-recovery.md).
+  [the transaction guarantees](../query/transactions.md).
 - Preserve current public behavior while tightening the internal ownership boundary.
 - Cover table scan materialization, indexed candidate recheck, logical-row lookup, DML target
   scans, and `AS OF` table reads with one intended resolver contract.
@@ -49,13 +49,13 @@ exists so callers can vary how they find candidates without varying what "visibl
 - This PRD does not change WAL format.
 - This PRD does not change RLS semantics.
 - This PRD does not change authorization semantics.
-- This PRD does not complete the full ADR 0014 history store.
+- This PRD does not complete the full MVCC history store.
 - This PRD does not implement the full transaction write-set overlay.
 - This PRD does not claim non-table multi-model visibility adoption.
 - This PRD does not add historical secondary indexes, serializable isolation, SSI,
   distributed transaction atomicity, or autovacuum.
 
-Compatibility expectation: no public SQL behavior, disk format, WAL format, public query syntax, RLS, or authorization change is assumed. Any later slice that needs one of those changes must say so in its own issue or ADR.
+Compatibility expectation: no public SQL behavior, disk format, WAL format, public query syntax, RLS, or authorization change is assumed. Any later slice that needs one of those changes must say so in its own issue.
 
 ## Intended Resolver Interface
 
@@ -158,7 +158,7 @@ the [#513](https://github.com/reddb-io/reddb/issues/513) slice.
 
 ## Out of Scope
 
-- Full ADR 0014 history-store completion.
+- Full MVCC history-store completion.
 - Full transaction write-set overlay.
 - Non-table multi-model visibility adoption.
 - New public SQL syntax or public behavior.

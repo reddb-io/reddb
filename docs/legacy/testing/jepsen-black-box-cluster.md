@@ -1,6 +1,6 @@
 # Jepsen-Style Black-Box Cluster Harness
 
-`scripts/jepsen_black_box_cluster.py` is the free local outer-loop harness for
+`tests/system/jepsen_black_box_cluster.py` is the free local outer-loop harness for
 RedDB process-level distributed safety checks. It starts real `red` binaries,
 drives public HTTP queries, injects externally visible faults, and records a
 replayable history when a checker fails.
@@ -11,7 +11,7 @@ Build `red`, then run the harness:
 
 ```bash
 cargo build --bin red
-python3 scripts/jepsen_black_box_cluster.py --seed 0x5eed --red-bin target/debug/red --keep-artifacts
+python3 tests/system/jepsen_black_box_cluster.py --seed 0x5eed --red-bin target/debug/red --keep-artifacts
 ```
 
 The harness creates one primary and two replicas with private data paths under

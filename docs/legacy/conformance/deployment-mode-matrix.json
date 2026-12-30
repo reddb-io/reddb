@@ -1,7 +1,7 @@
 {
   "$schema": "./deployment-mode-matrix.schema.json",
   "version": "1.0",
-  "contract": ".red/adr/0081-four-deployment-mode-driver-contract.md",
+  "contract": "docs/legacy/clients/drivers.md",
   "modes": {
     "serverless": "Managed attach/warm/cold endpoint through the language's official facade.",
     "embedded": "In-process memory or one persistent .rdb file, with no child process.",

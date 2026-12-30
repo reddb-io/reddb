@@ -3,7 +3,7 @@ const reddb = @import("reddb");
 const t = std.testing;
 fn fixtures(name: []const u8) ![]u8 {
     for ([_][]const u8{ "../../", "", "../../../" }) |prefix| {
-        const path = try std.fmt.allocPrint(t.allocator, "{s}testdata/conformance/topology/{s}", .{ prefix, name });
+        const path = try std.fmt.allocPrint(t.allocator, "{s}tests/fixtures/conformance/topology/{s}", .{ prefix, name });
         defer t.allocator.free(path);
         const bytes = std.fs.cwd().readFileAlloc(t.allocator, path, 1024 * 1024) catch |err| switch (err) {
             error.FileNotFound => continue,

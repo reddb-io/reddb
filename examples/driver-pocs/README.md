@@ -21,7 +21,7 @@ standalone command for each one.
 Validate the inventory without installing every language toolchain:
 
 ```sh
-node scripts/verify-driver-pocs.mjs
+node scripts/ci/verify-driver-pocs.mjs
 ```
 
 For server-backed journeys, build `red` once and export its absolute path:

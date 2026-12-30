@@ -6,9 +6,8 @@ catalog is available.
 
 This page is the canonical reference for the implemented `red.*` surface.
 All documented columns are stable since RedDB 0.1 unless an individual
-description says otherwise. New columns may be added according to the evolution
-rules in [ADR 0011](../../../.red/adr/0011-red-schema-stability-policy.md); protocol
-translation remains adapter-owned per [ADR 0010](../../../.red/adr/0010-wire-adapters-translate-never-duplicate.md).
+description says otherwise. See [Stability and evolution](#stability-and-evolution)
+for compatibility rules and the role of each protocol adapter.
 
 Implemented relations:
 
@@ -101,12 +100,12 @@ or `SHOW COLLECTIONS`; inspect them through [`red.sketches`](#redsketches).
 Unlike `SHOW COLLECTIONS`, typed shortcuts currently only add the model/profile filter;
 they do not automatically add `internal = false`.
 
-Current columns (19 total; `profile` and `traits` were appended as trailing columns per ADR 0011 and ADR 0087):
+Current columns (19 total; `profile` and `traits` were appended as trailing columns):
 
 | Column            | Description |
 |-------------------|-------------|
 | `name`            | Collection name. |
-| `model`           | Canonical core collection model (ADR 0087): `table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, or `stream`. `mixed` is retired. |
+| `model`           | Canonical core collection model: `table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, or `stream`. `mixed` is retired. |
 | `schema_mode`     | Schema contract mode for the collection (`strict`, `semi_structured`, `dynamic`). |
 | `entities`        | Number of live entities in the collection. |
 | `segments`        | Number of backing storage segments. |
@@ -122,7 +121,7 @@ Current columns (19 total; `profile` and `traits` were appended as trailing colu
 | `session_gap_ms`  | Session gap in milliseconds for time-series collections created `WITH SESSION_GAP`; `NULL` otherwise. |
 | `description`     | Manual or generated collection description; `NULL` when absent. |
 | `description_generated` | `true` when the description came from automatic AI enrichment. |
-| `profile`         | Model-scoped profile string (ADR 0087): `standard` or `ledger` for `table`; `standard`, `config`, or `vault` for `kv`; `standard` or `tree` for `graph`; `standard` or `metrics` for `time_series`; `standard` for `document`, `vector`, `queue`, and `stream`. |
+| `profile`         | Model-scoped profile string: `standard` or `ledger` for `table`; `standard`, `config`, or `vault` for `kv`; `standard` or `tree` for `graph`; `standard` or `metrics` for `time_series`; `standard` for `document`, `vector`, `queue`, and `stream`. |
 | `traits`          | Sorted array of active orthogonal traits on `CollectionContract` (`ai`, `append_only`, `columnar`, `events`, `hypertable`, `retention`, `ttl`, `turbo`). |
 
 `on_disk_bytes` is a conservative storage estimate, not a full database-file
@@ -254,7 +253,7 @@ available from the auth registry.
 ## `red.sketches`
 
 `red.sketches` exposes live standalone probabilistic synopses created with
-`CREATE HLL`, `CREATE SKETCH`, and `CREATE FILTER` (ADR 0087 Layer 4).
+`CREATE HLL`, `CREATE SKETCH`, and `CREATE FILTER`.
 
 Standalone sketches are persisted in the single range-sharded, RF=3 replicated
 internal collection `red.sketches.state` rather than registered as user
@@ -396,7 +395,7 @@ Timeseries (`TIME_SERIES` model) metric set:
 ### Memory budget section
 
 Every RedDB process runs under exactly one memory budget, resolved at boot
-(ADR 0073 §1) and divided into per-pool shares (ADR 0073 §2). It is not a
+and divided into per-pool shares. It is not a
 property of any collection, so it is reported under the reserved
 `red.memory_budget` collection label:
 
@@ -430,7 +429,7 @@ first from growth in query buffers and then from growth in the page cache.
 Blob, index and WAL shares still follow their tier fractions. Serverless and
 fixed tuning keep their original shares. A pool whose `used_bytes` exceeds its
 `share_bytes` is visible here and not otherwise acted on: admission enforcement
-(ADR 0073 §4) is a separate mechanism.
+is a separate mechanism.
 
 The budget is resolved once and is immutable for the process lifetime. The
 resolution order is first-hit-wins: explicit operator configuration (the
@@ -494,7 +493,7 @@ SELECT * FROM red.stats WHERE collection = 'red.scrub';
 
 ### Consolidation section
 
-Consolidation is how memory comes back to the budget (ADR 0073 §5): a
+Consolidation returns memory to the budget. A
 collection's sealed segments merge into one segment holding only live entities,
 and the tombstones they carried are garbage-collected. The merge is paced — a
 maintenance tick copies a bounded number of entities and stops, carrying the
@@ -523,7 +522,7 @@ SELECT * FROM red.stats WHERE collection = 'red.consolidation';
 |--------|--------|-------|
 | `tombstone_ratio_threshold` | `NULL` | Dead entities over total entities across the sealed set, above which consolidation arms. |
 | `fragmentation_ratio_threshold` | `NULL` | Reclaimable bytes over held bytes, above which consolidation arms. |
-| `entities_per_tick` | `NULL` | Entities copied per maintenance tick — the pacing bound of ADR 0038 §3. |
+| `entities_per_tick` | `NULL` | Entities copied per maintenance tick. |
 
 A sealed-segment count above the collection's `max_sealed_segments` also arms a
 consolidation, regardless of tombstones.
@@ -584,13 +583,12 @@ See [Events](../data-models/events.md) for subscription semantics.
 
 ## Stability and evolution
 
-The `red.*` schema is RedDB's native introspection contract. Existing stable
-columns are append-only for compatibility: removals or incompatible type changes
-require deprecation notice in this reference and the stability process in
-[ADR 0011](../../../.red/adr/0011-red-schema-stability-policy.md). Postgres-wire catalog
-views translate to this native surface at the adapter boundary; the runtime does
-not expose `pg_catalog` as a parallel source of truth, per
-[ADR 0010](../../../.red/adr/0010-wire-adapters-translate-never-duplicate.md).
+The `red.*` schema is RedDB's native introspection contract.
+Existing stable columns are append-only. Removing a column or changing its type
+incompatibly requires a deprecation notice in this reference.
+
+In RedDB, protocol translation belongs to the adapter. For example, the
+Postgres adapter maps catalog views to `red.*` so the runtime has one source of truth.
 
 ## `SHOW SAMPLE`
 

@@ -6,7 +6,7 @@ use Reddb\{Conn, TopologySource, Topology, RoutingSql, RoutedConn, ReadOptions};
 use Reddb\RedDBException\NetworkError;
 final class RoutingTest extends TestCase {
     public function testSharedFixtures(): void {
-        $root = dirname(__DIR__, 3) . '/testdata/conformance/topology/';
+        $root = dirname(__DIR__, 3) . '/tests/fixtures/conformance/topology/';
         foreach (json_decode(file_get_contents($root . 'manifest.json'), true)['cases'] as $case) {
             try {
                 $actual = Topology::decode(hex2bin($case['hex']));

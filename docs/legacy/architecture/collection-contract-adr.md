@@ -1,13 +1,15 @@
-# ADR: Collection Contract as the Authoritative Logical Catalog
+# Collection contract and logical catalog
 
-Status: Accepted (Phase 1 landed — see `src/catalog.rs`,
-`collection_contract` lookups across `runtime/impl_*.rs`).
-Remaining gaps: richer index declarations, cross-collection FK
-constraints, and full lifecycle metadata are tracked as follow-on
-work but the core contract is now the source of truth for model,
-schema mode, columns, default TTL, and timestamps.
+`CollectionContract` records a collection's model, schema mode, columns,
+default TTL, and timestamps. For the current fields, see the
+[engine type](../../../crates/reddb-engine/src/catalog/types.rs) and the
+[`red.collections` reference](../reference/red-schema.md#redcollections).
 
-## Context
+The design below describes the original proposal, including work beyond the
+first implementation such as richer index declarations, cross-collection
+foreign keys, and lifecycle metadata.
+
+## Original context
 
 RedDB currently exposes a rich logical surface for schema definition and multi-model collections, but the engine does not yet have a single persisted contract that authoritatively defines what a collection is.
 
@@ -28,7 +30,7 @@ This creates four problems:
 
 For a database engine, this is the wrong center of gravity. The logical contract of a collection must be explicit, persisted, queryable, and consistently applied across all APIs and write paths.
 
-## Decision
+## Proposed design
 
 RedDB will introduce a persisted `CollectionContract` and make it the authoritative logical definition for every collection.
 

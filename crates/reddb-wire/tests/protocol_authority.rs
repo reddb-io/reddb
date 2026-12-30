@@ -210,9 +210,9 @@ fn server_public_reexport_describes_reddb_wire_as_protocol_authority() {
 }
 
 #[test]
-fn context_declares_reddb_wire_as_protocol_authority() {
+fn monorepo_guide_declares_reddb_wire_as_protocol_authority() {
     let root = repo_root();
-    let persistence = read(root.join(".red/context/persistence.md"));
+    let guide = read(root.join("docs/legacy/dev/monorepo-structure.md"));
     let wire = read(root.join("crates/reddb-wire/src/lib.rs"));
     for required in [
         "File/protocol ownership boundary",
@@ -220,8 +220,7 @@ fn context_declares_reddb_wire_as_protocol_authority() {
         "frames, codecs, payloads, topology, connection strings, sanitizers, and replication wire messages",
         "must not introduce new persistent file formats or protocol payload formats directly",
     ] {
-        assert!(
-            persistence.contains(required));
+        assert!(guide.contains(required));
     }
     for required in [
         "connection-string parser",

@@ -492,7 +492,7 @@ mod tests {
     #[test]
     fn shared_replica_sql_policy() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../testdata/conformance/topology/sql-policy.json"
+            "../../../tests/fixtures/conformance/topology/sql-policy.json"
         ))
         .unwrap();
         for case in cases.as_array().unwrap() {

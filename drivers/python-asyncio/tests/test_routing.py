@@ -6,7 +6,7 @@ from reddb_asyncio.errors import RedDBError
 class TopologyFixtures(unittest.TestCase):
     def test_shared_contract(self):
         manifest = json.loads((Path(__file__).parents[3] /
-            "testdata/conformance/topology/manifest.json").read_text())
+            "tests/fixtures/conformance/topology/manifest.json").read_text())
         for case in manifest["cases"]:
             with self.subTest(case=case["name"]):
                 if case.get("error"):
@@ -81,7 +81,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.streams)
         await client.close()
     def test_shared_sql_policy(self):
-        fixtures = json.loads((Path(__file__).parents[3] / "testdata/conformance/topology/sql-policy.json").read_text())
+        fixtures = json.loads((Path(__file__).parents[3] / "tests/fixtures/conformance/topology/sql-policy.json").read_text())
         for case in fixtures:
             self.assertEqual(sql_policy(case["sql"])[1], case["replica_read"], case["sql"])
     def test_sql_sessions(self):

@@ -143,7 +143,7 @@ void main() {
     });
     test('shared parameter fixtures match manifest', () {
       final manifest = jsonDecode(
-        File('../../testdata/conformance/redwire/params/manifest.json')
+        File('../../tests/fixtures/conformance/redwire/params/manifest.json')
             .readAsStringSync(),
       ) as Map<String, dynamic>;
       for (final fixture in manifest['values'] as List<dynamic>) {

@@ -200,8 +200,7 @@ This slot layer is shipped in `slot.rs` and wired live into
 `LiveClusterCoordinator` for tables (`PARTITION BY HASH (<col>)`), 2D Space×Time
 Hypertables (`CREATE HYPERTABLE ... TIME_COLUMN <ts> CHUNK_INTERVAL '...'
 PARTITION BY HASH (<space_col>)`), KV, and binary bulk ingestion. A dedicated
-`SHARD BY` SQL syntax alias remains planned ergonomic sugar; see
-[ADR 0055](../../../.red/adr/0055-cluster-slot-map-and-cross-shard-operations.md).
+`SHARD BY` SQL syntax alias remains planned.
 
 ## Who Chooses The Mode
 

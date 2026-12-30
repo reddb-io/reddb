@@ -23,7 +23,7 @@ mod e2e_native_sql_functions;
 #[path = "locking_concurrency/e2e_ddl_concurrency.rs"]
 mod e2e_ddl_concurrency;
 
-#[path = "../e2e_ddl_drop_foundation.rs"]
+#[path = "schema_query_core/e2e_ddl_drop_foundation.rs"]
 mod e2e_ddl_drop_foundation;
 
 #[path = "schema_query_core/e2e_index_replay.rs"]
@@ -62,13 +62,13 @@ mod e2e_sql_cte;
 #[path = "schema_query_core/e2e_statement_execution_contract.rs"]
 mod e2e_statement_execution_contract;
 
-#[path = "../e2e_txcommitbatch_explicit_tx.rs"]
+#[path = "mvcc_transactions/e2e_txcommitbatch_explicit_tx.rs"]
 mod e2e_txcommitbatch_explicit_tx;
 
 #[path = "mvcc_transactions/e2e_transactional_reservation_recipe.rs"]
 mod e2e_transactional_reservation_recipe;
 
-#[path = "../e2e_update_conformance_pack.rs"]
+#[path = "dml_updates/e2e_update_conformance_pack.rs"]
 mod e2e_update_conformance_pack;
 
 #[path = "multimodel_query/integration_create_table_partition.rs"]

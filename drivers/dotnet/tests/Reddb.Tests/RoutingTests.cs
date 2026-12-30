@@ -8,10 +8,10 @@ public class RoutingTests
     public void CanonicalTopologyFixtures()
     {
         DirectoryInfo? root = new(AppContext.BaseDirectory);
-        while (root != null && !File.Exists(Path.Combine(root.FullName, "testdata/conformance/topology/manifest.json"))) root = root.Parent;
+        while (root != null && !File.Exists(Path.Combine(root.FullName, "tests/fixtures/conformance/topology/manifest.json"))) root = root.Parent;
         Assert.NotNull(root);
-        JsonObject manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(root!.FullName, "testdata/conformance/topology/manifest.json")))!.AsObject();
-        foreach (JsonNode? policy in JsonNode.Parse(File.ReadAllText(Path.Combine(root.FullName, "testdata/conformance/topology/sql-policy.json")))!.AsArray())
+        JsonObject manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(root!.FullName, "tests/fixtures/conformance/topology/manifest.json")))!.AsObject();
+        foreach (JsonNode? policy in JsonNode.Parse(File.ReadAllText(Path.Combine(root.FullName, "tests/fixtures/conformance/topology/sql-policy.json")))!.AsArray())
             Assert.Equal(policy!["replica_read"]!.GetValue<bool>(), RoutingSql.Policy(policy["sql"]!.GetValue<string>()).Item2);
         foreach (JsonNode? fixture in manifest["cases"]!.AsArray())
         {

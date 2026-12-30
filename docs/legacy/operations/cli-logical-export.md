@@ -242,5 +242,5 @@ errors about the name `red_config`, use the complete `grep` line from
 Regression command (build `red` first):
 
 ```sh
-REDDB_BINARY_PATH=/absolute/path/to/red python3 tests/cli_dump_restore.py
+REDDB_BINARY_PATH=/absolute/path/to/red python3 tests/system/cli_dump_restore.py
 ```

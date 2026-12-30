@@ -49,8 +49,8 @@ flame-*.svg
 perf.data
 perf.data.old
 *.pprof
-.red/tmp/
-.red/state/
+/.red/
+/reports/
 
 # Test/runtime DB artifacts — never commit, backstop against test leaks (see PRD test-hygiene)
 *.rdb
@@ -63,10 +63,6 @@ perf.data.old
 # Tests that build a repo-relative scratch dir land here; the crate has no
 # legitimate committed `tmp/`.
 crates/*/tmp/
-.red/brain/
-
-# RedSkills wiki — local-only, never committed
-.red/wiki/
 
 # Lease artifacts left behind by failover crash-injection tests, which write
 # relative to the crate dir rather than a temp dir.

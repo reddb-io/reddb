@@ -44,10 +44,10 @@ Top-level modules (full list in `src/lib.rs`):
 ## References
 
 - [Connection strings][conn-strings]
-- [ADR 0001 — RedWire][adr-0001]
-- [Disk format v1](../../.red/adr/0003-disk-format-v1.md)
+- [RedWire protocol][redwire]
+- [Disk format](../../docs/legacy/engine/file-format.md)
 - [Workspace migration guide](../../docs/migration/workspace-split.md)
 
-[adr-0001]: ../../.red/adr/0001-redwire-tcp-protocol.md
+[redwire]: ../../docs/legacy/clients/sdk-compatibility.md#native-binary-wire-redwire
 [conn-strings]: ../../docs/legacy/clients/connection-strings.md
 [drivers-rust]: ../../crates/reddb-client

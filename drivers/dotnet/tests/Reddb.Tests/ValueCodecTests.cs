@@ -155,7 +155,8 @@ public class ValueCodecTests
         {
             string path = Path.Combine(
                 dir.FullName,
-                "testdata",
+                "tests",
+                "fixtures",
                 "conformance",
                 "redwire",
                 "params",

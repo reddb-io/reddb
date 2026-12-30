@@ -26,7 +26,7 @@ CREATE TABLE events (
 ```
 
 The flag is stored in the `CollectionContract` (see
-[Collection Contract ADR](../architecture/collection-contract-adr.md))
+[Collection contract](../architecture/collection-contract-adr.md))
 and survives restart, backup, and replica sync.
 
 ## Semantics

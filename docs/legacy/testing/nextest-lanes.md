@@ -41,8 +41,9 @@ make test-nextest-lib
 
 ### e2e lane — integration-test binaries
 
-The top-level integration-test binaries (nextest filterset `kind(test)`): the
-`tests/*.rs` targets across the workspace, including the grouped harnesses.
+The nextest filter `kind(test)` selects integration-test binaries across the workspace.
+It runs crate-local `tests/*.rs` targets and the root package's explicit targets,
+including the [grouped harnesses](../../../tests/README.md) in `tests/grouped/`.
 
 ```sh
 cargo nextest run --workspace -E 'kind(test)'

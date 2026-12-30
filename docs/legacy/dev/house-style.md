@@ -4,13 +4,12 @@ RedDB follows a deliberately-scoped, correctness-first house style adapted from
 TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
 This page is a **summary and index** — the source of truth is
 [`STYLE.md`](https://github.com/reddb-io/reddb/blob/main/STYLE.md) at the repo
-root, and the rationale (including the rules we consciously rejected) is in
-**ADR 0056 — Adopt a TigerStyle-derived house style**. Read those before
-assuming a TigerBeetle rule applies here.
+root. The [exceptions below](#consciously-rejected) explain where RedDB differs
+from TigerBeetle.
 
 Design goals, in order: **safety, performance, developer experience.** These
 rules apply to **new and changed code**; match surrounding code when editing
-existing files (CLAUDE.md §3, Surgical Changes).
+existing files (see `AGENTS.md`, Surgical Changes).
 
 ## The rules at a glance
 
@@ -34,7 +33,7 @@ existing files (CLAUDE.md §3, Surgical Changes).
   `size` (count × unit) as distinct quantities. Show division intent
   (`div_ceil` / `div_floor`) and prefer checked conversions over silent `as`
   truncation on lengths and on-disk offsets.
-- **Performance is design-time first.** A PRD or ADR that changes the **data
+- **Performance is design-time first.** A design that changes the **data
   plane** (WAL, pager, query execution) must carry a one-line
   back-of-the-envelope sketch across network / disk / memory / CPU. Separate
   control plane from data plane, batch the data plane, and pool/reuse buffers
@@ -46,15 +45,11 @@ existing files (CLAUDE.md §3, Surgical Changes).
 
 ## Consciously rejected
 
-ADR 0056 records four TigerBeetle rules RedDB declined, with rationale, so a
-future contributor does not reintroduce them:
-
 - **Static allocation / no dynamic allocation after init** — rejected wholesale
   (RedDB has arbitrary collections, variable-size rows, growing B-trees); only
   the hot-path spirit ("don't allocate per operation") is adopted.
-- **Zero dependencies** — rejected as a literal rule; the defensible version
-  (data-path primitives and wire/file/crypto/JSON formats homed in-house) is
-  governed by ADR 0046 / ADR 0054, not re-codified here.
+- **Zero dependencies** — RedDB uses external libraries while keeping ownership
+  of its [file and protocol formats](monorepo-structure.md#fileprotocol-ownership-boundary).
 - **Avoid `usize`** — rejected; `usize` is the correct Rust type for indexing
   and lengths, and avoiding it would force truncating casts everywhere.
 - **Hard 70-line function limit** — rejected as a hard limit; adopted as a soft
@@ -78,6 +73,4 @@ warnings`):
 ## See also
 
 - `STYLE.md` (repo root) — the day-to-day rules, in full.
-- ADR 0056 — adopted subset, rejected rules, and enforcement.
-- ADR 0046 / ADR 0054 — the in-house data-path / format dependency stance.
-- `AGENTS.md` — points agents at both `STYLE.md` and ADR 0056.
+- `AGENTS.md` — repository guidelines for contributors and agents.

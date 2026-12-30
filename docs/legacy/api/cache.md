@@ -135,5 +135,5 @@ these routes do not add cluster-wide cache coherence.
 Verify the real remote driver against a built server:
 
 ```sh
-RED_BIN=/absolute/path/to/red node scripts/test-remote-cache.mjs
+RED_BIN=/absolute/path/to/red node tests/system/test-remote-cache.mjs
 ```
