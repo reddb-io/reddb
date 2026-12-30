@@ -58,6 +58,12 @@ impl BufferedPool {
                 .build()
         })
     }
+
+    pub(super) fn shutdown_timeout(mut self, timeout: Duration) {
+        if let Some(Ok(runtime)) = self.0.take() {
+            runtime.shutdown_timeout(timeout);
+        }
+    }
 }
 
 impl Drop for BufferedPool {

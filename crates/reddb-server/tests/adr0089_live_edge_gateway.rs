@@ -61,7 +61,7 @@ impl SwitchableProxy {
                 };
                 thread::spawn(move || {
                     let Ok(backend) =
-                        TcpStream::connect_timeout(&backend_addr, Duration::from_secs(5))
+                        connect_timeout_retry_eintr(backend_addr, Duration::from_secs(5))
                     else {
                         drop(client);
                         return;
@@ -117,8 +117,23 @@ impl Drop for SwitchableProxy {
     }
 }
 
+fn connect_timeout_retry_eintr(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    for tries in 0..16u8 {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted && tries + 1 < 16 => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "proxy connect interrupted repeatedly (EINTR)",
+    ))
+}
+
 struct ManagedHttpNode {
     addr: SocketAddr,
+    runtime: Option<RedDBRuntime>,
     handle: Option<StoppableHttpServer>,
 }
 
@@ -136,12 +151,13 @@ impl ManagedHttpNode {
     ) -> Self {
         let runtime = open_persistent_runtime_retry(db_path);
         let addr = listener.local_addr().expect("bound listener local addr");
-        let server = RedDBServer::new(runtime).with_edge_sync_config(config);
+        let server = RedDBServer::new(runtime.clone()).with_edge_sync_config(config);
         let handle = server.serve_in_background_stoppable_on(listener);
         drop(server);
 
         let node = Self {
             addr,
+            runtime: Some(runtime),
             handle: Some(handle),
         };
         node.wait_ready(expect_custody_key);
@@ -181,6 +197,10 @@ impl ManagedHttpNode {
                 .stop()
                 .expect("stoppable background HTTP server exited cleanly");
         }
+        if let Some(runtime) = self.runtime.take() {
+            let _ = runtime.graceful_shutdown(false);
+            drop(runtime);
+        }
         self.addr
     }
 }
@@ -189,6 +209,10 @@ impl Drop for ManagedHttpNode {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
             let _ = handle.stop();
+        }
+        if let Some(runtime) = self.runtime.take() {
+            let _ = runtime.graceful_shutdown(false);
+            drop(runtime);
         }
     }
 }
