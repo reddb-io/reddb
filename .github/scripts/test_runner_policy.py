@@ -685,31 +685,50 @@ npm() {
             digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
             (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
 
-            def prepare(tag, sha='release'):
-                mock = 'gh() { if [[ "$2" == */commits/* ]]; then echo release; else echo v1.2.3; fi; }\n'
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                                *args], cwd=root, text=True).strip()
+
+            git('init', '--quiet')
+            git('add', 'index.html')
+            tree = git('write-tree')
+            release = git('commit-tree', tree, '-m', 'Version packages')
+            merged = git('commit-tree', tree, '-p', release, '-m', 'Merge version PR')
+            (root / 'index.html').write_text('newer site')
+            git('add', 'index.html')
+            newer = git('commit-tree', git('write-tree'), '-p', merged, '-m', 'Update docs')
+
+            def prepare(tag, sha=release):
+                mock = """gh() {
+  if [[ "$2" != */commits/* ]]; then echo v1.2.3
+  elif [[ "$4" == .commit.tree.sha ]]; then git rev-parse "$TAG_SHA^{tree}"
+  else echo "$TAG_SHA"; fi
+}
+"""
                 return subprocess.run(['bash', '-ec', mock + step['run']],
                                       cwd=root, text=True, capture_output=True,
                                       env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag,
-                                           'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
+                                           'TAG_SHA': release, 'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
 
             result = prepare('')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             (root / 'outputs').unlink()
             (root / 'env').unlink()
-            result = prepare('v1.2.3')
-            self.assertEqual(result.returncode, 0, result.stderr)
             page = root / 'dist/docs/index.html'
-            self.assertEqual(page.read_text(), 'release site')
-            page.unlink()
-            result = prepare('v1.2.3', sha='newer-main')
+            for commit in (release, merged):
+                result = prepare('v1.2.3', sha=commit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(page.read_text(), 'release site')
+                page.unlink()
+            result = prepare('v1.2.3', sha=newer)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             self.assertIn('REDDB_SERVER_VERSION=1.2.3', (root / 'env').read_text())
-            self.assertNotEqual(prepare('v1.2.2', sha='newer-main').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.2', sha=newer).returncode, 0)
             (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
-            self.assertNotEqual(prepare('v1.2.3').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.3', sha=merged).returncode, 0)
             self.assertFalse(page.exists())
 
     def test_nano_pages_only_stages_a_matching_verified_image(self):
