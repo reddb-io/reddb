@@ -8,7 +8,7 @@ use std::sync::Arc;
 const ALIGNED_WAL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(target_os = "linux")]
-struct AlignedWalBuf {
+pub(crate) struct AlignedWalBuf {
     ptr: *mut u8,
     cap: usize,
 }
@@ -20,7 +20,7 @@ unsafe impl Send for AlignedWalBuf {}
 
 #[cfg(target_os = "linux")]
 impl AlignedWalBuf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ptr: std::ptr::null_mut(),
             cap: 0,
@@ -56,7 +56,7 @@ impl AlignedWalBuf {
         unsafe { Ok(std::slice::from_raw_parts_mut(self.ptr, len)) }
     }
 
-    fn copy_aligned(&mut self, bytes: &[u8]) -> io::Result<&[u8]> {
+    pub(crate) fn copy_aligned(&mut self, bytes: &[u8]) -> io::Result<&[u8]> {
         let len = bytes.len();
         debug_assert_eq!(len % reddb_file::WAL_DIRECT_MIN_SECTOR_BYTES, 0);
         if len == 0 {
@@ -71,7 +71,7 @@ impl AlignedWalBuf {
         }
     }
 
-    fn shrink_if_oversized(&mut self) {
+    pub(crate) fn shrink_if_oversized(&mut self) {
         if self.cap > ALIGNED_WAL_MAX_RETAINED_BYTES {
             self.free();
         }
@@ -112,7 +112,7 @@ fn o_direct_env_disabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn try_open_direct_dsync(
+pub(crate) fn try_open_direct_dsync(
     path: &Path,
     fs_profile: &reddb_file::FsProfile,
     file_len: u64,

@@ -340,8 +340,10 @@ struct CompactChangeHeader {
     operation: ChangeOperation,
     term: u64,
     lsn: u64,
+    range_id: Option<u64>,
     ownership_epoch: Option<u64>,
     has_metadata: bool,
+    is_op_dedup: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -370,6 +372,8 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     if cursor > rest.len() {
         return None;
     }
+    let is_op_dedup = &rest[39..cursor]
+        == reddb_wire::replication::change_record::OP_DEDUP_SYSTEM_COLLECTION.as_bytes();
     if (flags & BIN_FLAG_CUSTOM_KIND) != 0 {
         if cursor + 4 > rest.len() {
             return None;
@@ -380,12 +384,16 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
             return None;
         }
     }
-    if (flags & BIN_FLAG_RANGE_ID) != 0 {
-        cursor = cursor.checked_add(8)?;
-        if cursor > rest.len() {
+    let range_id = if (flags & BIN_FLAG_RANGE_ID) != 0 {
+        if cursor + 8 > rest.len() {
             return None;
         }
-    }
+        let id = u64::from_le_bytes(rest[cursor..cursor + 8].try_into().ok()?);
+        cursor += 8;
+        Some(id)
+    } else {
+        None
+    };
     let ownership_epoch = if (flags & BIN_FLAG_OWNERSHIP_EPOCH) != 0 {
         if cursor + 8 > rest.len() {
             return None;
@@ -410,8 +418,10 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
         operation: op,
         term,
         lsn,
+        range_id,
         ownership_epoch,
         has_metadata: (flags & BIN_FLAG_METADATA) != 0,
+        is_op_dedup,
     })
 }
 
@@ -554,7 +564,7 @@ impl ReplicaStageWalWorker {
             .name("reddb-replica-stage-wal".to_string())
             .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
-                const MAX_STAGE_COALESCE_RECORDS: usize = 512;
+                const MAX_STAGE_COALESCE_RECORDS: usize = 1_024;
                 let mut failed = false;
                 let mut worker_error: Option<String> = None;
                 let mut deferred_msg: Option<StageWalMsg> = None;
@@ -807,12 +817,18 @@ enum StageApplyMsg {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn stage_ends(start: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
+fn stage_ends(start: u64, batch_end: u64, records: &[(u64, Vec<u8>)], ends: &mut Vec<u64>) {
     let mut end = start;
-    ends.extend(records.iter().map(|(_, record)| {
+    let last_idx = records.len().saturating_sub(1);
+    for (idx, (_, record)) in records.iter().enumerate() {
         end += super::impl_primary_replica_file::staged_len(record);
-        end
-    }));
+        if idx == last_idx {
+            debug_assert!(end <= batch_end);
+            ends.push(batch_end);
+        } else {
+            ends.push(end);
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -846,7 +862,7 @@ impl PipelinedReplicaApplier {
             .name("reddb-replica-apply".to_string())
             .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
             .spawn(move || {
-                const MAX_COALESCED_RECORDS: usize = 512;
+                const MAX_COALESCED_RECORDS: usize = 1_024;
                 let mut current_applied = initial_applied_lsn;
                 let mut materialized_relay_lsn = initial_applied_lsn;
                 let mut has_buffered_relay = false;
@@ -998,9 +1014,6 @@ impl PipelinedReplicaApplier {
                             mut oldest_available_lsn,
                             mut bidi_ack_tx,
                         } => {
-                            const STAGE2_COALESCE_TARGET: usize = 64;
-                            const STAGE2_COALESCE_WAIT: std::time::Duration =
-                                std::time::Duration::from_millis(3);
                             let mut changes = match decode_batch(decoded_changes, &raw_records) {
                                 Ok(c) => c,
                                 Err(err) => {
@@ -1010,11 +1023,14 @@ impl PipelinedReplicaApplier {
                                 }
                             };
                             let mut ends = Vec::with_capacity(raw_records.len());
-                            stage_ends(stage_start_offset, &raw_records, &mut ends);
+                            stage_ends(
+                                stage_start_offset,
+                                stage_end_offset,
+                                &raw_records,
+                                &mut ends,
+                            );
                             let mut pending_drain = None;
                             let mut saw_shutdown = false;
-                            let coalesce_deadline =
-                                std::time::Instant::now() + STAGE2_COALESCE_WAIT;
                             while !failed && changes.len() < MAX_COALESCED_RECORDS {
                                 match rx.try_recv() {
                                     Ok(StageApplyMsg::Batch {
@@ -1040,7 +1056,9 @@ impl PipelinedReplicaApplier {
                                         }
                                         match decode_batch(more_decoded, &more_raw) {
                                             Ok(more_changes) => {
-                                                stage_ends(more_start, &more_raw, &mut ends);
+                                                stage_ends(
+                                                    more_start, more_end, &more_raw, &mut ends,
+                                                );
                                                 changes.extend(more_changes);
                                                 stage_end_offset = more_end;
                                                 primary_lsn = primary_lsn.max(more_primary);
@@ -1065,78 +1083,8 @@ impl PipelinedReplicaApplier {
                                         saw_shutdown = true;
                                         break;
                                     }
-                                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                                        let pending_max_lsn =
-                                            changes.last().map(|c| c.lsn).unwrap_or(0);
-                                        if changes.len() >= STAGE2_COALESCE_TARGET
-                                            || pending_max_lsn
-                                                >= runtime
-                                                    .inner
-                                                    .replica_watermark_signal
-                                                    .min_waited_lsn()
-                                        {
-                                            break;
-                                        }
-                                        let Some(remaining) = coalesce_deadline
-                                            .checked_duration_since(std::time::Instant::now())
-                                        else {
-                                            break;
-                                        };
-                                        match rx.recv_timeout(remaining) {
-                                            Ok(StageApplyMsg::Batch {
-                                                decoded_changes: more_decoded,
-                                                raw_records: more_raw,
-                                                stage_start_offset: more_start,
-                                                stage_end_offset: more_end,
-                                                primary_lsn: more_primary,
-                                                oldest_available_lsn: more_oldest,
-                                                bidi_ack_tx: more_ack,
-                                            }) => {
-                                                if more_start != stage_end_offset {
-                                                    deferred_msg = Some(StageApplyMsg::Batch {
-                                                        decoded_changes: more_decoded,
-                                                        raw_records: more_raw,
-                                                        stage_start_offset: more_start,
-                                                        stage_end_offset: more_end,
-                                                        primary_lsn: more_primary,
-                                                        oldest_available_lsn: more_oldest,
-                                                        bidi_ack_tx: more_ack,
-                                                    });
-                                                    break;
-                                                }
-                                                match decode_batch(more_decoded, &more_raw) {
-                                                    Ok(more_changes) => {
-                                                        stage_ends(
-                                                            more_start, &more_raw, &mut ends,
-                                                        );
-                                                        changes.extend(more_changes);
-                                                        stage_end_offset = more_end;
-                                                        primary_lsn = primary_lsn.max(more_primary);
-                                                        oldest_available_lsn =
-                                                            more_oldest.or(oldest_available_lsn);
-                                                        if more_ack.is_some() {
-                                                            bidi_ack_tx = more_ack;
-                                                        }
-                                                    }
-                                                    Err(err) => {
-                                                        failed = true;
-                                                        *worker_error.lock() = Some(err);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            Ok(StageApplyMsg::Drain(reply)) => {
-                                                pending_drain = Some(reply);
-                                                break;
-                                            }
-                                            Ok(StageApplyMsg::Shutdown) => {
-                                                saw_shutdown = true;
-                                                break;
-                                            }
-                                            Err(_) => break,
-                                        }
-                                    }
-                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                                    Err(std::sync::mpsc::TryRecvError::Empty)
+                                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                 }
                             }
                             let mut wave_start_offset = stage_start_offset;
@@ -3231,8 +3179,11 @@ mod tests {
                     operation: rec.operation,
                     term: rec.term,
                     lsn: rec.lsn,
+                    range_id: rec.range_id,
                     ownership_epoch: rec.ownership_epoch,
                     has_metadata: rec.metadata.is_some(),
+                    is_op_dedup: rec.collection
+                        == reddb_wire::replication::change_record::OP_DEDUP_SYSTEM_COLLECTION,
                 }
             );
             let legacy = rec.encode();
@@ -3471,6 +3422,153 @@ mod tests {
         let count = numbers(&promoted, "SELECT COUNT(*) AS n FROM notes WHERE n > 100");
         assert!(format!("{count:?}").contains("Integer(5)"), "{count:?}");
         assert_eq!(numbers(&promoted, ALL).len(), 5);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipelined_stage_wal_fast_path_activates_with_default_replica_range_authority() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::{CommitPolicy, ReplicationConfig};
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        // Verify peek_compact_change_header extracts range_id, ownership_epoch, and op_dedup.
+        let rec = ChangeRecord {
+            term: 2,
+            lsn: 7,
+            timestamp: 1_000,
+            operation: ChangeOperation::Insert,
+            collection: "items".into(),
+            entity_id: 1,
+            entity_kind: "row".into(),
+            range_id: Some(42),
+            ownership_epoch: Some(5),
+            ..Default::default()
+        };
+        let compact = rec.encode_compact();
+        let hdr = peek_compact_change_header(&compact).expect("peek compact header");
+        assert_eq!(hdr.operation, ChangeOperation::Insert);
+        assert_eq!(hdr.term, 2);
+        assert_eq!(hdr.lsn, 7);
+        assert_eq!(hdr.range_id, Some(42));
+        assert_eq!(hdr.ownership_epoch, Some(5));
+        assert!(!hdr.has_metadata);
+        assert!(!hdr.is_op_dedup);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let endpoint = format!("http://{addr}");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: addr.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+
+        let mut rep_cfg = ReplicationConfig::replica(endpoint.clone());
+        rep_cfg.poll_interval_ms = 25;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_replication(rep_cfg)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        // Confirm default primary-replica WriteGate exposes RangeAuthority with min_ownership_epoch >= 1
+        let auth = replica
+            .inner
+            .write_gate
+            .primary_replica_range_authority()
+            .expect("default replica exposes primary-replica range authority");
+        assert!(auth.min_ownership_epoch >= 1);
+
+        let replica_id = replica.resolve_replica_id();
+        let stage_path = replica
+            .replica_stage_wal_path(&replica_id)
+            .expect("stage wal path");
+        replica.start_replica_loop(endpoint.clone());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !primary.primary_replica_snapshots().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica registered with primary");
+
+        let p_writes = primary.clone();
+        let (ddl_lsn, head_lsn) = tokio::task::spawn_blocking(move || {
+            p_writes.exec("CREATE TABLE stage_fast (id INTEGER PRIMARY KEY, val TEXT)");
+            let ddl_lsn = p_writes.primary_logical_head_lsn();
+            p_writes
+                .enforce_commit_policy_for_policy(ddl_lsn, CommitPolicy::AckN(1))
+                .expect("ack_n=1 for DDL");
+            for i in 1..=20i64 {
+                p_writes.exec(&format!(
+                    "INSERT INTO stage_fast (id, val) VALUES ({i}, 'v-{i}')"
+                ));
+                let lsn = p_writes.primary_logical_head_lsn();
+                p_writes
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("ack_n=1 for DML");
+            }
+            (ddl_lsn, p_writes.primary_logical_head_lsn())
+        })
+        .await
+        .expect("primary writes");
+
+        let r_wait = replica.clone();
+        tokio::task::spawn_blocking(move || {
+            r_wait
+                .wait_for_lsn(head_lsn, Duration::from_secs(5))
+                .expect("wait_for_lsn runtime")
+                .expect("replica caught up to head_lsn");
+        })
+        .await
+        .expect("wait");
+
+        let staged =
+            super::impl_primary_replica_file::read_staged_wal_records_after(&stage_path, ddl_lsn)
+                .expect("read wal_stage.bin");
+        assert_eq!(
+            staged.len(),
+            20,
+            "all 20 plain DML inserts must flow through ReplicaStageWalWorker instead of non-pipelined fallback"
+        );
+        let pending_key = format!(
+            "replication.relay.pending.{}",
+            reddb_types::encoding::hex::encode(&replica_id)
+        );
+        let pending_bytes =
+            crate::replication::metadata::read(&replica.inner.db.snapshot().store(), &pending_key)
+                .expect("read pending relay metadata")
+                .expect("stage-backed bookmark present before seal threshold");
+        let bm = super::impl_primary_replica_file::StageRelayBookmark::decode(&pending_bytes)
+            .expect("pending relay entry must be a 56-byte RRP1 StageRelayBookmark");
+        assert_eq!(bm.start_lsn, ddl_lsn + 1);
+        assert_eq!(bm.end_lsn, head_lsn);
+        assert_eq!(bm.record_count, 20);
+
+        replica.stop_replica_loop();
+        server_task.abort();
     }
 }
 
@@ -4699,9 +4797,15 @@ impl RedDBRuntime {
                                     let mut decoded_legacy: Option<Vec<ChangeRecord>> = None;
                                     let mut eligible = true;
                                     for (idx, record) in chunk.records.iter().enumerate() {
-                                        let (is_plain, term, lsn, ownership_epoch) =
+                                        let (is_plain, term, lsn, range_id, ownership_epoch) =
                                             if let Some(hdr) =
-                                                peek_compact_change_header(&record.data)
+                                                peek_compact_change_header(&record.data).filter(
+                                                    |h| {
+                                                        !h.is_op_dedup
+                                                            && h.operation
+                                                                != ChangeOperation::Transaction
+                                                    },
+                                                )
                                             {
                                                 if let Some(ref mut prev_decoded) = decoded_legacy {
                                                     let Ok(change) =
@@ -4717,10 +4821,14 @@ impl RedDBRuntime {
                                                     ChangeOperation::Insert
                                                         | ChangeOperation::Update
                                                         | ChangeOperation::Delete
-                                                ) || (hdr.operation
-                                                    == ChangeOperation::Transaction
-                                                    && !hdr.has_metadata);
-                                                (plain, hdr.term, hdr.lsn, hdr.ownership_epoch)
+                                                );
+                                                (
+                                                    plain,
+                                                    hdr.term,
+                                                    hdr.lsn,
+                                                    hdr.range_id,
+                                                    hdr.ownership_epoch,
+                                                )
                                             } else {
                                                 let Ok(change) = ChangeRecord::decode(&record.data)
                                                 else {
@@ -4744,11 +4852,14 @@ impl RedDBRuntime {
                                                     }
                                                     decoded_legacy = Some(prev);
                                                 }
-                                                let plain = is_plain_dml_change(&change);
+                                                let plain = is_plain_dml_change(&change)
+                                                    && change.collection
+                                                        != reddb_wire::replication::change_record::OP_DEDUP_SYSTEM_COLLECTION;
                                                 let hdr = (
                                                     plain,
                                                     change.term,
                                                     change.lsn,
+                                                    change.range_id,
                                                     change.ownership_epoch,
                                                 );
                                                 if let Some(ref mut list) = decoded_legacy {
@@ -4759,9 +4870,11 @@ impl RedDBRuntime {
                                         let contiguous = lsn == expected_lsn.saturating_add(1);
                                         let term_ok = term >= current_term;
                                         let auth_ok = range_authority.as_ref().is_none_or(|auth| {
-                                            term >= auth.min_term
-                                                && ownership_epoch.unwrap_or(0)
-                                                    >= auth.min_ownership_epoch
+                                            range_id != Some(auth.range_id)
+                                                || (term >= auth.min_term
+                                                    && ownership_epoch.is_none_or(|epoch| {
+                                                        epoch >= auth.min_ownership_epoch
+                                                    }))
                                         });
                                         if !is_plain || !contiguous || !term_ok || !auth_ok {
                                             eligible = false;
