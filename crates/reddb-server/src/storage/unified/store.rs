@@ -672,6 +672,8 @@ struct ConfigReads {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
+mod op_dedup_store;
+pub(crate) use op_dedup_store::OP_DEDUP_COLLECTION;
 pub(crate) mod publication_fence;
 mod range_cursor;
 pub(crate) use range_cursor::RangeCursor;
