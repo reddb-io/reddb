@@ -799,6 +799,7 @@ for (const [channel, root] of Object.entries({
 set -eu
 VERSION=1.2.3
 platform_package=@reddb-io/red-win32-x64
+addon_package=@reddb-io/red-addon-win32-x64
 sleep() { SECONDS=$((SECONDS + $1)); }
 npm() {
   echo "$consumer" >> attempts
@@ -808,8 +809,8 @@ npm() {
   fi
   # npm can report success while omitting the optional addon.
   if (( install_attempt == 5 )); then
-    mkdir -p "$consumer/node_modules/$platform_package"
-    touch "$consumer/node_modules/$platform_package/reddb.node"
+    mkdir -p "$consumer/node_modules/$addon_package"
+    touch "$consumer/node_modules/$addon_package/reddb.node"
   fi
 }
 """

@@ -42,7 +42,8 @@ registry mirror, and offline once the packages are cached. Don't install with
 
 ### In-process engine
 
-On platforms whose package includes `reddb.node`, `connect('memory://')` and
+On platforms with a native addon package (`@reddb-io/red-addon-linux-x64`,
+`-linux-arm64`, `-darwin-arm64`, `-win32-x64`), `connect('memory://')` and
 `connect('file://...')` run the engine **inside your process** — no subprocess,
 same API and transaction semantics. Elsewhere (and when you pass
 `options.binary`) the SDK spawns `red rpc --stdio` as before. Set
