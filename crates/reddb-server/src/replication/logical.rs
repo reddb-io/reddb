@@ -1675,10 +1675,7 @@ impl LogicalChangeApplier {
         }
         let mut ids: Vec<_> = records.iter().map(|r| EntityId::new(r.entity_id)).collect();
         ids.sort_unstable_by_key(|id| id.raw());
-        if ids.windows(2).any(|pair| pair[0] == pair[1])
-            || manager.has_deleted_rows()
-            || (manager.has_backing() && ids.iter().any(|&id| manager.backing_row_is_removed(id)))
-        {
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
             return Ok(None);
         }
         let mut existing = false;
@@ -1697,7 +1694,9 @@ impl LogicalChangeApplier {
                 (
                     segment.live_entity_count(),
                     segment.memory_bytes() as usize,
-                    segment.should_seal(limits) || segment.idle_secs() >= config.idle_seal_secs,
+                    segment.tombstone_count() != 0
+                        || segment.should_seal(limits)
+                        || segment.idle_secs() >= config.idle_seal_secs,
                 )
             })
             .unwrap_or_default();
@@ -3010,7 +3009,11 @@ mod tests {
                 .index_store_ref()
                 .hash_lookup("users", "users_id", &2i64.to_le_bytes())
                 .unwrap();
-            assert_eq!(candidates.len(), usize::from(rows > 0));
+            if rows == 0 {
+                assert!(candidates.is_empty());
+            } else {
+                assert_eq!(&*candidates, &[EntityId::new(start + 2)]);
+            }
             assert!(rt
                 .index_store_ref()
                 .list_indices("users")
@@ -3018,17 +3021,17 @@ mod tests {
                 .any(|idx| idx.name == "users_id"));
         };
         let applier = LogicalChangeApplier::new(0);
-        let mut retained = None;
+        let mut retained = Vec::new();
         let mut publish = |actions| {
-            if retained.is_none() {
-                let (snapshot, guard) = receiver.snapshot_manager().fresh_retained_snapshot();
+            let (snapshot, guard) = receiver.snapshot_manager().fresh_retained_snapshot();
+            for record in &wave {
                 let row = store
-                    .try_get("users", EntityId::new(start + 2), usize::MAX)
+                    .try_get("users", EntityId::new(record.entity_id), usize::MAX)
                     .unwrap()
                     .unwrap();
                 assert!(!snapshot.sees(row.xmin, row.xmax));
-                retained = Some((snapshot, guard));
             }
+            retained.push((snapshot, guard));
             store
                 .publish_replica_control_with_wal(
                     &[],
@@ -3058,20 +3061,26 @@ mod tests {
             4
         );
         assert_eq!(applier.last_applied_lsn(), 4);
-        assert!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed) > 0);
-        let (snapshot, guard) = retained.unwrap();
+        let attempts = 1 + u64::from(refuse_first);
+        assert_eq!(
+            applier.metrics.bulk_insert_waves.load(Ordering::Relaxed),
+            attempts
+        );
+        assert_eq!(retained.len() as u64, attempts);
         for record in &wave {
             let row = store
                 .try_get("users", EntityId::new(record.entity_id), usize::MAX)
                 .unwrap()
                 .unwrap();
-            assert!(!snapshot.sees(row.xmin, row.xmax));
+            for (snapshot, _) in &retained {
+                assert!(!snapshot.sees(row.xmin, row.xmax));
+            }
             assert!(receiver
                 .snapshot_manager()
                 .fresh_read_snapshot()
                 .sees(row.xmin, row.xmax));
         }
-        drop(guard);
+        drop(retained);
         check(&receiver, 4);
         drop(store);
         drop(db);
