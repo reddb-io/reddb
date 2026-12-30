@@ -75,6 +75,7 @@ pub(super) fn bound_exploratory_select(
     use crate::runtime::query_request::ParamValue;
     use reddb_rql::{Lexer, Token};
     const CAP: u64 = crate::runtime::ask_pipeline::DEFAULT_ROW_CAP as u64;
+    const DEFAULT_SAMPLE: u64 = 10;
     let outer_limit = |sql: &str| {
         let parsed = reddb_rql::parser::parse(sql)
             .map_err(|err| RedDBError::Query(format!("Invalid ASK exploration: {err}")))?;
@@ -147,12 +148,15 @@ pub(super) fn bound_exploratory_select(
             break;
         }
     }
-    if let Some(range) = replacement {
+    let requested = if let Some(range) = replacement {
         sql.replace_range(range, &CAP.to_string());
+        CAP
     } else {
-        sql.push_str(&format!("\nLIMIT {CAP}"));
-    }
-    if outer_limit(&sql)? != Some((Some(CAP), None)) {
+        let sample = DEFAULT_SAMPLE.min(CAP);
+        sql.push_str(&format!("\nLIMIT {sample}"));
+        sample
+    };
+    if outer_limit(&sql)? != Some((Some(requested), None)) {
         return Err(invalid_limit());
     }
     Ok(sql)
