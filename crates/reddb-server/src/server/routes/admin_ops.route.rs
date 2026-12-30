@@ -242,6 +242,13 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_range_restore,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.recovery.strict",
+        RouteMethod::Post,
+        "/cluster/recovery/strict",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/recovery/strict"),
+        admin_cluster_recovery_strict,
+    ),
+    RouteEntry::with_aliases(
         "admin.cluster.tiering.policy",
         RouteMethod::Post,
         "/cluster/tiering/policy",
@@ -1412,6 +1419,107 @@ fn admin_cluster_range_restore(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct StrictRecoveryHttpBody {
+    collection: String,
+    range_id: u64,
+    #[serde(default)]
+    allow_data_loss_override: bool,
+    #[serde(default)]
+    target_node_id: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+fn strict_recovery_json_response(
+    status: u16,
+    response: &crate::cluster::live_coordinator::strict_recovery::StrictRecoveryResponse,
+) -> HttpResponse {
+    match serde_json::to_vec(response) {
+        Ok(body) => HttpResponse {
+            status,
+            body: body.into(),
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+        },
+        Err(err) => json_error_code(
+            500,
+            "strict_recovery_failed",
+            format!("failed to serialize strict recovery response: {err}"),
+        ),
+    }
+}
+
+fn admin_cluster_recovery_strict(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    use crate::cluster::live_coordinator::strict_recovery::{
+        StrictRecoveryError, StrictRecoveryRequest,
+    };
+
+    let parsed: StrictRecoveryHttpBody = match serde_json::from_slice(req.body) {
+        Ok(body) => body,
+        Err(err) => {
+            return Some(json_error_code(
+                400,
+                "invalid_strict_recovery_request",
+                format!("invalid JSON body: {err}"),
+            ));
+        }
+    };
+
+    let collection = parsed.collection.trim().to_owned();
+    if collection.is_empty() || parsed.range_id == 0 {
+        return Some(json_error_code(
+            400,
+            "invalid_strict_recovery_request",
+            "strict recovery requires a non-empty `collection` and `range_id` > 0",
+        ));
+    }
+
+    let target_node_id = parsed
+        .target_node_id
+        .map(|node_id| node_id.trim().to_owned())
+        .filter(|node_id| !node_id.is_empty());
+    let reason = parsed.reason.trim().to_owned();
+
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+
+    let recovery_request = StrictRecoveryRequest {
+        collection,
+        range_id: parsed.range_id,
+        allow_data_loss_override: parsed.allow_data_loss_override,
+        target_node_id,
+        reason,
+    };
+
+    Some(
+        match coord.execute_manual_strict_recovery(recovery_request) {
+            Ok(response) => strict_recovery_json_response(200, &response),
+            Err(StrictRecoveryError::InvalidInput(msg)) => {
+                json_error_code(400, "invalid_strict_recovery_request", msg)
+            }
+            Err(StrictRecoveryError::NotFound(msg)) => json_error_code(404, "range_not_found", msg),
+            Err(StrictRecoveryError::RequiresOverride(response)) => {
+                strict_recovery_json_response(409, &response)
+            }
+            Err(StrictRecoveryError::Unavailable(msg)) => {
+                json_error_code(503, "cluster_unavailable", msg)
+            }
+            Err(StrictRecoveryError::Internal(msg)) => {
+                json_error_code(500, "strict_recovery_failed", msg)
+            }
+        },
+    )
+}
+
 fn admin_cluster_tiering_policy(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -2209,6 +2317,229 @@ mod placement_advice_route_tests {
                     .get("code")
                     .and_then(serde_json::Value::as_str),
                 Some("cluster_unavailable")
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod admin_cluster_recovery_strict_tests {
+    use super::{ADMIN_SURFACES, ADMIN_TOKEN_MIDDLEWARE};
+    use crate::api::RedDBOptions;
+    use crate::auth::{AuthConfig, AuthStore, Role};
+    use crate::runtime::RedDBRuntime;
+    use crate::server::route_catalog::{RouteAuth, RouteMethod};
+    use crate::server::transport::HttpRequest;
+    use crate::server::RedDBServer;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct AdminTokenEnvGuard {
+        name: &'static str,
+        previous: Option<String>,
+    }
+
+    impl AdminTokenEnvGuard {
+        fn unset(name: &'static str) -> Self {
+            let previous = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for AdminTokenEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn standalone_server() -> RedDBServer {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        RedDBServer::new(runtime)
+    }
+
+    fn request(method: &str, path: &str, body: &[u8], bearer: Option<&str>) -> HttpRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        if let Some(token) = bearer {
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: BTreeMap::new(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    fn parse_json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).expect("valid JSON response body")
+    }
+
+    #[test]
+    fn strict_recovery_route_is_registered_with_v1_alias_and_admin_metadata() {
+        let catalog = crate::server::discovered_route_catalog();
+        let matched = catalog
+            .find(RouteMethod::Post, "/cluster/recovery/strict")
+            .expect("admin.cluster.recovery.strict route must be registered");
+
+        assert_eq!(matched.spec.id, "admin.cluster.recovery.strict");
+        assert_eq!(matched.spec.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(matched.spec.surfaces, ADMIN_SURFACES);
+        assert_eq!(matched.spec.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert!(matched.spec.handler.is_some());
+        assert_eq!(
+            catalog.resolve_alias(RouteMethod::Post, "/v1/admin/cluster/recovery/strict"),
+            Some("/cluster/recovery/strict".to_string())
+        );
+    }
+
+    #[test]
+    fn strict_recovery_rejects_invalid_json_and_invalid_fields_with_400() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let server = standalone_server();
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            for payload in [
+                b"".as_slice(),
+                b"{not json".as_slice(),
+                br#"{"collection":"","range_id":1}"#.as_slice(),
+                br#"{"collection":"   ","range_id":1}"#.as_slice(),
+                br#"{"collection":"orders","range_id":0}"#.as_slice(),
+            ] {
+                let response = server.route(request("POST", path, payload, None));
+                assert_eq!(response.status, 400, "path={path} payload={payload:?}");
+                let json = parse_json(&response.body);
+                assert_eq!(
+                    json.get("ok").and_then(serde_json::Value::as_bool),
+                    Some(false)
+                );
+                assert_eq!(
+                    json.get("code").and_then(serde_json::Value::as_str),
+                    Some("invalid_strict_recovery_request")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_recovery_returns_503_when_cluster_coordinator_is_inactive() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let server = standalone_server();
+        let body = br#"{"collection":"orders","range_id":7,"allow_data_loss_override":false,"target_node_id":"node-b","reason":"region-a outage"}"#;
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            let response = server.route(request("POST", path, body, None));
+            assert_eq!(response.status, 503, "path={path}");
+            let json = parse_json(&response.body);
+            assert_eq!(
+                json.get("ok").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                json.get("code").and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            let response = server.route(request("GET", path, b"", None));
+            assert_eq!(response.status, 405, "GET {path} must return 405");
+        }
+    }
+
+    #[test]
+    fn strict_recovery_requires_platform_admin_when_auth_is_enabled() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        store
+            .create_user("boss", "pw", Role::Admin)
+            .expect("platform admin");
+        store
+            .create_user("reader", "pw", Role::Read)
+            .expect("reader");
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", Role::Admin)
+            .expect("tenant admin");
+        let boss = store
+            .create_api_key("boss", "k", Role::Admin)
+            .expect("platform admin key")
+            .key;
+        let reader = store
+            .create_api_key("reader", "k", Role::Read)
+            .expect("reader key")
+            .key;
+        let tenant_admin = store
+            .create_api_key_in_tenant(Some("acme"), "tenant_admin", "k", Role::Admin)
+            .expect("tenant admin key")
+            .key;
+
+        let server = RedDBServer::new(runtime).with_auth(store);
+        let body = br#"{"collection":"orders","range_id":1,"reason":"dr drill"}"#;
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            assert_eq!(
+                server.route(request("POST", path, body, None)).status,
+                401,
+                "anonymous caller must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&reader)))
+                    .status,
+                401,
+                "reader must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&tenant_admin)))
+                    .status,
+                403,
+                "tenant admin must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&boss)))
+                    .status,
+                503,
+                "platform admin must pass auth and reach standalone 503 on {path}"
             );
         }
     }

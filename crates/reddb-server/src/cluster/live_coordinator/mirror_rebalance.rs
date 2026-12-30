@@ -148,12 +148,11 @@ impl RangeWriteState {
         }
     }
 
-    pub(super) fn targets(
+    pub(super) fn check_transfer_fence(
         &mut self,
         coord: &LiveClusterCoordinator,
         range: &RangeOwnership,
-        policy: CommitPolicy,
-    ) -> RedDBResult<(Vec<String>, usize)> {
+    ) -> RedDBResult<()> {
         if let Some((version, last)) = &mut self.handoff {
             if range.version().value() <= *version {
                 if range.version().value() == *version
@@ -178,6 +177,16 @@ impl RangeWriteState {
             }
             self.transfer_draining = None;
         }
+        Ok(())
+    }
+
+    pub(super) fn targets(
+        &mut self,
+        coord: &LiveClusterCoordinator,
+        range: &RangeOwnership,
+        policy: CommitPolicy,
+    ) -> RedDBResult<(Vec<String>, usize)> {
+        self.check_transfer_fence(coord, range)?;
         let peers = coord.peers.read();
         let mut addrs: Vec<String> = Vec::with_capacity(range.hot_mirror_replicas().len());
         for id in range.hot_mirror_replicas() {
