@@ -123,6 +123,8 @@ mod caller_rights_tests;
 mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
+mod voter_ops;
+pub use voter_ops::VoterStatusReport;
 mod wal_recovery;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
@@ -3976,16 +3978,27 @@ impl LiveClusterCoordinator {
         // deletion is safe only against its final placement, never an old epoch.
         let mut evictions = Evictions::new();
         let mut max_applied = already;
+        let mut saw_membership_change = false;
         for entry in entries {
             if entry.index <= already || entry.index > commit_index {
                 continue;
             }
-            if entry.kind == DurableControlPlaneKind::OwnershipTransition {
-                if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload) {
-                    self.apply_catalog_change(event, &mut evictions);
+            match entry.kind {
+                DurableControlPlaneKind::OwnershipTransition => {
+                    if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload)
+                    {
+                        self.apply_catalog_change(event, &mut evictions);
+                    }
                 }
+                DurableControlPlaneKind::MembershipChange => {
+                    saw_membership_change = true;
+                }
+                DurableControlPlaneKind::LeaderConfiguration => {}
             }
             max_applied = max_applied.max(entry.index);
+        }
+        if saw_membership_change {
+            self.supervisor.sync_voter_config_from_log();
         }
         self.schedule_evictions(evictions);
         self.applied_cp_index.store(max_applied, Ordering::Release);
