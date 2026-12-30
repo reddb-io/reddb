@@ -1303,7 +1303,14 @@ impl LogicalChangeApplier {
                     indexed_collections.as_slice(),
                 ) {
                     if self
-                        .try_apply_replica_inserts(db, rt, &to_apply, *has_indexes, &mut undo)
+                        .try_apply_replica_inserts(
+                            db,
+                            rt,
+                            &to_apply,
+                            *has_indexes,
+                            &mut undo,
+                            &mut tx_xids,
+                        )
                         .map_err(|source| LogicalApplyError::Apply {
                             lsn: last_rec.lsn,
                             source,
@@ -1565,19 +1572,80 @@ impl LogicalChangeApplier {
         Self::apply_member_inner(db, record, metrics, None, None, None, None)
     }
 
-    fn try_apply_replica_inserts(
-        &self,
-        db: &RedDB,
-        runtime: &crate::RedDBRuntime,
+    fn decode_replica_inserts(
         records: &[&ChangeRecord],
-        has_indexes: bool,
-        undo: &mut ReplayUndo,
-    ) -> RedDBResult<bool> {
+        schema: &[String],
+        format_version: u32,
+        budget: usize,
+    ) -> Option<(Vec<UnifiedEntity>, usize)> {
+        use reddb_types::Value;
+
+        let mut rows = Vec::with_capacity(records.len());
+        let mut payload_bytes = 0usize;
+        let mut resident_bytes = 0usize;
+        let mut types = Vec::with_capacity(schema.len());
+        for record in records {
+            let bytes = record.entity_bytes.as_ref()?;
+            payload_bytes = payload_bytes.saturating_add(bytes.len());
+            if payload_bytes > budget {
+                return None;
+            }
+            let row = UnifiedStore::deserialize_entity(bytes, format_version).ok()?;
+            let EntityKind::TableRow { table, row_id } = &row.kind else {
+                return None;
+            };
+            let fields = row.data.as_row()?.named.as_ref()?;
+            if table.as_ref() != record.collection
+                || *row_id == 0
+                || row.id.raw() != record.entity_id
+                || row.logical_id() != row.id
+                || row.xmax != 0
+                || row.branch_version().is_some()
+                || !row.cross_refs().is_empty()
+                || fields.len() != schema.len()
+                || !row.embeddings().is_empty()
+            {
+                return None;
+            }
+            for (index, column) in schema.iter().enumerate() {
+                let value = fields.get(column)?;
+                if rows.is_empty() {
+                    if !matches!(
+                        value,
+                        Value::Integer(_)
+                            | Value::UnsignedInteger(_)
+                            | Value::Text(_)
+                            | Value::Boolean(_)
+                    ) {
+                        return None;
+                    }
+                    types.push(std::mem::discriminant(value));
+                } else if std::mem::discriminant(value) != types[index] {
+                    return None;
+                }
+            }
+            resident_bytes = resident_bytes
+                .saturating_add(reddb_engine::storage::memory_size::entity_bytes(&row));
+            if resident_bytes > budget {
+                return None;
+            }
+            rows.push(row);
+        }
+        Some((rows, payload_bytes))
+    }
+
+    fn fresh_replica_inserts(
+        db: &RedDB,
+        records: &[&ChangeRecord],
+    ) -> RedDBResult<Option<(Vec<UnifiedEntity>, usize)>> {
+        use reddb_engine::storage::segment::UnifiedSegment;
+
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         let [first, _, ..] = records else {
-            return Ok(false);
+            return Ok(None);
         };
         let collection = first.collection.as_str();
-        if !undo.track_insertions
+        if records.len() > 1_024
             || db.options().read_only
             || collection.starts_with("red.")
             || collection.starts_with("red_")
@@ -1592,18 +1660,18 @@ impl LogicalChangeApplier {
             })
             || db.hypertables().get(collection).is_some()
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let store = db.store();
         let Some(manager) = store.get_collection(collection) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(schema) = manager.column_schema() else {
-            return Ok(false);
+            return Ok(None);
         };
         if store.context_index().is_collection_enabled(collection) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut ids: Vec<_> = records.iter().map(|r| EntityId::new(r.entity_id)).collect();
         ids.sort_unstable_by_key(|id| id.raw());
@@ -1611,7 +1679,7 @@ impl LogicalChangeApplier {
             || manager.has_deleted_rows()
             || (manager.has_backing() && ids.iter().any(|&id| manager.backing_row_is_removed(id)))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let mut existing = false;
         manager.try_for_each_sorted_id(&ids, usize::MAX, |_, _| {
@@ -1619,44 +1687,56 @@ impl LogicalChangeApplier {
             false
         })?;
         if existing {
+            return Ok(None);
+        }
+
+        let config = manager.config();
+        let limits = &config.segment_config;
+        let (count, bytes, seal) = manager
+            .with_growing_read(|segment| {
+                (
+                    segment.live_entity_count(),
+                    segment.memory_bytes() as usize,
+                    segment.should_seal(limits) || segment.idle_secs() >= config.idle_seal_secs,
+                )
+            })
+            .unwrap_or_default();
+        if seal || records.len() > limits.max_entities.saturating_sub(count) {
+            return Ok(None);
+        }
+        let budget = MAX_BATCH_BYTES.min(limits.max_bytes.saturating_sub(bytes));
+        Ok(Self::decode_replica_inserts(
+            records,
+            &schema,
+            store.format_version(),
+            budget,
+        ))
+    }
+
+    fn try_apply_replica_inserts(
+        &self,
+        db: &RedDB,
+        runtime: &crate::RedDBRuntime,
+        records: &[&ChangeRecord],
+        has_indexes: bool,
+        undo: &mut ReplayUndo,
+        tx_xids: &mut Vec<u64>,
+    ) -> RedDBResult<bool> {
+        if !undo.track_insertions {
             return Ok(false);
         }
-
-        let mut rows = Vec::with_capacity(records.len());
-        let mut payload_bytes = 0;
-        for record in records {
-            let Some(bytes) = &record.entity_bytes else {
-                return Ok(false);
-            };
-            let Ok(row) = UnifiedStore::deserialize_entity(bytes, store.format_version()) else {
-                return Ok(false);
-            };
-            let EntityKind::TableRow { table, row_id } = &row.kind else {
-                return Ok(false);
-            };
-            let Some(fields) = row.data.as_row().and_then(|row| row.named.as_ref()) else {
-                return Ok(false);
-            };
-            if table.as_ref() != collection
-                || *row_id == 0
-                || row.id.raw() != record.entity_id
-                || row.logical_id() != row.id
-                || row.xmax != 0
-                || row.branch_version().is_some()
-                || !row.cross_refs().is_empty()
-                || fields.len() != schema.len()
-                || !schema.iter().all(|column| fields.contains_key(column))
-            {
-                return Ok(false);
-            }
-            payload_bytes += bytes.len() as u64;
-            rows.push(row);
-        }
-
-        let snapshots = runtime.snapshot_manager();
+        let store = db.store();
+        let Some(snapshots) = store.snapshot_manager.get() else {
+            return Ok(false);
+        };
+        let Some((mut rows, payload_bytes)) = Self::fresh_replica_inserts(db, records)? else {
+            return Ok(false);
+        };
+        let collection = records[0].collection.as_str();
+        let xid = snapshots.begin();
+        tx_xids.push(xid);
         for row in &mut rows {
-            row.set_xmin(row.xmin.max(snapshots.allocate_replayed_xid()));
-            snapshots.observe_committed_xid(row.max_transaction_id());
+            row.set_xmin(xid);
         }
         let indexed = has_indexes.then(|| rows.clone());
         store.bulk_insert(collection, rows)?;
@@ -1680,7 +1760,7 @@ impl LogicalChangeApplier {
             .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .bytes_applied_total
-            .fetch_add(payload_bytes, Ordering::Relaxed);
+            .fetch_add(payload_bytes as u64, Ordering::Relaxed);
         self.metrics
             .records_applied_total
             .fetch_add(records.len() as u64, Ordering::Relaxed);
@@ -2833,7 +2913,45 @@ mod tests {
     }
 
     #[test]
-    fn replica_inserts_publish_indexed_rows_and_progress_together_after_retry() {
+    fn replica_batch_rejects_incomparable_columns_and_oversized_rows() {
+        let db = crate::RedDBRuntime::in_memory().unwrap();
+        let version = db.db().store().format_version();
+        let insert = |id, value| {
+            let mut row = table_row_entity(id);
+            row.data = EntityData::Row(RowData::with_names(vec![value], vec!["id".to_owned()]));
+            change_record_from_entity(
+                id,
+                100,
+                ChangeOperation::Insert,
+                "users",
+                "row",
+                &row,
+                version,
+                None,
+            )
+        };
+        let fits = |left, right, budget| {
+            LogicalChangeApplier::decode_replica_inserts(
+                &[&insert(1, left), &insert(2, right)],
+                &["id".to_owned()],
+                version,
+                budget,
+            )
+            .is_some()
+        };
+        assert!(fits(Value::Integer(1), Value::Integer(2), 4096));
+        assert!(!fits(Value::Integer(1), Value::Integer(2), 1));
+        assert!(!fits(Value::Integer(1), Value::text("2"), 4096));
+        assert!(!fits(Value::Float(f64::NAN), Value::Float(9.0), 4096));
+    }
+
+    #[test]
+    fn replica_inserts_publish_indexed_rows_and_progress_together() {
+        check_replica_inserts(false);
+        check_replica_inserts(true);
+    }
+
+    fn check_replica_inserts(refuse_first: bool) {
         use crate::replication::ReplicationConfig;
         use crate::{RedDBOptions, RedDBRuntime};
 
@@ -2888,6 +3006,11 @@ mod tests {
                     .len(),
                 usize::from(rows > 0)
             );
+            let candidates = rt
+                .index_store_ref()
+                .hash_lookup("users", "users_id", &2i64.to_le_bytes())
+                .unwrap();
+            assert_eq!(candidates.len(), usize::from(rows > 0));
             assert!(rt
                 .index_store_ref()
                 .list_indices("users")
@@ -2895,7 +3018,17 @@ mod tests {
                 .any(|idx| idx.name == "users_id"));
         };
         let applier = LogicalChangeApplier::new(0);
+        let mut retained = None;
         let mut publish = |actions| {
+            if retained.is_none() {
+                let (snapshot, guard) = receiver.snapshot_manager().fresh_retained_snapshot();
+                let row = store
+                    .try_get("users", EntityId::new(start + 2), usize::MAX)
+                    .unwrap()
+                    .unwrap();
+                assert!(!snapshot.sees(row.xmin, row.xmax));
+                retained = Some((snapshot, guard));
+            }
             store
                 .publish_replica_control_with_wal(
                     &[],
@@ -2904,18 +3037,20 @@ mod tests {
                 )
                 .map_err(RedDBError::from)
         };
-        let before = receiver.current_durable_logical_lsn();
-        store
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        applier
-            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
-            .expect_err("refuse cursor publication");
-        assert!(!store.test_fail_deferred_wal_append.load(Ordering::Acquire));
-        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 1);
-        assert_eq!(applier.last_applied_lsn(), 0);
-        assert_eq!(receiver.current_durable_logical_lsn(), before);
-        check(&receiver, 0);
+        if refuse_first {
+            let before = receiver.current_durable_logical_lsn();
+            store
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            applier
+                .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+                .expect_err("refuse cursor publication");
+            assert!(!store.test_fail_deferred_wal_append.load(Ordering::Acquire));
+            assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 1);
+            assert_eq!(applier.last_applied_lsn(), 0);
+            assert_eq!(receiver.current_durable_logical_lsn(), before);
+            check(&receiver, 0);
+        }
         assert_eq!(
             applier
                 .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
@@ -2923,6 +3058,20 @@ mod tests {
             4
         );
         assert_eq!(applier.last_applied_lsn(), 4);
+        assert!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed) > 0);
+        let (snapshot, guard) = retained.unwrap();
+        for record in &wave {
+            let row = store
+                .try_get("users", EntityId::new(record.entity_id), usize::MAX)
+                .unwrap()
+                .unwrap();
+            assert!(!snapshot.sees(row.xmin, row.xmax));
+            assert!(receiver
+                .snapshot_manager()
+                .fresh_read_snapshot()
+                .sees(row.xmin, row.xmax));
+        }
+        drop(guard);
         check(&receiver, 4);
         drop(store);
         drop(db);
