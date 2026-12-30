@@ -267,6 +267,34 @@ for (const trial of ['true', 'false']) {
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64',
+                         'Exercise GNU ELF packaging on Linux x64')
+    def test_strip_preserves_linux_loader_metadata(self):
+        jobs = RELEASE['jobs']
+        native = next(s['run'] for s in jobs['build']['steps'] if s.get('name') == 'Strip (Linux native)')
+        addon = next(s['run'] for s in jobs['build-addon']['steps'] if s.get('name', '').startswith('Build Node addon'))
+        addon_strip, = (line for line in addon.splitlines() if line.strip().startswith('strip '))
+        target = 'x86_64-unknown-linux-gnu'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / 'target' / target / 'release'
+            release.mkdir(parents=True)
+            module = root / 'fixture.node'
+            for path in (release / 'red', release / 'red_client', module):
+                flags = ['-shared', '-fPIC'] if path == module else []
+                subprocess.run(['cc', *flags, '-Wl,-z,ibt,-z,relro,--build-id', '-x', 'c', '-', '-o', path],
+                               input='int main(void) { return 0; }', text=True, check=True)
+            subprocess.run(['bash', '-ec', native.replace('${{ matrix.target }}', target)], cwd=root, check=True)
+            subprocess.run(['bash', '-ec', addon_strip], cwd=root, env={**os.environ, 'OUT': str(module)}, check=True)
+            for path in (release / 'red', release / 'red_client', module):
+                with self.subTest(binary=path.name):
+                    headers = subprocess.check_output(['readelf', '-WlnS', path], text=True)
+                    self.assertIn('NT_GNU_PROPERTY_TYPE_0', headers)
+                    self.assertIn('GNU_RELRO', headers)
+                    self.assertNotIn('.symtab', headers)
+                    if path != module:
+                        subprocess.run([path], check=True)
+
     def test_trial_checks_both_server_copies_around_stripping(self):
         steps = RELEASE['jobs']['build']['steps']
         names = [step.get('name') for step in steps]
@@ -444,6 +472,24 @@ for (const native_trial of ['true', 'false', '']) {
         self.assertEqual(output['release_channel'], 'stable')
         self.assertEqual(output['should_skip'], 'false')
         self.assertEqual(output['publish_cargo'], 'false')
+
+    def test_only_native_trial_package_verification_uses_a_unique_patch(self):
+        for job in ('verify-cargo-packages', 'build', 'build-static', 'build-addon'):
+            sync, = (s for s in RELEASE['jobs'][job]['steps'] if s.get('name') == 'Sync release version')
+            for trial in ('true', 'false', ''):
+                with self.subTest(job=job, trial=trial), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'package.json').write_text('{"version":"1.64.1"}')
+                    (root / 'scripts').mkdir()
+                    for name in ('sync-version.js', 'check-versions.sh'):
+                        (root / 'scripts' / name).touch()
+                    script = sync['run'].replace('${{ needs.plan.outputs.package_version }}', '1.64.1')
+                    script = script.replace('${{ needs.plan.outputs.native_trial }}', trial)
+                    subprocess.run(['bash', '-ec', script], cwd=root, check=True,
+                                   env={**os.environ, 'GITHUB_JOB': job, 'GITHUB_RUN_ID': '52704433321'})
+                    isolated = job == 'verify-cargo-packages' and trial == 'true'
+                    self.assertEqual(json.loads((root / 'package.json').read_text())['version'],
+                                     '1.64.52704433321' if isolated else '1.64.1')
 
     def test_normal_manual_release_still_requires_a_version(self):
         self.assertNotEqual(self.plan(False)[0].returncode, 0)
@@ -685,31 +731,50 @@ npm() {
             digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
             (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
 
-            def prepare(tag, sha='release'):
-                mock = 'gh() { if [[ "$2" == */commits/* ]]; then echo release; else echo v1.2.3; fi; }\n'
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                                *args], cwd=root, text=True).strip()
+
+            git('init', '--quiet')
+            git('add', 'index.html')
+            tree = git('write-tree')
+            release = git('commit-tree', tree, '-m', 'Version packages')
+            merged = git('commit-tree', tree, '-p', release, '-m', 'Merge version PR')
+            (root / 'index.html').write_text('newer site')
+            git('add', 'index.html')
+            newer = git('commit-tree', git('write-tree'), '-p', merged, '-m', 'Update docs')
+
+            def prepare(tag, sha=release):
+                mock = """gh() {
+  if [[ "$2" != */commits/* ]]; then echo v1.2.3
+  elif [[ "$4" == .commit.tree.sha ]]; then git rev-parse "$TAG_SHA^{tree}"
+  else echo "$TAG_SHA"; fi
+}
+"""
                 return subprocess.run(['bash', '-ec', mock + step['run']],
                                       cwd=root, text=True, capture_output=True,
                                       env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag,
-                                           'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
+                                           'TAG_SHA': release, 'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
 
             result = prepare('')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             (root / 'outputs').unlink()
             (root / 'env').unlink()
-            result = prepare('v1.2.3')
-            self.assertEqual(result.returncode, 0, result.stderr)
             page = root / 'dist/docs/index.html'
-            self.assertEqual(page.read_text(), 'release site')
-            page.unlink()
-            result = prepare('v1.2.3', sha='newer-main')
+            for commit in (release, merged):
+                result = prepare('v1.2.3', sha=commit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(page.read_text(), 'release site')
+                page.unlink()
+            result = prepare('v1.2.3', sha=newer)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             self.assertIn('REDDB_SERVER_VERSION=1.2.3', (root / 'env').read_text())
-            self.assertNotEqual(prepare('v1.2.2', sha='newer-main').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.2', sha=newer).returncode, 0)
             (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
-            self.assertNotEqual(prepare('v1.2.3').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.3', sha=merged).returncode, 0)
             self.assertFalse(page.exists())
 
     def test_nano_pages_only_stages_a_matching_verified_image(self):

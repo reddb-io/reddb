@@ -33,13 +33,13 @@ jobs:
           set -euo pipefail
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          release_sha=""
+          release_tree=""
           if [[ -n "$RELEASE_TAG" ]]; then
             [[ "$RELEASE_TAG" == "$latest" ]] || { echo "Refusing to replace $latest with $RELEASE_TAG"; exit 1; }
-            release_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+            release_tree=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .commit.tree.sha)
           fi
           # The release can finish after newer documentation has already shipped.
-          if [[ "$release_sha" != "$GITHUB_SHA" ]]; then
+          if [[ -z "$release_tree" || "$release_tree" != "$(git rev-parse "$GITHUB_SHA^{tree}")" ]]; then
             echo "REDDB_SERVER_VERSION=${latest#v}" >> "$GITHUB_ENV"
             echo "rebuild=true" >> "$GITHUB_OUTPUT"
             exit 0

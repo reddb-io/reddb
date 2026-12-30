@@ -452,6 +452,9 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
+          if [[ "$GITHUB_JOB" == verify-cargo-packages && "${{ needs.plan.outputs.native_trial }}" == true ]]; then
+            VERSION="${VERSION%.*}.${GITHUB_RUN_ID}"
+          fi
           node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
           node scripts/sync-version.js
           bash scripts/check-versions.sh
@@ -555,8 +558,8 @@ jobs:
       - name: Strip (Linux native)
         if: needs.plan.outputs.archives == '' && matrix.part != 'ffi' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
         run: |
-          strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red
-          strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red_client
+          strip --strip-all -R .comment target/${{ matrix.target }}/release/red
+          strip --strip-all -R .comment target/${{ matrix.target }}/release/red_client
 
       - name: Package assets
         if: needs.plan.outputs.archives == '' && matrix.part != 'ffi'
@@ -921,7 +924,7 @@ jobs:
           (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
           cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
           if [[ "${{ matrix.target }}" == *linux* ]]; then
-            strip --strip-unneeded -R .comment -R '.note*' "${OUT}"
+            strip --strip-unneeded -R .comment "${OUT}"
           fi
           shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
 
