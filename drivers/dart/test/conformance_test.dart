@@ -1,12 +1,9 @@
 @Tags(['smoke'])
 library;
-
 import 'dart:async';
 import 'dart:io';
-
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
-
 void main() {
   final smoke = Platform.environment['RED_SMOKE'] == '1';
   final skip = Platform.environment['RED_SKIP_SMOKE'] == '1';
@@ -15,11 +12,9 @@ void main() {
         skip: 'RED_SMOKE not set or RED_SKIP_SMOKE=1');
     return;
   }
-
   late Process server;
   late Reddb db;
   late Helpers h;
-
   setUpAll(() async {
     final binary = Platform.environment['RED_BIN'] ?? 'red';
     final dataDir = await Directory.systemTemp.createTemp('reddb-dart-conf-');
@@ -36,22 +31,18 @@ void main() {
     db = await _waitForConnect(port);
     h = db.helpers;
   });
-
   tearDownAll(() async {
     await db.close();
     server.kill(ProcessSignal.sigterm);
     await server.exitCode;
   });
-
   test('TestConformance_meta_spec_version', () {
     expect(Helpers.helperSpecVersion, '1.0');
   });
-
   test('TestConformance_generic_query_no_params', () async {
     final body = await db.query('SELECT 1');
     expect(String.fromCharCodes(body), isNotEmpty);
   });
-
   test('TestConformance_generic_query_with_params', () async {
     final tbl = _uniq('c_qp');
     await db.query('CREATE TABLE $tbl (id INT, name TEXT)');
@@ -65,14 +56,12 @@ void main() {
     );
     expect(String.fromCharCodes(body), contains('alice'));
   });
-
   test('TestConformance_generic_insert_rid', () async {
     final col = _uniq('c_ins');
     final r = await h.documents.insert(col, {'name': 'alice'});
     expect(r.affected, 1);
     expect(r.rid, isNotEmpty);
   });
-
   test('TestConformance_generic_bulk_insert_rids', () async {
     final empty = await h.documents.bulkInsert(_uniq('c_bulk_e'), const []);
     expect(empty.affected, 0);
@@ -88,7 +77,6 @@ void main() {
       expect(rid, isNotEmpty);
     }
   });
-
   test('TestConformance_generic_delete', () async {
     final col = _uniq('c_del');
     final ins = await h.documents.insert(col, {'x': 1});
@@ -96,7 +84,6 @@ void main() {
     expect(d.affected, 1);
     expect(d.deleted, isTrue);
   });
-
   test('TestConformance_documents_crud_nested_patch', () async {
     final col = _uniq('d_crud');
     final ins = await h.documents.insert(col, {'name': 'alice', 'age': 30});
@@ -109,7 +96,6 @@ void main() {
     final d = await h.documents.delete(col, ins.rid);
     expect(d.deleted, isTrue);
   });
-
   test('TestConformance_documents_delete_missing_no_error', () async {
     final col = _uniq('d_dm');
     await h.documents.insert(col, {'k': 1});
@@ -117,14 +103,12 @@ void main() {
     expect(d.affected, 0);
     expect(d.deleted, isFalse);
   });
-
   test('TestConformance_documents_patch_empty_rejects', () async {
     expect(
       () => h.documents.patch('any_col', 'any_rid', const {}),
       throwsA(isA<InvalidArgument>()),
     );
   });
-
   test('TestConformance_kv_exact_key_round_trip', () async {
     final coll = _uniq('kvc');
     await db.query('CREATE KV $coll');
@@ -135,14 +119,12 @@ void main() {
     final out = await kv.list(prefix: 'characters:');
     expect(out.items, isNotEmpty);
   });
-
   test('TestConformance_kv_missing_get_returns_none', () async {
     final coll = _uniq('kvc');
     await db.query('CREATE KV $coll');
     final v = await KvClient(db, collection: coll).get('nope');
     expect(v, isNull);
   });
-
   test('TestConformance_kv_delete_returns_envelope', () async {
     final coll = _uniq('kvc');
     await db.query('CREATE KV $coll');
@@ -151,7 +133,6 @@ void main() {
     final d = await kv.delete('k');
     expect(d.deleted, isTrue);
   });
-
   test('TestConformance_queues_fifo_peek_pop_len', () async {
     final qn = _uniq('q_fifo');
     final q = h.queues;
@@ -166,14 +147,12 @@ void main() {
     final p2 = await q.pop(qn, count: 1);
     expect(p2, hasLength(1));
   });
-
   test('TestConformance_queues_empty_pop_returns_empty', () async {
     final qn = _uniq('q_empty');
     await h.queues.create(qn);
     final p = await h.queues.pop(qn, count: 1);
     expect(p, isEmpty);
   });
-
   test('TestConformance_queues_purge_resets_len', () async {
     final qn = _uniq('q_purge');
     final q = h.queues;
@@ -183,7 +162,6 @@ void main() {
     await q.purge(qn);
     expect(await q.len(qn), 0);
   });
-
   test('TestConformance_tx_commit_persists', () async {
     final col = _uniq('tx_commit');
     await h.documents.insert(col, {'seed': true});
@@ -194,7 +172,6 @@ void main() {
     final got = await h.documents.get(col, ins.rid);
     expect(got['rid'], ins.rid);
   });
-
   test('TestConformance_tx_rollback_discards', () async {
     final col = _uniq('tx_rb');
     await h.documents.insert(col, {'seed': true});
@@ -207,14 +184,12 @@ void main() {
       throwsA(isA<NotFound>()),
     );
   });
-
   test('TestConformance_errors_invalid_argument_empty_sql', () async {
     expect(
       () => h.documents.patch('any_col', 'any_rid', const {}),
       throwsA(isA<InvalidArgument>()),
     );
   });
-
   test('TestConformance_errors_not_found_document_get', () async {
     final col = _uniq('err_nf');
     await h.documents.insert(col, {'seed': true});
@@ -223,7 +198,6 @@ void main() {
       throwsA(isA<NotFound>()),
     );
   });
-
   test('TestConformance_wire_probabilistic_hll_round_trip', () async {
     final name = _uniq('hll');
     await db.query('CREATE HLL $name');
@@ -237,19 +211,16 @@ void main() {
     );
   });
 }
-
 String _uniq(String prefix) {
   final ts = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
   return '${prefix}_$ts';
 }
-
 Future<int> _freePort() async {
   final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final port = socket.port;
   await socket.close();
   return port;
 }
-
 Future<Reddb> _waitForConnect(int port) async {
   final deadline = DateTime.now().add(const Duration(seconds: 60));
   Object? last;

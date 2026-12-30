@@ -1,5 +1,4 @@
 package grpcx
-
 import (
 	"encoding/hex"
 	"encoding/json"
@@ -7,32 +6,26 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
 	pb "github.com/reddb-io/reddb-go/grpcx/proto"
 	"github.com/reddb-io/reddb-go/redwire"
 	"google.golang.org/protobuf/proto"
 )
-
 type paramsManifest struct {
 	Values  []paramsValueFixture `json:"values"`
 	Queries []paramsQueryFixture `json:"queries"`
 }
-
 type paramsValueFixture struct {
 	Name    string `json:"name"`
 	GrpcHex string `json:"grpc_hex"`
 }
-
 type paramsQueryFixture struct {
 	Name           string   `json:"name"`
 	SQL            string   `json:"sql"`
 	Params         []string `json:"params"`
 	GrpcRequestHex string   `json:"grpc_request_hex"`
 }
-
 func TestEncodeParamsMatchesSharedFixtures(t *testing.T) {
 	manifest := loadParamsManifest(t)
-
 	for _, fixture := range manifest.Values {
 		encoded, err := EncodeParams([]any{grpcFixtureValue(t, fixture.Name)})
 		if err != nil {
@@ -43,7 +36,6 @@ func TestEncodeParamsMatchesSharedFixtures(t *testing.T) {
 			t.Fatalf("%s: grpc hex mismatch\nwant %s\n got %s", fixture.Name, fixture.GrpcHex, got)
 		}
 	}
-
 	for _, fixture := range manifest.Queries {
 		params := make([]any, len(fixture.Params))
 		for i, name := range fixture.Params {
@@ -60,7 +52,6 @@ func TestEncodeParamsMatchesSharedFixtures(t *testing.T) {
 		}
 	}
 }
-
 func loadParamsManifest(t *testing.T) paramsManifest {
 	t.Helper()
 	for _, path := range []string{
@@ -80,7 +71,6 @@ func loadParamsManifest(t *testing.T) paramsManifest {
 	t.Fatal("parameter fixture manifest not found")
 	return paramsManifest{}
 }
-
 func grpcFixtureValue(t *testing.T, name string) any {
 	t.Helper()
 	switch name {
@@ -137,7 +127,6 @@ func grpcFixtureValue(t *testing.T, name string) any {
 		return nil
 	}
 }
-
 func bytes256() []byte {
 	out := make([]byte, 256)
 	for i := range out {
@@ -145,7 +134,6 @@ func bytes256() []byte {
 	}
 	return out
 }
-
 func vector128() []float32 {
 	out := make([]float32, 128)
 	for i := range out {
@@ -153,7 +141,6 @@ func vector128() []float32 {
 	}
 	return out
 }
-
 func mustMarshalHex(t *testing.T, message proto.Message) string {
 	t.Helper()
 	body, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)

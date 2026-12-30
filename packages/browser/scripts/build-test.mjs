@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const toolchain = readFileSync(resolve(root, 'rust-toolchain.toml'), 'utf8').match(/channel\s*=\s*"([^"]+)"/)[1]
 execFileSync('cargo', [`+${toolchain}`, 'build', '--locked', '-p', 'reddb-io-engine', '--example', 'browser_conformance', '--target', 'wasm32-unknown-unknown', '--release'], { cwd: root, stdio: 'inherit' })

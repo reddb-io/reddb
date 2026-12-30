@@ -10,14 +10,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Tasks;
 using Reddb;
 using Xunit;
-
 namespace Reddb.Tests;
-
-/// <summary>
-/// End-to-end smoke against a freshly-spawned RedDB binary. Gated on
-/// <c>RED_SMOKE=1</c> so normal test runs don't drag in cargo build
-/// time.
-/// </summary>
 public class SmokeTests
 {
     [Fact]
@@ -27,7 +20,6 @@ public class SmokeTests
         {
             return; // Skip when the smoke gate isn't set.
         }
-
         string repoRoot = FindRepoRoot();
         string dataDir = Directory.CreateTempSubdirectory("reddb-dotnet-smoke-").FullName;
         int port = FreePort();
@@ -70,7 +62,6 @@ public class SmokeTests
             await proc.WaitForExitAsync();
         }
     }
-
     private static IReadOnlyList<string> RedCommand(string dataPath, int port)
     {
         string? redBin = Environment.GetEnvironmentVariable("RED_BIN");
@@ -86,7 +77,6 @@ public class SmokeTests
         command.AddRange(new[] { "server", "--path", dataPath, "--bind", $"127.0.0.1:{port}" });
         return command;
     }
-
     private static async Task<IConn> WaitForConnectAsync(string uri, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -115,7 +105,6 @@ public class SmokeTests
         }
         throw new IOException($"server did not accept connections at {uri}", last);
     }
-
     private static int FreePort()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -129,7 +118,6 @@ public class SmokeTests
             listener.Stop();
         }
     }
-
     private static string FindRepoRoot()
     {
         var f = new DirectoryInfo(Directory.GetCurrentDirectory());

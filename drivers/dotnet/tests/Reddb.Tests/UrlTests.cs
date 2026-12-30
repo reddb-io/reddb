@@ -1,9 +1,7 @@
 using System;
 using Reddb;
 using Xunit;
-
 namespace Reddb.Tests;
-
 public class UrlTests
 {
     [Theory]
@@ -27,7 +25,6 @@ public class UrlTests
         Assert.Equal(expectedPort, u.Port);
         Assert.Equal(uri, u.Original);
     }
-
     [Fact]
     public void ExtractsUserInfoFromAuthority()
     {
@@ -37,7 +34,6 @@ public class UrlTests
         Assert.Equal("host", u.Host);
         Assert.Equal(5050, u.Port);
     }
-
     [Fact]
     public void DecodesPercentEscapesInUserInfo()
     {
@@ -45,7 +41,6 @@ public class UrlTests
         Assert.Equal("al@ice", u.Username);
         Assert.Equal("p/ass", u.Password);
     }
-
     [Fact]
     public void ParsesUserOnlyWithoutPassword()
     {
@@ -53,7 +48,6 @@ public class UrlTests
         Assert.Equal("alice", u.Username);
         Assert.Null(u.Password);
     }
-
     [Fact]
     public void ParsesQueryParamsTokenAndApiKey()
     {
@@ -62,21 +56,18 @@ public class UrlTests
         Assert.Equal("ak-xyz", u.ApiKey);
         Assert.Equal("tok-abc", u.Params["token"]);
     }
-
     [Fact]
     public void ApiKeyAcceptsSnakeCaseFallback()
     {
         var u = RedUrl.Parse("red://host?api_key=ak-xyz");
         Assert.Equal("ak-xyz", u.ApiKey);
     }
-
     [Fact]
     public void DecodesPercentEscapesInQuery()
     {
         var u = RedUrl.Parse("red://host?token=a%20b%2Bc");
         Assert.Equal("a b+c", u.Token);
     }
-
     [Theory]
     [InlineData("red:")]
     [InlineData("red:/")]
@@ -91,7 +82,6 @@ public class UrlTests
         Assert.Equal(RedUrl.Kind.EmbeddedMemory, u.Scheme);
         Assert.True(u.IsEmbedded);
     }
-
     [Fact]
     public void RecognisesEmbeddedFileTriple()
     {
@@ -99,7 +89,6 @@ public class UrlTests
         Assert.Equal(RedUrl.Kind.EmbeddedFile, u.Scheme);
         Assert.Equal("/var/lib/reddb/data.rdb", u.Path);
     }
-
     [Theory]
     [InlineData("mongodb://localhost")]
     [InlineData("ftp://host")]
@@ -109,20 +98,17 @@ public class UrlTests
     {
         Assert.Throws<ArgumentException>(() => RedUrl.Parse(uri));
     }
-
     [Fact]
     public void RejectsEmpty()
     {
         Assert.Throws<ArgumentException>(() => RedUrl.Parse(""));
         Assert.Throws<ArgumentException>(() => RedUrl.Parse(null!));
     }
-
     [Fact]
     public void RedSchemeWithExplicitEmptyAuthorityIsEmbeddedMemory()
     {
         Assert.Equal(RedUrl.Kind.EmbeddedMemory, RedUrl.Parse("red://").Scheme);
     }
-
     [Fact]
     public void IsRedwireFlagsCorrectly()
     {
@@ -130,7 +116,6 @@ public class UrlTests
         Assert.True(RedUrl.Parse("reds://h").IsRedwire);
         Assert.False(RedUrl.Parse("http://h").IsRedwire);
     }
-
     [Fact]
     public void IsTlsFlagsCorrectly()
     {
@@ -139,7 +124,6 @@ public class UrlTests
         Assert.False(RedUrl.Parse("red://h").IsTls);
         Assert.False(RedUrl.Parse("http://h").IsTls);
     }
-
     [Fact]
     public void PortDefaultsTo5050()
     {
@@ -148,22 +132,18 @@ public class UrlTests
         Assert.Equal(5000, RedUrl.Parse("http://h").Port);
         Assert.Equal(55555, RedUrl.Parse("https://h").Port);
     }
-
     [Fact]
     public void ExplicitDefaultPortStillWorks()
     {
-        // http://h:80 should keep 80, not coerce to 5050.
         Assert.Equal(80, RedUrl.Parse("http://h:80").Port);
         Assert.Equal(443, RedUrl.Parse("https://h:443").Port);
     }
-
     [Fact]
     public void PreservesOriginalUri()
     {
         const string s = "red://user:pw@host:5050?token=t";
         Assert.Equal(s, RedUrl.Parse(s).Original);
     }
-
     [Theory]
     [InlineData("red://host:1?tls=true", RedUrl.Kind.RedwireTls)]
     [InlineData("red://host:1?tls=TRUE", RedUrl.Kind.RedwireTls)]
@@ -187,7 +167,6 @@ public class UrlTests
     {
         Assert.Equal(expected, RedUrl.Parse(uri).Scheme);
     }
-
     [Theory]
     [InlineData("red://host:1?sslmode=verify_full")]
     [InlineData("red://host:1?proto=redss")]
@@ -200,7 +179,6 @@ public class UrlTests
     {
         Assert.Throws<ArgumentException>(() => RedUrl.Parse(uri));
     }
-
     [Theory]
     [InlineData("yes")]
     [InlineData("ture")]

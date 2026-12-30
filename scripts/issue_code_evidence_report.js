@@ -1,30 +1,24 @@
 #!/usr/bin/env node
-
 const cp = require("child_process");
 const fs = require("fs");
 const path = require("path");
-
 const issuesPath = process.argv[2] || "/tmp/reddb_issues_raw.json";
 const outDir = process.argv[3] || "reports";
-
 const SQL_SINGLE = new Set(
   "SELECT FROM WHERE WITH CREATE DROP APPLY ROLLBACK EXPLAIN MIGRATION TABLE QUEUE MOVE INSERT UPDATE DELETE VALUES SET SHOW ALTER TRUNCATE GET PUT WATCH CAS INCR DECR TTL IF EXISTS NOT NULL AND OR BY ON TO FOR AS INTO".split(
     " ",
   ),
 );
-
 const GENERIC = new Set(
   "red reddb rdb sql api json cli http grpc mcp wire driver drivers test tests docs doc cargo check build run crate crates src lib mod readme users user email name names value values key keys status error result results command commands query queries collection collections table queue config vault graph vector document runtime parser planner executor storage engine cache policy policies action actions events event mode model models data row rows field fields path paths type types kind kinds item items format formats payload request response tenant tenants source target default existing new old same implementation issue parent slice objective acceptance criteria blocked none start immediately".split(
     " ",
   ),
 );
-
 const STOP = new Set(
   "the and for with from into out via all add can has have had not are was were this that when then these those where which every across under over normal true false null uma para com que por dos das como esse essa este esta objetivo build what".split(
     " ",
   ),
 );
-
 function read(file) {
   try {
     const stat = fs.statSync(file);
@@ -34,7 +28,6 @@ function read(file) {
     return null;
   }
 }
-
 function walk(dir) {
   if (!fs.existsSync(dir)) return [];
   const out = [];
@@ -46,7 +39,6 @@ function walk(dir) {
   }
   return out;
 }
-
 function fileKind(file) {
   if (file.endsWith(".md")) return "doc";
   if (file.startsWith("tests/") || /(^|\/)tests\//.test(file) || /_test\.rs$|\.test\.|\.spec\./.test(file)) {
@@ -56,12 +48,10 @@ function fileKind(file) {
   if (/Cargo\.toml$|Makefile$/.test(file)) return "build";
   return "code";
 }
-
 function workflowState(file) {
   const parts = file.split(/[\\/]/);
   return parts.length === 2 ? "root" : parts[1];
 }
-
 function codeSpans(text) {
   return [...text.matchAll(/`([^`\n]{2,160})`/g)].map((m) => m[1].trim());
 }

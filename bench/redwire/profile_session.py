@@ -7,16 +7,11 @@ import json
 import statistics
 import tempfile
 from pathlib import Path
-
 from run import measure_cluster, sha256
-
-
 def stats(samples_ns):
     ordered = sorted(samples_ns)
     return {"mean_us": statistics.mean(ordered) / 1000,
             "p95_us": ordered[(95 * len(ordered) + 99) // 100 - 1] / 1000}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("worker", "client", "output"):
@@ -54,7 +49,5 @@ def main():
                 report["runs"].append(result)
                 print(index + 1, count, len(dispatch), result["dispatch"], result["registry"], flush=True)
                 args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-
 if __name__ == "__main__":
     main()

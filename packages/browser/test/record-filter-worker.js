@@ -1,5 +1,4 @@
 import init, { runRecordFilterFixture } from './wasm/pager.js'
-
 self.onmessage = async ({ data: { phase } }) => {
   let access
   try {

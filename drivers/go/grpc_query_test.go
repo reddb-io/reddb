@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"encoding/json"
@@ -7,19 +6,16 @@ import (
 	"net"
 	"testing"
 	"time"
-
 	pb "github.com/reddb-io/reddb-go/grpcx/proto"
 	"github.com/reddb-io/reddb-go/redwire"
 	"google.golang.org/grpc"
 )
-
 type fakeGrpcServer struct {
 	pb.UnimplementedRedDbServer
 	t       *testing.T
 	lastReq *pb.QueryRequest
 	reply   func(*pb.QueryRequest) *pb.QueryReply
 }
-
 func (s *fakeGrpcServer) Query(ctx context.Context, req *pb.QueryRequest) (*pb.QueryReply, error) {
 	s.lastReq = req
 	if s.reply != nil {
@@ -35,7 +31,6 @@ func (s *fakeGrpcServer) Query(ctx context.Context, req *pb.QueryRequest) (*pb.Q
 		ResultJson:  `{"records":[{"ok":true}]}`,
 	}, nil
 }
-
 func TestGrpcExecWithParamsUsesTypedQueryValues(t *testing.T) {
 	srv, addr := startFakeGrpcServer(t)
 	srv.reply = func(req *pb.QueryRequest) *pb.QueryReply {
@@ -48,16 +43,13 @@ func TestGrpcExecWithParamsUsesTypedQueryValues(t *testing.T) {
 			ResultJson:  `{"affected_rows":1}`,
 		}
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	c, err := Connect(ctx, "grpc://"+addr)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 	defer c.Close()
-
 	result, err := c.Exec(ctx,
 		"INSERT INTO users (id, name) VALUES ($1, $2)",
 		int64(42), "Ada")
@@ -67,7 +59,6 @@ func TestGrpcExecWithParamsUsesTypedQueryValues(t *testing.T) {
 	if result.RowsAffected() != 1 {
 		t.Fatalf("affected = %d", result.RowsAffected())
 	}
-
 	req := srv.lastReq
 	if req == nil {
 		t.Fatal("server did not receive Query")
@@ -85,19 +76,15 @@ func TestGrpcExecWithParamsUsesTypedQueryValues(t *testing.T) {
 		t.Fatalf("text param = %q", got)
 	}
 }
-
 func TestGrpcQueryWithParamsUsesTypedQueryValues(t *testing.T) {
 	srv, addr := startFakeGrpcServer(t)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	c, err := Connect(ctx, "grpc://"+addr)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 	defer c.Close()
-
 	body, err := c.Query(ctx, "SELECT $1, $2, $3, $4, $5",
 		int64(42), "alice", nil, []float32{1.5, -2.25}, []byte{0xde, 0xad})
 	if err != nil {
@@ -106,7 +93,6 @@ func TestGrpcQueryWithParamsUsesTypedQueryValues(t *testing.T) {
 	if string(body) != `{"records":[{"ok":true}]}` {
 		t.Fatalf("body = %q", body)
 	}
-
 	req := srv.lastReq
 	if req == nil {
 		t.Fatal("server did not receive Query")
@@ -134,19 +120,15 @@ func TestGrpcQueryWithParamsUsesTypedQueryValues(t *testing.T) {
 		t.Fatalf("bytes param = %x", got)
 	}
 }
-
 func TestGrpcQueryWithParamsCoversNullFloatJsonTimestampAndUUID(t *testing.T) {
 	srv, addr := startFakeGrpcServer(t)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	c, err := Connect(ctx, "grpc://"+addr)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
 	defer c.Close()
-
 	u, err := redwire.UUIDFromString("550e8400-e29b-41d4-a716-446655440000")
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +139,6 @@ func TestGrpcQueryWithParamsCoversNullFloatJsonTimestampAndUUID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query: %v", err)
 	}
-
 	req := srv.lastReq
 	if len(req.Params) != 5 {
 		t.Fatalf("params len = %d", len(req.Params))
@@ -182,10 +163,8 @@ func TestGrpcQueryWithParamsCoversNullFloatJsonTimestampAndUUID(t *testing.T) {
 		t.Fatalf("uuid param = %x", got)
 	}
 }
-
 func startFakeGrpcServer(t *testing.T) (*fakeGrpcServer, string) {
 	t.Helper()
-
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

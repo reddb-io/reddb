@@ -5,12 +5,9 @@ import math
 import os
 from pathlib import Path
 import time
-
-
 _ABSENT = object()
 _VALID_OUTCOMES = ("ack", "rejected", "uncertain")
 _VALID_KINDS = ("insert", "update", "delete", "upsert")
-
 EVIDENCE_SCHEMA_VERSION = "adr0089-evidence-v1"
 REQUIRED_EVIDENCE_FIELDS = (
     "schema_version",
@@ -27,8 +24,6 @@ REQUIRED_EVIDENCE_FIELDS = (
     "fault_timeline",
     "recorded_at_utc",
 )
-
-
 def compute_latency_percentiles(samples_ms):
     values = sorted(float(x) for x in samples_ms)
     count = len(values)
@@ -41,11 +36,9 @@ def compute_latency_percentiles(samples_ms):
             "p99_ms": None,
             "max_ms": None,
         }
-
     def percentile(pct):
         rank = max(0, min(count - 1, math.ceil((pct / 100.0) * count) - 1))
         return round(values[rank], 3)
-
     return {
         "count": count,
         "min_ms": round(values[0], 3),
@@ -54,8 +47,6 @@ def compute_latency_percentiles(samples_ms):
         "p99_ms": percentile(99),
         "max_ms": round(values[-1], 3),
     }
-
-
 def _tamper_value(value):
     if isinstance(value, str):
         return f"{value}__tampered"
@@ -66,8 +57,6 @@ def _tamper_value(value):
     if isinstance(value, float):
         return value + 1.0
     return "__tampered__"
-
-
 def _phantom_key(existing_keys):
     if existing_keys and all(isinstance(k, int) for k in existing_keys):
         candidate = max(existing_keys) + 1
@@ -80,11 +69,8 @@ def _phantom_key(existing_keys):
         idx += 1
         candidate = f"__phantom_key_{idx}__"
     return candidate
-
-
 class Journal:
     """Client-side operation journal with key+value CRUD oracle and negative controls."""
-
     def __init__(self, path):
         self.path = Path(path)
         self.operations = {}
@@ -96,7 +82,6 @@ class Journal:
         self._resolved = {}
         self._ack_count = 0
         self._rejected_rows = []
-
     def event(self, stage, **fields):
         entry = dict(time_ns=time.monotonic_ns(), stage=stage, **fields)
         with self.path.open("a", encoding="utf-8") as output:
@@ -104,11 +89,9 @@ class Journal:
         if stage != "write":
             self.fault_timeline.append(entry)
         return entry
-
     def record_latency(self, latency_ms):
         if latency_ms is not None:
             self.latencies_ms.append(float(latency_ms))
-
     def record(
         self,
         key,
@@ -124,12 +107,10 @@ class Journal:
             raise ValueError(outcome)
         if kind not in _VALID_KINDS:
             raise ValueError(kind)
-
         if kind == "insert":
             previous = self.operations.get(key)
             if previous and previous != (value, "uncertain"):
                 raise AssertionError(("unexpected replay", key, previous, value))
-
         op = op_id if op_id is not None else f"{kind}-{key}"
         event_fields = dict(op=op, key=key, value=value, outcome=outcome, **details)
         if kind != "insert":
@@ -137,10 +118,8 @@ class Journal:
         if latency_ms is not None:
             event_fields["latency_ms"] = round(float(latency_ms), 3)
             self.record_latency(latency_ms)
-
         entry = self.event("write", **event_fields)
         self.history.append(entry)
-
         current_allowed = set(self._key_states.get(key, {_ABSENT}))
         if kind in ("insert", "upsert"):
             if outcome == "ack":
@@ -182,11 +161,9 @@ class Journal:
                 self._key_states[key] = current_allowed | {_ABSENT}
                 self._resolved.pop(key, None)
                 self.operations[key] = (None, outcome)
-
     def check(self, rows, *, record_observed=True):
         if self._ack_count == 0:
             raise AssertionError("no acknowledged writes")
-
         by_key = {}
         duplicates = []
         for row in rows:
@@ -197,22 +174,18 @@ class Journal:
                 by_key[key] = value
         if duplicates:
             raise AssertionError(dict(duplicates=duplicates))
-
         unexpected = []
         for key, value in by_key.items():
             allowed = self._key_states.get(key)
             if allowed is None or ("present", value) not in allowed:
                 unexpected.append((key, value))
-
         missing = []
         for key, allowed in self._key_states.items():
             if key not in by_key and _ABSENT not in allowed:
                 expected_values = [item[1] for item in allowed if item is not _ABSENT]
                 missing.append((key, expected_values[0] if len(expected_values) == 1 else expected_values))
-
         if missing or unexpected:
             raise AssertionError(dict(missing=missing, unexpected=unexpected))
-
         new_resolved = dict(self._resolved)
         new_observed = dict(self.observed)
         for key, allowed in self._key_states.items():
@@ -227,17 +200,14 @@ class Journal:
                 new_observed[key] = state is not _ABSENT
             else:
                 new_observed[key] = None if state is _ABSENT else state[1]
-
         if record_observed:
             self._resolved = new_resolved
             self.observed = new_observed
         return new_observed.copy()
-
     def verify_negative_controls(self, valid_rows):
         """Prove that check() rejects missing, altered, duplicate, phantom, and rejected rows."""
         baseline = list(valid_rows)
         self.check(baseline, record_observed=False)
-
         confirmed_index = None
         for idx, (key, _value) in enumerate(baseline):
             allowed = self._key_states.get(key)
@@ -246,7 +216,6 @@ class Journal:
                 break
         if confirmed_index is None:
             raise AssertionError("negative controls require at least one confirmed present row")
-
         key, value = baseline[confirmed_index]
         controls = {
             "missing_row": baseline[:confirmed_index] + baseline[confirmed_index + 1:],
@@ -265,7 +234,6 @@ class Journal:
                 mutated.append((rk, rv))
                 controls["rejected_resurrected"] = mutated
                 break
-
         results = {}
         for name, corrupt_rows in controls.items():
             try:
@@ -277,7 +245,6 @@ class Journal:
                     f"negative control {name!r} failed: corrupt rows were accepted"
                 )
         return results
-
     def operation_summary(self):
         counts = {"total": len(self.history), "ack": 0, "rejected": 0, "uncertain": 0}
         for entry in self.history:
@@ -286,15 +253,11 @@ class Journal:
                 counts[outcome] += 1
         counts["resolved_uncertain"] = {str(k): v for k, v in self.observed.items()}
         return counts
-
     def latency_summary(self):
         return compute_latency_percentiles(self.latencies_ms)
-
-
 @dataclass
 class EvidenceBundle:
     """ADR 0089 structured evidence bundle written alongside each qualification run."""
-
     scenario: str
     passed: bool
     topology: dict = field(default_factory=dict)
@@ -326,7 +289,6 @@ class EvidenceBundle:
     recorded_at_utc: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
-
     @classmethod
     def from_journal(
         cls,
@@ -372,7 +334,6 @@ class EvidenceBundle:
             journal_path=str(journal.path) if journal is not None else None,
             error=error,
         )
-
     def to_dict(self):
         return {
             "schema_version": self.schema_version,
@@ -393,7 +354,6 @@ class EvidenceBundle:
             "error": self.error,
             "recorded_at_utc": self.recorded_at_utc,
         }
-
     def validate(self):
         payload = self.to_dict()
         missing = [key for key in REQUIRED_EVIDENCE_FIELDS if key not in payload]
@@ -409,7 +369,6 @@ class EvidenceBundle:
             if latency_key not in payload["latencies"]:
                 raise AssertionError(f"evidence bundle latencies missing {latency_key!r}")
         return payload
-
     def write(self, path):
         target = Path(path)
         payload = self.validate()

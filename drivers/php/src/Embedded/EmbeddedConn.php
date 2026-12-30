@@ -1,30 +1,19 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Embedded;
-
 use Reddb\Conn;
 use Reddb\RedDBException\EngineError;
 use Reddb\RedDBException\EmbeddedUnsupported;
 use Reddb\RedDBException\ProtocolError;
-
-/** PHP facade over the versioned RedDB embedded C ABI. */
 final class EmbeddedConn implements Conn
 {
     private const ABI_VERSION = 1;
-
     private static ?\FFI $loadedFfi = null;
-
-    /** @var \FFI\CData|null */
     private $handle;
-
-    /** @param \FFI\CData $handle */
     private function __construct(private readonly \FFI $ffi, $handle)
     {
         $this->handle = $handle;
     }
-
     public static function open(?string $path): self
     {
         $ffi = self::nativeApi();
@@ -40,7 +29,6 @@ final class EmbeddedConn implements Conn
         }
         return new self($ffi, $handle);
     }
-
     private static function nativeApi(): \FFI
     {
         if (self::$loadedFfi !== null) {
@@ -81,8 +69,6 @@ final class EmbeddedConn implements Conn
         self::$loadedFfi = $ffi;
         return $ffi;
     }
-
-    /** @param \FFI\CData $pointer */
     private static function takeString(\FFI $ffi, $pointer): string
     {
         if (\FFI::isNull($pointer)) {
@@ -94,8 +80,6 @@ final class EmbeddedConn implements Conn
             $ffi->reddb_string_free($pointer);
         }
     }
-
-    /** @param array<string,mixed> $params */
     private function invoke(string $method, array $params): string
     {
         if ($this->handle === null) {
@@ -123,7 +107,6 @@ final class EmbeddedConn implements Conn
         }
         return self::takeString($this->ffi, $result);
     }
-
     public function query(string $sql, array $params = []): string
     {
         $body = ['sql' => $sql];
@@ -132,33 +115,27 @@ final class EmbeddedConn implements Conn
         }
         return $this->invoke('query', $body);
     }
-
     public function insert(string $collection, array|object $payload): void
     {
         $this->invoke('insert', ['collection' => $collection, 'payload' => $payload]);
     }
-
     public function bulkInsert(string $collection, iterable $rows): void
     {
         $payloads = is_array($rows) ? array_values($rows) : iterator_to_array($rows, false);
         $this->invoke('bulk_insert', ['collection' => $collection, 'payloads' => $payloads]);
     }
-
     public function get(string $collection, string $id): string
     {
         return $this->invoke('get', ['collection' => $collection, 'id' => $id]);
     }
-
     public function delete(string $collection, string $id): void
     {
         $this->invoke('delete', ['collection' => $collection, 'id' => $id]);
     }
-
     public function ping(): void
     {
         $this->invoke('health', []);
     }
-
     public function close(): void
     {
         if ($this->handle === null) {

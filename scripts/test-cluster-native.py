@@ -14,8 +14,6 @@ import socket
 import subprocess
 import tempfile
 import time
-
-
 def seed(query):
     for ddl in ("KV receipts", "DOCUMENT pets", "GRAPH links",
                 "VECTOR products DIM 4 METRIC cosine", "TIMESERIES latency",
@@ -31,8 +29,6 @@ def seed(query):
         for i in range(12)
     )
     query("INSERT INTO latency (metric,value,tags,timestamp) VALUES " + points)
-
-
 def verify(query, graph_size):
     cases = [
         ("receipts", "key,value", [("order-7", "paid")]),
@@ -70,13 +66,9 @@ def verify(query, graph_size):
                     if (row.get("tags") != {"shop": "south"}
                             or row.get("timestamp") != {"$uint": str(ts)}):
                         raise AssertionError(("sample metadata", row))
-
-
 def samples():
     for i in range(1000):
         yield f"metric_{i % 13}", i, {"host": f"host_{i % 7}"}, 1796601600000000000 + i * 1000000000
-
-
 def verify_samples(query):
     counts = query("SELECT COUNT(*) FROM samples")
     if len(counts) != 1 or list(counts[0].values()) != [1000]:
@@ -91,8 +83,6 @@ def verify_samples(query):
     filtered = query("SELECT value FROM samples WHERE tags.host = 'host_5'")
     if sorted(row["value"] for row in filtered) != list(range(5, 1000, 7)):
         raise AssertionError(("host_5 membership", len(filtered)))
-
-
 def request(port, path, sql=None):
     con = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
@@ -110,14 +100,10 @@ def request(port, path, sql=None):
         return [r["values"] for r in doc["result"]["records"]]
     finally:
         con.close()
-
-
 def stop(process):
     if process.poll() is None:
         process.kill()
     process.wait(timeout=15)
-
-
 def exercise(binary, root):
     with ExitStack() as sockets:
         ports = []
@@ -131,7 +117,6 @@ def exercise(binary, root):
         for i, (h, g, w) in enumerate(nodes, 1)
     )
     shared = secrets.token_hex(32)
-
     def start(stack, index, clustered):
         http, grpc, wire = nodes[index]
         env = {k: v for k, v in os.environ.items() if not k.startswith("REDDB_")}
@@ -157,7 +142,6 @@ def exercise(binary, root):
         process = subprocess.Popen(cmd, cwd=root, env=env)
         stack.callback(stop, process)
         return process
-
     def wait_ready(index, process, clustered=False):
         deadline = time.monotonic() + 60
         while process.poll() is None and time.monotonic() < deadline:
@@ -172,10 +156,8 @@ def exercise(binary, root):
             except (OSError, RuntimeError):
                 time.sleep(0.1)
         raise RuntimeError(f"node {index+1} not ready, status {process.poll()}")
-
     def query(index):
         return lambda sql: request(nodes[index][0], "/query", sql)
-
     with ExitStack() as cluster:
         processes = [start(cluster, i, True) for i in range(3)]
         for i, process in enumerate(processes):
@@ -195,7 +177,6 @@ def exercise(binary, root):
             verify(query(i), 3)
             verify_samples(query(i))
             print(f"cluster endpoint {i+1} OK", flush=True)
-
     for i in range(3):
         with ExitStack() as standalone:
             wait_ready(i, start(standalone, i, False))
@@ -206,8 +187,6 @@ def exercise(binary, root):
             if len(ids) != 91 or len(set(ids)) != 91:
                 raise AssertionError(("invalid local series dictionary", i + 1, len(ids), len(set(ids))))
             print(f"reopened file {i+1} OK", flush=True)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)

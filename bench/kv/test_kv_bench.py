@@ -5,21 +5,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
-
-
 ROOT = Path(__file__).resolve().parent
-
-
 def load_module(name, filename):
     spec = importlib.util.spec_from_file_location(name, ROOT / filename)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
 run = load_module("kv_bench_run", "run.py")
-
-
 def sample(reddb_p99, redis_p99, reddb_throughput, redis_throughput, received=10):
     workloads = {}
     redis_workloads = {}
@@ -50,8 +42,6 @@ def sample(reddb_p99, redis_p99, reddb_throughput, redis_throughput, received=10
             "drops": 0,
         },
     }
-
-
 class RunTests(unittest.TestCase):
     def test_main_runs_watch_before_workloads_and_writes_result(self):
         calls = []
@@ -71,10 +61,8 @@ class RunTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["run.py", str(output)]),
             ):
                 run.main()
-
             self.assertEqual(calls, ["watch", "reddb", "redis"])
             self.assertEqual(json.loads(output.read_text())["watch_delivery_lag"], watch)
-
     def test_main_writes_result_then_rejects_incomplete_watch(self):
         watch = {
             "events": 2,
@@ -93,9 +81,7 @@ class RunTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "received 0 of 2"):
                     run.main()
-
             self.assertTrue(output.exists())
-
     def test_main_accepts_multiple_events_for_one_versioned_update(self):
         watch = {
             "events": 1,
@@ -113,10 +99,7 @@ class RunTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["run.py", str(output)]),
             ):
                 run.main()
-
             self.assertTrue(output.exists())
-
-
 class AggregateTests(unittest.TestCase):
     def test_aggregate_reports_medians_variance_and_normalized_ratios(self):
         aggregate = load_module("kv_bench_aggregate", "aggregate.py")
@@ -125,9 +108,7 @@ class AggregateTests(unittest.TestCase):
             sample(300.0, 30.0, 800.0, 2000.0),
             sample(200.0, 20.0, 900.0, 2000.0),
         ]
-
         result = aggregate.aggregate_samples(inputs, ["one.json", "two.json", "three.json"])
-
         self.assertEqual(result["sample_count"], 3)
         self.assertEqual(result["reddb"]["get"]["p99_us"], 200.0)
         self.assertGreater(result["reddb"]["get"]["variation"]["p99_us_cv"], 0)
@@ -135,8 +116,6 @@ class AggregateTests(unittest.TestCase):
         self.assertEqual(result["normalized"]["get"]["throughput_ratio"], 0.45)
         self.assertEqual(result["watch_delivery_lag"]["complete_samples"], 3)
         self.assertEqual(result["watch_delivery_lag"]["received_total"], 30)
-
-
 class RegressionGateTests(unittest.TestCase):
     def test_gate_rejects_incomplete_watch(self):
         aggregate = load_module("kv_bench_aggregate_for_gate", "aggregate.py")
@@ -151,11 +130,8 @@ class RegressionGateTests(unittest.TestCase):
             current_samples,
             ["current-1.json", "current-2.json", "current-3.json"],
         )
-
         failures = gate.regression_failures(baseline, current)
-
         self.assertTrue(any("WATCH completed" in failure for failure in failures))
-
     def test_gate_rejects_normalized_p99_regression(self):
         aggregate = load_module("kv_bench_aggregate_for_regression", "aggregate.py")
         gate = load_module("kv_bench_gate_regression", "check-regression.py")
@@ -167,11 +143,7 @@ class RegressionGateTests(unittest.TestCase):
             [sample(130.0, 10.0, 1000.0, 2000.0) for _ in range(3)],
             ["current-1.json", "current-2.json", "current-3.json"],
         )
-
         failures = gate.regression_failures(baseline, current)
-
         self.assertTrue(any("normalized p99 ratio" in failure for failure in failures))
-
-
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,8 @@
 import { RedDBError } from './protocol.js'
-
 export class DocumentClient {
   constructor(db) {
     this.db = db
   }
-
   async insert(collection, document) {
     validateObject(document, 'documents.insert document')
     await this.ensureCollection(collection)
@@ -17,7 +15,6 @@ export class DocumentClient {
     }
     return { affected: result.affected ?? 1, rid: item.rid, item }
   }
-
   async get(collection, rid) {
     const result = await this.db.get(collection, rid)
     if (!result.entity) {
@@ -25,7 +22,6 @@ export class DocumentClient {
     }
     return result.entity
   }
-
   async list(collection, options = {}) {
     const limit = normalizeLimit(options.limit)
     const orderBy = options.orderBy ?? options.order_by ?? 'rid ASC'
@@ -35,7 +31,6 @@ export class DocumentClient {
     )
     return { items: result.rows ?? [] }
   }
-
   async patch(collection, rid, patch) {
     validateObject(patch, 'documents.patch patch')
     const entries = Object.entries(patch)
@@ -66,13 +61,11 @@ export class DocumentClient {
     }
     return item
   }
-
   async delete(collection, rid) {
     const result = await this.db.delete(collection, rid)
     const affected = result.affected ?? 0
     return { affected, deleted: affected > 0 }
   }
-
   async ensureCollection(collection) {
     try {
       await this.db.query(`CREATE DOCUMENT ${sqlIdentifierPath(collection)}`)
@@ -82,13 +75,11 @@ export class DocumentClient {
     }
   }
 }
-
 function validateObject(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new RedDBError('INVALID_ARGUMENT', `${label} must be an object`)
   }
 }
-
 function normalizeLimit(value) {
   if (value == null) return 100
   if (!Number.isInteger(value) || value <= 0) {
@@ -96,11 +87,9 @@ function normalizeLimit(value) {
   }
   return value
 }
-
 function sqlIdentifierPath(value) {
   return String(value).split('.').map(sqlIdentifier).join('.')
 }
-
 function sqlIdentifier(value) {
   const ident = String(value)
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) {
@@ -108,22 +97,18 @@ function sqlIdentifier(value) {
   }
   return ident
 }
-
 function sqlJsonLiteral(value) {
   return sqlString(JSON.stringify(value))
 }
-
 function sqlJsonInlineLiteral(value) {
   return JSON.stringify(value)
 }
-
 function sqlValueLiteral(value) {
   if (value == null) return 'NULL'
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (typeof value === 'object') return sqlJsonLiteral(value)
   return sqlString(value)
 }
-
 function sqlString(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }

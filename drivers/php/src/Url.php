@@ -1,39 +1,16 @@
 <?php
-/**
- * Connection-string parser. Mirrors `drivers/js/src/url.js`
- * semantics: one URL covers every transport.
- *
- * Supported shapes:
- *
- *   red://[user[:pass]@]host[:port][?...]      plain RedWire (TCP)
- *   reds://[user[:pass]@]host[:port][?...]     RedWire over TLS
- *   http://host[:port]/                        HTTP (REST)
- *   https://host[:port]/                       HTTPS
- *   memory://  red://memory                    embedded in-memory
- *   file:///abs/path/file.rdb  red:///abs/path  embedded single-file
- *
- * Default ports follow the RedDB listener contract: RedWire 5050,
- * HTTP 5000, HTTPS 55555.
- */
-
 declare(strict_types=1);
-
 namespace Reddb;
-
 use Reddb\RedDBException\EmbeddedUnsupported;
-
 final class Url
 {
-    /** Default RedWire port. */
     public const DEFAULT_PORT = 5050;
-
     public const KIND_REDWIRE = 'redwire';
     public const KIND_REDWIRE_TLS = 'redwire_tls';
     public const KIND_HTTP = 'http';
     public const KIND_HTTPS = 'https';
     public const KIND_EMBEDDED_FILE = 'embedded_file';
     public const KIND_EMBEDDED_MEMORY = 'embedded_memory';
-
     public function __construct(
         public readonly string $original,
         public readonly string $kind,
@@ -44,34 +21,21 @@ final class Url
         public readonly ?string $password = null,
         public readonly ?string $token = null,
         public readonly ?string $apiKey = null,
-        /** @var array<string,string> */
         public readonly array $params = [],
     ) {
     }
-
-    /** True for `red://` and `reds://` — the binary protocol. */
     public function isRedwire(): bool
     {
         return $this->kind === self::KIND_REDWIRE || $this->kind === self::KIND_REDWIRE_TLS;
     }
-
-    /** True for `reds://` or `https://`. */
     public function isTls(): bool
     {
         return $this->kind === self::KIND_REDWIRE_TLS || $this->kind === self::KIND_HTTPS;
     }
-
-    /** True for either embedded variant. */
     public function isEmbedded(): bool
     {
         return $this->kind === self::KIND_EMBEDDED_FILE || $this->kind === self::KIND_EMBEDDED_MEMORY;
     }
-
-    /**
-     * Parse any supported URI string.
-     *
-     * @throws \InvalidArgumentException for unsupported schemes / malformed inputs.
-     */
     public static function parse(string $uri): self
     {
         if ($uri === '') {
@@ -79,8 +43,6 @@ final class Url
                 "connect requires a URI string (e.g. 'red://localhost:5050')"
             );
         }
-
-        // Embedded shortcuts.
         $memoryAliases = [
             'memory:', 'memory://',
             'red:', 'red:/', 'red://',
@@ -116,7 +78,6 @@ final class Url
             }
             return new self(original: $uri, kind: self::KIND_EMBEDDED_FILE, path: $path);
         }
-
         $scheme = self::schemeOf($uri);
         $kind = self::kindFromScheme($scheme);
         if ($kind === null) {
@@ -125,19 +86,15 @@ final class Url
                 . " Supported: red, reds, http, https"
             );
         }
-
         $parts = parse_url($uri);
         if ($parts === false || !isset($parts['host']) || $parts['host'] === '') {
             throw new \InvalidArgumentException("URI is missing a host: '{$uri}'");
         }
-
         $host = $parts['host'];
         $username = isset($parts['user']) ? rawurldecode($parts['user']) : null;
         $password = isset($parts['pass']) ? rawurldecode($parts['pass']) : null;
-
         $params = [];
         if (isset($parts['query']) && $parts['query'] !== '') {
-            // Hand-rolled parser: parse_str() mangles keys like `api.key` → `api_key`.
             foreach (explode('&', $parts['query']) as $pair) {
                 if ($pair === '') {
                     continue;
@@ -154,12 +111,10 @@ final class Url
         $port = isset($parts['port']) ? (int) $parts['port'] : self::defaultPortFor($kind);
         $token = $params['token'] ?? null;
         $apiKey = $params['apiKey'] ?? ($params['api_key'] ?? null);
-
         $path = $parts['path'] ?? null;
         if ($path !== null && ($path === '' || $path === '/')) {
             $path = null;
         }
-
         return new self(
             original: $uri,
             kind: $kind,
@@ -173,7 +128,6 @@ final class Url
             params: $params,
         );
     }
-
     private static function schemeOf(string $uri): string
     {
         $colon = strpos($uri, ':');
@@ -182,7 +136,6 @@ final class Url
         }
         return strtolower(substr($uri, 0, $colon));
     }
-
     private static function kindFromScheme(string $scheme): ?string
     {
         return match ($scheme) {
@@ -193,15 +146,6 @@ final class Url
             default => null,
         };
     }
-
-    /**
-     * An address that asks for TLS gets it or is an error. `proto=` picks the transport of
-     * `red://`. A TLS transport there, `tls=true|1` and every `sslmode=` except `disable` mean
-     * the same as the TLS scheme. TLS always checks the certificate and the host name.
-     * `ca`, `cert` and `key` need TLS.
-     *
-     * @param array<string, string> $params
-     */
     private static function kindFromParams(string $kind, array $params): string
     {
         $name = strtolower($params['proto'] ?? '');
@@ -237,7 +181,6 @@ final class Url
         }
         return $kind;
     }
-
     private static function defaultPortFor(string $kind): int
     {
         return match ($kind) {
@@ -246,11 +189,6 @@ final class Url
             default => self::DEFAULT_PORT,
         };
     }
-
-    /**
-     * Validate that a caller explicitly requiring a remote transport did not
-     * receive an embedded URI. The main Reddb factory supports embedded URLs.
-     */
     public function assertNotEmbedded(): void
     {
         if ($this->isEmbedded()) {

@@ -1,7 +1,5 @@
 """Portable SQL and psql actions shared by RedDB and PostgreSQL controls."""
-
 from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_FORMS
-
 CASES = [
     ("select_distinct_on_rows_and_pagination", """
         WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7),(2,8),(NULL,4),(NULL,3))
@@ -328,7 +326,6 @@ CASES = [
     ("chr_surrogate", "SELECT chr(55296);", "54000"),
     ("chr_outside_unicode", "SELECT chr(1114112);", "54000"),
 ]
-
 CASES.extend((name, sql) for _, name, sql in [*STRING_SEARCH_FORMS, FETCH_FIRST_FORM])
 CASES.append(("fetch_variants", r"""
     CREATE TABLE matrix_fetch (id INTEGER PRIMARY KEY);
@@ -340,7 +337,6 @@ CASES.append(("fetch_variants", r"""
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 0 \g
     SELECT id FROM matrix_fetch ORDER BY id FETCH FIRST $1 ROWS ONLY \bind 2 \g
 """))
-
 CASES.append(("some_array_parameter", r"""
     CREATE TABLE matrix_some (id INTEGER PRIMARY KEY, label TEXT);
     INSERT INTO matrix_some VALUES (1, 'alice'), (2, 'bob'), (3, NULL);
@@ -348,7 +344,6 @@ CASES.append(("some_array_parameter", r"""
     SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{bob,NULL}' \g
     SELECT id, label = SOME($1::text[]) FROM matrix_some ORDER BY id \bind '{}' \g
 """))
-
 CASES.extend([
     ("c_text_collation", """
         SELECT 'a' COLLATE "C" < 'B' COLLATE "C" AS ascii,
@@ -367,7 +362,6 @@ CASES.extend([
                date_trunc('second', TIMESTAMP '1969-12-31 23:59:59.500')::text;
     """),
 ])
-
 CASES.append(("sql_array_scalar_and_row_forms", r"""
     SELECT cardinality(ARRAY[1 + 2, NULL, 5]), cardinality(ARRAY[]::integer[]),
         cardinality(NULL::integer[]);
@@ -379,11 +373,9 @@ CASES.append(("sql_array_scalar_and_row_forms", r"""
     SELECT n FROM unnest(NULL::integer[]) AS vals(n);
     SELECT n + 7 FROM unnest(ARRAY[$1::integer, 2]) AS vals(n) ORDER BY n \bind 4 \g
 """))
-
 CASES.append(("sql_array_rejects_mixed_element_types", """
     SELECT cardinality(ARRAY[1, TRUE]);
 """, "42804"))
-
 CASES.append(("repeated_scalar_projection_labels", r"""
     \pset tuples_only off
     SELECT 1 AS repeated, 'two' AS repeated, NULL::integer AS repeated;
@@ -391,7 +383,6 @@ CASES.append(("repeated_scalar_projection_labels", r"""
     SELECT 1 = 1, 2 = 1;
     SELECT $1::integer AS repeated, 'two' AS repeated \bind 1 \g
 """))
-
 CASES.append(("jsonb_operators_and_path_update", r"""
     CREATE TABLE matrix_jsonb (id INTEGER PRIMARY KEY, payload JSONB);
     INSERT INTO matrix_jsonb VALUES (1,'{"label":"ação","kept":null,"items":[1,2]}'::jsonb), (2,NULL);
@@ -407,9 +398,7 @@ CASES.append(("jsonb_operators_and_path_update", r"""
         jsonb_set('[1,2]'::jsonb, ARRAY['-99'], '0'::jsonb)::text,
         jsonb_set('{"kept":1}'::jsonb, ARRAY['missing'], '2'::jsonb, false)::text;
 """))
-
 CASES.extend((name, sql) for _, name, sql in CONDITIONAL_FORMS)
-
 CASES.append(("array_subscript_and_timestamp_binning", r"""
     SELECT (ARRAY['a','b'])[$1::int] AS item \bind 2 \g
     SELECT (ARRAY[3])[0], (ARRAY[3])[-1], (ARRAY[3])[NULL::int], (NULL::integer[])[1];
@@ -419,7 +408,6 @@ CASES.append(("array_subscript_and_timestamp_binning", r"""
         (TIMESTAMP '2018-11-04 01:30:00' AT TIME ZONE 'America/New_York')::text,
         (TIMESTAMPTZ '2025-02-10 12:30:00+00' AT TIME ZONE 'Asia/Kolkata')::text;
 """))
-
 CASES.append(("table_set_operations", r"""
     CREATE TABLE matrix_set_left (item INTEGER);
     CREATE TABLE matrix_set_right (item INTEGER);
@@ -445,7 +433,6 @@ CASES.extend([
     ("nullif_incompatible_types", "SELECT NULLIF(1, true);", "42883"),
     ("greatest_incompatible_types", "SELECT GREATEST(1, true);", "42804"),
 ])
-
 CASES.append(("joined_write_returning_and_rollback", r"""
     CREATE TABLE matrix_joined_write (id INTEGER PRIMARY KEY, score INTEGER);
     CREATE TABLE matrix_joined_source (id INTEGER, score INTEGER);
@@ -461,7 +448,6 @@ CASES.append(("joined_write_returning_and_rollback", r"""
         WHERE t.id = s.id AND s.score > $1 RETURNING t.id \bind 5 \g
     SELECT id, score FROM matrix_joined_write ORDER BY id;
 """))
-
 CASES.append(("merge_match_insert_and_duplicate_target", r"""
     CREATE TABLE matrix_merge_target (id INTEGER PRIMARY KEY, score INTEGER);
     CREATE TABLE matrix_merge_source (id INTEGER, score INTEGER);

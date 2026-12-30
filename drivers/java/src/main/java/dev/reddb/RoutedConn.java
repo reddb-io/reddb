@@ -1,5 +1,4 @@
 package dev.reddb;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Duration;
@@ -10,7 +9,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-
 final class RoutedConn implements Conn {
     interface Dial { Conn open(String address, boolean control); }
     private final Dial dial;
@@ -22,7 +20,6 @@ final class RoutedConn implements Conn {
     private String primary, pinned;
     private boolean session, broken, closed;
     private long refreshAt, next;
-
     RoutedConn(String seed, Conn initial, String protocol, boolean forcePrimary, Dial dial) {
         this.seed = this.primary = seed; this.protocol = protocol;
         this.forcePrimary = forcePrimary; this.dial = dial; clients.put(seed, initial);

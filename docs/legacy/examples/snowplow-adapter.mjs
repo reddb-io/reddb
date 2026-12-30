@@ -1,11 +1,8 @@
 #!/usr/bin/env node
-
 import { pathToFileURL } from 'node:url';
-
 const REDDB_URL = process.env.REDDB_URL ?? 'http://127.0.0.1:5000';
 const FLUSH_EVERY = Number(process.env.FLUSH_EVERY ?? 100);
 const FLUSH_INTERVAL_MS = Number(process.env.FLUSH_INTERVAL_MS ?? 5_000);
-
 function mapSnowplowEntry(entry) {
   const sde = entry.ue_pr ? JSON.parse(entry.ue_pr).data : null;
   return {
@@ -17,7 +14,6 @@ function mapSnowplowEntry(entry) {
     },
   };
 }
-
 export function createAdapter({ url = REDDB_URL, flushEvery = FLUSH_EVERY } = {}) {
   let buffer = [];
   const flush = async () => {
@@ -44,7 +40,6 @@ export function createAdapter({ url = REDDB_URL, flushEvery = FLUSH_EVERY } = {}
     close() { clearInterval(timer); return flush(); },
   };
 }
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sample = {
     payload_data: [

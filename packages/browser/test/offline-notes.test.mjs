@@ -4,19 +4,16 @@ import { connectMemory } from '../src/portable.js'
 import { syncTable } from '../src/sync.js'
 import { prepareNotes, editNote, readNote, syncNote, resolveNote } from '../examples/offline-notes.js'
 import { startCluster } from './notes-cluster.mjs'
-
 test('two offline copies preserve conflicts, lost acknowledgements and deletions', async t => {
   const server = await connectMemory()
   t.after(() => server.close())
   await exercise(t, server, server, server)
 })
-
 const binary = process.env.REDDB_WASM_CLUSTER_BIN
 test('three-node cluster serves two offline copies through separate HTTP endpoints', { skip: !binary }, async t => {
   const [server, first, second] = await startCluster(t, binary)
   await exercise(t, server, first, second)
 })
-
 async function exercise(t, server, first, second) {
   const a = await connectMemory()
   t.after(() => a.close())
@@ -71,7 +68,6 @@ async function exercise(t, server, first, second) {
   await syncNote(b, second, 'one')
   assert.equal((await readNote(b, 'one')).body, null)
 }
-
 test('unexpected or unavailable rows and late replies preserve pending edits', async t => {
   const db = await connectMemory()
   t.after(() => db.close())
@@ -108,7 +104,6 @@ test('unexpected or unavailable rows and late replies preserve pending edits', a
   assert.deepEqual(await notes.pending(), ['one'])
   assert.deepEqual(await notes.pending('one'), [])
 })
-
 test('reject invalid table names at both the SDK and native boundary', async t => {
   const db = await connectMemory()
   t.after(() => db.close())

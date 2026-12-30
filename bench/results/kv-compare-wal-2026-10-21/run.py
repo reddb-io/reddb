@@ -11,13 +11,11 @@ import statistics
 import subprocess
 import sys
 import time
-
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 sys.path.insert(0, str(REPO / "bench/kv"))
 from local_matrix import command, inspect, Resources
 from summarize import summarize_case
-
 args_parser = argparse.ArgumentParser(description=__doc__)
 args_parser.add_argument("--after-revision", required=True)
 args_parser.add_argument("--after-binary", required=True, help="immutable filename in build volume")
@@ -53,12 +51,8 @@ manifest = {"schema": "reddb.wal-pressure.v1", "status": "running", "started_uni
 manifest["harness_sha256"] = {str(path.relative_to(REPO)).replace("\\", "/"): hashlib.sha256(path.read_bytes()).hexdigest()
                             for path in [REPO / "bench/kv/compare.py", Path(__file__).resolve()]}
 manifest["harness_revision"] = command("git", "rev-parse", "HEAD")
-
-
 def save():
     (ROOT / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
-
-
 def ready(server, client):
     probe = ("import sys;sys.path.insert(0,'/bench');from compare import RedClient;"
              f"c=RedClient('{server}',5000,'probe');print(c.request('GET','/health/live'));c.close()")
@@ -69,8 +63,6 @@ def ready(server, client):
         except RuntimeError:
             time.sleep(1)
     raise RuntimeError("server did not become ready")
-
-
 def run(server, client, name, collection="kv_durable", keys=1000, *extra):
     parts = ["docker", "exec", client, "python", "/bench/compare.py", "--engine", "reddb-rest",
              "--host", server, "--port", "5000", "--collection", collection, "--keys", str(keys),
@@ -90,8 +82,6 @@ def run(server, client, name, collection="kv_durable", keys=1000, *extra):
     assert result["status"] in ["prepared", "valid-diagnostic"], name
     print(name, result["status"], result.get("median_throughput_ops_s", ""), flush=True)
     return result
-
-
 created = []
 try:
     for version, binary, sha in [("before", BEFORE_BINARY, BEFORE_SHA),

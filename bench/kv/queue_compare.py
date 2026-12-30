@@ -12,19 +12,16 @@ import hashlib
 import json
 import math
 import time
-
 def payload(index, size):
     prefix = f"{index:012d}:"
     if size < len(prefix):
         raise ValueError("payload must hold the unique sequence prefix")
     digest = hashlib.sha256(prefix.encode()).hexdigest()
     return (prefix + digest * math.ceil(size / len(digest)))[:size]
-
 def validate(values, indices, size):
     expected = sorted(payload(index, size) for index in indices)
     if sorted(values) != expected:
         raise ValueError("missing, duplicate, or incorrect queue payload")
-
 class RedQueue:
     async def open(self, args, create):
         import aiohttp
@@ -35,17 +32,14 @@ class RedQueue:
         if create:
             await self.query(f"CREATE QUEUE {args.name}")
             await self.query(f"QUEUE GROUP CREATE {args.name} workers")
-
     async def query(self, sql):
         async with self.session.post(f"http://{self.args.host}:5000/query", json={"query": sql}) as response:
             result = await response.json()
             if response.status != 200 or result.get("ok") is False or "error" in result:
                 raise RuntimeError(f"query failed: {response.status}: {result}")
             return [row["values"] for row in result["result"]["records"]]
-
     async def produce(self, values):
         await asyncio.gather(*(self.query(f"QUEUE PUSH {self.args.name} '{value}'") for value in values))
-
     async def consume(self, count, empty=False):
         started = time.perf_counter()
         requests = min(count, getattr(self.args, "red_read_concurrency", 1))
@@ -68,10 +62,8 @@ class RedQueue:
         self.last_read_ms = (delivered - started) * 1000
         self.last_ack_ms = (time.perf_counter() - delivered) * 1000
         return values
-
     async def close(self):
         await self.session.close()
-
 class RabbitQueue:
     async def open(self, args, create):
         import aio_pika
@@ -83,7 +75,6 @@ class RabbitQueue:
         self.messages = asyncio.Queue()
         if args.mode != "seed":
             await self.queue.consume(self.messages.put, no_ack=False)
-
     async def produce(self, values):
         import aio_pika
         confirms = await asyncio.gather(*(self.channel.default_exchange.publish(
@@ -91,7 +82,6 @@ class RabbitQueue:
             routing_key=self.queue.name, mandatory=True) for value in values))
         if any(type(confirm).__name__ != "Ack" for confirm in confirms):
             raise RuntimeError("missing publisher confirmation")
-
     async def consume(self, count, empty=False):
         values = []
         for _ in range(count):
@@ -103,10 +93,8 @@ class RabbitQueue:
             await message.ack()
         await self.channel.declare_queue(self.queue.name, passive=True)
         return values
-
     async def close(self):
         await self.connection.close()
-
 class KafkaQueue:
     async def open(self, args, create):
         from confluent_kafka import Consumer, Producer
@@ -124,7 +112,6 @@ class KafkaQueue:
                                   "enable.auto.commit": False, "enable.auto.offset.store": False,
                                   "auto.offset.reset": "earliest", "fetch.wait.max.ms": 10})
         self.consumer.subscribe([args.name])
-
     async def produce(self, values):
         errors = []
         completed = []
@@ -135,7 +122,6 @@ class KafkaQueue:
         remaining = await asyncio.to_thread(self.producer.flush, 60)
         if remaining or errors or len(completed) != len(values):
             raise RuntimeError(f"Kafka delivery failed: {remaining}, {errors}")
-
     async def consume(self, count, empty=False):
         messages = []
         deadline = time.monotonic() + (5 if empty else 60)
@@ -149,10 +135,8 @@ class KafkaQueue:
             self.consumer.store_offsets(message=messages[-1])
             await asyncio.to_thread(self.consumer.commit, asynchronous=False)
         return [message.value().decode() for message in messages]
-
     async def close(self):
         await asyncio.to_thread(self.consumer.close)
-
 def summary(samples, operations, elapsed):
     ordered = sorted(samples)
     return {"operations": operations, "elapsed_seconds": elapsed,
@@ -160,7 +144,6 @@ def summary(samples, operations, elapsed):
             "batch_latency_ms": {label: ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
                                  for label, fraction in [("p50", .5), ("p95", .95), ("p99", .99)]},
             "batch_samples_ms": samples}
-
 async def run(args):
     adapter = {"reddb": RedQueue, "rabbitmq": RabbitQueue, "kafka": KafkaQueue}[args.engine]()
     await adapter.open(args, create=args.mode in ("run", "seed"))
@@ -203,7 +186,6 @@ async def run(args):
                    if args.engine == "reddb" else {})}
     finally:
         await adapter.close()
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--engine", choices=["reddb", "rabbitmq", "kafka"], required=True)
@@ -228,6 +210,5 @@ def main():
         result.update(asyncio.run(run(args)), status="valid-diagnostic")
     finally:
         print(json.dumps(result))
-
 if __name__ == "__main__":
     main()

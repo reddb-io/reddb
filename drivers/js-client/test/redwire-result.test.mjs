@@ -8,30 +8,25 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 import { connect } from '../src/index.js'
 import { BinaryTag, decodeResultPayload } from '../src/redwire.js'
 import { RedDBError } from '../src/protocol.js'
-
 test('RedWire Result JSON payloads still pass through unchanged', () => {
   const payload = new TextEncoder().encode(JSON.stringify({
     ok: true,
     statement: 'INSERT',
     affected: 1,
   }))
-
   assert.deepEqual(decodeResultPayload(payload), {
     ok: true,
     statement: 'INSERT',
     affected: 1,
   })
 })
-
 test('RedWire Result binary payload decodes SELECT 1 rows and columns', () => {
   const payload = encodeBinaryResult(['1'], [
     [[BinaryTag.I64, 1]],
   ])
-
   assert.deepEqual(decodeResultPayload(payload), {
     ok: true,
     statement: 'SELECT',
@@ -40,7 +35,6 @@ test('RedWire Result binary payload decodes SELECT 1 rows and columns', () => {
     rows: [{ 1: 1 }],
   })
 })
-
 test('RedWire Result binary payload decodes every row and column', () => {
   const large = BigInt(Number.MAX_SAFE_INTEGER) + 2n
   const payload = encodeBinaryResult(['id', 'name', 'active', 'score', 'big', 'empty'], [
@@ -61,7 +55,6 @@ test('RedWire Result binary payload decodes every row and column', () => {
       [BinaryTag.Null, null],
     ],
   ])
-
   assert.deepEqual(decodeResultPayload(payload), {
     ok: true,
     statement: 'SELECT',
@@ -73,18 +66,15 @@ test('RedWire Result binary payload decodes every row and column', () => {
     ],
   })
 })
-
 test('RedWire Result binary payload rejects truncated rows', () => {
   const payload = encodeBinaryResult(['id'], [
     [[BinaryTag.I64, 1]],
   ]).subarray(0, 8)
-
   assert.throws(
     () => decodeResultPayload(payload),
     (err) => err instanceof RedDBError && err.code === 'PROTOCOL',
   )
 })
-
 test(
   'connect(red://) surfaces SELECT rows from a live server',
   { skip: process.env.RED_SMOKE === '1' ? false : 'set RED_SMOKE=1 to run live RedWire smoke' },
@@ -93,7 +83,6 @@ test(
     if (!bin) {
       throw new Error('RED_SMOKE=1 requires RED_BIN or target/debug/red')
     }
-
     const port = await pickFreePort()
     const dir = await mkdtemp(path.join(tmpdir(), 'reddb-js-redwire-'))
     const dataPath = path.join(dir, 'data.db')
@@ -106,26 +95,21 @@ test(
     ], {
       stdio: 'ignore',
     })
-
     try {
       const db = await waitForRedwire(port)
       await db.query('CREATE TABLE js_redwire_rows (id INT, name TEXT)')
       await db.query("INSERT INTO js_redwire_rows (id, name) VALUES (1, 'Ada')")
       await db.query("INSERT INTO js_redwire_rows (id, name) VALUES (2, 'Grace')")
-
       const one = await db.query('SELECT 1')
       assert.deepEqual(one.columns, ['LIT:1'])
       assert.deepEqual(one.rows, [{ 'LIT:1': 1 }])
-
       const many = await db.query('SELECT id, name FROM js_redwire_rows ORDER BY id')
       assert.deepEqual(many.columns, ['id', 'name'])
       assert.deepEqual(many.rows, [
         { id: 1, name: 'Ada' },
         { id: 2, name: 'Grace' },
       ])
-
       await db.close()
-
       for (const scheme of ['red', 'http']) {
         const conn = await connect(`${scheme}://127.0.0.1:${port}`)
         const table = `js_shape_${scheme}`
@@ -133,15 +117,12 @@ test(
           await conn.query(`CREATE TABLE ${table} (id INT, name TEXT)`)
           const inserted = await conn.query(`INSERT INTO ${table} (id, name) VALUES (1, 'Ada')`)
           assert.equal(inserted.affected, 1, `${scheme}: INSERT affected`)
-
           const single = await conn.query(`SELECT id, name FROM ${table} WHERE id = 1`)
           assert.deepEqual(single.rows, [{ id: 1, name: 'Ada' }], `${scheme}: one-row table`)
-
           await conn.query(`INSERT INTO ${table} (id, name) VALUES ($1, $2)`, 2, 'Grace')
           const bound = await conn.query(`SELECT id, name FROM ${table} WHERE name = $1`, 'Grace')
           assert.deepEqual(bound.columns, ['id', 'name'], `${scheme}: parameterized columns`)
           assert.deepEqual(bound.rows, [{ id: 2, name: 'Grace' }], `${scheme}: parameterized rows`)
-
           const filtered = await conn.from(table).select('id')
             .where('id = $1 OR id = $2', 1, 2)
             .where('name = $3', 'Grace')
@@ -159,15 +140,12 @@ test(
               assert.equal(exact.rows[0].value, value, `${scheme}: unsigned integer`)
             }
           }
-
           const updated = await conn.query(`UPDATE ${table} SET name = 'Hopper' WHERE id = 2`)
           assert.equal(updated.affected, 1, `${scheme}: UPDATE affected`)
           const none = await conn.query(`SELECT id FROM ${table} WHERE id = 99`)
           assert.deepEqual(none.rows, [], `${scheme}: no match`)
-
           const created = await conn.insert(`${table}_rows`, { id: 7, name: 'Linus' })
           assert.ok(created.rid != null && created.id === created.rid, `${scheme}: insert() returns rid`)
-
           const rows = [{ id: 8, big: 9007199254740993n, wide: 1e20 }, { id: 9, big: 1n, wide: 0.1 + 0.2 }]
           const many = await conn.bulkInsert(`${table}_many`, rows)
           assert.equal(many.affected, 2, `${scheme}: bulkInsert() affected`)
@@ -192,7 +170,6 @@ test(
     }
   },
 )
-
 function encodeBinaryResult(columns, rows) {
   const enc = new TextEncoder()
   const bytes = []
@@ -225,7 +202,6 @@ function encodeBinaryResult(columns, rows) {
     pushU32(text.length)
     pushBytes(text)
   }
-
   pushU16(columns.length)
   for (const column of columns) {
     const name = enc.encode(column)
@@ -262,13 +238,11 @@ function encodeBinaryResult(columns, rows) {
   }
   return Uint8Array.from(bytes)
 }
-
 function redBinary() {
   if (process.env.RED_BIN && existsSync(process.env.RED_BIN)) return process.env.RED_BIN
   const fallback = fileURLToPath(new URL('../../../target/debug/red', import.meta.url))
   return existsSync(fallback) ? fallback : null
 }
-
 async function waitForRedwire(port) {
   const deadline = Date.now() + 10_000
   let lastError = null
@@ -282,7 +256,6 @@ async function waitForRedwire(port) {
   }
   throw lastError ?? new Error('server did not accept RedWire connections')
 }
-
 async function pickFreePort() {
   const listener = createServer()
   listener.listen(0, '127.0.0.1')

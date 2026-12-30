@@ -2,26 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Net;
-
 namespace Reddb;
-
-/// <summary>
-/// Connection-string parser for the .NET driver. Mirrors
-/// <c>drivers/js/src/url.js</c> and the Java / Go drivers. One URI
-/// covers every transport: <c>red://</c>, <c>reds://</c>,
-/// <c>http://</c>, <c>https://</c>, plus the embedded shortcuts
-/// (<c>red:</c>, <c>red://</c>, <c>red:///path</c>, <c>red://memory</c>).
-///
-/// Default ports follow the RedDB listener contract: RedWire 5050,
-/// HTTP 5000, HTTPS 55555.
-/// </summary>
 public sealed class RedUrl
 {
-    /// <summary>Default RedWire port.</summary>
     public const int DefaultPort = 5050;
-
     public enum Kind { Redwire, RedwireTls, Http, Https, EmbeddedFile, EmbeddedMemory }
-
     public string Original { get; }
     public Kind Scheme { get; }
     public string? Host { get; }
@@ -32,16 +17,9 @@ public sealed class RedUrl
     public string? Token { get; }
     public string? ApiKey { get; }
     public IReadOnlyDictionary<string, string> Params { get; }
-
-    /// <summary>True for <c>red://</c> and <c>reds://</c> (the binary protocol).</summary>
     public bool IsRedwire => Scheme is Kind.Redwire or Kind.RedwireTls;
-
-    /// <summary>True for <c>reds://</c> or <c>https://</c>.</summary>
     public bool IsTls => Scheme is Kind.RedwireTls or Kind.Https;
-
-    /// <summary>True for either embedded variant.</summary>
     public bool IsEmbedded => Scheme is Kind.EmbeddedFile or Kind.EmbeddedMemory;
-
     private RedUrl(
         string original,
         Kind scheme,
@@ -65,11 +43,6 @@ public sealed class RedUrl
         ApiKey = apiKey;
         Params = queryParams;
     }
-
-    /// <summary>
-    /// Parse any supported URI string. Throws <see cref="ArgumentException"/>
-    /// for unsupported schemes / malformed inputs.
-    /// </summary>
     public static RedUrl Parse(string uri)
     {
         if (string.IsNullOrEmpty(uri))
@@ -78,8 +51,6 @@ public sealed class RedUrl
                 "connect requires a URI string (e.g. 'red://localhost:5050')",
                 nameof(uri));
         }
-
-        // Embedded shortcuts.
         if (uri == "memory:" || uri == "memory://"
             || uri == "red:" || uri == "red:/" || uri == "red://"
             || uri == "red://memory" || uri == "red://memory/"
@@ -132,7 +103,6 @@ public sealed class RedUrl
         }
         if (uri.StartsWith("red:///", StringComparison.Ordinal))
         {
-            // Path keeps the leading '/' just like the Java driver.
             string p = uri.Substring("red://".Length);
             return new RedUrl(
                 uri,
@@ -146,21 +116,14 @@ public sealed class RedUrl
                 apiKey: null,
                 queryParams: EmptyParams);
         }
-
         string scheme = SchemeOf(uri);
         Kind kind = KindFromScheme(scheme)
             ?? throw new ArgumentException(
                 $"unsupported URI scheme: '{scheme}' in '{uri}'. Supported: red, reds, http, https",
                 nameof(uri));
-
-        // Use System.Uri for parsing remote shapes. red:// / reds:// are
-        // not registered, so map them to a parseable form ("rwire" /
-        // "rwires") just for the parse pass; we keep the original string
-        // in the Original field.
         string parseable = uri;
         if (scheme == "red") parseable = "rwire" + uri.Substring(3);
         else if (scheme == "reds") parseable = "rwires" + uri.Substring(4);
-
         Uri parsed;
         try
         {
@@ -173,7 +136,6 @@ public sealed class RedUrl
                 nameof(uri),
                 ex);
         }
-
         string host = parsed.Host;
         if (string.IsNullOrEmpty(host))
         {
@@ -183,10 +145,7 @@ public sealed class RedUrl
         }
         var queryParams = ParseQuery(parsed.Query);
         kind = KindFromParams(kind, queryParams);
-        // System.Uri fills in scheme defaults (80 for http, 443 for https).
-        // We want RedDB defaults whenever the user didn't write one.
         int port = HasExplicitPort(uri, host) ? parsed.Port : DefaultPortFor(kind);
-
         string? username = null;
         string? password = null;
         string userInfo = parsed.UserInfo ?? string.Empty;
@@ -203,15 +162,12 @@ public sealed class RedUrl
                 username = WebUtility.UrlDecode(userInfo);
             }
         }
-
         queryParams.TryGetValue("token", out string? token);
         string? apiKey = null;
         if (queryParams.TryGetValue("apiKey", out string? a)) apiKey = a;
         else if (queryParams.TryGetValue("api_key", out string? b)) apiKey = b;
-
         string? path = parsed.AbsolutePath;
         if (string.IsNullOrEmpty(path) || path == "/") path = null;
-
         return new RedUrl(
             uri,
             kind,
@@ -224,27 +180,16 @@ public sealed class RedUrl
             apiKey,
             queryParams);
     }
-
     private static readonly IReadOnlyDictionary<string, string> EmptyParams =
         new Dictionary<string, string>(0);
-
     private static int DefaultPortFor(Kind kind) => kind switch
     {
         Kind.Http => 5000,
         Kind.Https => 55555,
         _ => DefaultPort,
     };
-
-    /// <summary>
-    /// Detect whether the original URI string carries an explicit
-    /// <c>:port</c>. We can't trust <c>System.Uri.IsDefaultPort</c>
-    /// because it returns true for an explicit <c>:80</c> on http.
-    /// </summary>
     private static bool HasExplicitPort(string uri, string host)
     {
-        // Find the authority slice between '://' and the first
-        // '/' / '?' / '#'. The host inside may or may not be wrapped
-        // in [] for IPv6 literals.
         int idx = uri.IndexOf("://", StringComparison.Ordinal);
         if (idx < 0) return false;
         int start = idx + 3;
@@ -255,10 +200,8 @@ public sealed class RedUrl
             if (c == '/' || c == '?' || c == '#') { end = i; break; }
         }
         string authority = uri.Substring(start, end - start);
-        // Strip userinfo prefix ("user:pass@").
         int at = authority.LastIndexOf('@');
         if (at >= 0) authority = authority.Substring(at + 1);
-        // IPv6 literal: [::1]:5050 — port is after the closing ']'.
         if (authority.StartsWith('['))
         {
             int rb = authority.IndexOf(']');
@@ -269,7 +212,6 @@ public sealed class RedUrl
         int lastColon = authority.LastIndexOf(':');
         return lastColon > 0 && lastColon < authority.Length - 1;
     }
-
     private static string SchemeOf(string uri)
     {
         int colon = uri.IndexOf(':');
@@ -281,7 +223,6 @@ public sealed class RedUrl
         }
         return uri.Substring(0, colon).ToLower(CultureInfo.InvariantCulture);
     }
-
     private static Kind? KindFromScheme(string scheme) => scheme switch
     {
         "red" => Kind.Redwire,
@@ -290,13 +231,6 @@ public sealed class RedUrl
         "https" => Kind.Https,
         _ => null,
     };
-
-    /// <summary>
-    /// An address that asks for TLS gets it or is an error. <c>proto=</c> picks the transport of
-    /// <c>red://</c>. A TLS transport there, <c>tls=true|1</c> and every <c>sslmode=</c> except
-    /// <c>disable</c> mean the same as the TLS scheme. TLS always checks the certificate and the
-    /// host name. <c>ca</c>, <c>cert</c> and <c>key</c> need TLS.
-    /// </summary>
     private static Kind KindFromParams(Kind kind, Dictionary<string, string> queryParams)
     {
         string name = queryParams.GetValueOrDefault("proto", string.Empty).ToLowerInvariant();
@@ -336,7 +270,6 @@ public sealed class RedUrl
         }
         return kind;
     }
-
     private static Dictionary<string, string> ParseQuery(string raw)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);

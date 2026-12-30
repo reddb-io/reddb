@@ -1,11 +1,9 @@
 package redwire
-
 import (
 	"bytes"
 	"encoding/binary"
 	"testing"
 )
-
 func roundTrip(t *testing.T, f *Frame) {
 	t.Helper()
 	enc, err := EncodeFrame(f)
@@ -32,21 +30,17 @@ func roundTrip(t *testing.T, f *Frame) {
 		t.Errorf("payload mismatch: got %q want %q", got.Payload, f.Payload)
 	}
 }
-
 func TestEncodeDecode_EmptyPayload(t *testing.T) {
 	roundTrip(t, NewFrame(KindPing, 1, nil))
 }
-
 func TestEncodeDecode_SmallPayload(t *testing.T) {
 	roundTrip(t, NewFrame(KindQuery, 42, []byte("SELECT 1")))
 }
-
 func TestEncodeDecode_StreamID(t *testing.T) {
 	f := NewFrame(KindResult, 7, []byte("hello"))
 	f.StreamID = 9
 	roundTrip(t, f)
 }
-
 func TestEncodeDecode_CompressedRoundTrip(t *testing.T) {
 	payload := bytes.Repeat([]byte("abcabcabc"), 200)
 	f := &Frame{
@@ -74,7 +68,6 @@ func TestEncodeDecode_CompressedRoundTrip(t *testing.T) {
 		t.Errorf("decoded frame should retain COMPRESSED flag")
 	}
 }
-
 func TestDecode_TruncatedHeader(t *testing.T) {
 	if _, _, err := DecodeFrame([]byte{}); err == nil {
 		t.Errorf("empty buf must error")
@@ -83,7 +76,6 @@ func TestDecode_TruncatedHeader(t *testing.T) {
 		t.Errorf("15-byte buf must error")
 	}
 }
-
 func TestDecode_LengthBelowHeader(t *testing.T) {
 	buf := make([]byte, FrameHeaderSize)
 	binary.LittleEndian.PutUint32(buf[0:4], 15)
@@ -91,7 +83,6 @@ func TestDecode_LengthBelowHeader(t *testing.T) {
 		t.Errorf("expected error for length<16")
 	}
 }
-
 func TestDecode_LengthOverMax(t *testing.T) {
 	buf := make([]byte, FrameHeaderSize)
 	binary.LittleEndian.PutUint32(buf[0:4], MaxFrameSize+1)
@@ -99,7 +90,6 @@ func TestDecode_LengthOverMax(t *testing.T) {
 		t.Errorf("expected error for length>max")
 	}
 }
-
 func TestDecode_UnknownKind(t *testing.T) {
 	buf := make([]byte, FrameHeaderSize)
 	binary.LittleEndian.PutUint32(buf[0:4], FrameHeaderSize)
@@ -108,7 +98,6 @@ func TestDecode_UnknownKind(t *testing.T) {
 		t.Errorf("expected error for unknown kind")
 	}
 }
-
 func TestDecode_UnknownFlagBits(t *testing.T) {
 	buf := make([]byte, FrameHeaderSize)
 	binary.LittleEndian.PutUint32(buf[0:4], FrameHeaderSize)
@@ -118,7 +107,6 @@ func TestDecode_UnknownFlagBits(t *testing.T) {
 		t.Errorf("expected error for unknown flag bits")
 	}
 }
-
 func TestEncode_RejectsUnknownFlags(t *testing.T) {
 	f := &Frame{
 		Kind:    KindPing,
@@ -129,7 +117,6 @@ func TestEncode_RejectsUnknownFlags(t *testing.T) {
 		t.Errorf("expected error encoding unknown flags")
 	}
 }
-
 func TestDecode_PayloadTruncated(t *testing.T) {
 	buf := make([]byte, 18)
 	binary.LittleEndian.PutUint32(buf[0:4], 20)
@@ -138,12 +125,10 @@ func TestDecode_PayloadTruncated(t *testing.T) {
 		t.Errorf("expected truncated-payload error")
 	}
 }
-
 func TestDecode_TwoFramesBackToBack(t *testing.T) {
 	a, _ := EncodeFrame(NewFrame(KindQuery, 1, []byte("a")))
 	b, _ := EncodeFrame(NewFrame(KindQuery, 2, []byte("b")))
 	stream := append(a, b...)
-
 	g1, n1, err := DecodeFrame(stream)
 	if err != nil {
 		t.Fatalf("decode 1: %v", err)

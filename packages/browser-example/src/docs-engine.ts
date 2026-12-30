@@ -1,15 +1,12 @@
 import { BrowserError, createRuntime, openEmbedded, type Runtime } from '@reddb-io/browser'
 import RedDBWorker from '@reddb-io/browser/worker?worker'
 import type { finishSignIn } from './docs-cloud'
-
 import { populateFlights, seedStations } from './flight-directory'
 import { flightSampleMemoryBytes, migrateFlightModels } from './flight-models'
 import { migrateFareSeries, timestampNs } from './fare-series'
 import { stopRest } from './local-rest'
 import { explorerCollections } from './docs-collections'
-
 type Database = Awaited<ReturnType<typeof openEmbedded>>
-
 const restLab = Boolean(document.querySelector('[data-rest-lab]'))
 const restName = 'reddb-docs-rest-lab'
 const selectionKey = restLab ? 'reddb-docs-rest-selected' : 'reddb-docs-selected-database'
@@ -23,31 +20,25 @@ try {
   const saved = sessionStorage.getItem(selectionKey) ?? ''
   if (allowedFile(saved)) selected = saved
 } catch {}
-
 export function databaseName() { return selected }
 export type Progress = (label?: string, fraction?: number) => void
 export class SampleRequired extends Error {}
-
 function remember(name: string) {
   selected = name
   try { sessionStorage.setItem(selectionKey, name) } catch {}
 }
-
 function allowedFile(name: string) {
   return docsName.test(name) || personalName.test(name) || (restLab && name === restName)
 }
-
 function offlineLab() {
   return restLab || document.querySelector('[data-fare-request], [data-example=itinerary]')
 }
-
 function databaseWorker() {
   if (offlineLab()) {
     return new Worker(new URL('./fare-db-worker.js', document.baseURI), { type: 'module' })
   }
   return new RedDBWorker()
 }
-
 type AskSession = Awaited<ReturnType<typeof finishSignIn>>
 async function openFile(name: string, backup?: Uint8Array, report?: Progress, ask?: AskSession) {
   const worker = databaseWorker()
@@ -76,16 +67,13 @@ async function openFile(name: string, backup?: Uint8Array, report?: Progress, as
     window.clearTimeout(timeout)
   }
 }
-
 let connected: Database | undefined
 export function cloudConnected() { return Boolean(database && database === connected) }
-
 export async function releaseForLogin() {
   await pendingFare
   await database?.close()
   database = undefined
 }
-
 export async function connectCloud(ask: AskSession) {
   if (!selected.startsWith('reddb-docs-samples-') || database || opening) throw new Error()
   const name = selected
@@ -93,13 +81,11 @@ export async function connectCloud(ask: AskSession) {
   try { connected = database = await opening }
   finally { opening = undefined }
 }
-
 export async function disconnectCloud() {
   const current = connected
   connected = undefined
   if (current && current === database) await current.clearAskSession()
 }
-
 export async function askCloud(question: string) {
   if (!cloudConnected()) throw new Error()
   const { columns, rows } = await database!.query('ASK $1', [question])
@@ -110,7 +96,6 @@ export async function askCloud(question: string) {
     steps: value('reasoning'), sources: value('sources_flat'), validation: value('validation'),
   }, null, 2) }
 }
-
 async function prepareFile(db: Database, name: string, report?: Progress) {
   if (name === restName || personalName.test(name)) return
   const names = new Set((await db.query('SHOW COLLECTIONS')).rows.map(row => row[0]))
@@ -141,7 +126,6 @@ async function prepareFile(db: Database, name: string, report?: Progress) {
     void navigator.serviceWorker?.register('./fare-api-worker.js', { scope: './' }).catch(() => {})
   }
 }
-
 async function downloadSample(report?: Progress) {
   const url = new URL('../.generated/flight-sample.rdb.gz', import.meta.url)
   for (const cache of ['default', 'no-store'] as const) {
@@ -166,7 +150,6 @@ async function downloadSample(report?: Progress) {
   }
   throw new Error('Could not download the airport sample. Check your connection and try again.')
 }
-
 async function prepareExample(db: Database, name: string, report?: Progress) {
   try {
     report?.('Preparing local collections…')
@@ -175,7 +158,6 @@ async function prepareExample(db: Database, name: string, report?: Progress) {
     return db
   } catch (error) { await db.close(); throw error }
 }
-
 async function installSample(names: string[], report?: Progress) {
   const backup = await downloadSample(report)
   report?.('Creating your local database…')
@@ -197,7 +179,6 @@ async function installSample(names: string[], report?: Progress) {
   }
   throw new Error('Could not create a local database. Check whether another tab is creating a database and try again.')
 }
-
 async function openExample(report?: Progress, create = false) {
   report?.('Checking for a local database…')
   const names = await files()
@@ -230,7 +211,6 @@ async function openExample(report?: Progress, create = false) {
   if (create) return installSample(names, report)
   throw new SampleRequired(busyFile ? 'Your other local database is open in another tab.' : '')
 }
-
 let opening: Promise<Database> | undefined
 export async function connect(report?: Progress, create = false) {
   if (database) return database
@@ -238,19 +218,16 @@ export async function connect(report?: Progress, create = false) {
   try { database = await opening; return database }
   finally { opening = undefined }
 }
-
 export async function openSample(report?: Progress) {
   const db = await connect(report)
   report?.('Reading the collection catalog…')
   const catalog = await db.query('SELECT name, model FROM red.collections WHERE internal=false ORDER BY name')
   return explorerCollections(catalog.rows, table => db.query('DESCRIBE ' + table))
 }
-
 const countryQuery = 'SELECT key, value FROM country_names'
 const cityQuery = 'SELECT name, country_code FROM flight_cities'
 const airportQuery = 'SELECT code, city FROM flight_airports ORDER BY code'
 export const catalogSql = [countryQuery, cityQuery, airportQuery].join(';\n')
-
 export async function flightCatalog(report?: Progress) {
   const db = await connect(report)
   report?.('Reading the airport catalog…')
@@ -263,17 +240,13 @@ export async function flightCatalog(report?: Progress) {
   }
   return { airports, cityCountries }
 }
-
 export const latestFareSql = "SELECT timestamp, value FROM fare_ticks WHERE metric = 'GIG-LHR' ORDER BY timestamp DESC, rid DESC LIMIT 1"
-
 let pendingFare: Promise<void> = Promise.resolve()
-
 export function latestFare(refresh: boolean) {
   const result = pendingFare.then(() => readLatestFare(refresh))
   pendingFare = result.then(() => {}, () => {})
   return result
 }
-
 async function readLatestFare(refresh: boolean) {
   const db = await connect()
   const cache = db.cache('flight-fares')
@@ -293,7 +266,6 @@ async function readLatestFare(refresh: boolean) {
   await cache.put('GIG-LHR', JSON.stringify(quote), { ttl_ms: 30_000 })
   return { status: 200, cache: 'MISS', queryMs, body: quote }
 }
-
 export async function files(): Promise<string[]> {
   if (!navigator.storage?.getDirectory || !navigator.locks) throw new Error('Local databases need browser storage access on HTTPS or localhost.')
   const root = await navigator.storage.getDirectory()
@@ -307,7 +279,6 @@ export async function files(): Promise<string[]> {
   }
   return names.sort()
 }
-
 export async function databaseStats(name: string) {
   const directory = await (await navigator.storage.getDirectory()).getDirectoryHandle('reddb-browser')
   const file = await (await directory.getFileHandle(name + '.rdb')).getFile()
@@ -315,7 +286,6 @@ export async function databaseStats(name: string) {
   const catalog = db && await db.query('SELECT name FROM red.collections WHERE internal=false')
   return { bytes: file.size, collections: catalog?.rows.length }
 }
-
 async function useFile(db: Database, name: string) {
   try { await prepareFile(db, name); await pendingFare; await database?.close() }
   catch (error) { await db.close(); throw error }
@@ -323,18 +293,15 @@ async function useFile(db: Database, name: string) {
   database = db
   remember(name)
 }
-
 export async function selectFile(name: string) {
   if (!allowedFile(name)) throw new Error('Unknown documentation database.')
   if (selected !== name || !database) await useFile(await openFile(name), name)
 }
-
 export async function createEmpty() {
   const name = 'reddb-docs-local-' + crypto.randomUUID()
   const db = await openEmbedded({ name, create: true, worker: databaseWorker(), allowProviderRequests: false })
   await useFile(db, name)
 }
-
 export async function closeFile() {
   await pendingFare
   await database?.close()
@@ -342,11 +309,9 @@ export async function closeFile() {
   stopRest()
   remember('')
 }
-
 export async function backup() {
   return (await connect()).exportBackup()
 }
-
 export async function restore(file: File) {
   if (!file.size || file.size > 256 * 1024 * 1024) throw new Error('Choose an .rdb backup of up to 256 MiB.')
   const name = 'reddb-docs-restored-' + crypto.randomUUID()
@@ -354,7 +319,6 @@ export async function restore(file: File) {
   const db = await openFile(name, bytes)
   await useFile(db, name)
 }
-
 export async function deleteFile(name: string) {
   if (!allowedFile(name) || name !== selected) throw new Error('Select the database to delete.')
   await pendingFare
@@ -375,7 +339,6 @@ export async function deleteFile(name: string) {
   })
   remember('')
 }
-
 export async function query(sql: string, report?: Progress, params: unknown[] = []) {
   if (!database && !params.length) {
     const runtime = scalar ??= await createRuntime({ worker: databaseWorker() })
@@ -400,7 +363,6 @@ export async function query(sql: string, report?: Progress, params: unknown[] = 
   }
   return result
 }
-
 window.addEventListener('pagehide', () => {
   void database?.close().catch(() => {})
   void scalar?.close().catch(() => {})

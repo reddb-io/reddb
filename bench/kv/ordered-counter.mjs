@@ -1,6 +1,5 @@
 import { createServer } from 'node:http'
 import { connect } from '@reddb-io/client'
-
 const [url, arm] = process.argv.slice(2)
 if (!['relay', 'ordered'].includes(arm)) throw new Error('expected relay or ordered')
 const db = await connect(url)
@@ -9,7 +8,6 @@ const kv = db.kv('rate_limits')
 const pending = new Map()
 const maxBatch = 32
 const stats = { increments: 0, backendIncrements: 0, largestBatch: 0 }
-
 async function execute(batch) {
   const { op, key, value, ttl } = batch[0]
   try {
@@ -31,7 +29,6 @@ async function execute(batch) {
     for (const item of batch) item.reject(error)
   }
 }
-
 async function drain(key, queue) {
   while (queue.length) {
     const first = queue[0]
@@ -44,7 +41,6 @@ async function drain(key, queue) {
   }
   pending.delete(key)
 }
-
 function submit(command) {
   return new Promise((resolve, reject) => {
     const item = { ...command, resolve, reject }
@@ -56,14 +52,12 @@ function submit(command) {
     setImmediate(() => drain(item.key, fresh))
   })
 }
-
 function valid(command) {
   return command && ['incr', 'get', 'put', 'delete'].includes(command.op)
     && typeof command.key === 'string' && command.key.length <= 160
     && (command.op !== 'put' || Number.isSafeInteger(command.value))
     && (!['incr', 'put'].includes(command.op) || Number.isSafeInteger(command.ttl) && command.ttl > 0)
 }
-
 createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json')
   if (req.url === '/stats') { res.end(JSON.stringify(stats)); return }

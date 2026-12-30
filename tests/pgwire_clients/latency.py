@@ -5,13 +5,10 @@ import json
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
-
 import psycopg
 from psycopg import pq
-
 SELECT = b"SELECT id, title, active, score FROM pg_latency_items "
 CASES = {"lookup": SELECT + b"WHERE id = 42", "scan": SELECT + b"ORDER BY id"}
-
 @contextmanager
 def fixture(port):
     with psycopg.connect(host="127.0.0.1", port=port, dbname="reddb", user="reddb",
@@ -29,12 +26,10 @@ def fixture(port):
             yield db.pgconn
         finally:
             db.execute("DROP TABLE pg_latency_items")
-
 def check(result, status):
     if result.status != status:
         raise RuntimeError(result.error_message.decode() or str(result.status))
     return result
-
 def statement(conn, case, mode):
     sql = CASES[case]
     if mode == "simple":
@@ -48,7 +43,6 @@ def statement(conn, case, mode):
     name = (case + mode).encode()
     check(conn.prepare(name, sql, types), pq.ExecStatus.COMMAND_OK)
     return lambda: conn.exec_prepared(name, args, result_format=int(mode == "binary"))
-
 def validate(res, case, binary):
     check(res, pq.ExecStatus.TUPLES_OK)
     assert [res.fname(i) for i in range(res.nfields)] == [b"id", b"title", b"active", b"score"]
@@ -59,13 +53,11 @@ def validate(res, case, binary):
         assert oids == [23, 25, 16, 23], (case, oids)
     ids = [42] if case == "lookup" else range(256)
     assert res.ntuples == len(ids)
-
     def integer(value, column):
         if binary:
             width = {23: 4, 20: 8}[res.ftype(column)]
             return value.to_bytes(width, "big", signed=True)
         return str(value).encode()
-
     for row, i in enumerate(ids):
         active = bytes([i % 2 == 0]) if binary else (b"t" if i % 2 == 0 else b"f")
         expected = [integer(i, 0), f"ação-{i}".encode(), active,
@@ -73,7 +65,6 @@ def validate(res, case, binary):
         actual = [res.get_value(row, j) for j in range(4)]
         assert actual == expected, (case, row, actual, expected)
     return oids
-
 def measure(connections, case, mode, groups, reverse):
     runs = [statement(conn, case, mode) for conn in connections]
     types = [validate(run(), case, mode == "binary") for run in runs]
@@ -95,7 +86,6 @@ def measure(connections, case, mode, groups, reverse):
     for run in runs:
         validate(run(), case, mode == "binary")
     return dict(reps=reps, ns=samples, oids=types[0])
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ports", type=int, nargs="+")
@@ -121,6 +111,5 @@ def main():
     report = dict(ports=args.ports, psycopg=psycopg.__version__, libpq=pq.version(),
                   reverse=args.reverse, cases=cases)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
 if __name__ == "__main__":
     main()

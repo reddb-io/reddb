@@ -1,12 +1,9 @@
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
-
 const host = process.argv[2] ?? '127.0.0.1'
 const port = Number(process.argv[3] ?? 15050)
 const KEY = 'orphan:tx:key1'
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-
 async function q(client, sql) { return await client.call('query', { sql }) }
-
 console.log('--- fase 1: criar transação órfã ---')
 const a = await connectRedwire({ host, port, clientName: 'orphanA' })
 console.log('BEGIN:', JSON.stringify(await q(a, 'BEGIN')).slice(0, 80))
@@ -14,7 +11,6 @@ console.log('PUT  :', JSON.stringify(await q(a, `KV PUT '${KEY}' = '{"v":1}'`)).
 a.socket.destroy()  // morre com transação aberta
 console.log('sessão A destruída com transação aberta')
 await sleep(1000)
-
 console.log('--- fase 2: writes de outra sessão no mesmo key ---')
 const b = await connectRedwire({ host, port, clientName: 'victimB' })
 for (let i = 0; i < 5; i++) {
@@ -31,7 +27,6 @@ for (let i = 0; i < 5; i++) {
     if (String(e).includes('TIMEOUT_10S')) { console.log('*** BLOQUEIO: write pendurado >10s'); break }
   }
 }
-
 console.log('--- fase 3: transação viva A/B ---')
 const c = await connectRedwire({ host, port, clientName: 'txC' })
 await q(c, 'BEGIN').catch(e => console.log('BEGIN C err:', e.message?.slice(0, 60)))

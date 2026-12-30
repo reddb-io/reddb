@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Run on a controlled host, after the concurrent suite. Build before measuring
-# so a late linker cannot compete with a timed test. Never retry a failed run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
 cases=(
   replication::supervisor::tests::managed_inventory_probe_does_not_wait_for_wal_publication
   runtime::execution_watchdog::tests::resume_restarts_the_deadline
@@ -23,13 +20,10 @@ cases=(
 )
 cargo_test=(./scripts/cargo-fast.sh test --workspace --locked --lib --test perf_and_space_truth --test query_request_contract --test queue_read_wait_redwire_smoke --test grouped_ai_search)
 "${cargo_test[@]}" --no-run
-
 export REDDB_TEST_WALL_BUDGETS=1
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 "${cargo_test[@]}" -- --test-threads=1 --format pretty --exact "${cases[@]}" | tee "$log"
-
-# A renamed test otherwise silently runs zero cases with --exact.
 for name in "${cases[@]}"; do
   if ! grep -Fq "test $name ... ok" "$log"; then
     echo "Missing successful latency check: $name" >&2

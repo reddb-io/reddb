@@ -1,21 +1,12 @@
 package dev.reddb.redwire
-
 import dev.reddb.RedDBException
 import java.lang.reflect.Method
-
-/**
- * Lazy wrapper around `com.github.luben:zstd-jni`. We resolve the
- * methods reflectively so the driver still boots when the jar is
- * absent — only inbound COMPRESSED frames will throw
- * [RedDBException.CompressedButNoZstd].
- */
 internal object Codec {
     @Volatile private var available: Boolean? = null
     @Volatile private var compressMethod: Method? = null     // Zstd.compress(byte[], int)
     @Volatile private var decompressMethod: Method? = null   // Zstd.decompress(byte[], int)
     @Volatile private var decompressedSize: Method? = null   // Zstd.decompressedSize(byte[])
     @Volatile private var initFailure: Throwable? = null
-
     @Synchronized
     private fun init() {
         if (available != null) return
@@ -30,13 +21,10 @@ internal object Codec {
             available = false
         }
     }
-
     fun isAvailable(): Boolean {
         if (available == null) init()
         return available == true
     }
-
-    /** Compress a payload at level 1 (matches the engine default). */
     fun compress(plaintext: ByteArray): ByteArray {
         if (available == null) init()
         if (available != true) {
@@ -51,8 +39,6 @@ internal object Codec {
             throw RedDBException.ProtocolError("zstd compress failed: ${t.message}", t)
         }
     }
-
-    /** Decompress a payload. Throws [RedDBException.CompressedButNoZstd] when zstd is absent. */
     fun decompress(compressed: ByteArray): ByteArray {
         if (available == null) init()
         if (available != true) {
@@ -72,7 +58,6 @@ internal object Codec {
             throw RedDBException.ProtocolError("zstd decompress failed: ${t.message}", t)
         }
     }
-
     private fun parseLevel(): Int {
         val env = System.getenv("RED_REDWIRE_ZSTD_LEVEL") ?: return 1
         if (env.isEmpty()) return 1

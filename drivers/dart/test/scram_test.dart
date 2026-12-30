@@ -1,9 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
-
 import 'package:reddb/src/redwire/scram.dart';
 import 'package:test/test.dart';
-
 void main() {
   group('hmacSha256', () {
     test('RFC 4231 case 1', () {
@@ -19,7 +17,6 @@ void main() {
       expect(mac, equals(expected));
     });
   });
-
   group('pbkdf2Sha256', () {
     test('deterministic', () {
       final a = pbkdf2Sha256(utf8.encode('password'), utf8.encode('salt'), 1024);
@@ -28,13 +25,11 @@ void main() {
       final c = pbkdf2Sha256(utf8.encode('different'), utf8.encode('salt'), 1024);
       expect(a, isNot(equals(c)));
     });
-
     test('matches the known RFC 6070 case 2 (sha1 → ours sha256 sanity)', () {
       final out = pbkdf2Sha256(utf8.encode('pwd'), utf8.encode('NaCl'), 1);
       expect(out.length, 32);
     });
   });
-
   group('clientProof / verifyServerSignature', () {
     test('round-trip via client_proof function', () {
       final salt = utf8.encode('reddb-test');
@@ -42,15 +37,12 @@ void main() {
       final password = utf8.encode('hunter2');
       final am = utf8.encode(
           'client-first-bare,server-first,client-final-no-proof');
-
       final proofA = clientProof(password, salt, iter, am);
       final proofB = clientProof(password, salt, iter, am);
       expect(proofA, equals(proofB));
-
       final wrong = clientProof(utf8.encode('wrong'), salt, iter, am);
       expect(proofA, isNot(equals(wrong)));
     });
-
     test('server signature verifies with matching password', () {
       final salt = utf8.encode('s');
       const iter = 4096;
@@ -64,7 +56,6 @@ void main() {
       );
     });
   });
-
   group('parseServerFirst', () {
     test('happy path', () {
       const cn = 'cnonceXYZ';
@@ -74,14 +65,12 @@ void main() {
       expect(parsed.salt, equals(Uint8List.fromList([1, 2, 3, 4])));
       expect(parsed.combinedNonce.startsWith(cn), isTrue);
     });
-
     test('rejects mismatched nonce', () {
       expect(
         () => parseServerFirst('r=other,s=AAAA,i=4096', 'mine'),
         throwsA(isA<FormatException>()),
       );
     });
-
     test('rejects iter below MIN_ITER', () {
       expect(
         () => parseServerFirst('r=mineX,s=AAAA,i=10', 'mine'),
@@ -89,7 +78,6 @@ void main() {
       );
     });
   });
-
   group('makeClientNonce', () {
     test('produces 24 base64 characters from 18 random bytes', () {
       final n = makeClientNonce();

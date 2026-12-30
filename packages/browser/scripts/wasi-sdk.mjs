@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-
 const checksums = {
   'x86_64-linux': 'b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4',
   'arm64-linux': 'f7e243dff54d60bcc576e94d6166b69f410f2500ae4a9ceef34315be10e77971',
@@ -13,7 +12,6 @@ const checksums = {
   'x86_64-windows': 'cccb5c323a9b34f0349a9b09e8804a0a7632c68c3310f4b5f437ed57d7e71d8f',
   'arm64-windows': '45e1c71f3e965621e7b98ebe1d37b0e4b1f77f3e8072113ffb4534e67b1a4b7c',
 }
-
 export async function wasiSdk(targetDirectory) {
   if (process.env.WASI_SDK_PATH) return process.env.WASI_SDK_PATH
   if (process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_TEMP) targetDirectory = process.env.RUNNER_TEMP

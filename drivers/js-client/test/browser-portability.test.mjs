@@ -5,7 +5,6 @@ import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 import {
   connect,
   RedDB,
@@ -14,13 +13,10 @@ import {
   RowReadable,
   RowWritable,
 } from '../src/index.browser.js'
-
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = resolve(HERE, '..', 'src')
 const BROWSER_ENTRY = resolve(SRC, 'index.browser.js')
-
 const FORBIDDEN_MODULES = ['grpc.js', 'redwire.js', 'streaming.js']
-
 function importSpecifiers(source) {
   const specs = []
   const re = /(?:^|[\s;])(?:import|export)\b[^'"`]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;])import\s*['"]([^'"]+)['"]/g

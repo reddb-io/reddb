@@ -1,21 +1,15 @@
 #!/usr/bin/env bash
-# PLAN.md B2 — release artifact size measurement (non-blocking warning report).
-
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
-
 MODE="${1:-all}"
 OUT_DIR=bench
 SUMMARY="$OUT_DIR/artifact-sizes.md"
 BINARY_LIMIT_MIB="${BINARY_LIMIT_MIB:-30}"
 IMAGE_LIMIT_MIB="${IMAGE_LIMIT_MIB:-100}"
 mkdir -p "$OUT_DIR"
-
 timestamp() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
-
 human_bytes() {
   python3 - "$1" <<'PY'
 import sys
@@ -27,12 +21,10 @@ for unit in ["B", "KiB", "MiB", "GiB"]:
     n /= 1024
 PY
 }
-
 cargo_target_dir() {
   cargo metadata --locked --no-deps --format-version 1 \
     | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
 }
-
 write_header() {
   {
     echo "# Artifact Sizes"
@@ -48,7 +40,6 @@ write_header() {
     echo "|----------|------:|-------|--------|---------|"
   } > "$SUMMARY"
 }
-
 append_row() {
   local artifact=$1
   local bytes=$2
@@ -56,7 +47,6 @@ append_row() {
   local verdict=$4
   echo "| ${artifact} | ${bytes} | $(human_bytes "$bytes") | ${target} | ${verdict} |" >> "$SUMMARY"
 }
-
 emit_warning() {
   local message=$1
   echo "[artifact-size] WARNING: ${message}"
@@ -64,7 +54,6 @@ emit_warning() {
     echo "::warning title=Artifact size warning::${message}"
   fi
 }
-
 measure_binary() {
   local bin="${1:-}"
   if [[ -z "$bin" ]]; then
@@ -87,7 +76,6 @@ measure_binary() {
   append_row "$(basename "$bin")" "$bytes" "< ${BINARY_LIMIT_MIB} MiB" "$verdict"
   echo "[artifact-size] binary bytes=$bytes verdict=$verdict"
 }
-
 measure_image() {
   command -v docker >/dev/null 2>&1 || {
     echo "[artifact-size] docker not found; cannot measure image"
@@ -108,7 +96,6 @@ measure_image() {
   echo "[artifact-size] image bytes=$bytes verdict=$verdict"
   docker run --rm "$image" version
 }
-
 write_header
 case "$MODE" in
   binary)
@@ -126,9 +113,7 @@ case "$MODE" in
     exit 2
     ;;
 esac
-
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
   cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
 fi
-
 echo "[artifact-size] wrote $SUMMARY"

@@ -3,15 +3,11 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-
 import { connect, RedDBError } from '../src/index.js'
 import { resolveNativeAddon } from '../src/native-engine.js'
-
 const addon = resolveNativeAddon()
 const opts = { skip: addon ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)' }
-
 const rows = (r) => (r.rows ?? r).map((x) => ({ ...x }))
-
 async function checkStorageLifecycle(options) {
   const directory = await mkdtemp(path.join(tmpdir(), 'reddb-uri-lifecycle-'))
   try {
@@ -27,7 +23,6 @@ async function checkStorageLifecycle(options) {
           await db.query('INSERT INTO items (id) VALUES (2)')
           await db.query('ROLLBACK')
           assert.deepEqual(rows(await db.query('SELECT id FROM items')).map(row => row.id), [1])
-
           const entries = await readdir(directory)
           if (uri === 'memory://') {
             assert.deepEqual(entries, [])
@@ -44,15 +39,12 @@ async function checkStorageLifecycle(options) {
     })
   } finally { await rm(directory, { recursive: true, force: true }) }
 }
-
 test('native RAM and temporary connections have distinct file lifecycles', opts, () =>
   checkStorageLifecycle())
-
 const binary = process.env.REDDB_BINARY_PATH
 test('stdio RAM and temporary connections have distinct file lifecycles',
   { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
     checkStorageLifecycle({ binary }))
-
 test('memory:// rejects writes over its configured memory budget', opts, async () => {
   await withEnv({ REDDB_MEMORY_BUDGET: '2MiB' }, async () => {
     const db = await connect('memory://')
@@ -66,7 +58,6 @@ test('memory:// rejects writes over its configured memory budget', opts, async (
     } finally { await db.close() }
   })
 })
-
 test('memory:// round-trips through the addon, no subprocess', opts, async () => {
   const db = await connect('memory://')
   try {
@@ -79,7 +70,6 @@ test('memory:// round-trips through the addon, no subprocess', opts, async () =>
     await db.close()
   }
 })
-
 test('a failing statement rejects with a RedDBError and the engine stays usable', opts, async () => {
   const db = await connect('memory://')
   try {
@@ -90,7 +80,6 @@ test('a failing statement rejects with a RedDBError and the engine stays usable'
     await db.close()
   }
 })
-
 test('transactions commit on success and roll back on error', opts, async () => {
   const db = await connect('memory://')
   try {
@@ -111,7 +100,6 @@ test('transactions commit on success and roll back on error', opts, async () => 
     await db.close()
   }
 })
-
 test('un-awaited requests are applied in call order', opts, async () => {
   const db = await connect('memory://')
   try {
@@ -126,7 +114,6 @@ test('un-awaited requests are applied in call order', opts, async () => {
     await db.close()
   }
 })
-
 test('file:// persists across close/open and holds the single-writer lock', opts, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-native-'))
   const file = path.join(dir, 'data.rdb')
@@ -137,7 +124,6 @@ test('file:// persists across close/open and holds the single-writer lock', opts
     await assert.rejects(connect(`file://${file}`), /open|lock|writer/i, 'second writer must be refused')
     await first.close()
     await first.close() // idempotent
-
     const second = await connect(`file://${file}`)
     const r = await second.query('SELECT v FROM p WHERE id = 7')
     assert.equal(rows(r)[0].v, 'persisted')
@@ -146,7 +132,6 @@ test('file:// persists across close/open and holds the single-writer lock', opts
     await rm(dir, { recursive: true, force: true })
   }
 })
-
 async function checkFileUriForms(options) {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-file-uri-'))
   const file = path.join(dir, 'data.rdb').replaceAll('\\', '/')
@@ -156,7 +141,6 @@ async function checkFileUriForms(options) {
       await first.query('CREATE TABLE p (id INTEGER, v TEXT)')
       await first.query("INSERT INTO p (id, v) VALUES (7, 'persisted')")
     } finally { await first.close() }
-
     const second = await connect(`file://${file}`, options)
     try {
       assert.equal(rows(await second.query('SELECT v FROM p WHERE id = 7'))[0].v, 'persisted')
@@ -165,13 +149,10 @@ async function checkFileUriForms(options) {
     await rm(dir, { recursive: true, force: true })
   }
 }
-
 test('native file URI forms open the same database', opts, () => checkFileUriForms())
-
 test('stdio file URI forms open the same database',
   { skip: binary ? false : 'no red binary (set REDDB_BINARY_PATH)' }, () =>
     checkFileUriForms({ binary }))
-
 async function withEnv(vars, fn) {
   const saved = {}
   for (const k of Object.keys(vars)) saved[k] = process.env[k]
@@ -185,7 +166,6 @@ async function withEnv(vars, fn) {
     }
   }
 }
-
 test('file:// honours REDDB_STORAGE_PROFILE like `red rpc --stdio --path` did', opts, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-native-env-'))
   try {
@@ -206,7 +186,6 @@ test('file:// honours REDDB_STORAGE_PROFILE like `red rpc --stdio --path` did', 
     await rm(dir, { recursive: true, force: true })
   }
 })
-
 test('memory:// ignores the storage-profile environment', opts, async () => {
   await withEnv({ REDDB_STORAGE_PROFILE: 'definitely-not-a-profile' }, async () => {
     const db = await connect('memory://')
@@ -217,7 +196,6 @@ test('memory:// ignores the storage-profile environment', opts, async () => {
     }
   })
 })
-
 test('calls after close reject with CLIENT_CLOSED', opts, async () => {
   const db = await connect('memory://')
   await db.close()

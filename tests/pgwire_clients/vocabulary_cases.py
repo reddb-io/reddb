@@ -1,5 +1,4 @@
 """Stable identifiers for SQL forms compared through PGWire."""
-
 CONDITIONAL_FORMS = [
     ("expressions", "nullif", """
         SELECT NULLIF(3,3), NULLIF(3,4), NULLIF(3,NULL), NULLIF(NULL,3), NULLIF(NULL,NULL);
@@ -26,7 +25,6 @@ CONDITIONAL_FORMS = [
         ORDER BY l.id;
     """),
 ]
-
 STRING_SEARCH_FORMS = [
     ("text", "starts_with", """
         CREATE TABLE vocabulary_prefix (id INTEGER PRIMARY KEY, label TEXT);
@@ -43,12 +41,10 @@ STRING_SEARCH_FORMS = [
         SELECT strpos('ááx', 'x'), strpos('x', ''), strpos('x', NULL::text);
     """),
 ]
-
 FETCH_FIRST_FORM = ("select", "fetch_first", """
     WITH items (id) AS (VALUES (2),(1))
     SELECT id FROM items ORDER BY id FETCH FIRST 1 ROW ONLY;
 """)
-
 SQL_FORMS = [
     *CONDITIONAL_FORMS,
     ("expressions", "coalesce", "SELECT COALESCE(NULL,3,4), COALESCE(NULL::text, 'x');"),
@@ -324,7 +320,6 @@ SQL_FORMS += [
             TIMESTAMP '2025-02-10 12:00:00')::text;
     """),
 ]
-
 SQL_FORMS += [
     ("netbird", "get_groups_correlated_array_agg", r"""
         CREATE TABLE vocab_nb_groups (id text PRIMARY KEY, account_id text, name text);
@@ -584,5 +579,4 @@ SQL_FORMS += [
         SELECT id, label FROM vocab_client_ilike WHERE label NOT ILIKE $1 ORDER BY id \bind 'Aç__' \g
     """),
 ]
-
 KNOWN_GAPS: frozenset[str] = frozenset()

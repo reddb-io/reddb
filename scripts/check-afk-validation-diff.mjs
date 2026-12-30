@@ -3,16 +3,13 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-
 const SCHEMA = "red.afk.validation.v1";
-
 function usage() {
   return `Usage: node scripts/check-afk-validation-diff.mjs --sidecar PATH [--base REF] [--head REF] [--repo DIR] [--allow-missing-sidecar]
 
 Checks that passed test claims from the ${SCHEMA} JSONL sidecar have matching
 test evidence in the git diff.`;
 }
-
 function parseArgs(argv) {
   const args = {
     sidecar: process.env.RED_AFK_VALIDATION_SIDECAR || "",
@@ -21,7 +18,6 @@ function parseArgs(argv) {
     repo: process.cwd(),
     allowMissingSidecar: false,
   };
-
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") {
@@ -40,15 +36,12 @@ function parseArgs(argv) {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
-
   return args;
 }
-
 function loadValidationRecords(sidecarPath) {
   const text = fs.readFileSync(sidecarPath, "utf8");
   const records = [];
   const lines = text.split(/\r?\n/).filter((line) => line.trim() !== "");
-
   for (const [index, line] of lines.entries()) {
     let parsed;
     try {
@@ -64,14 +57,11 @@ function loadValidationRecords(sidecarPath) {
     }
     records.push(parsed);
   }
-
   if (records.length === 0) {
     throw new Error(`sidecar ${sidecarPath} contains no ${SCHEMA} records`);
   }
-
   return records;
 }
-
 function shellWords(command) {
   if (!command) return [];
   return command
@@ -79,13 +69,11 @@ function shellWords(command) {
     ?.map((word) => word.replace(/^['"]|['"]$/g, ""))
     ?? [];
 }
-
 function commandLooksLikeTest(command) {
   return /\b(cargo\s+test|node\s+--test|pnpm\b[^\n;]*\btest\b|npm\b[^\n;]*\btest\b|yarn\b[^\n;]*\btest\b|pytest\b|go\s+test\b|vitest\b|jest\b)/.test(
     command || "",
   );
 }
-
 function testPathPattern(filePath) {
   const normalized = filePath.replace(/\\/g, "/");
   return (
@@ -95,7 +83,6 @@ function testPathPattern(filePath) {
     /(^|\/)[^/]+_test\.go$/.test(normalized)
   );
 }
-
 function extractExplicitTestPaths(record) {
   const values = [record.name, ...shellWords(record.command)].filter(Boolean);
   return values
@@ -103,7 +90,6 @@ function extractExplicitTestPaths(record) {
     .filter((value) => value.includes("/") || /\.[a-z0-9]+$/i.test(value))
     .filter(testPathPattern);
 }
-
 function extractTestClaims(records) {
   return records
     .filter((record) => record.status === "passed")
@@ -123,15 +109,12 @@ function extractTestClaims(records) {
       };
     });
 }
-
 function gitOutput(repo, args) {
   return execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 }
-
 function diffArgs(base, head) {
   return [`${base}...${head}`];
 }
-
 function readDiff(repo, base, head) {
   try {
     return {
@@ -149,7 +132,6 @@ function readDiff(repo, base, head) {
     };
   }
 }
-
 function addedInlineTestPaths(patch) {
   const paths = new Set();
   let current = "";
@@ -172,33 +154,28 @@ function addedInlineTestPaths(patch) {
   }
   return paths;
 }
-
 function buildTestEvidence(diff) {
   const evidence = new Set(diff.files.filter(testPathPattern));
   for (const filePath of addedInlineTestPaths(diff.patch)) evidence.add(filePath);
   return evidence;
 }
-
 function pathMatchesScope(filePath, scope) {
   if (scope === ".") return true;
   const normalized = scope.replace(/\\/g, "/").replace(/^\.?\//, "").replace(/\/$/, "");
   return filePath === normalized || filePath.startsWith(`${normalized}/`);
 }
-
 function hasEvidenceForClaim(claim, evidence) {
   if (claim.explicitPaths.length > 0) {
     return claim.explicitPaths.some((explicitPath) => evidence.has(explicitPath));
   }
   return [...evidence].some((filePath) => pathMatchesScope(filePath, claim.scope));
 }
-
 function checkValidationDiff({ records, diff }) {
   const claims = extractTestClaims(records);
   const evidence = buildTestEvidence(diff);
   const violations = claims.filter((claim) => !hasEvidenceForClaim(claim, evidence));
   return { claims, evidence: [...evidence].sort(), violations };
 }
-
 function ghaError(message) {
   if (process.env.GITHUB_ACTIONS === "true") {
     console.error(`::error::${message}`);
@@ -206,7 +183,6 @@ function ghaError(message) {
     console.error(`ERROR: ${message}`);
   }
 }
-
 function main() {
   let args;
   try {
@@ -216,12 +192,10 @@ function main() {
     console.error(usage());
     return 2;
   }
-
   if (args.help) {
     console.log(usage());
     return 0;
   }
-
   if (!args.sidecar) {
     if (args.allowMissingSidecar) {
       console.log("AFK validation diff check skipped: no sidecar path supplied");
@@ -230,7 +204,6 @@ function main() {
     ghaError("missing --sidecar PATH or RED_AFK_VALIDATION_SIDECAR");
     return 2;
   }
-
   const sidecarPath = path.resolve(args.repo, args.sidecar);
   if (!fs.existsSync(sidecarPath)) {
     if (args.allowMissingSidecar) {
@@ -240,17 +213,14 @@ function main() {
     ghaError(`sidecar not found: ${sidecarPath}`);
     return 2;
   }
-
   try {
     const records = loadValidationRecords(sidecarPath);
     const diff = readDiff(args.repo, args.base, args.head);
     const result = checkValidationDiff({ records, diff });
-
     if (result.claims.length === 0) {
       console.log(`AFK validation diff check passed: ${SCHEMA} sidecar contains no passed test claims`);
       return 0;
     }
-
     if (result.violations.length > 0) {
       for (const violation of result.violations) {
         ghaError(
@@ -264,7 +234,6 @@ function main() {
       }
       return 1;
     }
-
     console.log(
       `AFK validation diff check passed: ${result.claims.length} passed test claim(s), ${result.evidence.length} diff test evidence path(s)`,
     );
@@ -274,11 +243,9 @@ function main() {
     return 2;
   }
 }
-
 if (import.meta.url === `file://${process.argv[1]}`) {
   process.exitCode = main();
 }
-
 export {
   SCHEMA,
   buildTestEvidence,

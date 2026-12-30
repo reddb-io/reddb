@@ -1,6 +1,5 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import {
   RedDB,
   RedDBError,
@@ -8,7 +7,6 @@ import {
   QueueClient,
   HELPER_SPEC_VERSION,
 } from '../src/index.js'
-
 function fakeDb(handler) {
   const calls = []
   const client = {
@@ -20,7 +18,6 @@ function fakeDb(handler) {
   }
   return { db: new RedDB(client, { transport: 'embedded' }), calls }
 }
-
 function fakeClient(responder) {
   const calls = []
   const client = {
@@ -31,13 +28,11 @@ function fakeClient(responder) {
   }
   return { client, calls }
 }
-
 test('HELPER_SPEC_VERSION is 1.0 and exposed on the db', () => {
   assert.equal(HELPER_SPEC_VERSION, '1.0')
   const { db } = fakeDb()
   assert.equal(db.helperSpecVersion, '1.0')
 })
-
 test('kv.set is an alias for put and emits the same SQL', async () => {
   const { client, calls } = fakeClient()
   const kv = new KvClient(client, 'settings')
@@ -45,7 +40,6 @@ test('kv.set is an alias for put and emits the same SQL', async () => {
   assert.equal(calls[0].method, 'query')
   assert.equal(calls[0].params.sql, "KV PUT settings.'characters:hansel' = 'crumbs'")
 })
-
 test('kv.delete returns the { affected, deleted } envelope', async () => {
   const { client } = fakeClient((_, params) => (
     params.sql.endsWith('.gone') ? { affected: 0 } : { affected: 1 }
@@ -54,14 +48,12 @@ test('kv.delete returns the { affected, deleted } envelope', async () => {
   assert.deepEqual(await kv.delete('present'), { affected: 1, deleted: true })
   assert.deepEqual(await kv.delete('gone'), { affected: 0, deleted: false })
 })
-
 test('queues.create emits idempotent CREATE QUEUE IF NOT EXISTS', async () => {
   const { client, calls } = fakeClient()
   const queue = new QueueClient(client)
   await queue.create('jobs')
   assert.equal(calls[0].params.sql, 'CREATE QUEUE IF NOT EXISTS jobs')
 })
-
 test('queues.create rejects bad identifiers before issuing a query', () => {
   const { client, calls } = fakeClient()
   const queue = new QueueClient(client)
@@ -72,13 +64,11 @@ test('queues.create rejects bad identifiers before issuing a query', () => {
   })
   assert.equal(calls.length, 0)
 })
-
 test('db.queues aliases db.queue', () => {
   const { db } = fakeDb()
   assert.ok(db.queues instanceof QueueClient)
   assert.equal(db.queues, db.queue)
 })
-
 test('tx.begin / commit issue BEGIN then COMMIT and clear tx state', async () => {
   const { db, calls } = fakeDb()
   const tx = db.tx()
@@ -88,7 +78,6 @@ test('tx.begin / commit issue BEGIN then COMMIT and clear tx state', async () =>
   assert.equal(db.inTransaction, false)
   assert.deepEqual(calls.map((c) => c.params.sql), ['BEGIN', 'COMMIT'])
 })
-
 test('tx.rollback issues ROLLBACK and clears tx state', async () => {
   const { db, calls } = fakeDb()
   const tx = db.tx()
@@ -97,7 +86,6 @@ test('tx.rollback issues ROLLBACK and clears tx state', async () => {
   assert.equal(db.inTransaction, false)
   assert.deepEqual(calls.map((c) => c.params.sql), ['BEGIN', 'ROLLBACK'])
 })
-
 test('tx.commit / rollback without an open transaction reject with INVALID_ARGUMENT', async () => {
   const { db } = fakeDb()
   await assert.rejects(
@@ -109,7 +97,6 @@ test('tx.commit / rollback without an open transaction reject with INVALID_ARGUM
     (err) => err instanceof RedDBError && err.code === 'INVALID_ARGUMENT',
   )
 })
-
 test('tx.run commits on success and returns the callback value', async () => {
   const { db, calls } = fakeDb((method) => (
     method === 'insert' ? { affected: 1, id: 7 } : { rows: [] }
@@ -122,7 +109,6 @@ test('tx.run commits on success and returns the callback value', async () => {
   assert.deepEqual(calls.map((c) => c.params?.sql ?? c.method), ['BEGIN', 'insert', 'COMMIT'])
   assert.equal(db.inTransaction, false)
 })
-
 test('tx.run rolls back and re-throws when the callback throws', async () => {
   const { db, calls } = fakeDb((method) => (
     method === 'insert' ? { affected: 1, id: 8 } : { rows: [] }
@@ -137,7 +123,6 @@ test('tx.run rolls back and re-throws when the callback throws', async () => {
   assert.deepEqual(calls.map((c) => c.params?.sql ?? c.method), ['BEGIN', 'insert', 'ROLLBACK'])
   assert.equal(db.inTransaction, false)
 })
-
 test('nested tx.run rejects with INVALID_ARGUMENT and the outer tx still commits', async () => {
   const { db, calls } = fakeDb()
   await db.tx().run(async () => {

@@ -12,18 +12,14 @@ import platform
 import secrets
 import time
 from urllib.parse import urlsplit
-
 from api import query, request
 from demo import database, publish
-
 PATH = "/rest/v1/leads/L42?include=form,tags"
 TENANTS = 8
 LEADS_PER_TENANT = 64
-
 def provision(origin, admin):
     def sql(statement):
         query(origin, admin, statement)
-
     publish(sql)
     tables = {
         "forms": "id TEXT, name TEXT, org TEXT, UNIQUE (org,id)",
@@ -63,7 +59,6 @@ def provision(origin, admin):
     sql("SET CONFIG rest.enabled = true")
     sql("SET CONFIG rest.rate_limit.max_requests = 0")
     return sessions
-
 def warm(origin, sessions, enabled):
     conn = HTTPConnection(origin, timeout=15)
     verified = []
@@ -83,7 +78,6 @@ def warm(origin, sessions, enabled):
     finally:
         conn.close()
     return verified
-
 def admission_limits(host, admin):
     conn = HTTPConnection(host, timeout=15)
     try:
@@ -97,14 +91,11 @@ def admission_limits(host, admin):
     names = {'http_handler_cap{transport="http"}', "reddb_execution_active_limit", "reddb_execution_queue_limit"}
     return {name: int(value) for line in lines if line and not line.startswith("#")
             for name, value in [line.rsplit(" ", 1)] if name in names}
-
 def install_start_gate(barrier, clock):
     global start_gate, start_clock
     start_gate, start_clock = barrier, clock
-
 def load_group(host, sessions, indices, clients, seconds):
     cpu_start = time.process_time()
-
     def worker(index):
         conn = HTTPConnection(host, timeout=15)
         successes, errors, cache, by_tenant = [], Counter(), Counter(), Counter()
@@ -143,11 +134,9 @@ def load_group(host, sessions, indices, clients, seconds):
             return successes, errors, cache, by_tenant, time.perf_counter_ns()
         finally:
             conn.close()
-
     with ThreadPoolExecutor(max_workers=len(indices)) as pool:
         outcomes = list(pool.map(worker, indices))
     return outcomes, time.process_time() - cpu_start
-
 def measure(host, sessions, clients, seconds):
     ctx = multiprocessing.get_context("spawn")
     gate, clock = ctx.Barrier(clients + 1, timeout=45), ctx.RawValue("q", 0)
@@ -171,7 +160,6 @@ def measure(host, sessions, clients, seconds):
         "cache": sum((row[2] for row in outcomes), Counter()),
         "per_tenant": sum((row[3] for row in outcomes), Counter()),
     }
-
 def summarize(runs):
     latencies = sorted(ns for run in runs for ns in run["latencies"])
     elapsed = sum(run["elapsed_s"] for run in runs)
@@ -182,7 +170,6 @@ def summarize(runs):
         "client_cpu_cores": round(sum(r["client_cpu_s"] for r in runs) / elapsed, 3),
         **{k: dict(sum((r[k] for r in runs), Counter())) for k in ("errors", "cache", "per_tenant")},
     }
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--red", type=Path, required=True)
@@ -227,6 +214,5 @@ def main():
             for c in args.clients for enabled in (False, True)
         ]
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
 if __name__ == "__main__":
     main()

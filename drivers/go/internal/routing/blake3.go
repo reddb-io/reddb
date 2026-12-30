@@ -1,17 +1,13 @@
 package routing
-
 import (
 	"encoding/binary"
 	"math/bits"
 )
-
 const HashSlotCount uint16 = 16384
-
 type HashSlotGoldenVector struct {
 	Key  []byte
 	Slot uint16
 }
-
 var HashSlotGoldenVectors = []HashSlotGoldenVector{
 	{Key: []byte(""), Slot: 8614},
 	{Key: []byte("a"), Slot: 9299},
@@ -26,14 +22,11 @@ var HashSlotGoldenVectors = []HashSlotGoldenVector{
 		Slot: 7421,
 	},
 }
-
 var blake3IV = [8]uint32{
 	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
 	0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 }
-
 var blake3MsgPermutation = [16]int{2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8}
-
 const (
 	blake3ChunkStart uint32 = 1 << 0
 	blake3ChunkEnd   uint32 = 1 << 1
@@ -42,7 +35,6 @@ const (
 	blake3BlockLen          = 64
 	blake3ChunkLen          = 1024
 )
-
 type blake3Output struct {
 	inputCV    [8]uint32
 	blockWords [16]uint32
@@ -50,7 +42,6 @@ type blake3Output struct {
 	blockLen   uint32
 	flags      uint32
 }
-
 func blake3G(state *[16]uint32, a, b, c, d int, mx, my uint32) {
 	state[a] = state[a] + state[b] + mx
 	state[d] = bits.RotateLeft32(state[d]^state[a], -16)
@@ -61,7 +52,6 @@ func blake3G(state *[16]uint32, a, b, c, d int, mx, my uint32) {
 	state[c] = state[c] + state[d]
 	state[b] = bits.RotateLeft32(state[b]^state[c], -7)
 }
-
 func blake3Round(state *[16]uint32, m *[16]uint32) {
 	blake3G(state, 0, 4, 8, 12, m[0], m[1])
 	blake3G(state, 1, 5, 9, 13, m[2], m[3])
@@ -72,7 +62,6 @@ func blake3Round(state *[16]uint32, m *[16]uint32) {
 	blake3G(state, 2, 7, 8, 13, m[12], m[13])
 	blake3G(state, 3, 4, 9, 14, m[14], m[15])
 }
-
 func blake3Permute(m [16]uint32) [16]uint32 {
 	var out [16]uint32
 	for i := 0; i < 16; i++ {
@@ -80,7 +69,6 @@ func blake3Permute(m [16]uint32) [16]uint32 {
 	}
 	return out
 }
-
 func blake3Compress(cv [8]uint32, blockWords [16]uint32, counter uint64, blockLen, flags uint32) [16]uint32 {
 	state := [16]uint32{
 		cv[0], cv[1], cv[2], cv[3],
@@ -101,7 +89,6 @@ func blake3Compress(cv [8]uint32, blockWords [16]uint32, counter uint64, blockLe
 	}
 	return state
 }
-
 func blake3BlockWords(src []byte) [16]uint32 {
 	var block [blake3BlockLen]byte
 	copy(block[:], src)
@@ -111,14 +98,12 @@ func blake3BlockWords(src []byte) [16]uint32 {
 	}
 	return words
 }
-
 func (o blake3Output) chainingValue() [8]uint32 {
 	state := blake3Compress(o.inputCV, o.blockWords, o.counter, o.blockLen, o.flags)
 	var cv [8]uint32
 	copy(cv[:], state[:8])
 	return cv
 }
-
 func (o blake3Output) rootBytes32() [32]byte {
 	state := blake3Compress(o.inputCV, o.blockWords, 0, o.blockLen, o.flags|blake3Root)
 	var out [32]byte
@@ -127,7 +112,6 @@ func (o blake3Output) rootBytes32() [32]byte {
 	}
 	return out
 }
-
 func blake3ParentOutput(left, right [8]uint32) blake3Output {
 	var words [16]uint32
 	copy(words[:8], left[:])
@@ -140,7 +124,6 @@ func blake3ParentOutput(left, right [8]uint32) blake3Output {
 		flags:      blake3Parent,
 	}
 }
-
 func blake3ChunkOutput(chunk []byte, counter uint64) blake3Output {
 	cv := blake3IV
 	if len(chunk) == 0 {
@@ -178,7 +161,6 @@ func blake3ChunkOutput(chunk []byte, counter uint64) blake3Output {
 		flags:      startFlag | blake3ChunkEnd,
 	}
 }
-
 func Blake3(input []byte) [32]byte {
 	if len(input) <= blake3ChunkLen {
 		return blake3ChunkOutput(input, 0).rootBytes32()
@@ -207,13 +189,11 @@ func Blake3(input []byte) [32]byte {
 	}
 	return out.rootBytes32()
 }
-
 func HashShardKeyToSlot(shardKey []byte) uint16 {
 	digest := Blake3(shardKey)
 	prefix := binary.BigEndian.Uint64(digest[:8])
 	return uint16(prefix % uint64(HashSlotCount))
 }
-
 func HashShardKeyToRangeKey(shardKey []byte) [2]byte {
 	slot := HashShardKeyToSlot(shardKey)
 	return [2]byte{byte(slot >> 8), byte(slot)}

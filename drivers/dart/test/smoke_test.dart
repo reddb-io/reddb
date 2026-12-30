@@ -1,23 +1,18 @@
 @Tags(['smoke'])
 library;
-
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
-
 void main() {
   final smoke = Platform.environment['RED_SMOKE'] == '1';
   if (!smoke) {
     test('smoke (skipped — set RED_SMOKE=1)', () {}, skip: 'RED_SMOKE not set');
     return;
   }
-
   late Process server;
   late int port;
-
   setUpAll(() async {
     final binary = Platform.environment['RED_BIN'] ?? 'red';
     final dataDir = await Directory.systemTemp.createTemp('reddb-dart-smoke-');
@@ -34,12 +29,10 @@ void main() {
     final db = await _waitForConnect(port);
     await db.close();
   });
-
   tearDownAll(() async {
     server.kill(ProcessSignal.sigterm);
     await server.exitCode;
   });
-
   test('connect and query', () async {
     final db = await connect('red://127.0.0.1:$port');
     try {
@@ -51,7 +44,6 @@ void main() {
       await db.close();
     }
   }, timeout: const Timeout(Duration(seconds: 30)));
-
   test('parameterized query binds int text null and vector', () async {
     final db = await connect('red://127.0.0.1:$port');
     try {
@@ -74,14 +66,12 @@ void main() {
     }
   }, timeout: const Timeout(Duration(seconds: 30)));
 }
-
 Future<int> _freePort() async {
   final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final port = socket.port;
   await socket.close();
   return port;
 }
-
 Future<Reddb> _waitForConnect(int port) async {
   final deadline = DateTime.now().add(const Duration(seconds: 60));
   Object? last;

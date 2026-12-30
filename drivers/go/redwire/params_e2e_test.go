@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"context"
 	"encoding/binary"
@@ -7,11 +6,9 @@ import (
 	"strings"
 	"testing"
 )
-
 func TestQuery_WithParams_RoundTrip(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -28,7 +25,6 @@ func TestQuery_WithParams_RoundTrip(t *testing.T) {
 			"features":   float64(FeatureParams),
 		})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-
 		q := srv.readFrame()
 		if q.Kind != KindQueryWithParams {
 			t.Errorf("expected QueryWithParams (0x28), got 0x%02x", q.Kind)
@@ -48,7 +44,6 @@ func TestQuery_WithParams_RoundTrip(t *testing.T) {
 		srv.writeFrame(NewFrame(KindResult, q.CorrelationID,
 			[]byte(`{"records":[]}`)))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
@@ -65,11 +60,9 @@ func TestQuery_WithParams_RoundTrip(t *testing.T) {
 		t.Errorf("body: %q", body)
 	}
 }
-
 func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -81,7 +74,6 @@ func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 		ok, _ := json.Marshal(map[string]any{"session_id": "s"})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
@@ -97,11 +89,9 @@ func TestQuery_WithParams_UnsupportedServer(t *testing.T) {
 		t.Errorf("expected FEATURE_PARAMS in error, got %v", err)
 	}
 }
-
 func TestQuery_NoParams_RequestsFullEnvelope(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -115,7 +105,6 @@ func TestQuery_NoParams_RequestsFullEnvelope(t *testing.T) {
 		_ = srv.readFrame()
 		ok, _ := json.Marshal(map[string]any{"session_id": "s"})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-
 		q := srv.readFrame()
 		if q.Kind != KindQueryWithParams {
 			t.Errorf("expected KindQueryWithParams (0x28), got 0x%02x", q.Kind)
@@ -126,7 +115,6 @@ func TestQuery_NoParams_RequestsFullEnvelope(t *testing.T) {
 		}
 		srv.writeFrame(NewFrame(KindResult, q.CorrelationID, []byte("{}")))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatal(err)

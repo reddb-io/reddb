@@ -7,7 +7,6 @@ const params = new URLSearchParams(location.search)
 export const returning = cloudEnabled && location.pathname === callback.pathname &&
   (params.has('code') || params.has('error')) && params.has('state')
 if (returning) history.replaceState(null, '', callback.pathname)
-
 function endpoint(value: unknown): string {
   if (typeof value !== 'string') throw new Error()
   const url = new URL(value)
@@ -15,7 +14,6 @@ function endpoint(value: unknown): string {
   if ((!local && url.protocol !== 'https:') || url.username || url.password || /[?#\s]/.test(value)) throw new Error()
   return value
 }
-
 async function request(url: string, init?: RequestInit) {
   const response = await fetch(url, {
     ...init, signal: AbortSignal.timeout(15000), cache: 'no-store', credentials: 'omit',
@@ -24,11 +22,9 @@ async function request(url: string, init?: RequestInit) {
   if (!response.ok) throw new Error()
   return response.json()
 }
-
 function encode(bytes: Uint8Array) {
   return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 }
-
 async function settings() {
   const raw = await request(new URL('cloud.json', root).href)
   const { clientId, scope, model, credentialBody } = raw
@@ -45,7 +41,6 @@ async function settings() {
   if ([authorize, token].some(url => new URL(url).origin !== new URL(issuer).origin)) throw new Error()
   return { ...config, authorize, token }
 }
-
 export async function signIn(database: string, release: () => Promise<void>) {
   const config = await settings()
   const state = encode(crypto.getRandomValues(new Uint8Array(32)))
@@ -61,7 +56,6 @@ export async function signIn(database: string, release: () => Promise<void>) {
   await release()
   location.assign(url)
 }
-
 export async function finishSignIn(database: string, report: (message: string) => void) {
   const stored = sessionStorage.getItem(pending)
   sessionStorage.removeItem(pending)

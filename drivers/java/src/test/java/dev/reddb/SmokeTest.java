@@ -1,8 +1,6 @@
 package dev.reddb;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -13,17 +11,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-
 import static org.junit.jupiter.api.Assertions.*;
-
-/**
- * End-to-end smoke against a freshly-spawned RedDB binary. Gated on
- * {@code RED_SMOKE=1} so normal test runs don't drag in cargo build
- * time.
- */
 @EnabledIfEnvironmentVariable(named = "RED_SMOKE", matches = "1")
 class SmokeTest {
-
     @Test
     void runsAgainstRealEngine() throws Exception {
         File repoRoot = findRepoRoot();
@@ -63,7 +53,6 @@ class SmokeTest {
             }
         }
     }
-
     private static List<String> redCommand(Path dataPath, int port) {
         String redBin = System.getenv("RED_BIN");
         List<String> cmd = new ArrayList<>();
@@ -84,7 +73,6 @@ class SmokeTest {
         cmd.add("127.0.0.1:" + port);
         return cmd;
     }
-
     private static Conn waitForConnect(String uri, Duration timeout) throws Exception {
         long deadline = System.nanoTime() + timeout.toNanos();
         RuntimeException last = null;
@@ -107,13 +95,11 @@ class SmokeTest {
         if (last != null) error.initCause(last);
         throw error;
     }
-
     private static int freePort() throws IOException {
         try (ServerSocket socket = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))) {
             return socket.getLocalPort();
         }
     }
-
     private static File findRepoRoot() {
         File f = new File("").getAbsoluteFile();
         while (f != null) {

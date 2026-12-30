@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import json
 import sys
-
-
 APP_QUERIES = {
     "pgwire360-psycopg": [
         "INSERT INTO psy_items",
@@ -23,8 +21,6 @@ APP_QUERIES = {
         "ASK",
     ],
 }
-
-
 def main(path):
     events = [json.loads(line) for line in open(path, encoding="utf-8") if line.strip()]
     by_app = {
@@ -43,7 +39,5 @@ def main(path):
             if query_fragment in simple_queries:
                 raise SystemExit(f"{app}: {query_fragment} fell back to simple Query")
     print("pgwire client frame audit passed")
-
-
 if __name__ == "__main__":
     main(sys.argv[1])

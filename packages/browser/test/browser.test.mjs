@@ -8,7 +8,6 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 import { chromium, firefox, webkit } from 'playwright'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const toolchain = (await readFile(resolve(root, 'rust-toolchain.toml'), 'utf8')).match(/channel\s*=\s*"([^"]+)"/)[1]
 const browserTypes = { chromium, firefox, webkit }
@@ -21,7 +20,6 @@ let nativeFixture
 let nativeSnapshot
 let nativeQueryFixture
 const networkRequests = []
-
 async function withHostOffline(run) {
   const { port } = server.address()
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
@@ -32,15 +30,12 @@ async function withHostOffline(run) {
     await once(server, 'listening')
   }
 }
-
 function nativeArtifact(action, path) {
   execFileSync('cargo', [`+${toolchain}`, 'run', '--quiet', '--locked', '-p', 'reddb-io-file', '--example', 'browser_artifact', '--', action, path], { cwd: root, stdio: 'inherit' })
 }
-
 function nativeTree(action, path) {
   execFileSync('cargo', [`+${toolchain}`, 'run', '--quiet', '--locked', '-p', 'reddb-io-engine', '--example', 'browser_btree', '--', action, path], { cwd: root, stdio: 'inherit' })
 }
-
 async function sharedConformance(browserPage) {
   const passed = await browserPage.evaluate(async () => {
     const worker = new Worker('/packages/browser/test/query-worker.js', { type: 'module' })
@@ -173,7 +168,6 @@ async function sharedConformance(browserPage) {
     'aggregate_typed_group_keys', 'aggregate_depth_and_host_policy',
   ])
 }
-
 before(async () => {
   fixtures = await mkdtemp(resolve(tmpdir(), 'reddb-browser-interop-'))
   const path = resolve(fixtures, 'native.rdb')
@@ -203,12 +197,10 @@ before(async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${server.address().port}`
 })
-
 after(async () => {
   if (server) await new Promise((resolve) => server.close(resolve))
   if (fixtures) await rm(fixtures, { recursive: true, force: true })
 })
-
 for (const browser of browsers) {
   describe(browser, () => {
     let context
@@ -242,10 +234,8 @@ for (const browser of browsers) {
       await page.waitForFunction(() => window.RedDBBrowser)
       return page
     }
-
     before(async () => { profile = await mkdtemp(resolve(tmpdir(), 'reddb-browser-browser-')); await launch() })
     after(async () => { await context?.close(); await rm(profile, { recursive: true, force: true }) })
-
     function storageTest(name, run) {
       test(name, async (testContext) => {
         if (!supportsStorage) {
@@ -255,14 +245,12 @@ for (const browser of browsers) {
         await run()
       })
     }
-
     test('shared Rust query, storage and MVCC conformance executes in WASM', async () => {
       const browserPage = await page()
       try {
         await sharedConformance(browserPage)
       } finally { await browserPage.close() }
     })
-
     test('production runtime executes without storage, preserving canonical values and errors', async () => {
       const current = await page()
       try {
@@ -291,7 +279,6 @@ for (const browser of browsers) {
         assert.deepEqual(result.errors, ['QUERY_UNSUPPORTED', 'QUERY_EVALUATION_ERROR', 'QUERY_PARSE_ERROR', 'INVALID_ARGUMENT'])
       } finally { await current.close() }
     })
-
     test('worker rejects an old SDK ABI before creating an artifact', async () => {
       const current = await page()
       try {
@@ -318,7 +305,6 @@ for (const browser of browsers) {
         assert.deepEqual(result, { code: 'VERSION_MISMATCH', created: false })
       } finally { await current.close() }
     })
-
     storageTest('public table SELECT recovers native snapshot and WAL after an offline browser restart', async () => {
       const current = await page()
       const first = await current.evaluate(async (fixture) => {
@@ -370,7 +356,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('positional parameters retain types through the real Worker and WASM binder', async () => {
       const current = await page()
       try {
@@ -410,7 +395,6 @@ for (const browser of browsers) {
         assert.deepEqual(result.unchanged.rows, [["O'Reilly'); DELETE FROM bindings; -- $1\0🦊"]])
       } finally { await current.close() }
     })
-
     storageTest('native database backups preserve committed state and never overwrite existing files', async () => {
       const current = await page()
       try {
@@ -471,7 +455,6 @@ for (const browser of browsers) {
         assert.ok(result.length > 1024 * 1024, 'exercise multi-chunk backup I/O')
       } finally { await current.close() }
     })
-
     storageTest('database backup reads honor the native publication failure fence', async () => {
       const current = await page()
       try {
@@ -505,7 +488,6 @@ for (const browser of browsers) {
         assert.deepEqual(result, { errors: ['DATABASE_ERROR', 'DATABASE_ERROR', 'DATABASE_ERROR', 'ARTIFACT_ERROR', 'CLOSED'], rows: [['before']] })
       } finally { await current.close() }
     })
-
     storageTest('public SQL creates a database and worker termination rolls back uncommitted writes', async () => {
       const current = await page()
       try {
@@ -527,7 +509,6 @@ for (const browser of browsers) {
         assert.deepEqual(result, { columns: ['id', 'body'], rows: [[1, 'committed']] })
       } finally { await current.close() }
     })
-
     storageTest('create option preserves an existing corrupt SQL database', async () => {
       const current = await page()
       try {
@@ -546,7 +527,6 @@ for (const browser of browsers) {
         assert.deepEqual(result, { code: 'DATABASE_ERROR', bytes: [9, 8, 7] })
       } finally { await current.close() }
     })
-
     storageTest('worker executes scalar RQL and preserves exact integers and artifact state', async () => {
       const browserPage = await page()
       try {
@@ -571,7 +551,6 @@ for (const browser of browsers) {
         assert.deepEqual(result.wal, [])
       } finally { await browserPage.close() }
     })
-
     storageTest('canonical RQL validation and OPFS writes survive browser restart', async () => {
       const first = await page()
       const result = await first.evaluate(async () => {
@@ -596,7 +575,6 @@ for (const browser of browsers) {
         return payloads
       }), [[1, 2, 3], [4, 5, 6]])
     })
-
     storageTest('checkpoint, WAL growth, append and reopen preserve the native artifact', async () => {
       const current = await page()
       const result = await current.evaluate(async () => {
@@ -615,7 +593,6 @@ for (const browser of browsers) {
       })
       assert.deepEqual(result, { snapshot: 'RDSTcheckpoint', wal: [[8]], magic: 'RDBSBLK1' })
     })
-
     storageTest('a real native .rdb can be changed in the browser and reopened natively', async () => {
       const current = await page()
       const bytes = await current.evaluate(async (fixture) => {
@@ -633,7 +610,6 @@ for (const browser of browsers) {
       await writeFile(path, Buffer.from(bytes))
       nativeArtifact('verify', path)
     })
-
     storageTest('a second tab cannot write concurrently, and owner teardown releases the lock', async () => {
       const owner = await page()
       const contender = await page()
@@ -654,7 +630,6 @@ for (const browser of browsers) {
       })
       assert.deepEqual(recovered, [[9]])
     })
-
     storageTest('a corrupt existing file is preserved, with no silent recreate', async () => {
       const current = await page()
       assert.deepEqual(await current.evaluate(async () => {
@@ -669,7 +644,6 @@ for (const browser of browsers) {
         return { code, bytes: [...new Uint8Array(await (await handle.getFile()).arrayBuffer())] }
       }), { code: 'ARTIFACT_ERROR', bytes: [77, 88, 99] })
     })
-
     storageTest('invalid arguments leave the artifact usable and close rejects new operations', async () => {
       const current = await page()
       assert.deepEqual(await current.evaluate(async () => {
@@ -685,7 +659,6 @@ for (const browser of browsers) {
         return { invalid, closed }
       }), { invalid: 'INVALID_ARGUMENT', closed: 'CLOSED' })
     })
-
     storageTest('cached JS and WASM boot, run shared MVCC, write and reopen after a browser restart entirely offline', async () => {
       const first = await page()
       await first.evaluate(async () => {
@@ -729,7 +702,6 @@ for (const browser of browsers) {
         await context.setOffline(false)
       }
     })
-
     storageTest('native B-tree entities materialize and project across an offline WASM/browser restart, then reopen natively', async () => {
       async function fixture(phase) {
         const current = await page()
@@ -771,7 +743,6 @@ for (const browser of browsers) {
         await context.setOffline(false)
       }
     })
-
     storageTest('native collections and typed metadata recover from an OPFS snapshot after an offline browser restart', async () => {
       async function recover(seed) {
         const current = await page()
@@ -813,7 +784,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('collection contracts and stored expressions recover from OPFS after an offline browser restart', async () => {
       async function recover(seed) {
         const current = await page()
@@ -855,7 +825,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('logical store WAL restores models and metadata after an offline OPFS restart', async () => {
       async function recover(seed) {
         const current = await page()
@@ -900,7 +869,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('owned resident store publishes models, fences a failed flush and recovers OPFS offline', async () => {
       async function fixture(phase) {
         const current = await page()
@@ -940,7 +908,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('canonical write admission rejects invalid rows and recovers generated fields offline', async () => {
       async function fixture(phase) {
         const current = await page()
@@ -978,7 +945,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('canonical projection, WHERE and ORDER BY recover rows after offline WAL and checkpoint restarts', async () => {
       async function fixture(phase) {
         const current = await page()
@@ -1016,7 +982,6 @@ for (const browser of browsers) {
         })
       } finally { await context.setOffline(false) }
     })
-
     storageTest('shared pager recovers allocation and checkpoint state after a torn OPFS write offline', async () => {
       async function fixture(phase) {
         const current = await page()
@@ -1055,7 +1020,6 @@ for (const browser of browsers) {
         await context.setOffline(false)
       }
     })
-
     test('missing browser storage support returns an explicit error', async () => {
       const current = await page()
       assert.equal(await current.evaluate(async () => {

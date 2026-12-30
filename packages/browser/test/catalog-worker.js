@@ -1,5 +1,4 @@
 import init, { catalogSnapshotFixture, verifyCatalogSnapshot } from './wasm/conformance.js'
-
 self.onmessage = async ({ data }) => {
   try {
     await init()

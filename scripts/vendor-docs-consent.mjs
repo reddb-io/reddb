@@ -1,11 +1,9 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
-
 const [checkout, revision] = process.argv.slice(2)
 if (!checkout || !/^[0-9a-f]{40}$/.test(revision ?? ''))
   throw new Error('Usage: node scripts/vendor-docs-consent.mjs <rio-lair checkout> <full commit SHA>')
-
 const dest = new URL('../packages/browser-example/vendor/docs-ds/rio-consent/', import.meta.url)
 const files = {}
 await mkdir(dest, { recursive: true })

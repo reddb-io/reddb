@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"crypto/x509"
@@ -7,7 +6,6 @@ import (
 	"strings"
 	"testing"
 )
-
 func TestParseURI_TableDriven(t *testing.T) {
 	type want struct {
 		kind     Kind
@@ -19,7 +17,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		token    string
 		apiKey   string
 	}
-
 	cases := []struct {
 		name    string
 		uri     string
@@ -51,7 +48,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		{name: "red apiKey snake_case",
 			uri: "red://host?api_key=ak2",
 			w:   want{kind: KindRedWire, host: "host", port: 5050, apiKey: "ak2"}},
-
 		{name: "red proto=reds",
 			uri: "red://host?proto=reds",
 			w:   want{kind: KindRedWires, host: "host", port: 5050}},
@@ -64,7 +60,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		{name: "red proto=red explicit",
 			uri: "red://host?proto=red",
 			w:   want{kind: KindRedWire, host: "host", port: 5050}},
-
 		{name: "reds default port",
 			uri: "reds://host",
 			w:   want{kind: KindRedWires, host: "host", port: 5050}},
@@ -93,7 +88,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		{name: "red proto=grpc default port",
 			uri: "red://host?proto=grpc",
 			w:   want{kind: KindGRPC, host: "host", port: 55055}},
-
 		{name: "embedded canonical memory", uri: "memory://", w: want{kind: KindEmbedded}},
 		{name: "embedded in-memory", uri: "red://memory", w: want{kind: KindEmbedded}},
 		{name: "embedded sqlite-style", uri: "red://:memory:", w: want{kind: KindEmbedded}},
@@ -102,13 +96,11 @@ func TestParseURI_TableDriven(t *testing.T) {
 		{name: "embedded canonical file", uri: "file:///data/db.rdb",
 			w: want{kind: KindEmbedded, path: filepath.FromSlash("/data/db.rdb")}},
 		{name: "missing host bare scheme", uri: "red://", w: want{kind: KindEmbedded}},
-
 		{name: "empty uri", uri: "", errCode: CodeUnparseableURI},
 		{name: "unsupported scheme", uri: "ftp://host", errCode: CodeUnsupportedScheme},
 		{name: "unsupported proto", uri: "red://host?proto=quic",
 			errCode: CodeUnsupportedProto},
 	}
-
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseURI(tc.uri)
@@ -151,7 +143,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		})
 	}
 }
-
 func TestHTTPBaseURL(t *testing.T) {
 	cases := []struct {
 		uri  string
@@ -171,7 +162,6 @@ func TestHTTPBaseURL(t *testing.T) {
 		}
 	}
 }
-
 func TestDeriveLoginURL(t *testing.T) {
 	p, err := ParseURI("https://h:9000")
 	if err != nil {
@@ -184,7 +174,6 @@ func TestDeriveLoginURL(t *testing.T) {
 	if got != "https://h:9000/auth/login" {
 		t.Errorf("got %q", got)
 	}
-
 	p, err = ParseURI("red://h?loginUrl=https://other/auth/login")
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +186,6 @@ func TestDeriveLoginURL(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
-
 func TestParseURI_TLSParameter(t *testing.T) {
 	for uri, want := range map[string]Kind{
 		"red://host:1?tls=true":       KindRedWires,
@@ -207,7 +195,6 @@ func TestParseURI_TLSParameter(t *testing.T) {
 		"red://host:1?tls=false":      KindRedWire,
 		"reds://host:1?tls=false":     KindRedWires,
 		"red://host:1?proto=redwires": KindRedWires,
-
 		"red://host:1?sslmode=require":      KindRedWires,
 		"red://host:1?sslmode=Verify-Full":  KindRedWires,
 		"http://host:1?sslmode=verify-ca":   KindHTTPS,
@@ -242,7 +229,6 @@ func TestParseURI_TLSParameter(t *testing.T) {
 		}
 	}
 }
-
 func TestConnect_TLSConfigNeedsTLS(t *testing.T) {
 	_, err := Connect(context.Background(), "red://127.0.0.1:1",
 		WithTLSConfig(x509.NewCertPool(), nil, "", false))

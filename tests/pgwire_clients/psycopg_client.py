@@ -1,8 +1,5 @@
 import os
-
 import psycopg
-
-
 port = os.environ["PGPORT"]
 conn = psycopg.connect(
     f"host=127.0.0.1 port={port} user=reddb dbname=reddb sslmode=disable application_name=pgwire360-psycopg",

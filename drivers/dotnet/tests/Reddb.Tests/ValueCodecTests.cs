@@ -6,9 +6,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Reddb.Redwire;
 using Xunit;
-
 namespace Reddb.Tests;
-
 public class ValueCodecTests
 {
     [Fact]
@@ -25,7 +23,6 @@ public class ValueCodecTests
         Assert.Equal(0x08, ValueCodec.TagTimestamp);
         Assert.Equal(0x09, ValueCodec.TagUuid);
     }
-
     [Fact]
     public void EncodeScalarValues()
     {
@@ -40,7 +37,6 @@ public class ValueCodecTests
         }, ValueCodec.EncodeValue(-1L));
         Assert.Equal(new byte[] { 0x04, 1, 0, 0, 0, (byte)'x' }, ValueCodec.EncodeValue("x"));
     }
-
     [Fact]
     public void EncodeBytesTimestampUuidAndJson()
     {
@@ -48,15 +44,12 @@ public class ValueCodecTests
         {
             0x05, 4, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef,
         }, ValueCodec.EncodeValue(new byte[] { 0xde, 0xad, 0xbe, 0xef }));
-
         byte[] ts = ValueCodec.EncodeValue(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000L));
         Assert.Equal(ValueCodec.TagTimestamp, ts[0]);
         Assert.Equal(1_700_000_000L, BinaryPrimitives.ReadInt64LittleEndian(ts.AsSpan(1, 8)));
-
         byte[] dt = ValueCodec.EncodeValue(DateTime.UnixEpoch.AddSeconds(1_700_000_000L));
         Assert.Equal(ValueCodec.TagTimestamp, dt[0]);
         Assert.Equal(1_700_000_000L, BinaryPrimitives.ReadInt64LittleEndian(dt.AsSpan(1, 8)));
-
         Guid uuid = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
         byte[] encodedUuid = ValueCodec.EncodeValue(uuid);
         Assert.Equal(ValueCodec.TagUuid, encodedUuid[0]);
@@ -65,7 +58,6 @@ public class ValueCodecTests
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
             0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         }, encodedUuid[1..]);
-
         byte[] json = ValueCodec.EncodeValue(new Dictionary<string, object?>
         {
             ["b"] = 2,
@@ -75,7 +67,6 @@ public class ValueCodecTests
         int len = BinaryPrimitives.ReadInt32LittleEndian(json.AsSpan(1, 4));
         Assert.Equal("{\"a\":1,\"b\":2}", Encoding.UTF8.GetString(json, 5, len));
     }
-
     [Fact]
     public void EncodeVectorFromFloatArrayAndReadOnlyMemory()
     {
@@ -85,13 +76,11 @@ public class ValueCodecTests
         Assert.Equal(1.0f, BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(5, 4))));
         Assert.Equal(2.0f, BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(9, 4))));
         Assert.Equal(-0.5f, BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(encoded.AsSpan(13, 4))));
-
         ReadOnlyMemory<float> memory = new float[] { 4.0f, 5.0f };
         byte[] memoryEncoded = ValueCodec.EncodeValue(memory);
         Assert.Equal(ValueCodec.TagVector, memoryEncoded[0]);
         Assert.Equal(2, BinaryPrimitives.ReadInt32LittleEndian(memoryEncoded.AsSpan(1, 4)));
     }
-
     [Fact]
     public void EncodeQueryWithParamsPayload()
     {
@@ -106,7 +95,6 @@ public class ValueCodecTests
         Assert.Equal(ValueCodec.TagNull, encoded[24]);
         Assert.Equal(25, encoded.Length);
     }
-
     [Fact]
     public void HttpParamsUseJsonEnvelopesForTaggedValues()
     {
@@ -125,7 +113,6 @@ public class ValueCodecTests
             Guid.Parse("00112233-4455-6677-8899-aabbccddeeff"),
             new object?[] { "json", 1 },
         });
-
         Assert.True(parameters[0] is null);
         Assert.True((bool)parameters[1]!);
         Assert.Equal(42L, (long)parameters[2]!);
@@ -140,12 +127,10 @@ public class ValueCodecTests
         Assert.Equal("00112233-4455-6677-8899-aabbccddeeff", (string)parameters[10]!["$uuid"]!);
         Assert.Equal("json", (string)parameters[11]![0]!);
     }
-
     [Fact]
     public void SharedParameterFixturesMatchManifest()
     {
         JsonNode manifest = ReadFixtureManifest();
-
         foreach (JsonNode? fixture in manifest["values"]!.AsArray())
         {
             string name = fixture!["name"]!.GetValue<string>();
@@ -153,19 +138,16 @@ public class ValueCodecTests
                 fixture["redwire_hex"]!.GetValue<string>(),
                 Convert.ToHexString(ValueCodec.EncodeValue(FixtureValue(name))).ToLowerInvariant());
         }
-
         JsonNode query = manifest["queries"]![0]!;
         var parameters = new List<object?>();
         foreach (JsonNode? parameter in query["params"]!.AsArray())
             parameters.Add(FixtureValue(parameter!.GetValue<string>()));
-
         Assert.Equal(
             query["redwire_hex"]!.GetValue<string>(),
             Convert.ToHexString(ValueCodec.EncodeQueryWithParams(
                 query["sql"]!.GetValue<string>(),
                 parameters.ToArray())).ToLowerInvariant());
     }
-
     private static JsonNode ReadFixtureManifest()
     {
         DirectoryInfo? dir = new(Directory.GetCurrentDirectory());
@@ -184,7 +166,6 @@ public class ValueCodecTests
         }
         throw new FileNotFoundException("parameter fixture manifest not found");
     }
-
     private static object? FixtureValue(string name)
     {
         return name switch
@@ -218,7 +199,6 @@ public class ValueCodecTests
             _ => throw new ArgumentException($"unknown fixture {name}", nameof(name)),
         };
     }
-
     private static byte[] Bytes256()
     {
         byte[] output = new byte[256];
@@ -226,7 +206,6 @@ public class ValueCodecTests
             output[i] = (byte)i;
         return output;
     }
-
     private static float[] Vector128()
     {
         float[] output = new float[128];

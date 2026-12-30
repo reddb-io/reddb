@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const output = resolve(process.env.REDDB_BROWSER_INTEROP_DIR || resolve(root, 'packages/browser/test/interop-build'))
 mkdirSync(resolve(output, 'dart'), { recursive: true })

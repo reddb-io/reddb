@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-
 export function resolveBin(opts) {
   if (!opts || typeof opts !== 'object') {
     throw new TypeError('resolveBin: options object required')
@@ -15,17 +14,14 @@ export function resolveBin(opts) {
   if (typeof envVar !== 'string' || envVar === '') {
     throw new TypeError('resolveBin: `envVar` must be a non-empty string')
   }
-
   const override = process.env?.[envVar]
   if (typeof override === 'string' && override !== '') {
     return override
   }
-
   const local = join(packageRoot, 'bin', name)
   if (existsSync(local)) {
     return local
   }
-
   throw new Error(
     `reddb: binary "${name}" not found.\n` +
       `  expected at: ${local}\n` +

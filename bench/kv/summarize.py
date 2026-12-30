@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Summarize diagnostic round samples without pooling correlated operations."""
-
 import argparse
 import hashlib
 import json
 import statistics
 from pathlib import Path
-
 def byte_count(value):
     value = value.strip()
     for unit, multiplier in [("GiB", 2**30), ("MiB", 2**20), ("KiB", 2**10),
@@ -14,7 +12,6 @@ def byte_count(value):
         if value.endswith(unit):
             return float(value[:-len(unit)]) * multiplier
     raise ValueError(f"unknown byte unit: {value}")
-
 def summarize_case(case, events, server, client):
     result = {"engine": case["engine"], "operation": case["operation"], "status": case["status"],
               "profile": case["config"].get("profile", "default"),
@@ -44,7 +41,6 @@ def summarize_case(case, events, server, client):
         result[f"{name}_io"] = [{key: event[key] for key in ("unix_ms", "BlockIO", "NetIO")}
                                  for event in observations]
     return result
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -74,10 +70,8 @@ def main():
                "aggregation": "median and min/max of round-level metrics; no operation-level pooling",
                "measurements": measurements, "artifact_sha256": artifacts}
     (directory / "summary.json").write_bytes((json.dumps(summary, indent=2) + "\n").encode())
-
     def number(value):
         return "unavailable" if value is None else f"{value:,.1f}"
-
     lines = ["# Local KV comparison — verified product paths", "",
              f"Engine revision: `{manifest['red_engine_revision']}`. Classification: **shared-host diagnostic**.", "",
              "The table contains medians of five round-level metrics, not pooled request percentiles. "
@@ -113,6 +107,5 @@ def main():
               "See [the experiment contract](../../kv/COMPARE.md), `manifest.json`, `summary.json`, "
               "the raw cell JSON and resource JSONL files for setup, unsupported cells, failures and recovery checks.", ""]
     (directory / "SUMMARY.md").write_bytes("\n".join(lines).encode())
-
 if __name__ == "__main__":
     main()

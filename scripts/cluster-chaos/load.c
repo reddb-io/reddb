@@ -4,17 +4,14 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
-
 struct sample {
     long long usec, periods, throttled;
 };
-
 static struct sample sample_cpu(void) {
     struct sample result = {-1, -1, -1};
     FILE *f = fopen("/sys/fs/cgroup/cpu.stat", "r");
@@ -29,7 +26,6 @@ static struct sample sample_cpu(void) {
     fclose(f);
     return result;
 }
-
 int main(void) {
     double start = now();
     struct sample initial = sample_cpu();

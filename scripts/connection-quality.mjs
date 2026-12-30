@@ -1,8 +1,6 @@
 #!/usr/bin/env node
-
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-
 export function parseArgs(argv) {
   const out = {
     http: '127.0.0.1:5000',
@@ -38,24 +36,20 @@ export function parseArgs(argv) {
   }
   return out
 }
-
 function hostPort(s) {
   const i = s.lastIndexOf(':')
   return { host: s.slice(0, i) || '127.0.0.1', port: parseInt(s.slice(i + 1), 10) }
 }
-
 export function normalizeWssUrl(s) {
   if (/^wss?:\/\//i.test(s)) return s
   const { host, port } = hostPort(s)
   return `wss://${host}:${port}/redwire`
 }
-
 function percentile(sortedMs, p) {
   if (sortedMs.length === 0) return NaN
   const idx = Math.min(sortedMs.length - 1, Math.floor((p / 100) * sortedMs.length))
   return sortedMs[idx]
 }
-
 export function summarize(label, samplesMs, wallMs, extra = {}) {
   const s = [...samplesMs].sort((a, b) => a - b)
   const n = s.length
@@ -72,7 +66,6 @@ export function summarize(label, samplesMs, wallMs, extra = {}) {
     ...extra,
   }
 }
-
 function fmt(row) {
   const ms = (x) => (Number.isFinite(x) ? x.toFixed(3) : '   -  ')
   return (
@@ -83,7 +76,6 @@ function fmt(row) {
     (row.note ? `  ${row.note}` : '')
   )
 }
-
 let REQUEST_FIELD = 'sql'
 function buildRequest({ host, port, token, sql, connClose }) {
   const body = JSON.stringify({ [REQUEST_FIELD]: sql })
@@ -97,7 +89,6 @@ function buildRequest({ host, port, token, sql, connClose }) {
   if (connClose) headers.push('Connection: close')
   return Buffer.from(headers.join('\r\n') + '\r\n\r\n' + body)
 }
-
 function tryParseResponse(buf) {
   const headerEnd = buf.indexOf('\r\n\r\n')
   if (headerEnd === -1) return null
@@ -111,7 +102,6 @@ function tryParseResponse(buf) {
   const keepAlive = /\r\nConnection:\s*keep-alive/i.test(head)
   return { status, keepAlive, bytesConsumed: total }
 }
-
 function oneRequestOwnConnection({ host, port, token, sql }) {
   return new Promise((resolve, reject) => {
     const start = process.hrtime.bigint()
@@ -140,7 +130,6 @@ function oneRequestOwnConnection({ host, port, token, sql }) {
     sock.setTimeout(15000, () => done(new Error('timeout')))
   })
 }
-
 function burstSingleConnection({ host, port, token, sql, count }) {
   return new Promise((resolve, reject) => {
     const samples = []
@@ -151,7 +140,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
     let buf = Buffer.alloc(0)
     let reqStart = 0n
     let finished = false
-
     const finish = (err) => {
       if (finished) return
       finished = true
@@ -159,13 +147,11 @@ function burstSingleConnection({ host, port, token, sql, count }) {
       if (err) reject(err)
       else resolve({ samples, serverKeepAlive, reopens })
     }
-
     const sendNext = () => {
       if (done >= count) return finish()
       reqStart = process.hrtime.bigint()
       sock.write(buildRequest({ host, port, token, sql, connClose: false }))
     }
-
     const reopen = (err) => {
       if (finished) return
       if (done >= count) return finish()
@@ -173,7 +159,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
       reopens++
       open()
     }
-
     const open = () => {
       buf = Buffer.alloc(0)
       const thisSock = net.connect({ host, port })
@@ -214,7 +199,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
     open()
   })
 }
-
 async function concurrencyProbe({ host, port, token, sql, concurrency, rounds }) {
   let ok = 0
   let busy = 0
@@ -236,7 +220,6 @@ async function concurrencyProbe({ host, port, token, sql, concurrency, rounds })
   }
   return { ok, busy, other, errors, lat }
 }
-
 export async function measureRedwireSeq(client, sql, requests) {
   const samples = []
   const t0 = process.hrtime.bigint()
@@ -248,7 +231,6 @@ export async function measureRedwireSeq(client, sql, requests) {
   const wall = Number(process.hrtime.bigint() - t0) / 1e6
   return { samples, wall }
 }
-
 export async function measureRedwireConcurrency(client, sql, concurrency, rounds) {
   const lat = []
   let ok = 0
@@ -268,7 +250,6 @@ export async function measureRedwireConcurrency(client, sql, concurrency, rounds
   }
   return { ok, errors, lat }
 }
-
 async function connectWss({ url, token, insecure }) {
   if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
   if (typeof globalThis.WebSocket !== 'function') {
@@ -278,7 +259,6 @@ async function connectWss({ url, token, insecure }) {
   const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
   return await connectRedwireWs({ url, auth })
 }
-
 async function run() {
   const args = parseArgs(process.argv)
   REQUEST_FIELD = args.field
@@ -289,7 +269,6 @@ async function run() {
     `# http=${args.http} wire=${args.wire ?? '(skipped)'} ws=${wsUrl ?? '(skipped)'} ` +
       `requests=${args.requests} concurrency=${args.concurrency} sql=${JSON.stringify(args.sql)}\n`,
   )
-
   try {
     const probe = await oneRequestOwnConnection({ ...http, token: args.token, sql: args.sql })
     console.log(`reachable: HTTP ${args.http} → status ${probe.status} (${probe.ms.toFixed(2)} ms first byte→full)\n`)
@@ -297,9 +276,7 @@ async function run() {
     console.error(`✗ HTTP ${args.http} unreachable: ${e.message}`)
     process.exit(1)
   }
-
   const rows = []
-
   {
     const samples = []
     const t0 = process.hrtime.bigint()
@@ -310,7 +287,6 @@ async function run() {
     const wall = Number(process.hrtime.bigint() - t0) / 1e6
     rows.push(summarize('HTTP seq · new conn/req', samples, wall, { note: 'Connection: close baseline' }))
   }
-
   {
     const t0 = process.hrtime.bigint()
     const { samples, serverKeepAlive, reopens } = await burstSingleConnection({
@@ -328,7 +304,6 @@ async function run() {
       }),
     )
   }
-
   if (args.wire) {
     try {
       const { connect } = await import('../drivers/js-client/src/index.js')
@@ -349,7 +324,6 @@ async function run() {
       console.error(`! RedWire-over-TCP skipped: ${e.message}`)
     }
   }
-
   let wsClient = null
   if (wsUrl) {
     try {
@@ -365,11 +339,9 @@ async function run() {
       wsClient = null
     }
   }
-
   console.log('## latency & throughput')
   for (const row of rows) console.log(fmt(row))
   console.log()
-
   const rounds = 5
   const probe = await concurrencyProbe({
     ...http,
@@ -390,7 +362,6 @@ async function run() {
       ? `cap engaged: ${probe.busy} load-shed 503 + ${probe.errors} refused (HttpConnectionLimiter working as designed)`
       : 'no shedding at this concurrency — raise --concurrency to find the cap'}`,
   )
-
   if (wsClient) {
     try {
       const c = await measureRedwireConcurrency(wsClient, args.sql, args.concurrency, rounds)
@@ -407,7 +378,6 @@ async function run() {
     }
   }
 }
-
 const invokedDirectly =
   process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
 if (invokedDirectly) {

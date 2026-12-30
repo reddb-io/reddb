@@ -6,7 +6,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { cpus, platform, arch } from 'node:os'
 import { measureCodecs } from './codecs.js'
-
 const root = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
 const baselineRoot = resolve(process.env.REDDB_BENCH_BASELINE || root)
 const output = process.env.REDDB_BENCH_OUTPUT

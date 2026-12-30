@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"encoding/json"
@@ -9,18 +8,15 @@ import (
 	"testing"
 	"time"
 )
-
 type fakeQuerier struct {
 	calls   []fakeCall
 	replies [][]byte
 	errs    []error
 }
-
 type fakeCall struct {
 	sql    string
 	params []any
 }
-
 type queueHookQuerier struct {
 	mu         sync.Mutex
 	calls      []string
@@ -30,7 +26,6 @@ type queueHookQuerier struct {
 	extended   chan struct{}
 	extendOnce sync.Once
 }
-
 func (q *queueHookQuerier) Query(ctx context.Context, sql string, _ ...any) ([]byte, error) {
 	q.mu.Lock()
 	q.calls = append(q.calls, sql)
@@ -52,13 +47,11 @@ func (q *queueHookQuerier) Query(ctx context.Context, sql string, _ ...any) ([]b
 		return []byte(`{"rows":[]}`), nil
 	}
 }
-
 func (q *queueHookQuerier) statements() []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return append([]string(nil), q.calls...)
 }
-
 func (f *fakeQuerier) Query(_ context.Context, sql string, params ...any) ([]byte, error) {
 	f.calls = append(f.calls, fakeCall{sql: sql, params: params})
 	var body []byte
@@ -71,7 +64,6 @@ func (f *fakeQuerier) Query(_ context.Context, sql string, params ...any) ([]byt
 	}
 	return body, err
 }
-
 func reply(t *testing.T, v any) []byte {
 	t.Helper()
 	bs, err := json.Marshal(v)
@@ -80,7 +72,6 @@ func reply(t *testing.T, v any) []byte {
 	}
 	return bs
 }
-
 func TestHelperRowsDecodeExactNumberEnvelopes(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{[]byte(`{"rows":[{"n":{"$int":"9007199254740993"},"u":{"$uint":"9223372036854775808"},"d":{"$decimal":"3.14159265358979323846"}}]}`)}}
 	rows, err := NewHelpers(fq).Documents().List(context.Background(), "docs", ListOptions{})
@@ -98,7 +89,6 @@ func TestHelperRowsDecodeExactNumberEnvelopes(t *testing.T) {
 		t.Fatalf("d = %#v", row["d"])
 	}
 }
-
 func TestHelperRowsRejectSupersededExactNumberEnvelope(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{[]byte(`{"rows":[{"n":{"$number":"1"}}]}`)}}
 	_, err := NewHelpers(fq).Documents().List(context.Background(), "docs", ListOptions{})
@@ -106,7 +96,6 @@ func TestHelperRowsRejectSupersededExactNumberEnvelope(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
-
 func TestKVPath_QuotesNamespacedKeys(t *testing.T) {
 	p, err := KVPath("kv_default", "corpus:version")
 	if err != nil {
@@ -116,21 +105,18 @@ func TestKVPath_QuotesNamespacedKeys(t *testing.T) {
 		t.Fatalf("got %q", p)
 	}
 }
-
 func TestKVPath_PreservesDotsAndSlashes(t *testing.T) {
 	p, _ := KVPath("kv_default", "a/b.c")
 	if p != "kv_default.'a/b.c'" {
 		t.Fatalf("got %q", p)
 	}
 }
-
 func TestKVPath_RejectsBadCollection(t *testing.T) {
 	_, err := KVPath("bad-name!", "k")
 	if !IsCode(err, CodeInvalidArgument) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestKVScope_BindsCollection(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{})}}
 	kv, err := NewHelpers(fq).KVScope("runtime_config")
@@ -144,14 +130,12 @@ func TestKVScope_BindsCollection(t *testing.T) {
 		t.Fatalf("unexpected SQL: %s", fq.calls[0].sql)
 	}
 }
-
 func TestKVScope_RejectsInvalidCollection(t *testing.T) {
 	_, err := NewHelpers(&fakeQuerier{}).KVScope("bad collection")
 	if !IsCode(err, CodeInvalidArgument) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestKVValueLiteral(t *testing.T) {
 	cases := []struct {
 		name string
@@ -176,7 +160,6 @@ func TestKVValueLiteral(t *testing.T) {
 		}
 	}
 }
-
 func TestKV_Set_EmitsExactKeyPath(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{})}}
 	h := NewHelpers(fq).KV()
@@ -191,7 +174,6 @@ func TestKV_Set_EmitsExactKeyPath(t *testing.T) {
 		t.Fatalf("missing value: %s", sql)
 	}
 }
-
 func TestKV_Get_ReturnsValueOrNil(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{map[string]any{"value": "v"}}}),
@@ -207,7 +189,6 @@ func TestKV_Get_ReturnsValueOrNil(t *testing.T) {
 		t.Fatalf("got %v %v", got, err)
 	}
 }
-
 func TestKV_Exists_UsesGet(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{map[string]any{"value": "v"}}}),
@@ -223,7 +204,6 @@ func TestKV_Exists_UsesGet(t *testing.T) {
 		t.Fatal("want exists=false")
 	}
 }
-
 func TestKV_List_FiltersByPrefixWithoutRewriting(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"rows": []any{
 		map[string]any{"key": "a:1", "value": 1},
@@ -242,7 +222,6 @@ func TestKV_List_FiltersByPrefixWithoutRewriting(t *testing.T) {
 		t.Fatalf("rows: %+v", out.Items)
 	}
 }
-
 func TestKV_List_RejectsNegativeLimit(t *testing.T) {
 	h := NewHelpers(&fakeQuerier{}).KV()
 	_, err := h.List(context.Background(), KVListOptions{Limit: -1})
@@ -250,7 +229,6 @@ func TestKV_List_RejectsNegativeLimit(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestQueue_Push_EmitsPriorityAndPayload(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"affected": 1})}}
 	q := NewHelpers(fq).Queue()
@@ -269,7 +247,6 @@ func TestQueue_Push_EmitsPriorityAndPayload(t *testing.T) {
 		t.Fatalf("payload: %s", sql)
 	}
 }
-
 func TestQueue_Len_ReturnsInt(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"rows": []any{map[string]any{"len": 3}}})}}
 	q := NewHelpers(fq).Queue()
@@ -278,7 +255,6 @@ func TestQueue_Len_ReturnsInt(t *testing.T) {
 		t.Fatalf("len: %d %v", n, err)
 	}
 }
-
 func TestQueue_Pop_ReturnsPayloads(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"rows": []any{
 		map[string]any{"payload": "a"},
@@ -293,7 +269,6 @@ func TestQueue_Pop_ReturnsPayloads(t *testing.T) {
 		t.Fatalf("payloads: %v", out)
 	}
 }
-
 func TestQueue_Pop_RejectsNegativeCount(t *testing.T) {
 	q := NewHelpers(&fakeQuerier{}).Queue()
 	_, err := q.Pop(context.Background(), "jobs", -1)
@@ -301,7 +276,6 @@ func TestQueue_Pop_RejectsNegativeCount(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT: %v", err)
 	}
 }
-
 func TestQueue_Push_RejectsInvalidIdentifier(t *testing.T) {
 	q := NewHelpers(&fakeQuerier{}).Queue()
 	_, err := q.Push(context.Background(), "bad-name!", "x")
@@ -309,7 +283,6 @@ func TestQueue_Push_RejectsInvalidIdentifier(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT: %v", err)
 	}
 }
-
 func TestQueueScope_BindsNameAndPreservesDeliveryMetadata(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{map[string]any{
@@ -343,7 +316,6 @@ func TestQueueScope_BindsNameAndPreservesDeliveryMetadata(t *testing.T) {
 		t.Fatalf("extend SQL: %s", fq.calls[2].sql)
 	}
 }
-
 func TestQueueConsumer_HandlesAndAcks(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{map[string]any{
@@ -380,7 +352,6 @@ func TestQueueConsumer_HandlesAndAcks(t *testing.T) {
 		t.Fatalf("calls: %+v", fq.calls)
 	}
 }
-
 func TestQueueConsumer_HeartbeatsAndExposesLifecycle(t *testing.T) {
 	fq := &queueHookQuerier{
 		delivery: reply(t, map[string]any{"rows": []any{map[string]any{
@@ -423,7 +394,6 @@ func TestQueueConsumer_HeartbeatsAndExposesLifecycle(t *testing.T) {
 		t.Fatalf("missing ACK: %s", statements)
 	}
 }
-
 func TestQueueConsumer_DoesNotSettleAfterLeaseLoss(t *testing.T) {
 	fq := &queueHookQuerier{
 		delivery: reply(t, map[string]any{"rows": []any{map[string]any{
@@ -466,7 +436,6 @@ func TestQueueConsumer_DoesNotSettleAfterLeaseLoss(t *testing.T) {
 		}
 	}
 }
-
 func TestSecrets_RequiresScopeAndSeparatesReveal(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{}),
@@ -500,7 +469,6 @@ func TestSecrets_RequiresScopeAndSeparatesReveal(t *testing.T) {
 		t.Fatalf("missing collection: %v", err)
 	}
 }
-
 func TestDocuments_Insert_ReturnsRIDEnvelope(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{}, "affected": 0}),
@@ -521,7 +489,6 @@ func TestDocuments_Insert_ReturnsRIDEnvelope(t *testing.T) {
 		t.Fatalf("item: %+v", out.Item)
 	}
 }
-
 func TestDocuments_Get_RaisesNotFoundOnMissing(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"rows": []any{}})}}
 	d := NewHelpers(fq).Documents()
@@ -530,7 +497,6 @@ func TestDocuments_Get_RaisesNotFoundOnMissing(t *testing.T) {
 		t.Fatalf("want NOT_FOUND: %v", err)
 	}
 }
-
 func TestDocuments_Patch_RejectsJSONPointerPaths(t *testing.T) {
 	d := NewHelpers(&fakeQuerier{}).Documents()
 	_, err := d.Patch(context.Background(), "people", "doc-1", map[string]any{"a/b": 1})
@@ -538,7 +504,6 @@ func TestDocuments_Patch_RejectsJSONPointerPaths(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT: %v", err)
 	}
 }
-
 func TestDocuments_List_OrdersByRIDByDefault(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"rows": []any{
 		map[string]any{"rid": "a"},
@@ -557,7 +522,6 @@ func TestDocuments_List_OrdersByRIDByDefault(t *testing.T) {
 		t.Fatalf("ordering: %s", sql)
 	}
 }
-
 func TestDocuments_Insert_PassesThroughExistingCollection(t *testing.T) {
 	fq := &fakeQuerier{
 		replies: [][]byte{
@@ -571,7 +535,6 @@ func TestDocuments_Insert_PassesThroughExistingCollection(t *testing.T) {
 		t.Fatalf("insert: %v", err)
 	}
 }
-
 func TestTx_Begin_Commit_Rollback_EmitsSQL(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{}),
@@ -596,7 +559,6 @@ func TestTx_Begin_Commit_Rollback_EmitsSQL(t *testing.T) {
 		}
 	}
 }
-
 func TestTx_Run_CommitsOnSuccess(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{}),
@@ -615,7 +577,6 @@ func TestTx_Run_CommitsOnSuccess(t *testing.T) {
 		t.Fatalf("expected BEGIN..COMMIT, got %+v", fq.calls)
 	}
 }
-
 func TestTx_Run_RollsBackOnError(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{}),
@@ -632,7 +593,6 @@ func TestTx_Run_RollsBackOnError(t *testing.T) {
 		t.Fatalf("expected ROLLBACK last, got %+v", fq.calls)
 	}
 }
-
 func TestDocuments_Patch_EmptyRejects(t *testing.T) {
 	d := NewHelpers(&fakeQuerier{}).Documents()
 	_, err := d.Patch(context.Background(), "people", "doc-1", map[string]any{})
@@ -640,7 +600,6 @@ func TestDocuments_Patch_EmptyRejects(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestDocuments_Delete_PopulatesDeletedFlag(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"affected": 1}),
@@ -656,7 +615,6 @@ func TestDocuments_Delete_PopulatesDeletedFlag(t *testing.T) {
 		t.Fatalf("miss: %+v", r)
 	}
 }
-
 func TestQueue_Create_EmitsIfNotExists(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{})}}
 	q := NewHelpers(fq).Queues()
@@ -667,20 +625,17 @@ func TestQueue_Create_EmitsIfNotExists(t *testing.T) {
 		t.Fatalf("sql: %q", fq.calls[0].sql)
 	}
 }
-
 func TestQueue_Create_RejectsBadIdentifier(t *testing.T) {
 	q := NewHelpers(&fakeQuerier{}).Queues()
 	if err := q.Create(context.Background(), "bad-name!"); !IsCode(err, CodeInvalidArgument) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestHelperSpecVersion(t *testing.T) {
 	if HelperSpecVersion != "1.0" {
 		t.Fatalf("HelperSpecVersion: got %q want %q", HelperSpecVersion, "1.0")
 	}
 }
-
 func TestAffectedFromBody_HandlesNestedResult(t *testing.T) {
 	body := reply(t, map[string]any{"result": map[string]any{"affected": 7}})
 	got, err := affectedFromBody(body)
@@ -691,7 +646,6 @@ func TestAffectedFromBody_HandlesNestedResult(t *testing.T) {
 		t.Fatalf("nested affected")
 	}
 }
-
 func TestCanonicalRecordRowsPreserveProjectionAndExactValues(t *testing.T) {
 	body := []byte(`{"result":{"columns":["text value","rid"],"records":[{"values":{"text value":"hello","unselected":"hidden"},"meta":{"rid":{"$uint":"18446744073709551615"},"tenant":"secret"}}]}}`)
 	rows, err := allRows(body)
@@ -706,7 +660,6 @@ func TestCanonicalRecordRowsPreserveProjectionAndExactValues(t *testing.T) {
 		t.Fatalf("canonical first row: %#v %v", first, err)
 	}
 }
-
 func TestLegacyRowsKeepValuesNamedPayload(t *testing.T) {
 	body := []byte(`{"rows":[{"values":{"nested":true},"meta":"user data"}]}`)
 	rows, err := allRows(body)

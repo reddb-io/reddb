@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { connect, EMBEDDED_ONLY_MESSAGE, RedDBError, uriToArgs } from '../src/index.js'
-
 const REMOTE_URIS = [
   'http://127.0.0.1:5000',
   'https://reddb.example.com',
@@ -12,7 +10,6 @@ const REMOTE_URIS = [
   'grpcs://reddb.example.com:55555',
   'red://127.0.0.1:5432?proto=pg',
 ]
-
 for (const uri of REMOTE_URIS) {
   test(`connect('${uri}') rejects with EMBEDDED_ONLY`, async () => {
     await assert.rejects(
@@ -27,7 +24,6 @@ for (const uri of REMOTE_URIS) {
     )
   })
 }
-
 test('uriToArgs rejects remote schemes with EMBEDDED_ONLY', () => {
   assert.throws(
     () => uriToArgs('grpc://localhost:55055'),

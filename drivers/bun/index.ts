@@ -10,7 +10,6 @@ import {
 } from '@reddb-io/client/routing'
 import { decodeTopology } from '@reddb-io/client/topology'
 import { QueueClient, type ScopedQueueClient } from '@reddb-io/client/bun'
-
 export {
   HASH_SLOT_COUNT,
   HASH_SLOT_GOLDEN_VECTORS,
@@ -31,14 +30,12 @@ export interface ConnectTlsOptions extends ConnectOptions {
   ca?: string
   rejectUnauthorized?: boolean
 }
-
 const MAGIC = 0xfe
 const SUPPORTED_VERSION = 0x01
 const FRAME_HEADER_SIZE = 16
 const MAX_FRAME_SIZE = 16 * 1024 * 1024
 const FEATURE_PARAMS = 0x0000_0001
 const FEATURE_READ_ONLY = 0x0000_0020
-
 const MSG_QUERY = 0x01
 const MSG_RESULT = 0x02
 const MSG_ERROR = 0x03
@@ -52,7 +49,6 @@ const MSG_AUTH_FAIL = 0x15
 const MSG_BYE = 0x16
 const MSG_QUERY_WITH_PARAMS = 0x28
 const MSG_MOVED_REDIRECT = 0x31
-
 const VALUE_NULL = 0x00
 const VALUE_BOOL = 0x01
 const VALUE_INT = 0x02
@@ -63,7 +59,6 @@ const VALUE_VECTOR = 0x06
 const VALUE_JSON = 0x07
 const VALUE_TIMESTAMP = 0x08
 const VALUE_UUID = 0x09
-
 type QueryParam =
   | null
   | boolean
@@ -75,16 +70,13 @@ type QueryParam =
   | Float64Array
   | number[]
   | Record<string, unknown>
-
 interface PendingRequest {
   resolve: (value: { type: number; payload: Buffer }) => void
   reject: (error: Error) => void
 }
-
 export class RedDBError extends Error {
   code: string
   data?: unknown
-
   constructor(code: string, message: string, data?: unknown) {
     super(message)
     this.name = 'RedDBError'
@@ -92,7 +84,6 @@ export class RedDBError extends Error {
     this.data = data
   }
 }
-
 export class RedDBConnection {
   private socket: ReturnType<typeof Bun.connect> extends Promise<infer T> ? T : never
   private pending: PendingRequest[] = []
@@ -107,26 +98,21 @@ export class RedDBConnection {
   private serverFeatures = 0
   private routing?: RoutingClient
   private queueClient?: QueueClient
-
   constructor(socket: any) {
     this.socket = socket
   }
-
   _onData(chunk: Buffer) {
     if (this.failure || chunk.length === 0) return
     this.chunks.push(chunk)
     this.bufferedBytes += chunk.length
     this._tryResolve()
   }
-
   _onClose() {
     this._fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
   }
-
   _onError(error: Error) {
     this._fail(error)
   }
-
   private _tryResolve() {
     while (this.bufferedBytes >= FRAME_HEADER_SIZE && this.pending.length > 0) {
       let payload: Buffer
@@ -167,7 +153,6 @@ export class RedDBConnection {
       }
     }
   }
-
   private _readHeader() {
     const first = this.chunks[this.chunkIndex]!
     let header = first
@@ -190,7 +175,6 @@ export class RedDBConnection {
     this.frameLength = length
     this.frameType = header[offset + 4]
   }
-
   private _consume(length: number, output?: Buffer) {
     if (length === 0) return
     let written = 0
@@ -211,7 +195,6 @@ export class RedDBConnection {
       this.chunkIndex = 0
     }
   }
-
   private _fail(error: Error) {
     if (this.failure) return
     this.failure = error
@@ -223,7 +206,6 @@ export class RedDBConnection {
     while (this.pending.length > 0) this.pending.shift()!.reject(error)
     try { this.socket.end() } catch { /* The peer may already have closed the socket. */ }
   }
-
   private _send(msgType: number, payload: Buffer): Promise<{ type: number; payload: Buffer }> {
     if (this.failure) return Promise.reject(this.failure)
     return new Promise((resolve, reject) => {
@@ -235,7 +217,6 @@ export class RedDBConnection {
       catch (error) { this._fail(error as Error) }
     })
   }
-
   async _handshake(token?: string, readOnly = false) {
     this.socket.write(Buffer.from([MAGIC, SUPPORTED_VERSION]))
     const helloObj: Record<string, unknown> = {
@@ -255,7 +236,6 @@ export class RedDBConnection {
     if (chosenAuth !== (token ? 'bearer' : 'anonymous')) {
       throw new RedDBError('AUTH_REFUSED', `unsupported auth method: ${chosenAuth}`)
     }
-
     const authOk = await this._send(MSG_AUTH_RESPONSE, token ? jsonBytes({ token }) : Buffer.alloc(0))
     if (authOk.type !== MSG_AUTH_OK) {
       throw new RedDBError('PROTOCOL', `expected AuthOk, got ${authOk.type}`)
@@ -263,11 +243,9 @@ export class RedDBConnection {
     const session = jsonOf(authOk.payload) ?? {}
     this.serverFeatures = numberOr(session.features, numberOr(parsedAck.features, 0))
   }
-
   supportsParams(): boolean {
     return (this.serverFeatures & FEATURE_PARAMS) === FEATURE_PARAMS
   }
-
   queue(): QueueClient
   queue(name: string): ScopedQueueClient
   queue(name?: string): QueueClient | ScopedQueueClient {
@@ -287,20 +265,16 @@ export class RedDBConnection {
     }
     return name === undefined ? this.queueClient : this.queueClient.scope(name)
   }
-
   get connectionMode(): ConnectionMode {
     return this.routing?.connectionMode ?? 'read-write'
   }
-
   get effectiveRoutingMode(): 'direct' | 'single-endpoint' {
     return this.routing?.effectiveRoutingMode ?? 'direct'
   }
-
   async queryWithOptions(sql: string, options: ReadOptions, ...params: QueryParam[]): Promise<string> {
     if (!this.routing) throw new RedDBError('CONSISTENCY_UNSUPPORTED', 'use connect() for routed reads')
     return this.routing.queryWithOptions(sql, options, normalizeQueryParams(params))
   }
-
   async queryForKey(
     collection: string,
     shardKey: string | Uint8Array,
@@ -310,7 +284,6 @@ export class RedDBConnection {
     if (!this.routing) return this.query(sql, ...params)
     return this.routing.queryForKey(collection, shardKey, sql, normalizeQueryParams(params))
   }
-
   static async routed(
     hostPort: string,
     initial: RedDBConnection,
@@ -354,14 +327,12 @@ export class RedDBConnection {
       return facade
     } catch (error) { await router.close(); throw error }
   }
-
   private async topologyFor(protocol: string) {
     if (!(this.serverFeatures & 2)) return null
     const response = await this._send(0x32, Buffer.from(protocol))
     if (response.type !== MSG_RESULT) throw new RedDBError('PROTOCOL', 'expected topology Result')
     return decodeTopology(response.payload)
   }
-
   async query(sql: string, params: QueryParam[]): Promise<string>
   async query(sql: string, ...params: QueryParam[]): Promise<string>
   async query(sql: string, ...params: unknown[]): Promise<string> {
@@ -386,26 +357,22 @@ export class RedDBConnection {
     }
     return resp.payload.toString('utf8')
   }
-
   async execute(sql: string, params: QueryParam[]): Promise<string>
   async execute(sql: string, ...params: QueryParam[]): Promise<string>
   async execute(sql: string, ...params: unknown[]): Promise<string> {
     return this.query(sql, ...(params as QueryParam[]))
   }
-
   async queryParsed(sql: string, params: QueryParam[]): Promise<any>
   async queryParsed(sql: string, ...params: QueryParam[]): Promise<any>
   async queryParsed(sql: string, ...params: unknown[]): Promise<any> {
     return withExactNumbers(JSON.parse(await this.query(sql, ...(params as QueryParam[]))))
   }
-
   async queryRaw(sql: string, params: QueryParam[]): Promise<number>
   async queryRaw(sql: string, ...params: QueryParam[]): Promise<number>
   async queryRaw(sql: string, ...params: unknown[]): Promise<number> {
     const resp = await this.query(sql, ...(params as QueryParam[]))
     return Buffer.byteLength(resp)
   }
-
   async bulkInsert(collection: string, jsonPayloads: string[]): Promise<number> {
     if (this.routing) return this.routing.call('bulkInsert', { collection, payloads: jsonPayloads })
     const payloads = jsonPayloads.map((p) => JSON.parse(p))
@@ -421,7 +388,6 @@ export class RedDBConnection {
     if (resp.payload.length >= 8) return Number(resp.payload.readBigUInt64LE(0))
     return 0
   }
-
   close() {
     if (this.routing) { void this.routing.close(); return }
     if (this.failure) return
@@ -433,7 +399,6 @@ export class RedDBConnection {
     }
   }
 }
-
 function tlsParams(params: URLSearchParams): boolean {
   const asks = (name: string, yes: string[], no: string[]) => {
     const value = params.get(name)?.toLowerCase()
@@ -446,20 +411,14 @@ function tlsParams(params: URLSearchParams): boolean {
   const sslmode = asks('sslmode', ['require', 'verify-ca', 'verify-full'], ['', 'disable'])
   return proto || tls || sslmode
 }
-
 class SendQueue {
   private socket: any
   private waiting: Buffer[] = []
   private ready: boolean
-
   constructor(ready: boolean) { this.ready = ready }
-
   attach(socket: any) { this.socket = socket; this.flush() }
-
   open() { this.ready = true; this.flush() }
-
   write(data: Buffer) { this.waiting.push(data); this.flush() }
-
   flush() {
     if (!this.ready || !this.socket) return
     while (this.waiting.length > 0) {
@@ -470,10 +429,8 @@ class SendQueue {
       this.waiting.shift()
     }
   }
-
   end() { this.waiting = []; this.socket?.end() }
 }
-
 function parseBunTarget(addr: string, defaultProtocol: 'red' | 'reds') {
   const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(addr) ? addr : `${defaultProtocol}://${addr}`
   const uri = new URL(normalized)
@@ -484,7 +441,6 @@ function parseBunTarget(addr: string, defaultProtocol: 'red' | 'reds') {
     || ['reds:', 'grpcs:', 'https:', 'wss:', 'red+wss:'].includes(uri.protocol)
   return { hostPort, params: uri.searchParams, token, secure }
 }
-
 export async function connect(addr: string, opts: ConnectTlsOptions = {}): Promise<RedDBConnection> {
   const { hostPort, params, token, secure } = parseBunTarget(addr, 'red')
   if (secure) return connectTls(addr, opts)
@@ -498,7 +454,6 @@ export async function connect(addr: string, opts: ConnectTlsOptions = {}): Promi
   const initial = await connectDirect(hostPort, undefined, effectiveToken, undefined, resolved.mode === 'read-only')
   return RedDBConnection.routed(hostPort, initial, undefined, effectiveToken, resolved)
 }
-
 export async function connectTls(
   addr: string,
   opts: ConnectTlsOptions = {},
@@ -513,7 +468,6 @@ export async function connectTls(
   const initial = await connectDirect(hostPort, tls, effectiveToken, undefined, resolved.mode === 'read-only')
   return RedDBConnection.routed(hostPort, initial, tls, effectiveToken, resolved)
 }
-
 async function connectDirect(
   addr: string,
   tls?: { ca?: string; rejectUnauthorized: boolean },
@@ -532,12 +486,10 @@ async function connectDirect(
     else earlyFailure ??= error
   }
   const closed = () => fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
-
   const out = new SendQueue(!tls)
   const send = (step: () => void) => {
     try { step() } catch (error) { fail(error as Error) }
   }
-
   const socket = await Bun.connect({
     hostname: host,
     port,
@@ -566,7 +518,6 @@ async function connectDirect(
       } : {}),
     },
   })
-
   out.attach(socket)
   connRef = new RedDBConnection(out)
   if (earlyFailure) connRef._onError(earlyFailure)
@@ -578,7 +529,6 @@ async function connectDirect(
   finally { signal?.removeEventListener('abort', abort) }
   return connRef
 }
-
 function encodeFrame(kind: number, correlationId: bigint, payload: Buffer): Buffer {
   const totalLen = FRAME_HEADER_SIZE + payload.length
   if (totalLen > MAX_FRAME_SIZE) {
@@ -593,13 +543,11 @@ function encodeFrame(kind: number, correlationId: bigint, payload: Buffer): Buff
   payload.copy(out, FRAME_HEADER_SIZE)
   return out
 }
-
 function normalizeQueryParams(args: unknown[]): QueryParam[] {
   if (args.length === 0) return []
   if (args.length === 1 && Array.isArray(args[0])) return args[0] as QueryParam[]
   return args as QueryParam[]
 }
-
 function encodeQueryWithParams(sql: string, params: QueryParam[]): Buffer {
   if (params.length > 65_536) {
     throw new RedDBError('PARAM_COUNT_OVER_LIMIT', `param_count ${params.length} > 65536`)
@@ -619,7 +567,6 @@ function encodeQueryWithParams(sql: string, params: QueryParam[]): Buffer {
   }
   return out
 }
-
 function encodeValue(value: QueryParam): Buffer {
   if (value === null) return Buffer.from([VALUE_NULL])
   if (typeof value === 'boolean') return Buffer.from([VALUE_BOOL, value ? 1 : 0])
@@ -668,7 +615,6 @@ function encodeValue(value: QueryParam): Buffer {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode query parameter of type ${typeof value}`)
 }
-
 function encodeBytes(tag: number, bytes: Buffer): Buffer {
   const out = Buffer.alloc(1 + 4 + bytes.length)
   out[0] = tag
@@ -676,7 +622,6 @@ function encodeBytes(tag: number, bytes: Buffer): Buffer {
   bytes.copy(out, 5)
   return out
 }
-
 function encodeVector(values: Float32Array): Buffer {
   const out = Buffer.alloc(1 + 4 + values.length * 4)
   out[0] = VALUE_VECTOR
@@ -686,7 +631,6 @@ function encodeVector(values: Float32Array): Buffer {
   }
   return out
 }
-
 function canonicalJson(value: unknown): string {
   if (value === null) return 'null'
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null'
@@ -701,11 +645,9 @@ function canonicalJson(value: unknown): string {
   }
   return 'null'
 }
-
 function jsonBytes(value: unknown): Buffer {
   return Buffer.from(JSON.stringify(value), 'utf8')
 }
-
 function jsonOf(bytes: Buffer): any {
   if (bytes.length === 0) return null
   try {
@@ -714,9 +656,7 @@ function jsonOf(bytes: Buffer): any {
     return null
   }
 }
-
 const DECIMAL_DIGITS = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/
-
 function withExactNumbers(value: any): any {
   if (Array.isArray(value)) return value.map(withExactNumbers)
   if (value === null || typeof value !== 'object') return value
@@ -731,7 +671,6 @@ function withExactNumbers(value: any): any {
   }
   return Object.fromEntries(entries.map(([key, item]) => [key, withExactNumbers(item)]))
 }
-
 function numberOr(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }

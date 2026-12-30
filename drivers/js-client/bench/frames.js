@@ -1,5 +1,4 @@
 import { countFrameCopies, openFrameReader } from '../test/fixtures/frame-reader.mjs'
-
 export async function measureFrames(baseline, candidate, { rounds = 20, sampleMs = 20 } = {}) {
   const workloads = [
     { name: 'contiguous-1KiB', size: 1024, chunkSize: 1024, count: 1 },

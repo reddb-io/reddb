@@ -1,5 +1,4 @@
 package dev.reddb.helpers;
-
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,17 +10,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-
-/** At-least-once queue worker with bounded concurrency and renewable leases. */
 public final class QueueConsumer implements AutoCloseable {
     @FunctionalInterface
     public interface Handler { void handle(QueueClient.QueueMessage message) throws Exception; }
-
     @FunctionalInterface
     public interface ErrorHandler {
         void handle(Exception error, QueueClient.QueueMessage message) throws Exception;
     }
-
     public static final class Options {
         public String consumer;
         public String group;
@@ -36,7 +31,6 @@ public final class QueueConsumer implements AutoCloseable {
         public Duration handlerTimeout;
         public Handler handler;
         public ErrorHandler onError;
-
         public Options consumer(String value) { consumer = value; return this; }
         public Options group(String value) { group = value; return this; }
         public Options wait(Duration value) { wait = value; return this; }
@@ -55,10 +49,8 @@ public final class QueueConsumer implements AutoCloseable {
         public Options handler(Handler value) { handler = value; return this; }
         public Options onError(ErrorHandler value) { onError = value; return this; }
     }
-
     public record Status(String state, boolean running, boolean paused, int inFlight,
                          int concurrency) {}
-
     private final ScopedQueueClient queue;
     private final Options options;
     private final Object stateLock = new Object();
@@ -70,14 +62,12 @@ public final class QueueConsumer implements AutoCloseable {
     private volatile boolean aborting;
     private volatile boolean paused;
     private volatile String state = "idle";
-
     QueueConsumer(ScopedQueueClient queue, Options options) {
         validate(options);
         this.queue = queue;
         this.options = options;
         this.scheduler = Executors.newScheduledThreadPool(Math.max(1, options.concurrency));
     }
-
     private static void validate(Options options) {
         if (options == null || options.consumer == null || options.consumer.isEmpty()) {
             throw new HelperException.InvalidArgument("queue consumer name must be non-empty");
@@ -109,7 +99,6 @@ public final class QueueConsumer implements AutoCloseable {
             throw new HelperException.InvalidArgument("queue consumer requires a handler");
         }
     }
-
     public synchronized QueueConsumer start() {
         if (!threads.isEmpty()) {
             throw new HelperException.InvalidArgument("queue consumer already started");
@@ -124,7 +113,6 @@ public final class QueueConsumer implements AutoCloseable {
         }
         return this;
     }
-
     public void stop() {
         synchronized (stateLock) {
             stopping = true;
@@ -133,7 +121,6 @@ public final class QueueConsumer implements AutoCloseable {
             stateLock.notifyAll();
         }
     }
-
     public void pause() {
         synchronized (stateLock) {
             if (!state.equals("running")) return;
@@ -141,7 +128,6 @@ public final class QueueConsumer implements AutoCloseable {
             state = "paused";
         }
     }
-
     public void resume() {
         synchronized (stateLock) {
             if (!paused) return;
@@ -150,7 +136,6 @@ public final class QueueConsumer implements AutoCloseable {
             stateLock.notifyAll();
         }
     }
-
     public void abort() {
         aborting = true;
         stop();
@@ -159,7 +144,6 @@ public final class QueueConsumer implements AutoCloseable {
         }
         scheduler.shutdownNow();
     }
-
     public void await() throws Exception {
         List<Thread> snapshot;
         synchronized (this) {
@@ -173,12 +157,10 @@ public final class QueueConsumer implements AutoCloseable {
         Exception error = failure.get();
         if (error != null) throw error;
     }
-
     public Status status() {
         return new Status(state, state.equals("running") || state.equals("paused"), paused,
             inFlight.get(), options.concurrency);
     }
-
     private void runLane() {
         QueueClient.ReadWaitOptions readOptions = new QueueClient.ReadWaitOptions()
             .group(options.group).count(1);
@@ -213,7 +195,6 @@ public final class QueueConsumer implements AutoCloseable {
             if (allDone && failure.get() == null) state = "stopped";
         }
     }
-
     private void process(QueueClient.QueueMessage message) throws Exception {
         if (message.deliveryId().isEmpty()) {
             report(new HelperException.InvalidResponse(
@@ -250,7 +231,6 @@ public final class QueueConsumer implements AutoCloseable {
                 }
             }, Math.max(1, options.handlerTimeout.toMillis()), TimeUnit.MILLISECONDS);
         }
-
         Exception handlerError = null;
         try {
             options.handler.handle(message);
@@ -286,14 +266,12 @@ public final class QueueConsumer implements AutoCloseable {
             report(error, message);
         }
     }
-
     private boolean waitUntilReady() throws InterruptedException {
         synchronized (stateLock) {
             while (paused && !stopping) stateLock.wait();
             return !stopping && !aborting;
         }
     }
-
     private boolean backoff(int failures) throws InterruptedException {
         double millis = options.receiveBackoffInitial.toMillis()
             * Math.pow(options.receiveBackoffMultiplier, failures - 1);
@@ -307,11 +285,9 @@ public final class QueueConsumer implements AutoCloseable {
             return !stopping && !aborting;
         }
     }
-
     private static boolean positive(Duration duration) {
         return duration != null && !duration.isZero() && !duration.isNegative();
     }
-
     private void fail(Exception error) {
         if (!failure.compareAndSet(null, error)) return;
         aborting = true;
@@ -322,11 +298,9 @@ public final class QueueConsumer implements AutoCloseable {
             }
         }
     }
-
     private void report(Exception error, QueueClient.QueueMessage message) throws Exception {
         if (options.onError == null) throw error;
         options.onError.handle(error, message);
     }
-
     @Override public void close() { abort(); }
 }

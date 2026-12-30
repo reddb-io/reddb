@@ -4,13 +4,10 @@ import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { Readable, pipeline } from 'node:stream'
 import { promisify } from 'node:util'
-
 import { connect } from '../src/index.js'
 import { splitNdjson } from '../src/streaming.js'
 import { RedDBError } from '../src/protocol.js'
-
 const pipe = promisify(pipeline)
-
 async function startHttpServer(routes = {}) {
   const seen = { aborted: false }
   const server = createServer((req, res) => {
@@ -46,25 +43,21 @@ async function startHttpServer(routes = {}) {
     },
   }
 }
-
 const defaults = {
   'POST /query': (_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ ok: true, result: { statement: 'SELECT', affected: 0, rows: [] } }))
   },
 }
-
 function ndjson(...frames) {
   return frames.map((f) => JSON.stringify(f)).join('\n') + '\n'
 }
-
 function streamHead(res) {
   res.writeHead(200, {
     'content-type': 'application/x-ndjson',
     'transfer-encoding': 'chunked',
   })
 }
-
 test('http: for await over collection.stream() yields rows then exits cleanly', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -83,10 +76,8 @@ test('http: for await over collection.stream() yields rows then exits cleanly', 
     const cursors = []
     stream.on('descriptor', (d) => descriptors.push(d))
     stream.on('cursor', (c) => cursors.push(c))
-
     const rows = []
     for await (const row of stream) rows.push(row)
-
     assert.deepEqual(rows, [
       { id: 1, name: 'alice' },
       { id: 2, name: 'bob' },
@@ -100,7 +91,6 @@ test('http: for await over collection.stream() yields rows then exits cleanly', 
     await srv.close()
   }
 })
-
 test('http: a mid-stream error frame propagates as a rejected iteration + error event', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -117,7 +107,6 @@ test('http: a mid-stream error frame propagates as a rejected iteration + error 
     const stream = db.stream('SELECT id FROM users')
     const errorEvents = []
     stream.on('error', (e) => errorEvents.push(e))
-
     const rows = []
     await assert.rejects(
       (async () => {
@@ -134,7 +123,6 @@ test('http: a mid-stream error frame propagates as a rejected iteration + error 
     await srv.close()
   }
 })
-
 test('http: a non-read-only refusal rejects before any frame', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -157,7 +145,6 @@ test('http: a non-read-only refusal rejects before any frame', async () => {
     await srv.close()
   }
 })
-
 test('http: cancel() mid-stream terminates the transport and rejects the iteration', async () => {
   let timer = null
   const srv = await startHttpServer({
@@ -192,7 +179,6 @@ test('http: cancel() mid-stream terminates the transport and rejects the iterati
     await srv.close()
   }
 })
-
 test('http: inputStream ingests rows and resolves completion() with the terminal envelope', async () => {
   let received = null
   const srv = await startHttpServer({
@@ -212,7 +198,6 @@ test('http: inputStream ingests rows and resolves completion() with the terminal
     sink.write({ id: 2, name: 'b' })
     sink.end()
     const end = await sink.completion()
-
     assert.equal(end.row_count, 2)
     assert.deepEqual(received.open, { target: 'events', columns: ['id', 'name'] })
     assert.deepEqual(received.rows, [{ id: 1, name: 'a' }, { id: 2, name: 'b' }])
@@ -221,7 +206,6 @@ test('http: inputStream ingests rows and resolves completion() with the terminal
     await srv.close()
   }
 })
-
 test('http: createReadStream-style NDJSON piped through splitNdjson backpressures into inputStream', async () => {
   let rowCount = 0
   const srv = await startHttpServer({
@@ -246,7 +230,6 @@ test('http: createReadStream-style NDJSON piped through splitNdjson backpressure
     await srv.close()
   }
 })
-
 test('http: Writable signals backpressure via write() returning false and a drain event', async () => {
   const srv = await startHttpServer({
     'POST /streams/input': (_req, res, body) => {
@@ -273,7 +256,6 @@ test('http: Writable signals backpressure via write() returning false and a drai
     await srv.close()
   }
 })
-
 test('http: collection.query() stays a one-shot Promise (never hits /query/stream)', async () => {
   let streamHit = false
   const srv = await startHttpServer({

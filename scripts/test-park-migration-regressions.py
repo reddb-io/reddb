@@ -10,14 +10,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-
-
 def port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
-
-
 def run():
     binary = os.environ.get('REDDB_TEST_BINARY') or shutil.which('red')
     assert binary, 'Set REDDB_TEST_BINARY to the built executable'
@@ -26,13 +22,11 @@ def run():
         root = Path(tmp)
         http, wire = port(), port()
         base = f'http://127.0.0.1:{http}'
-
         def query(sql):
             req = urllib.request.Request(base + '/query', json.dumps({'query': sql}).encode(),
                                          {'content-type': 'application/json'})
             with urllib.request.urlopen(req, timeout=10) as response:
                 return json.load(response)
-
         def start():
             log = (root / 'engine.log').open('ab')
             process = subprocess.Popen([binary, 'server', '--path', str(root / 'data.rdb'),
@@ -51,7 +45,6 @@ def run():
             process.terminate()
             process.wait(timeout=15)
             raise RuntimeError('Test engine did not become ready')
-
         process = start()
         try:
             query('CREATE TABLE transfer_a (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
@@ -82,7 +75,5 @@ def run():
             process.wait(timeout=20)
     print(json.dumps({'passed': not failures, 'failures': failures}, indent=2))
     return int(bool(failures))
-
-
 if __name__ == '__main__':
     raise SystemExit(run())

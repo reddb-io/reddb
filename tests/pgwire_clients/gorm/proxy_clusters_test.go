@@ -1,22 +1,18 @@
 package store_test
-
 import (
 	"cmp"
 	"slices"
 	"testing"
 	"time"
-
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
-
 func TestProxyClusterAggregate(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(dsn(t)), &gorm.Config{})
 	must(t, err)
 	raw, err := db.DB()
 	must(t, err)
 	defer raw.Close()
-
 	must(t, db.Exec("CREATE TABLE proxy_fixture (id TEXT PRIMARY KEY, cluster_address TEXT, account_id TEXT, status TEXT, last_seen TIMESTAMPTZ)").Error)
 	defer db.Exec("DROP TABLE proxy_fixture")
 	type cluster struct {
@@ -46,7 +42,6 @@ func TestProxyClusterAggregate(t *testing.T) {
 	if rows := read("test-account"); len(rows) != 0 {
 		t.Fatalf("empty store yielded %v", rows)
 	}
-
 	active := cutoff.Add(time.Millisecond)
 	for _, row := range [][]any{
 		{"a", "shared.test", nil, "connected", cutoff},

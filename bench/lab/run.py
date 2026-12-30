@@ -9,15 +9,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-
 from report import write_report
-
 HERE = Path(__file__).resolve().parent
 ARCH = {"arm64": "aarch64", "amd64": "x86_64"}
 RUST = "rust:1.95-slim-bookworm"
 PYTHON = "python:3.12-slim-trixie"
-
-
 def artifact(value, arch):
     if not re.fullmatch(r"v\d+\.\d+\.\d+", value):
         path = Path(value)
@@ -33,8 +29,6 @@ def artifact(value, arch):
         "sha256": asset["digest"][7:],
         "url": f"https://github.com/reddb-io/reddb/releases/download/{value}/{name}",
     }
-
-
 def pod(hostname, arch, source):
     def container(name, image, command, cpu):
         return dict(
@@ -53,7 +47,6 @@ def pod(hostname, arch, source):
                 capabilities={"drop": ["ALL"]},
             ),
         )
-
     encoded = base64.b64encode(source).decode()
     build = (
         f"echo {encoded} | base64 -d > paced.rs\nrustc --edition=2021 -O -C panic=abort paced.rs"
@@ -86,8 +79,6 @@ def pod(hostname, arch, source):
         spec=spec,
         metadata=dict(generateName="reddb-perf-", labels={"app": "reddb-perf"}),
     )
-
-
 @contextmanager
 def temporary_pod(k, manifest):
     created = json.loads(k("create", "-f", "-", "-o", "json", input=json.dumps(manifest).encode()))
@@ -102,15 +93,12 @@ def temporary_pod(k, manifest):
             if json.loads(current)["metadata"]["uid"] != created["metadata"]["uid"]:
                 raise RuntimeError("Pod UID changed, refusing deletion")
             k("delete", "pod", name, "--timeout=60s", timeout=75)
-
-
 def run(args):
     def k(*options, timeout=60, **kwargs):
         cmd = ["kubectl", "--context", args.context, "-n", args.namespace, *options]
         return subprocess.run(
             cmd, check=True, timeout=timeout, stdout=subprocess.PIPE, **kwargs
         ).stdout
-
     node = json.loads(k("get", "node", args.node, "-o", "json"))
     labels = node["metadata"]["labels"]
     arch = labels["kubernetes.io/arch"]
@@ -175,8 +163,6 @@ def run(args):
         (args.out / "samples.jsonl").write_bytes(rows)
         (args.out / "run.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     write_report(args.out)
-
-
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     for flag in ("context", "namespace", "node", "base"):

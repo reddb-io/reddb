@@ -1,12 +1,9 @@
 @Tags(['embedded'])
 library;
-
 import 'dart:convert';
 import 'dart:io';
-
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
-
 void main() {
   final enabled = Platform.environment['REDDB_EMBEDDED_SMOKE'] == '1';
   if (!enabled) {
@@ -14,7 +11,6 @@ void main() {
         skip: 'native ABI not requested');
     return;
   }
-
   test('memory parameters and single-file reopen use the native ABI', () async {
     final memory = await connect('memory://');
     try {
@@ -31,7 +27,6 @@ void main() {
     } finally {
       await memory.close();
     }
-
     final directory =
         await Directory.systemTemp.createTemp('reddb-dart-embedded-');
     final database = File('${directory.path}/driver-contract.rdb');
@@ -44,7 +39,6 @@ void main() {
       );
       await expectLater(connect(uri), throwsA(isA<RedDBError>()));
       await first.close();
-
       final second = await connect(uri);
       try {
         final rows =
@@ -53,7 +47,6 @@ void main() {
       } finally {
         await second.close();
       }
-
       expect(directory.listSync().map((entry) => entry.path).toList(),
           [database.path]);
     } finally {

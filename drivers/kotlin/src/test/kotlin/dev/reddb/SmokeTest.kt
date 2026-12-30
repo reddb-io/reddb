@@ -1,5 +1,4 @@
 package dev.reddb
-
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -14,14 +13,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.TimeUnit
-
-/**
- * End-to-end smoke against a freshly-spawned RedDB binary. Gated on
- * `RED_SMOKE=1` so normal test runs don't drag in cargo build time.
- */
 @EnabledIfEnvironmentVariable(named = "RED_SMOKE", matches = "1")
 class SmokeTest {
-
     @Test
     fun runsAgainstRealEngine() {
         val repoRoot = findRepoRoot()
@@ -75,7 +68,6 @@ class SmokeTest {
             }
         }
     }
-
     private fun redCommand(dataPath: Path, port: Int): List<String> {
         val redBin = System.getenv("RED_BIN")
         val cmd = mutableListOf<String>()
@@ -87,7 +79,6 @@ class SmokeTest {
         cmd += listOf("server", "--path", dataPath.toString(), "--bind", "127.0.0.1:$port")
         return cmd
     }
-
     private suspend fun waitForConnect(uri: String, timeout: Duration): Conn {
         val deadline = System.nanoTime() + timeout.toNanos()
         var last: Exception? = null
@@ -108,13 +99,11 @@ class SmokeTest {
         }
         throw java.io.IOException("server did not accept connections at $uri", last)
     }
-
     private fun freePort(): Int {
         ServerSocket(0, 0, InetAddress.getByName("127.0.0.1")).use { socket ->
             return socket.localPort
         }
     }
-
     private fun findRepoRoot(): File {
         var f: File? = File("").absoluteFile
         while (f != null) {

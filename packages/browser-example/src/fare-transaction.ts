@@ -1,5 +1,4 @@
 import { openPrivateLab } from './private-lab'
-
 type Entry = { sql: string; began: number; durationMs: number; responseBody: string; error?: string }
 type Decision = 'COMMIT' | 'ROLLBACK'
 type Hooks = {
@@ -8,12 +7,9 @@ type Hooks = {
   record: (entry: Entry) => void
   show: (decision: Decision, rows: [string, number][]) => void
 }
-
 const euros = new Intl.NumberFormat('en-IE', { style: 'currency', currency: 'EUR' })
 export function formatFare(cents: number) { return euros.format(cents / 100) }
-
 const readPrice = "SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR'"
-
 export function bindFareTransaction(form: HTMLFormElement, hooks: Hooks) {
   const fieldset = form.querySelector('fieldset')!
   const price = form.querySelector('input')!
@@ -22,16 +18,13 @@ export function bindFareTransaction(form: HTMLFormElement, hooks: Hooks) {
   const status = form.querySelector<HTMLElement>('[role=status]')!
   let db: Awaited<ReturnType<typeof openPrivateLab>> | undefined
   let reads: [string, number][] = []
-
   function controls() {
     fieldset.disabled = false
     price.disabled = stage.disabled = Boolean(db)
     for (const button of endings) button.disabled = !db
   }
-
   async function query(sql: string) {
     const began = performance.now()
-
     try {
       const data = await db!.query(sql)
       hooks.record({ sql, began, durationMs: performance.now() - began, responseBody: JSON.stringify(data) })
@@ -42,20 +35,17 @@ export function bindFareTransaction(form: HTMLFormElement, hooks: Hooks) {
       throw e
     }
   }
-
   async function read(label: string) {
     const value = (await query(readPrice)).rows[0]?.[0]
     if (typeof value !== 'number') throw new Error('The fare query did not return a price.')
     reads.push([label, value])
     return value
   }
-
   async function close() {
     const handle = db
     db = undefined
     await handle?.close()
   }
-
   async function submit(event: SubmitEvent) {
     event.preventDefault()
     const action = (event.submitter as HTMLButtonElement | null)?.value
@@ -92,7 +82,6 @@ export function bindFareTransaction(form: HTMLFormElement, hooks: Hooks) {
       hooks.release()
     }
   }
-
   controls()
   form.addEventListener('submit', submit)
   return () => { form.removeEventListener('submit', submit); void close() }

@@ -17,10 +17,8 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + '\n', encoding='utf-8')
-
 class Engine:
     def __init__(self, binary, root):
         self.binary = str(binary)
@@ -37,7 +35,6 @@ class Engine:
             self.wire_port = wire.getsockname()[1]
         self.origin = f'http://127.0.0.1:{self.http_port}'
         self.uri = f'red://127.0.0.1:{self.wire_port}'
-
     def start(self, preset):
         assert self.process is None, 'Owned writer must be stopped before reopening'
         self.boots += 1
@@ -63,7 +60,6 @@ class Engine:
             except (OSError, urllib.error.URLError):
                 time.sleep(.05)
         raise RuntimeError('Owned engine did not become ready within 45 seconds')
-
     def query(self, sql, expect_failure=False, rows=True):
         result = subprocess.run([self.binary, 'query', '--bind', self.uri,
                                  sql, '--format', 'json'], env=self.environment,
@@ -78,29 +74,24 @@ class Engine:
         records = json.loads(result.stdout)
         assert isinstance(records, list), f'Unexpected Rust client rows: {records}'
         return records
-
     def execute(self, sql):
         self.query(sql, rows=False)
-
     def checkpoint(self):
         request = urllib.request.Request(self.origin + '/checkpoint', data=b'{}',
                                          headers={'content-type': 'application/json'})
         with urllib.request.urlopen(request, timeout=20) as response:
             assert response.status == 200, 'Checkpoint was not acknowledged'
-
     def kill(self):
         process, self.process = self.process, None
         assert process is not None and process.poll() is None, 'Owned writer already exited'
         process.kill()
         assert process.wait(timeout=20) != 0, 'Writer must exit uncleanly'
-
     def cleanup(self):
         if self.process is not None:
             process, self.process = self.process, None
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=20)
-
 def verify(engine, expected, padding):
     models = {row['name']: row['model'] for row in engine.query('SHOW COLLECTIONS')}
     assert models['financial_fixture'] == 'table', models
@@ -119,7 +110,6 @@ def verify(engine, expected, padding):
                 assert isinstance(actual, str), 'Native JSON row representation changed'
                 actual = json.loads(actual)
             assert actual == value, f'{name}.{key}: acknowledged value changed'
-
 def process_counters(process):
     counters = {'peakRssBytes': None, 'readBytes': None, 'readSyscallBytes': None}
     try:
@@ -135,7 +125,6 @@ def process_counters(process):
     except OSError:
         pass  # Counters are optional and unavailable on some hosts.
     return counters
-
 def reopen_and_measure(engine, preset):
     started, ready = engine.start(preset)
     rows = engine.query('SELECT id, balance FROM financial_fixture WHERE balance = 1100')
@@ -144,7 +133,6 @@ def reopen_and_measure(engine, preset):
     return {'readySeconds': ready - started, 'firstQuerySeconds': first_result - ready,
             'startToFirstResultSeconds': first_result - started,
             **process_counters(engine.process)}
-
 def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
     root = output / name
     root.mkdir()
@@ -205,7 +193,6 @@ def run_case(binary, output, name, preset, existing_paged, catalog_entries=0):
         write_json(root / 'receipt.json', receipt)
         print(json.dumps(receipt), flush=True)
     return receipt
-
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', default=os.environ.get('REDDB_TEST_BINARY') or shutil.which('red'))
@@ -236,6 +223,5 @@ def run():
     finally:
         write_json(args.output / 'receipt.json', receipt)
     return 0
-
 if __name__ == '__main__':
     raise SystemExit(run())

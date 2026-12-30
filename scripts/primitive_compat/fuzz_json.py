@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import random
 import subprocess
-
 HERE = Path(__file__).resolve().parent
 INVALID = object()
 EDGES = [
@@ -14,22 +13,18 @@ EDGES = [
     br'"\ud840\udc00"', br'"\ud800"', br'"\udfff"', br'{"a":0,"\u0061":1}',
     b'"\x00"', b'"\xed\xa0\x80"', b"[1,]", b"NaN", b"Infinity", b"-Infinity",
 ]
-
 def reject(_):
     raise ValueError("non-finite literal")
-
 def unique(pairs):
     obj = dict(pairs)
     if len(obj) != len(pairs):
         raise ValueError("duplicate decoded key")
     return obj
-
 def number(token):
     try:
         return Decimal(token)
     except InvalidOperation:
         return (Decimal, token)
-
 def reference(raw):
     def checked(value):
         if isinstance(value, str):
@@ -41,13 +36,11 @@ def reference(raw):
         elif isinstance(value, dict):
             return {checked(k): checked(v) for k, v in value.items()}
         return value
-
     try:
         return checked(json.loads(raw.decode("utf-8"), parse_int=number, parse_float=number,
                                   parse_constant=reject, object_pairs_hook=unique))
     except ValueError:
         return INVALID
-
 def document(rng, depth=0):
     kind = rng.randrange(4 if depth >= 4 else 6)
     if kind == 0:
@@ -66,12 +59,10 @@ def document(rng, depth=0):
         return b"[" + b", ".join(items) + b"]"
     return b"{" + b",".join(rng.choice([b'"x"', br'"\u0078"', '"键"'.encode()]) + b":" + v
                             for v in items) + b"}"
-
 def mutate(rng, raw):
     i = rng.randrange(len(raw) + 1)
     token = rng.choice([b"", b"\\", b'"', b"\n", b"\0", b"e", b"+", b",", rng.randbytes(1)])
     return raw[:i] + token + raw[i + rng.randrange(3):]
-
 def run(seed, count):
     print(f"JSON differential --seed {seed} --cases {count}", flush=True)
     rng = random.Random(seed)
@@ -98,7 +89,6 @@ def run(seed, count):
                 continue
             raise AssertionError(f"{name} case {i}, input={raw!r}, output={output!r}")
     print(f"{accepted} valid and {len(cases) - accepted} invalid cases matched both APIs")
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=3408)

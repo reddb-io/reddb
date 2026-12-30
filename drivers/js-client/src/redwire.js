@@ -2,7 +2,6 @@ import {
   connectRedwireOverSocket,
   setZstdProvider,
 } from './redwire-core.js'
-
 export {
   MessageKind,
   Features,
@@ -16,7 +15,6 @@ export {
   connectRedwireOverSocket,
   setZstdProvider,
 } from './redwire-core.js'
-
 let _zstdLoaded = false
 async function ensureZstd() {
   if (_zstdLoaded) return
@@ -29,10 +27,8 @@ async function ensureZstd() {
   } catch {
   }
 }
-
 export async function connectRedwire(opts) {
   await ensureZstd()
-
   let socket = opts.socket
   if (!socket) {
     const { host, port } = opts
@@ -46,7 +42,6 @@ export async function connectRedwire(opts) {
       ? await openTlsSocket(host, port, opts.tls, opts.signal)
       : await openSocket(host, port, opts.signal)
   }
-
   return await connectRedwireOverSocket(socket, {
     auth: opts.auth,
     clientName: opts.clientName,
@@ -54,7 +49,6 @@ export async function connectRedwire(opts) {
     readOnly: opts.readOnly === true,
   })
 }
-
 async function openSocket(host, port, signal) {
   const { Socket } = await import('node:net')
   return await new Promise((resolve, reject) => {
@@ -78,7 +72,6 @@ async function openSocket(host, port, signal) {
     sock.connect(port, host)
   })
 }
-
 async function openTlsSocket(host, port, tlsOpts, signal) {
   const tls = await import('node:tls')
   const { isIP } = await import('node:net')

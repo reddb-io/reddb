@@ -1,5 +1,4 @@
 import 'errors.dart';
-
 const Map<String, int> _defaultPorts = {
   'red': 5050,
   'reds': 5050,
@@ -8,9 +7,7 @@ const Map<String, int> _defaultPorts = {
   'http': 5000,
   'https': 55555,
 };
-
 int defaultPortFor(String kind) => _defaultPorts[kind] ?? 5050;
-
 class ParsedUri {
   ParsedUri({
     required this.kind,
@@ -29,7 +26,6 @@ class ParsedUri {
     this.key,
     Map<String, String>? params,
   }) : params = params ?? const {};
-
   final String kind;
   final String? host;
   final int? port;
@@ -45,21 +41,17 @@ class ParsedUri {
   final String? key;
   final Map<String, String> params;
   final String originalUri;
-
   bool get isEmbedded => kind == 'embedded';
   bool get isHttp => kind == 'http' || kind == 'https';
   bool get isTls => kind == 'redwire-tls' || kind == 'https';
   bool get isRedwire => kind == 'redwire' || kind == 'redwire-tls';
-
   @override
   String toString() => 'ParsedUri(kind=$kind, host=$host, port=$port)';
 }
-
 ParsedUri parseUri(String uri, {bool tls = false}) {
   if (uri.isEmpty) {
     throw InvalidUri('connection URI must be a non-empty string');
   }
-
   const embeddedShortcuts = {
     'memory:',
     'memory://',
@@ -84,14 +76,12 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       originalUri: uri,
     );
   }
-
   Uri parsed;
   try {
     parsed = Uri.parse(uri);
   } on FormatException catch (e) {
     throw InvalidUri("failed to parse '$uri': ${e.message}");
   }
-
   if (parsed.scheme.toLowerCase() == 'file') {
     if (parsed.path.isEmpty) {
       throw InvalidUri("embedded file URI is missing a path: '$uri'");
@@ -102,7 +92,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       originalUri: uri,
     );
   }
-
   final scheme = parsed.scheme.toLowerCase();
   const allowed = {'red', 'reds', 'http', 'https'};
   if (!allowed.contains(scheme)) {
@@ -110,12 +99,10 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       "unsupported scheme '$scheme'. Use red://, reds://, http://, https://.",
     );
   }
-
   final flat = <String, String>{};
   parsed.queryParametersAll.forEach((k, v) {
     if (v.isNotEmpty) flat[k] = v.first;
   });
-
   if ((parsed.host).isEmpty && scheme == 'red') {
     if (parsed.path.isNotEmpty && parsed.path != '/') {
       return ParsedUri(
@@ -126,7 +113,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
     }
     return ParsedUri(kind: 'embedded', originalUri: uri);
   }
-
   final proto = _kindFromProto((flat['proto'] ?? '').toLowerCase());
   String kind;
   if (scheme == 'http' || scheme == 'https') {
@@ -161,10 +147,8 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       }
     }
   }
-
   final port =
       parsed.hasPort ? parsed.port : defaultPortFor(_schemeForDefault(kind));
-
   String? username;
   String? password;
   if (parsed.userInfo.isNotEmpty) {
@@ -177,7 +161,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       password = Uri.decodeComponent(ui.substring(colon + 1));
     }
   }
-
   int? timeoutMs;
   final timeoutRaw = flat['timeout_ms'];
   if (timeoutRaw != null) {
@@ -189,7 +172,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
     }
     timeoutMs = parsedInt;
   }
-
   String? authChoice = flat['auth'];
   if (authChoice != null) {
     authChoice = authChoice.toLowerCase();
@@ -200,7 +182,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
       );
     }
   }
-
   return ParsedUri(
     kind: kind,
     host: parsed.host,
@@ -219,7 +200,6 @@ ParsedUri parseUri(String uri, {bool tls = false}) {
     originalUri: uri,
   );
 }
-
 String _kindFromProto(String proto) {
   switch (proto) {
     case '':
@@ -241,7 +221,6 @@ String _kindFromProto(String proto) {
       );
   }
 }
-
 String _schemeForDefault(String kind) {
   switch (kind) {
     case 'redwire':
@@ -252,7 +231,6 @@ String _schemeForDefault(String kind) {
       return kind;
   }
 }
-
 String deriveLoginUrl(ParsedUri parsed) {
   final loginUrl = parsed.params['loginUrl'] ?? parsed.params['login_url'];
   if (loginUrl != null && loginUrl.isNotEmpty) return loginUrl;

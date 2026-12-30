@@ -1,5 +1,4 @@
 """Exercise the native RedDB metrics contract on an isolated loopback instance."""
-
 import argparse
 import http.client
 import json
@@ -11,14 +10,12 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack, closing
-
 def loopback_ports(count):
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.socket()) for _ in range(count)]
         for listener in listeners:
             listener.bind(("127.0.0.1", 0))
         return [listener.getsockname()[1] for listener in listeners]
-
 def request(port, path, *, payload=None, token=None, expected=200):
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     if payload is not None:
@@ -31,7 +28,6 @@ def request(port, path, *, payload=None, token=None, expected=200):
     if response.status != expected:
         raise AssertionError(f"{path}: expected HTTP {expected}, got {response.status}")
     return body
-
 def reject_incomplete_body(port):
     with socket.create_connection(("127.0.0.1", port), timeout=4) as connection:
         connection.sendall(b"POST /query HTTP/1.1\r\nHost: localhost\r\n"
@@ -40,7 +36,6 @@ def reject_incomplete_body(port):
         with closing(http.client.HTTPResponse(connection)) as response:
             response.begin()
             assert response.status == 413
-
 def sample(body, name, *, missing=None, **labels):
     values = []
     for line in body.splitlines():
@@ -54,14 +49,12 @@ def sample(body, name, *, missing=None, **labels):
     if len(values) != 1:
         raise AssertionError(f"Expected one sample for {name} {labels}, got {values}")
     return values[0]
-
 def wait_for_sample(scrape, name, expected, **labels):
     for _ in range(40):
         if sample(scrape(), name, **labels) == expected:
             return
         time.sleep(0.05)
     raise AssertionError(f"{name} {labels} did not reach {expected}")
-
 def check_connections(scrape, http_port):
     gauge = "reddb_connections_active"
     accepted = "reddb_connections_accepted_total"
@@ -74,7 +67,6 @@ def check_connections(scrape, http_port):
         assert sample(held, accepted, transport="http") >= before_http + 4
         assert sample(held, "http_active_handler_threads", transport="http") == 1
     wait_for_sample(scrape, gauge, 1, transport="http")
-
 def check_wire_admission(scrape, port, transport):
     gauge = "reddb_connections_active"
     accepted = "reddb_connections_accepted_total"
@@ -91,7 +83,6 @@ def check_wire_admission(scrape, port, transport):
         )
         assert sample(held, gauge, transport=transport) == 1
     wait_for_sample(scrape, gauge, 0, transport=transport)
-
 def check_grpc(scrape, port):
     gauge = "reddb_connections_active"
     accepted = "reddb_connections_accepted_total"
@@ -102,11 +93,9 @@ def check_grpc(scrape, port):
         assert sample(scrape(), accepted, transport="grpc") == before + 1
     wait_for_sample(scrape, gauge, 0, transport="grpc")
     assert 'reddb_connections_rejected_total{transport="grpc"}' not in scrape()
-
 def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
     def post(path, payload, token=None, expected=200):
         return request(port, path, payload=payload, token=token, expected=expected)
-
     admin = json.loads(post("/auth/login", {"username": "metrics_admin", "password": password}))["token"]
     post("/auth/users", {"username": "metrics_reader", "password": secrets.token_urlsafe(24),
                          "role": "read"}, admin, expected=201)
@@ -121,10 +110,8 @@ def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
         request(port, path, expected=401)
         request(port, path, token=observer, expected=401)
         request(port, path, token=admin)
-
     def scrape():
         return request(port, "/metrics", token=admin)
-
     if patched:
         if not shared:
             check_connections(scrape, port)
@@ -138,7 +125,6 @@ def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
     request(port, "/native_metrics_private_path", token=admin, expected=404)
     reject_incomplete_body(port)
     after = scrape()
-
     assert sample(after, "reddb_health_status") == 2
     assert sample(after, "reddb_uptime_seconds") >= sample(before, "reddb_uptime_seconds")
     for status in ("2xx", "4xx"):
@@ -159,7 +145,6 @@ def exercise(port, pg_port, wire_port, grpc_port, password, patched, shared):
                           "native_metrics_private_path", admin, observer):
         assert private_value not in after
     return after
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("red", type=Path)
@@ -216,6 +201,5 @@ def main():
         if not args.shared_port:
             checks += ", idle HTTP and PostgreSQL/RedWire admission"
     print(checks)
-
 if __name__ == "__main__":
     main()

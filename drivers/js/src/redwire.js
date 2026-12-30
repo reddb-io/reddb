@@ -1,11 +1,9 @@
 import { RedDBError } from './protocol.js'
-
 const MAGIC = 0xfe
 const SUPPORTED_VERSION = 0x01
 const FRAME_HEADER_SIZE = 16
 const MAX_FRAME_SIZE = 16 * 1024 * 1024
 const KNOWN_FLAGS = 0b00000011
-
 export const MessageKind = Object.freeze({
   Query: 0x01,
   Result: 0x02,
@@ -29,17 +27,13 @@ export const MessageKind = Object.freeze({
   BulkInsertPrevalidated: 0x08,
   QueryWithParams: 0x28,
 })
-
 export const Features = Object.freeze({ PARAMS: 0x0000_0001 })
-
 export const ValueTag = Object.freeze({
   Null: 0x00, Bool: 0x01, Int: 0x02, Float: 0x03, Text: 0x04,
   Bytes: 0x05, Vector: 0x06, Json: 0x07, Timestamp: 0x08, Uuid: 0x09,
 })
-
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
-
 export const BinaryTag = Object.freeze({
   Null: 0,
   I64: 1,
@@ -47,22 +41,18 @@ export const BinaryTag = Object.freeze({
   Text: 3,
   Bool: 4,
 })
-
 const KIND_NAME = Object.fromEntries(
   Object.entries(MessageKind).map(([k, v]) => [v, k]),
 )
-
 export const Flags = Object.freeze({
   COMPRESSED: 0b00000001,
   MORE_FRAMES: 0b00000010,
 })
-
 const ZSTD_LEVEL = (() => {
   const env = typeof process !== 'undefined' ? process.env?.RED_REDWIRE_ZSTD_LEVEL : null
   const n = env ? Number(env) : NaN
   return Number.isFinite(n) && n >= 1 && n <= 22 ? n : 1
 })()
-
 let _zstdMod = undefined
 async function zstdMod() {
   if (_zstdMod !== undefined) return _zstdMod
@@ -77,7 +67,6 @@ async function zstdMod() {
   _zstdMod = null
   return null
 }
-
 export async function connectRedwire(opts) {
   const { host, port } = opts
   if (typeof host !== 'string' || host.length === 0) {
@@ -88,14 +77,11 @@ export async function connectRedwire(opts) {
   }
   const auth = opts.auth ?? { kind: 'anonymous' }
   await zstdMod()
-
   const socket = opts.tls
     ? await openTlsSocket(host, port, opts.tls)
     : await openSocket(host, port)
   const reader = new FrameReader(socket)
-
   await writeAll(socket, Uint8Array.from([MAGIC, SUPPORTED_VERSION]))
-
   const methods = auth.kind === 'bearer' ? ['bearer'] : ['anonymous', 'bearer']
   const helloPayload = jsonBytes({
     versions: [SUPPORTED_VERSION],
@@ -104,7 +90,6 @@ export async function connectRedwire(opts) {
     client_name: opts.clientName ?? `reddb-js/0.2`,
   })
   await writeFrame(socket, MessageKind.Hello, 1n, helloPayload)
-
   const ack = await reader.next()
   if (ack.kind === MessageKind.AuthFail) {
     socket.end()
@@ -124,7 +109,6 @@ export async function connectRedwire(opts) {
     socket.end()
     throw new RedDBError('PROTOCOL', 'HelloAck missing `auth` field')
   }
-
   let respPayload
   if (chosenAuth === 'anonymous') {
     respPayload = new Uint8Array()
@@ -145,7 +129,6 @@ export async function connectRedwire(opts) {
     )
   }
   await writeFrame(socket, MessageKind.AuthResponse, 2n, respPayload)
-
   const final = await reader.next()
   if (final.kind === MessageKind.AuthFail) {
     socket.end()
@@ -161,14 +144,11 @@ export async function connectRedwire(opts) {
   }
   const session = jsonOf(final.payload) ?? {}
   const features = numberOr(session.features, numberOr(ackParsed?.features, 0))
-
   return new RedWireClient(socket, reader, session, features)
 }
-
 function numberOr(v, fallback) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback
 }
-
 export class RedWireClient {
   constructor(socket, reader, session, serverFeatures = 0) {
     this.socket = socket
@@ -178,15 +158,12 @@ export class RedWireClient {
     this.nextCorr = 1n
     this.closed = false
   }
-
   features() {
     return this.serverFeatures
   }
-
   supportsParams() {
     return (this.serverFeatures & Features.PARAMS) === Features.PARAMS
   }
-
   async call(method, params = {}) {
     if (method === 'query') return this.#query(params.sql ?? '', params.params)
     if (method === 'insert') return this.#insert({ collection: params.collection, payload: params.payload })
@@ -202,7 +179,6 @@ export class RedWireClient {
       `RedWire transport doesn't bridge '${method}' yet`,
     )
   }
-
   async bulkInsertBinary(collection, columns, rows) {
     if (!Array.isArray(columns) || !Array.isArray(rows)) {
       throw new TypeError('bulkInsertBinary: columns and rows must be arrays')
@@ -230,7 +206,6 @@ export class RedWireClient {
       `expected BulkOk/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #getOrDelete(reqKind, okKind, params) {
     const corr = this.#corr()
     const payload = jsonBytes({ collection: params.collection, id: String(params.id) })
@@ -245,7 +220,6 @@ export class RedWireClient {
       `expected ${KIND_NAME[okKind]}/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #insert(body) {
     const corr = this.#corr()
     const payload = jsonBytes(body)
@@ -262,7 +236,6 @@ export class RedWireClient {
       `expected BulkOk/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #query(sql, params) {
     const corr = this.#corr()
     const hasParams = Array.isArray(params) && params.length > 0
@@ -298,7 +271,6 @@ export class RedWireClient {
       `expected Result/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #ping() {
     const corr = this.#corr()
     await writeFrame(this.socket, MessageKind.Ping, corr, new Uint8Array())
@@ -311,7 +283,6 @@ export class RedWireClient {
     }
     return { ok: true }
   }
-
   async close() {
     if (this.closed) return
     this.closed = true
@@ -322,14 +293,12 @@ export class RedWireClient {
     }
     this.socket.end()
   }
-
   #corr() {
     const c = this.nextCorr
     this.nextCorr = this.nextCorr + 1n
     return c
   }
 }
-
 function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
   if (!(payload instanceof Uint8Array)) {
     payload = new Uint8Array(payload)
@@ -360,12 +329,10 @@ function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
   buf.set(onWire, FRAME_HEADER_SIZE)
   return buf
 }
-
 function writeFrame(socket, kind, correlationId, payload) {
   const buf = encodeFrame(kind, correlationId, payload)
   return writeAll(socket, buf)
 }
-
 function decodeFrame(buf) {
   if (buf.length < FRAME_HEADER_SIZE) return null
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
@@ -398,7 +365,6 @@ function decodeFrame(buf) {
   }
   return { kind, flags, streamId, correlationId, payload, consumed: length }
 }
-
 export class FrameReader {
   constructor(socket) {
     this.chunks = []
@@ -425,7 +391,6 @@ export class FrameReader {
       this.#tryDeliver()
     })
   }
-
   next() {
     if (this.error) return Promise.reject(this.error)
     return new Promise((resolve, reject) => {
@@ -433,7 +398,6 @@ export class FrameReader {
       this.#tryDeliver()
     })
   }
-
   #tryDeliver() {
     while (this.waiters.length > 0 && this.totalLen >= this.required) {
       const flat = this.#flatten()
@@ -458,7 +422,6 @@ export class FrameReader {
       this.#fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
     }
   }
-
   #fail(err) {
     this.error ??= err
     this.chunks = []
@@ -467,7 +430,6 @@ export class FrameReader {
       this.waiters.shift().reject(this.error)
     }
   }
-
   #flatten() {
     if (this.chunks.length === 1) return this.chunks[0]
     const out = new Uint8Array(this.totalLen)
@@ -480,7 +442,6 @@ export class FrameReader {
     return out
   }
 }
-
 async function openSocket(host, port) {
   const { Socket } = await import('node:net')
   return await new Promise((resolve, reject) => {
@@ -499,7 +460,6 @@ async function openSocket(host, port) {
     sock.connect(port, host)
   })
 }
-
 async function openTlsSocket(host, port, tlsOpts) {
   const tls = await import('node:tls')
   const fs = await import('node:fs/promises')
@@ -536,17 +496,14 @@ async function openTlsSocket(host, port, tlsOpts) {
     sock.once('secureConnect', onOk)
   })
 }
-
 function writeAll(socket, bytes) {
   return new Promise((resolve, reject) => {
     socket.write(bytes, (err) => (err ? reject(err) : resolve()))
   })
 }
-
 function jsonBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj))
 }
-
 function jsonOf(bytes) {
   if (!bytes || bytes.length === 0) return null
   try {
@@ -555,7 +512,6 @@ function jsonOf(bytes) {
     return null
   }
 }
-
 function encodeBinaryBulk(collection, columns, rows) {
   const enc = new TextEncoder()
   const collBytes = enc.encode(collection)
@@ -591,7 +547,6 @@ function encodeBinaryBulk(collection, columns, rows) {
   }
   return buf
 }
-
 function sizeOfBinaryCell(cell) {
   if (!Array.isArray(cell) || cell.length !== 2) {
     throw new TypeError('bulkInsertBinary cell must be [tag, value]')
@@ -610,7 +565,6 @@ function sizeOfBinaryCell(cell) {
     default: throw new RedDBError('UNKNOWN_BINARY_TAG', `tag=${tag}`)
   }
 }
-
 function writeBinaryCell(buf, view, pos, cell, enc) {
   const [tag, value] = cell
   buf[pos++] = tag
@@ -640,10 +594,8 @@ function writeBinaryCell(buf, view, pos, cell, enc) {
       throw new RedDBError('UNKNOWN_BINARY_TAG', `tag=${tag}`)
   }
 }
-
 const MAX_VALUE_PAYLOAD_LEN = MAX_FRAME_SIZE
 const MAX_PARAM_COUNT = 65_536
-
 export function encodeQueryWithParams(sql, params) {
   if (typeof sql !== 'string') throw new TypeError('encodeQueryWithParams: sql must be a string')
   if (!Array.isArray(params)) throw new TypeError('encodeQueryWithParams: params must be an array')
@@ -666,7 +618,6 @@ export function encodeQueryWithParams(sql, params) {
   for (const vb of valueBlobs) { buf.set(vb, pos); pos += vb.length }
   return buf
 }
-
 export function encodeValue(v) {
   if (v === null || v === undefined) return Uint8Array.of(ValueTag.Null)
   if (typeof v === 'boolean') return Uint8Array.of(ValueTag.Bool, v ? 1 : 0)
@@ -730,7 +681,6 @@ export function encodeValue(v) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode param of type ${typeof v}`)
 }
-
 function encodeInt(value) {
   if (value < MIN_I64 || value > MAX_I64) {
     throw new RedDBError('UNSUPPORTED_PARAM', 'integer param is outside i64 range')
@@ -740,7 +690,6 @@ function encodeInt(value) {
   new DataView(out.buffer).setBigInt64(1, value, true)
   return out
 }
-
 function encodeLenPrefixed(tag, bytes) {
   if (bytes.length > MAX_VALUE_PAYLOAD_LEN) {
     throw new RedDBError('PAYLOAD_TOO_LARGE', `value len ${bytes.length} > ${MAX_VALUE_PAYLOAD_LEN}`)
@@ -751,7 +700,6 @@ function encodeLenPrefixed(tag, bytes) {
   out.set(bytes, 5)
   return out
 }
-
 function encodeVector(f32) {
   if (f32.length * 4 > MAX_VALUE_PAYLOAD_LEN) {
     throw new RedDBError('PAYLOAD_TOO_LARGE', `vector bytes ${f32.length * 4} > ${MAX_VALUE_PAYLOAD_LEN}`)
@@ -765,7 +713,6 @@ function encodeVector(f32) {
   }
   return out
 }
-
 function base64ToBytes(s) {
   if (typeof Buffer !== 'undefined') {
     const b = Buffer.from(s, 'base64')
@@ -777,7 +724,6 @@ function base64ToBytes(s) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
   return out
 }
-
 function parseUuidHyphenated(s) {
   const hex = s.replace(/-/g, '')
   if (hex.length !== 32 || /[^0-9a-fA-F]/.test(hex)) {
@@ -787,7 +733,6 @@ function parseUuidHyphenated(s) {
   for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
   return out
 }
-
 function canonicalJson(v) {
   if (v === null) return 'null'
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null'
@@ -800,7 +745,6 @@ function canonicalJson(v) {
   }
   return 'null'
 }
-
 function jsonReason(bytes) {
   const v = jsonOf(bytes)
   if (v && typeof v === 'object' && typeof v.reason === 'string') {

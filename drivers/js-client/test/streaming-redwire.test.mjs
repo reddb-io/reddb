@@ -2,10 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
-
 import { connect } from '../src/index.js'
 import { RedDBError } from '../src/protocol.js'
-
 const K = {
   Hello: 0x10,
   HelloAck: 0x11,
@@ -18,7 +16,6 @@ const K = {
   StreamError: 0x2c,
   StreamCancel: 0x2d,
 }
-
 function encodeFrame(kind, corr, obj, streamId = 0) {
   const payload = obj == null ? Buffer.alloc(0) : Buffer.from(JSON.stringify(obj), 'utf8')
   const buf = Buffer.alloc(16 + payload.length)
@@ -30,7 +27,6 @@ function encodeFrame(kind, corr, obj, streamId = 0) {
   payload.copy(buf, 16)
   return buf
 }
-
 async function startFakeRedwire(onFrame) {
   const server = createServer((socket) => {
     let buf = Buffer.alloc(0)
@@ -75,7 +71,6 @@ async function startFakeRedwire(onFrame) {
     },
   }
 }
-
 test('redwire: for await over stream() yields rows and exits cleanly', async () => {
   const srv = await startFakeRedwire((frame, ctx) => {
     if (frame.kind === K.OpenStream) {
@@ -101,7 +96,6 @@ test('redwire: for await over stream() yields rows and exits cleanly', async () 
     await srv.close()
   }
 })
-
 test('redwire: a StreamError frame propagates as a rejected iteration', async () => {
   const srv = await startFakeRedwire((frame, ctx) => {
     if (frame.kind === K.OpenStream) {
@@ -132,7 +126,6 @@ test('redwire: a StreamError frame propagates as a rejected iteration', async ()
     await srv.close()
   }
 })
-
 test('redwire: cancel() mid-stream emits StreamCancel and rejects the iteration', async () => {
   let timer = null
   let cancelled = false
@@ -171,7 +164,6 @@ test('redwire: cancel() mid-stream emits StreamCancel and rejects the iteration'
     await srv.close()
   }
 })
-
 test('redwire: inputStream ingests chunked rows and resolves completion()', async () => {
   let received = null
   const srv = await startFakeRedwire((frame, ctx) => {
@@ -197,7 +189,6 @@ test('redwire: inputStream ingests chunked rows and resolves completion()', asyn
     sink.write({ id: 2, v: 'b' })
     sink.end()
     const end = await sink.completion()
-
     assert.equal(end.row_count, 2)
     assert.equal(end.committed_rid, 42)
     assert.equal(received.open.direction, 'in')

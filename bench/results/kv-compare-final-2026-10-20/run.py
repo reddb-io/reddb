@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 REVISION = "fae39eb6d07c32f8bc734973f10a9349a8e56a45"
@@ -18,12 +17,8 @@ REDIS_IMAGE = "sha256:c22af04bb576503bf16b3e34a1fd2fd82de0f765afd866d2e380145e0a
 KIVI_IMAGE = "sha256:9c7cda22f6aa7924e2c28a7605e765469249c389f5388b7dff9cd56a35d18c2d"
 PREFIX = "reddb-kv-final"
 NAMES = {key: f"{PREFIX}-{key}-20261020" for key in ["redis", "kivi", "red", "red-grouped", "client"]}
-
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
-
 if (ROOT / "manifest.json").exists():
     raise RuntimeError("capture exists; never overwrite completed or failed samples")
 subprocess.run(["git", "diff", REVISION, "HEAD", "--exit-code", "--", "crates", "src",

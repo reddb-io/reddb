@@ -1,17 +1,9 @@
 <?php
-/**
- * Implements `documents.*` from the SDK Helper Spec.
- */
-
 declare(strict_types=1);
-
 namespace Reddb\Helpers;
-
 final class Documents
 {
     public function __construct(private readonly Querier $q) {}
-
-    /** @param array<string,mixed> $document */
     public function insert(string $collection, array $document): InsertResult
     {
         $this->ensureCollection($collection);
@@ -28,8 +20,6 @@ final class Documents
         if ($affected === 0) $affected = 1;
         return new InsertResult($affected, Sql::ridString($row['rid']) ?? '', $row);
     }
-
-    /** @return array<string,mixed> */
     public function get(string $collection, string $rid): array
     {
         $sql = sprintf(
@@ -43,10 +33,6 @@ final class Documents
         }
         return $row;
     }
-
-    /**
-     * @param array{limit?:int,orderBy?:string,filter?:string} $opts
-     */
     public function list(string $collection, array $opts = []): ListResult
     {
         $limit = Sql::normalizeLimit((int)($opts['limit'] ?? 0));
@@ -61,11 +47,6 @@ final class Documents
         $body = $this->q->query($sql);
         return new ListResult(Sql::allRows($body));
     }
-
-    /**
-     * @param array<string,mixed> $patch
-     * @return array<string,mixed>
-     */
     public function patch(string $collection, string $rid, array $patch): array
     {
         if (count($patch) === 0) {
@@ -91,7 +72,6 @@ final class Documents
         }
         return $row;
     }
-
     public function delete(string $collection, string $rid): DeleteResult
     {
         $sql = sprintf(
@@ -101,7 +81,6 @@ final class Documents
         $body = $this->q->query($sql, [$rid]);
         return new DeleteResult(Sql::affectedFromBody($body));
     }
-
     private function ensureCollection(string $collection): void
     {
         try {

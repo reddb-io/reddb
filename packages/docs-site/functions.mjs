@@ -8,7 +8,6 @@ VALUES (1, 'LIS', 'TP', 80, 2.5),
        (2, 'LIS', 'TP', 170, 0.0),
        (3, 'MAD', 'IB', 80, 7.5),
        (4, 'MAD', 'IB', 150, NULL);`
-
 export const functionGroups = [
   {
     id: 'aggregates', title: 'Totals and averages', table: true,
@@ -248,7 +247,6 @@ FROM demo_flights;`,
     ],
   },
 ]
-
 export const functionSetup = [
   ...demoFlights.split(';').filter(part => part.trim()),
   'CREATE TABLE demo_logins (pw PASSWORD)',

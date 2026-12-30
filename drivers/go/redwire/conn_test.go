@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"context"
 	"encoding/binary"
@@ -12,25 +11,21 @@ import (
 	"testing"
 	"time"
 )
-
 type fakeServer struct {
 	t           *testing.T
 	server      net.Conn
 	wg          sync.WaitGroup
 	expectMagic bool
 }
-
 func newFakeServerPair(t *testing.T) (*fakeServer, net.Conn) {
 	t.Helper()
 	clientSide, serverSide := net.Pipe()
 	return &fakeServer{t: t, server: serverSide, expectMagic: true}, clientSide
 }
-
 func (s *fakeServer) close() {
 	_ = s.server.Close()
 	s.wg.Wait()
 }
-
 func (s *fakeServer) consumeMagic() {
 	s.t.Helper()
 	if !s.expectMagic {
@@ -44,7 +39,6 @@ func (s *fakeServer) consumeMagic() {
 		s.t.Fatalf("bad magic %x", magic)
 	}
 }
-
 func (s *fakeServer) readFrame() *Frame {
 	s.t.Helper()
 	var header [FrameHeaderSize]byte
@@ -65,7 +59,6 @@ func (s *fakeServer) readFrame() *Frame {
 	}
 	return f
 }
-
 func (s *fakeServer) writeFrame(f *Frame) {
 	s.t.Helper()
 	enc, err := EncodeFrame(f)
@@ -76,7 +69,6 @@ func (s *fakeServer) writeFrame(f *Frame) {
 		s.t.Fatalf("server write: %v", err)
 	}
 }
-
 func connectViaPipe(t *testing.T, clientSide net.Conn, opts ConnOptions) (*Conn, error) {
 	t.Helper()
 	c := &Conn{raw: clientSide}
@@ -87,11 +79,9 @@ func connectViaPipe(t *testing.T, clientSide net.Conn, opts ConnOptions) (*Conn,
 	}
 	return c, nil
 }
-
 func TestHandshake_AnonymousHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -108,7 +98,6 @@ func TestHandshake_AnonymousHappyPath(t *testing.T) {
 			"server":   "reddb-test/0.0",
 		})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ackBody))
-
 		authResp := srv.readFrame()
 		if authResp.Kind != KindAuthResponse {
 			t.Errorf("expected AuthResponse, got 0x%02x", authResp.Kind)
@@ -122,7 +111,6 @@ func TestHandshake_AnonymousHappyPath(t *testing.T) {
 		})
 		srv.writeFrame(NewFrame(KindAuthOk, authResp.CorrelationID, okBody))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{
 		Host: "test", Port: 0,
 		Auth:       AuthCreds{Method: AuthAnonymous},
@@ -138,11 +126,9 @@ func TestHandshake_AnonymousHappyPath(t *testing.T) {
 		t.Errorf("username = %q", c.Username())
 	}
 }
-
 func TestHandshake_BearerHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -154,7 +140,6 @@ func TestHandshake_BearerHappyPath(t *testing.T) {
 		}
 		ackBody, _ := json.Marshal(map[string]any{"auth": "bearer"})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ackBody))
-
 		authResp := srv.readFrame()
 		var body map[string]any
 		_ = json.Unmarshal(authResp.Payload, &body)
@@ -164,7 +149,6 @@ func TestHandshake_BearerHappyPath(t *testing.T) {
 		okBody, _ := json.Marshal(map[string]any{"session_id": "s2", "role": "write"})
 		srv.writeFrame(NewFrame(KindAuthOk, authResp.CorrelationID, okBody))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{
 		Auth: AuthCreds{Method: AuthBearer, Token: "tok-xyz"},
 	})
@@ -175,11 +159,9 @@ func TestHandshake_BearerHappyPath(t *testing.T) {
 		t.Errorf("session=%s role=%s", c.SessionID(), c.Role())
 	}
 }
-
 func TestHandshake_AuthFailAtHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -188,7 +170,6 @@ func TestHandshake_AuthFailAtHelloAck(t *testing.T) {
 		body, _ := json.Marshal(map[string]any{"reason": "no compatible auth method"})
 		srv.writeFrame(NewFrame(KindAuthFail, 1, body))
 	}()
-
 	_, err := connectViaPipe(t, cli, ConnOptions{
 		Auth: AuthCreds{Method: AuthAnonymous},
 	})
@@ -199,11 +180,9 @@ func TestHandshake_AuthFailAtHelloAck(t *testing.T) {
 		t.Errorf("error did not include reason: %v", err)
 	}
 }
-
 func TestHandshake_AuthFailAtAuthOk(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -215,7 +194,6 @@ func TestHandshake_AuthFailAtAuthOk(t *testing.T) {
 		failBody, _ := json.Marshal(map[string]any{"reason": "bad token"})
 		srv.writeFrame(NewFrame(KindAuthFail, 2, failBody))
 	}()
-
 	_, err := connectViaPipe(t, cli, ConnOptions{
 		Auth: AuthCreds{Method: AuthBearer, Token: "bogus"},
 	})
@@ -226,11 +204,9 @@ func TestHandshake_AuthFailAtAuthOk(t *testing.T) {
 		t.Errorf("missing reason: %v", err)
 	}
 }
-
 func TestHandshake_MalformedHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -238,17 +214,14 @@ func TestHandshake_MalformedHelloAck(t *testing.T) {
 		hello := srv.readFrame()
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, []byte("not json")))
 	}()
-
 	_, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err == nil {
 		t.Fatal("expected error on malformed HelloAck")
 	}
 }
-
 func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -256,7 +229,6 @@ func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 		_ = srv.readFrame()
 		srv.writeFrame(NewFrame(KindPong, 1, nil))
 	}()
-
 	_, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err == nil {
 		t.Fatal("expected error on bad kind")
@@ -265,11 +237,9 @@ func TestHandshake_UnexpectedKindInsteadOfHelloAck(t *testing.T) {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
-
 func TestHandshake_ServerPicksBearerButNoToken(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -278,7 +248,6 @@ func TestHandshake_ServerPicksBearerButNoToken(t *testing.T) {
 		ackBody, _ := json.Marshal(map[string]any{"auth": "bearer"})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ackBody))
 	}()
-
 	_, err := connectViaPipe(t, cli, ConnOptions{
 		Auth: AuthCreds{Method: AuthAnonymous},
 	})
@@ -286,15 +255,12 @@ func TestHandshake_ServerPicksBearerButNoToken(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
-
 func TestHandshake_ScramHappyPath(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	salt := []byte("test-salt-bytes")
 	iter := uint32(MinIter)
 	password := []byte("hunter2")
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -302,7 +268,6 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		hello := srv.readFrame()
 		ackBody, _ := json.Marshal(map[string]any{"auth": "scram-sha-256"})
 		srv.writeFrame(NewFrame(KindHelloAck, hello.CorrelationID, ackBody))
-
 		first := srv.readFrame()
 		var firstObj map[string]any
 		if err := json.Unmarshal(first.Payload, &firstObj); err != nil {
@@ -320,21 +285,18 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		combined := clientNonce + "ServerNonceXX"
 		serverFirst := []byte("r=" + combined + ",s=" + EncodeBase64Std(salt) + ",i=" + itoa(iter))
 		srv.writeFrame(NewFrame(KindAuthRequest, first.CorrelationID, serverFirst))
-
 		final := srv.readFrame()
 		var finalObj map[string]any
 		_ = json.Unmarshal(final.Payload, &finalObj)
 		clientFinal, _ := finalObj["client_final"].(string)
 		clientFinalNoProof := stripProof(clientFinal)
 		am := AuthMessage(bare, string(serverFirst), clientFinalNoProof)
-
 		salted := PBKDF2SHA256(password, salt, iter)
 		clientKey := HMACSHA256(salted[:], []byte("Client Key"))
 		storedKey := SHA256(clientKey[:])
 		expected := HMACSHA256(storedKey[:], am)
 		expectedProof := XOR(clientKey[:], expected[:])
 		_ = expectedProof
-
 		serverKey := HMACSHA256(salted[:], []byte("Server Key"))
 		serverSig := HMACSHA256(serverKey[:], am)
 		okBody, _ := json.Marshal(map[string]any{
@@ -345,7 +307,6 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		})
 		srv.writeFrame(NewFrame(KindAuthOk, final.CorrelationID, okBody))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{
 		Auth: AuthCreds{Method: AuthScram, Username: "alice", Password: "hunter2"},
 	})
@@ -356,7 +317,6 @@ func TestHandshake_ScramHappyPath(t *testing.T) {
 		t.Errorf("session id = %q", c.SessionID())
 	}
 }
-
 func stripProof(s string) string {
 	i := strings.Index(s, ",p=")
 	if i < 0 {
@@ -364,7 +324,6 @@ func stripProof(s string) string {
 	}
 	return s[:i]
 }
-
 func itoa(u uint32) string {
 	if u == 0 {
 		return "0"
@@ -378,11 +337,9 @@ func itoa(u uint32) string {
 	}
 	return string(buf[i:])
 }
-
 func TestQuery_RoundTrip(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -399,7 +356,6 @@ func TestQuery_RoundTrip(t *testing.T) {
 		}
 		srv.writeFrame(NewFrame(KindResult, q.CorrelationID, []byte(`{"records":[]}`)))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
@@ -412,11 +368,9 @@ func TestQuery_RoundTrip(t *testing.T) {
 		t.Errorf("got %q", body)
 	}
 }
-
 func TestQuery_ServerError(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -430,7 +384,6 @@ func TestQuery_ServerError(t *testing.T) {
 		q := srv.readFrame()
 		srv.writeFrame(NewFrame(KindError, q.CorrelationID, []byte("syntax error near 'BADSQL'")))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatal(err)
@@ -443,7 +396,6 @@ func TestQuery_ServerError(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
-
 func TestReadFrame_OnClosedPipe(t *testing.T) {
 	clientSide, serverSide := net.Pipe()
 	_ = serverSide.Close()

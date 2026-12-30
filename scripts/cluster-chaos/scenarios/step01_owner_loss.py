@@ -1,13 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import time
-
 from harness.client import ServerError, keys, require, wait
 from harness.cluster import NODES, Cluster
 from harness.journal import EvidenceBundle
 from harness.runner import Scenario
-
-
 def owner_loss(cluster, blank):
     layout = cluster.bootstrap()
     owner, fast, slow = NODES
@@ -35,14 +32,12 @@ def owner_loss(cluster, blank):
     cluster.relays[fast].heal()
     cluster.relays[slow].heal()
     survivors = (slow, fast)
-
     def promoted():
         state = cluster.agreed(survivors)
         if state:
             current = state["ranges"][rid]
             if current["ownership_epoch"] > span["ownership_epoch"]:
                 return current
-
     current = wait("promotion", promoted)
     recovery_ms = (time.monotonic() - recovery_started) * 1000.0
     cluster.journal.event("promoted", span=current)
@@ -63,8 +58,6 @@ def owner_loss(cluster, blank):
         },
         "recovery_ms": recovery_ms,
     }
-
-
 def partition(cluster):
     layout = cluster.bootstrap()
     owner = cluster.topology(NODES[0])["supervisor_leader_id"]
@@ -79,11 +72,9 @@ def partition(cluster):
         flight = executor.submit(
             cluster.write, owner, pending, expected_error=(504, "commit_uncertain")
         )
-
         def in_flight():
             mark = cluster.topology(owner)["ranges"][rid]["local_applied_lsn"]
             return mark is not None and int(mark) > before and not flight.done()
-
         try:
             wait("owner applied in-flight write", in_flight, seconds=4)
             cluster.journal.event("partition", owner=owner, key=pending)
@@ -95,14 +86,12 @@ def partition(cluster):
             for n in pair:
                 cluster.relays[n].flow.set()
         flight.result(timeout=12)
-
     def fenced():
         state = cluster.agreed(pair)
         if state and not cluster.topology(owner)["lease_valid"]:
             current = state["ranges"][rid]
             if current["ownership_epoch"] > span["ownership_epoch"]:
                 return current
-
     current = wait("majority took ownership and former owner lost its lease", fenced)
     recovery_ms = (time.monotonic() - recovery_started) * 1000.0
     cluster.journal.event("fenced", span=current)
@@ -121,8 +110,6 @@ def partition(cluster):
         },
         "recovery_ms": recovery_ms,
     }
-
-
 def run_step01_case(case, binary, root, *, seed=None, commit=None):
     scenario_name = f"step01.{case}"
     with ExitStack() as stack:
@@ -158,15 +145,10 @@ def run_step01_case(case, binary, root, *, seed=None, commit=None):
         )
         bundle.write(root / "evidence.json")
         return bundle
-
-
 def _make_runner(case):
     def _run(binary, root, *, seed=None, commit=None):
         return run_step01_case(case, binary, root, seed=seed, commit=commit)
-
     return _run
-
-
 SCENARIOS = (
     Scenario(
         name="step01.old",

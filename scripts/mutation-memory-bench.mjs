@@ -2,7 +2,6 @@ import { connect } from '../drivers/js/src/index.js';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-
 const [before, after] = process.argv.slice(2);
 if (!before || !after) throw new Error('Usage: node scripts/mutation-memory-bench.mjs BEFORE AFTER');
 const binaries = { before, after };

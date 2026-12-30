@@ -6,23 +6,14 @@ import json
 from pathlib import Path
 import tempfile
 import time
-
 from multimodal_join import server, values
 from read_paths import percentile, query
-
-
 CASES = ("latest_by_tag", "time_window", "bounded_tag", "time_bucket", "group_by_tag")
 START_NS = 1_796_601_600_000_000_000
-
-
 def timestamp(index):
     return START_NS + index * 1_000_000_000
-
-
 def tags(host):
     return {"host": f"h{host}", "region": f"r{host % 4}"}
-
-
 def seed(client, args):
     query(client, "SET CONFIG runtime.result_cache.enabled = false")
     query(client, "SET CONFIG storage.auto_checkpoint_pages = 0")
@@ -50,8 +41,6 @@ def seed(client, args):
         "points_per_second": args.points * 1e9 / elapsed,
         "checkpoint_ms": (time.perf_counter_ns() - start) / 1e6,
     }
-
-
 def workload(name, count, hosts, trial):
     if name == "group_by_tag":
         sql = "SELECT tags.host AS host, COUNT(*) AS n FROM readings GROUP BY tags.host"
@@ -72,7 +61,6 @@ def workload(name, count, hosts, trial):
                 "n": size,
             })
         return sql, expected
-
     predicates = []
     end = count
     width = min(count, 256)
@@ -92,8 +80,6 @@ def workload(name, count, hosts, trial):
         "tags": tags(latest % hosts),
     }]
     return sql, expected
-
-
 def measure(client, args):
     if values(client, "SHOW CONFIG runtime.result_cache.enabled")[0]["value"] is not False:
         raise RuntimeError("result cache must be disabled")
@@ -129,8 +115,6 @@ def measure(client, args):
             "samples_ms": samples,
         }
     return results
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Check time-series ingestion and warm reads after reopening a paged database. "
@@ -148,7 +132,6 @@ def main():
         parser.error("expected 64..100000000 points and 1..points hosts")
     if not (1 <= args.batch_size <= 1024 and 1 <= args.rounds <= 1000):
         parser.error("expected batch size 1..1024 and 1..1000 rounds")
-
     binary = args.binary.resolve(strict=True)
     digest = hashlib.sha256()
     with binary.open("rb") as executable:
@@ -174,7 +157,5 @@ def main():
         with server(binary, directory, "reopened") as (client, _):
             report["reopened"] = measure(client, args)
     print(json.dumps(report, indent=2))
-
-
 if __name__ == "__main__":
     main()

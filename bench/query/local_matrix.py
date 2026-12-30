@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Run read_paths.py on pre-created Docker servers in before/after/after/before order."""
-
 import argparse
 import hashlib
 import json
@@ -8,11 +7,8 @@ import platform
 import sys
 import time
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from local_matrix import Resources, command, inspect
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", default="reddb-query-client-20261020")
@@ -56,10 +52,8 @@ def main():
             "script_sha256": manifest["script_sha256"]})
         previous["status"] = "running"
         manifest = previous
-
     def save():
         (args.out / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
-
     def ready(server):
         code = ("import sys;sys.path.insert(0,'/bench/kv');from compare import RedClient;"
                 f"c=RedClient('{server}',5000,'probe');print(c.request('GET','/health/live'));c.close()")
@@ -69,7 +63,6 @@ def main():
             except RuntimeError:
                 time.sleep(1)
         raise RuntimeError(f"{server} is not ready")
-
     def run(server, relative, *extra):
         output = command("docker", "exec", args.client, "python", "/bench/query/read_paths.py",
                          "--host", server, "--out", "/results/" + relative, *extra, timeout=600)
@@ -78,7 +71,6 @@ def main():
         value = json.loads(path.read_text())
         print(relative, value["status"], value.get("median_queries_s", ""), flush=True)
         return value
-
     save()
     try:
         command("docker", "start", args.client)
@@ -150,7 +142,5 @@ def main():
             command("docker", "stop", server)
         manifest["finished_unix_ms"] = int(time.time() * 1000)
         save()
-
-
 if __name__ == "__main__":
     main()

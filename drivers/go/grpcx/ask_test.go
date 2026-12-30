@@ -1,21 +1,17 @@
 package grpcx
-
 import (
 	"context"
 	"io"
 	"net"
 	"testing"
 	"time"
-
 	pb "github.com/reddb-io/reddb-go/grpcx/proto"
 	"google.golang.org/grpc"
 )
-
 type fakeAskServer struct {
 	pb.UnimplementedRedDbServer
 	lastReq *pb.AskRequest
 }
-
 func (s *fakeAskServer) Ask(ctx context.Context, req *pb.AskRequest) (*pb.AskReply, error) {
 	s.lastReq = req
 	return &pb.AskReply{
@@ -40,7 +36,6 @@ func (s *fakeAskServer) Ask(ctx context.Context, req *pb.AskRequest) (*pb.AskRep
 		RetryCount:       0,
 	}, nil
 }
-
 func (s *fakeAskServer) AskStream(req *pb.AskRequest, stream pb.RedDb_AskStreamServer) error {
 	s.lastReq = req
 	events := []*pb.AskStreamEvent{
@@ -78,18 +73,15 @@ func (s *fakeAskServer) AskStream(req *pb.AskRequest, stream pb.RedDb_AskStreamS
 	}
 	return nil
 }
-
 func TestAskRoundTripsTypedGrpcSchema(t *testing.T) {
 	srv, addr := startFakeAskServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	c, err := Dial(ctx, Options{Addr: addr, Plaintext: true})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close()
-
 	strict := true
 	reply, err := c.Ask(ctx, &pb.AskRequest{
 		Question: "What is the capital of Portugal?",
@@ -98,7 +90,6 @@ func TestAskRoundTripsTypedGrpcSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ask: %v", err)
 	}
-
 	if srv.lastReq == nil {
 		t.Fatal("server did not receive Ask")
 	}
@@ -124,25 +115,21 @@ func TestAskRoundTripsTypedGrpcSchema(t *testing.T) {
 		t.Fatalf("mode = %q", got)
 	}
 }
-
 func TestAskStreamRoundTripsTypedGrpcEvents(t *testing.T) {
 	srv, addr := startFakeAskServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	c, err := Dial(ctx, Options{Addr: addr, Plaintext: true})
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close()
-
 	stream, err := c.AskStream(ctx, &pb.AskRequest{
 		Question: "What is the capital of Portugal?",
 	})
 	if err != nil {
 		t.Fatalf("ask stream: %v", err)
 	}
-
 	var events []*pb.AskStreamEvent
 	for {
 		event, err := stream.Recv()
@@ -154,7 +141,6 @@ func TestAskStreamRoundTripsTypedGrpcEvents(t *testing.T) {
 		}
 		events = append(events, event)
 	}
-
 	if srv.lastReq == nil {
 		t.Fatal("server did not receive AskStream")
 	}
@@ -177,10 +163,8 @@ func TestAskStreamRoundTripsTypedGrpcEvents(t *testing.T) {
 		t.Fatal("validation.ok = false")
 	}
 }
-
 func startFakeAskServer(t *testing.T) (*fakeAskServer, string) {
 	t.Helper()
-
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

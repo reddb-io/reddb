@@ -1,5 +1,4 @@
 package dev.reddb
-
 import dev.reddb.redwire.Flags
 import dev.reddb.redwire.Frame
 import dev.reddb.redwire.MessageKind
@@ -11,9 +10,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-
 class FrameTest {
-
     @Test
     fun roundTripEmptyPayload() {
         val f = Frame(MessageKind.Ping, 0, 0, 1L, ByteArray(0))
@@ -25,7 +22,6 @@ class FrameTest {
         assertEquals(f.correlationId, back.correlationId)
         assertEquals(0, back.payload.size)
     }
-
     @Test
     fun roundTripWithPayloadAndStream() {
         val body = "SELECT 1".toByteArray()
@@ -36,7 +32,6 @@ class FrameTest {
         assertEquals(42L, back.correlationId)
         assertArrayEquals(body, back.payload)
     }
-
     @Test
     fun encodeWritesLittleEndianHeader() {
         val body = byteArrayOf(1, 2, 3)
@@ -49,27 +44,23 @@ class FrameTest {
         assertEquals(0, buf.short.toInt() and 0xffff)
         assertEquals(0x0102030405060708L, buf.long)
     }
-
     @Test
     fun decodeRejectsTruncatedHeader() {
         assertThrows(RedDBException.ProtocolError::class.java) { Frame.decode(ByteArray(5)) }
         assertThrows(RedDBException.ProtocolError::class.java) { Frame.decode(ByteArray(0)) }
     }
-
     @Test
     fun decodeRejectsLengthBelowHeader() {
         val bytes = ByteArray(Frame.HEADER_SIZE)
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(0, 15)
         assertThrows(RedDBException.FrameTooLarge::class.java) { Frame.decode(bytes) }
     }
-
     @Test
     fun decodeRejectsLengthAboveMax() {
         val bytes = ByteArray(Frame.HEADER_SIZE)
         ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(0, Frame.MAX_FRAME_SIZE + 1)
         assertThrows(RedDBException.FrameTooLarge::class.java) { Frame.decode(bytes) }
     }
-
     @Test
     fun decodeRejectsUnknownFlagBits() {
         val bytes = ByteArray(Frame.HEADER_SIZE)
@@ -78,7 +69,6 @@ class FrameTest {
         bytes[5] = 0b1000_0000.toByte()
         assertThrows(RedDBException.UnknownFlags::class.java) { Frame.decode(bytes) }
     }
-
     @Test
     fun decodeRejectsTruncatedPayload() {
         val bytes = ByteArray(20)
@@ -86,28 +76,23 @@ class FrameTest {
         bytes[4] = MessageKind.Query.toByte()
         assertThrows(RedDBException.ProtocolError::class.java) { Frame.decode(bytes) }
     }
-
     @Test
     fun encodeRefusesPayloadAboveMax() {
         val huge = ByteArray(Frame.MAX_FRAME_SIZE) // header + huge > max
         val f = Frame(MessageKind.Query, 1L, huge)
         assertThrows(RedDBException.FrameTooLarge::class.java) { Frame.encode(f) }
     }
-
     @Test
     fun encodedLengthReadsLengthPrefix() {
         val f = Frame(MessageKind.Result, 0, 0, 5L, byteArrayOf(1, 2, 3))
         val bytes = Frame.encode(f)
         assertEquals(bytes.size, Frame.encodedLength(bytes))
     }
-
     @Test
     fun compressedRoundTripRecoversPlaintext() {
-        // Highly compressible — `abc` × 100.
         val plain = ByteArray(3 * 100) { i -> "abc"[i % 3].code.toByte() }
         val f = Frame(MessageKind.Result, Flags.COMPRESSED, 0, 7L, plain)
         val bytes = Frame.encode(f)
-        // Wire form should be smaller than plaintext frame would be.
         assertTrue(
             bytes.size < Frame.HEADER_SIZE + plain.size,
             "compressed wire size ${bytes.size} >= plaintext ${Frame.HEADER_SIZE + plain.size}"
@@ -117,7 +102,6 @@ class FrameTest {
         assertTrue(back.compressed())
         assertArrayEquals(plain, back.payload)
     }
-
     @Test
     fun uncompressedFrameDecodesUnchanged() {
         val plain = "hello world".toByteArray()
@@ -126,7 +110,6 @@ class FrameTest {
         assertArrayEquals(plain, back.payload)
         assertFalse(back.compressed())
     }
-
     @Test
     fun backToBackFramesDecodeIndependently() {
         val f1 = Frame(MessageKind.Query, 1L, "a".toByteArray())

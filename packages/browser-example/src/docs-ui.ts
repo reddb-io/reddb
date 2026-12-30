@@ -6,10 +6,8 @@ import DocsSearch from './DocsSearch.svelte'
 import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal-inverse.svg?url'
 import QuickPreferences from './QuickPreferences.svelte'
 import styles from './docs-tools.css?inline'
-
 export const readerDensity = writable(document.body.dataset.density)
 const surfaces = new Map<HTMLElement, string>()
-
 const sheet = new CSSStyleSheet()
 sheet.replaceSync(styles)
 export function surface(host: HTMLElement, density: string) {
@@ -27,7 +25,6 @@ export function surface(host: HTMLElement, density: string) {
   shadow.append(target)
   return target
 }
-
 if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   const essentialOnly = Boolean((navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl)
   startDocsMeasurement(essentialOnly)
@@ -42,11 +39,9 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   settings.hidden = false
   settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
 }
-
 export function mountSearch(target: HTMLElement, lookup: ComponentProps<typeof DocsSearch>['lookup']) {
   mount(DocsSearch, { target, props: { lookup } })
 }
-
 const preferences = document.querySelector('#docs-preferences')
 if (preferences) {
   const logo = document.querySelector<HTMLImageElement>('.brand img')!

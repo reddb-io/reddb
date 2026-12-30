@@ -1,23 +1,6 @@
 <?php
-/**
- * RedWire client over a single stream resource.
- *
- * One {@see RedwireConn} owns one stream, a monotonic correlation
- * id, and (when constructed via {@see connect()}) a TLS context.
- * All methods are synchronous; the caller must serialise concurrent
- * use externally (PHP request lifecycle is single-threaded so this
- * is the common case).
- *
- * Auth methods supported in this cut: `anonymous` and `bearer`.
- * SCRAM helpers are exported by {@see Scram} for callers that drive
- * the handshake themselves; the engine still negotiates SCRAM via
- * `auth_methods` so a future flip-on doesn't change this surface.
- */
-
 declare(strict_types=1);
-
 namespace Reddb\Redwire;
-
 use Reddb\Conn;
 use Reddb\Options;
 use Reddb\RedDBException\AuthRefused;
@@ -25,19 +8,12 @@ use Reddb\RedDBException\EngineError;
 use Reddb\RedDBException\ParamsUnsupported;
 use Reddb\RedDBException\ProtocolError;
 use Reddb\Url;
-
 final class RedwireConn implements Conn, \Reddb\TopologySource
 {
-    /** @var resource */
     private $stream;
     private bool $closed = false;
     private int $nextCorrelation = 1;
     private int $serverFeatures;
-
-    /**
-     * @param resource $stream A connected, post-handshake stream resource.
-     * @param array<string,mixed> $session The decoded `AuthOk` payload (session_id, role, ...).
-     */
     public function __construct($stream, public readonly array $session = [])
     {
         if (!is_resource($stream)) {
@@ -46,8 +22,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         $this->stream = $stream;
         $this->serverFeatures = self::featuresFromArray($session);
     }
-
-    /** Open a TCP / TLS connection and run the RedWire handshake. */
     public static function connect(Url $url, Options $opts): self
     {
         if (!$url->isRedwire()) {
@@ -58,7 +32,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         $host = $url->host ?? '';
         $port = $url->port;
         $address = ($url->isTls() ? 'tls://' : 'tcp://') . $host . ':' . $port;
-
         $contextOpts = [];
         if ($url->isTls()) {
             $contextOpts['ssl'] = array_replace([
@@ -70,12 +43,8 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             ], $opts->ssl);
         }
         $context = stream_context_create($contextOpts);
-
         $errno = 0;
         $errstr = '';
-        // Connect over TCP first (no TLS yet) so we can drive the magic
-        // preamble + redwire handshake. For `reds://` we do the TLS
-        // upgrade right after the socket is up, before the magic byte.
         $tcpAddress = 'tcp://' . $host . ':' . $port;
         $stream = @stream_socket_client(
             $tcpAddress,
@@ -89,15 +58,7 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             throw new ProtocolError("redwire connect failed: {$errstr} (errno={$errno})");
         }
         stream_set_timeout($stream, (int) max(1, $opts->timeout));
-        // PHP's TCP_NODELAY toggle is not available before 8.4; the
-        // engine's listener already disables Nagle on its side, so the
-        // small extra latency hits only the very first round trip.
-
         if ($url->isTls()) {
-            // alpn_protocols was set on the context above. The crypto
-            // method "any client" lets PHP pick the highest version
-            // both sides support — same effective behaviour as the
-            // tls:// scheme.
             $ok = @stream_socket_enable_crypto(
                 $stream,
                 true,
@@ -111,7 +72,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
                 );
             }
         }
-
         try {
             $session = self::performHandshake(
                 $stream,
@@ -126,15 +86,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return new self($stream, $session);
     }
-
-    /**
-     * Drive the handshake on a raw stream resource. Public + static
-     * so tests can run it over a {@see stream_socket_pair()} without
-     * a real TCP listener.
-     *
-     * @param resource $stream
-     * @return array<string,mixed> The decoded AuthOk payload.
-     */
     public static function performHandshake(
         $stream,
         ?string $username,
@@ -142,18 +93,12 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         ?string $token,
         ?string $clientName,
     ): array {
-        // 1. Magic preamble + minor-version byte. Both bytes ride
-        // ahead of the first frame so the server can fail fast on a
-        // future protocol version.
         self::writeAll($stream, chr(Frame::MAGIC) . chr(Frame::SUPPORTED_VERSION));
-
-        // 2. Hello — advertise the methods we actually support.
         $methods = $token !== null
             ? ['bearer']
             : (($username !== null && $password !== null)
                 ? ['scram-sha-256', 'bearer']
                 : ['anonymous', 'bearer']);
-
         $helloPayload = json_encode(array_filter([
             'versions' => [Frame::SUPPORTED_VERSION],
             'auth_methods' => $methods,
@@ -161,8 +106,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'client_name' => $clientName,
         ], static fn ($v) => $v !== null), JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         self::writeFrame($stream, Frame::make(Frame::KIND_HELLO, 1, $helloPayload));
-
-        // 3. HelloAck or AuthFail.
         $ack = self::readFrame($stream);
         if ($ack->kind === Frame::KIND_AUTH_FAIL) {
             throw new AuthRefused(self::reasonOrDefault($ack->payload, 'AuthFail at HelloAck'));
@@ -180,8 +123,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             throw new ProtocolError("HelloAck missing 'auth' field");
         }
         $serverFeatures = self::featuresFromArray($ackJson);
-
-        // 4. Auth dispatch.
         switch ($chosen) {
             case 'anonymous':
                 self::writeFrame($stream, Frame::make(Frame::KIND_AUTH_RESPONSE, 2, ''));
@@ -208,8 +149,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
                 );
         }
     }
-
-    /** @param resource $stream */
     private static function finishOneRtt($stream, int $serverFeatures): array
     {
         $f = self::readFrame($stream);
@@ -224,17 +163,13 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         $j = self::decodeJson($f->payload, 'AuthOk');
         return self::sessionWithFeatures(is_array($j) ? $j : [], $serverFeatures);
     }
-
-    /** @param resource $stream */
     private static function performScram($stream, string $username, string $password, int $serverFeatures): array
     {
         $clientNonce = Scram::newClientNonce();
         $clientFirst = Scram::clientFirst($username, $clientNonce);
         $clientFirstBare = Scram::clientFirstBare($clientFirst);
-
         $cf = json_encode(['client_first' => $clientFirst], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         self::writeFrame($stream, Frame::make(Frame::KIND_AUTH_RESPONSE, 2, $cf));
-
         $chall = self::readFrame($stream);
         if ($chall->kind === Frame::KIND_AUTH_FAIL) {
             throw new AuthRefused(self::reasonOrDefault($chall->payload, 'scram challenge refused'));
@@ -246,15 +181,12 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         $serverFirstStr = self::scramServerFirst($chall->payload);
         $sf = Scram::parseServerFirst($serverFirstStr, $clientNonce);
-
         $clientFinalNoProof = Scram::clientFinalNoProof($sf['combinedNonce']);
         $authMessage = Scram::authMessage($clientFirstBare, $sf['raw'], $clientFinalNoProof);
         $proof = Scram::clientProof($password, $sf['salt'], $sf['iter'], $authMessage);
         $clientFinal = Scram::clientFinal($sf['combinedNonce'], $proof);
-
         $cfin = json_encode(['client_final' => $clientFinal], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         self::writeFrame($stream, Frame::make(Frame::KIND_AUTH_RESPONSE, 3, $cfin));
-
         $ok = self::readFrame($stream);
         if ($ok->kind === Frame::KIND_AUTH_FAIL) {
             throw new AuthRefused(self::reasonOrDefault($ok->payload, 'scram refused'));
@@ -274,8 +206,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return $session;
     }
-
-    /** Pull the server-first string out of an AuthRequest payload. */
     private static function scramServerFirst(string $payload): string
     {
         if ($payload !== '' && $payload[0] === '{') {
@@ -287,13 +217,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return $payload;
     }
-
-    /**
-     * Engine sends server signature as base64 under "v" or hex
-     * under "server_signature" — accept both.
-     *
-     * @param array<string,mixed> $authOk
-     */
     private static function parseServerSignature(array $authOk): ?string
     {
         if (isset($authOk['v']) && is_string($authOk['v'])) {
@@ -311,21 +234,14 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return null;
     }
-
-    // -----------------------------------------------------------------
-    // Conn methods
-    // -----------------------------------------------------------------
-
     public function features(): int
     {
         return $this->serverFeatures;
     }
-
     public function supportsParams(): bool
     {
         return ($this->serverFeatures & Frame::FEATURE_PARAMS) === Frame::FEATURE_PARAMS;
     }
-
     public function topology(string $protocol): ?array
     {
         $this->ensureOpen();
@@ -337,7 +253,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         if ($reply->kind !== Frame::KIND_RESULT) throw new ProtocolError('invalid topology reply');
         return \Reddb\Topology::decode($reply->payload);
     }
-
     public function query(string $sql, array $params = []): string
     {
         $this->ensureOpen();
@@ -371,7 +286,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'expected Result/Error, got ' . Frame::kindName($resp->kind)
         );
     }
-
     public function insert(string $collection, array|object $payload): void
     {
         $this->sendInsert([
@@ -379,7 +293,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'payload' => $payload,
         ]);
     }
-
     public function bulkInsert(string $collection, iterable $rows): void
     {
         $list = [];
@@ -391,7 +304,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'payloads' => $list,
         ]);
     }
-
     public function get(string $collection, string $id): string
     {
         $this->ensureOpen();
@@ -413,7 +325,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'expected Result/Error, got ' . Frame::kindName($resp->kind)
         );
     }
-
     public function delete(string $collection, string $id): void
     {
         $this->ensureOpen();
@@ -435,7 +346,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'expected DeleteOk/Error, got ' . Frame::kindName($resp->kind)
         );
     }
-
     public function ping(): void
     {
         $this->ensureOpen();
@@ -449,7 +359,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             );
         }
     }
-
     public function close(): void
     {
         if ($this->closed) {
@@ -460,12 +369,9 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             $corr = $this->nextCorr();
             self::writeFrame($this->stream, Frame::make(Frame::KIND_BYE, $corr, ''));
         } catch (\Throwable) {
-            // best-effort
         }
         @fclose($this->stream);
     }
-
-    /** @param array<string,mixed> $body */
     private function sendInsert(array $body): void
     {
         $this->ensureOpen();
@@ -484,44 +390,28 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             'expected BulkOk/Error, got ' . Frame::kindName($resp->kind)
         );
     }
-
     private function assertCorr(Frame $resp, int $expected): void
     {
-        // Engine echoes back the same correlation id; mismatch means
-        // we lost frame sync — fail loud rather than handing the
-        // caller a stale result.
         if ($resp->correlationId !== $expected) {
             throw new ProtocolError(
                 "correlation id mismatch: expected {$expected}, got {$resp->correlationId}"
             );
         }
     }
-
     private function ensureOpen(): void
     {
         if ($this->closed) {
             throw new \LogicException('RedwireConn is closed');
         }
     }
-
     private function nextCorr(): int
     {
         return $this->nextCorrelation++;
     }
-
-    // -----------------------------------------------------------------
-    // Stream helpers
-    // -----------------------------------------------------------------
-
-    /** @param resource $stream */
     public static function writeFrame($stream, Frame $frame): void
     {
         self::writeAll($stream, Frame::encode($frame));
     }
-
-    /**
-     * @param resource $stream
-     */
     public static function readFrame($stream): Frame
     {
         $header = self::readExactly($stream, Frame::HEADER_SIZE);
@@ -536,8 +426,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             : self::readExactly($stream, $length - Frame::HEADER_SIZE);
         return Frame::decode($header . $rest);
     }
-
-    /** @param resource $stream */
     private static function writeAll($stream, string $bytes): void
     {
         $remaining = strlen($bytes);
@@ -556,8 +444,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
             $remaining -= $n;
         }
     }
-
-    /** @param resource $stream */
     private static function readExactly($stream, int $n): string
     {
         $buf = '';
@@ -579,7 +465,6 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return $buf;
     }
-
     private static function reasonOrDefault(string $payload, string $fallback): string
     {
         if ($payload === '') {
@@ -595,18 +480,11 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return $payload;
     }
-
-    /** @param array<int|string,mixed> $json */
     private static function featuresFromArray(array $json): int
     {
         $features = $json['features'] ?? 0;
         return is_int($features) ? $features : (is_float($features) ? (int) $features : 0);
     }
-
-    /**
-     * @param array<int|string,mixed> $session
-     * @return array<int|string,mixed>
-     */
     private static function sessionWithFeatures(array $session, int $serverFeatures): array
     {
         if (!array_key_exists('features', $session)) {
@@ -614,17 +492,12 @@ final class RedwireConn implements Conn, \Reddb\TopologySource
         }
         return $session;
     }
-
-    /**
-     * @return array<int|string,mixed>|null
-     */
     private static function decodeJson(string $payload, string $label): ?array
     {
         if ($payload === '') {
             return null;
         }
         try {
-            /** @var array<int|string,mixed>|mixed $v */
             $v = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
             throw new ProtocolError("{$label}: invalid JSON: {$e->getMessage()}");

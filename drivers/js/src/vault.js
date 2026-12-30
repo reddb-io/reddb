@@ -3,7 +3,6 @@ export class VaultClient {
     this.client = client
     this.collection = collection
   }
-
   put(key, value, options = {}) {
     rejectVolatileOptions(options, 'vault')
     const collection = options.collection ?? this.collection
@@ -14,18 +13,15 @@ export class VaultClient {
       sql: `VAULT PUT ${keyedIdentifier(collection)}.${keyedIdentifier(key)} = ${keyedValueLiteral(value)}${tags}`,
     })
   }
-
   get(key, options = {}) {
     const collection = options.collection ?? this.collection
     return this.client.call('query', {
       sql: `VAULT GET ${keyedIdentifier(collection)}.${keyedIdentifier(key)}`,
     })
   }
-
   unseal(key, options = {}) {
     return this.reveal(key, options)
   }
-
   reveal(key, options = {}) {
     const collection = options.collection ?? this.collection
     return this.client.call('query', {
@@ -33,7 +29,6 @@ export class VaultClient {
     })
   }
 }
-
 function rejectVolatileOptions(options, domain) {
   for (const field of ['ttl', 'ttlMs', 'ttl_ms', 'expireMs', 'expire_ms', 'expiresAt']) {
     if (options[field] != null) {
@@ -41,7 +36,6 @@ function rejectVolatileOptions(options, domain) {
     }
   }
 }
-
 function keyedIdentifier(value) {
   const out = String(value)
   if (!/^[A-Za-z0-9_.]+$/.test(out)) {
@@ -49,14 +43,12 @@ function keyedIdentifier(value) {
   }
   return out
 }
-
 function keyedValueLiteral(value) {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (value == null) return 'NULL'
   if (Array.isArray(value) || typeof value === 'object') return JSON.stringify(value)
   return keyedStringLiteral(value)
 }
-
 function keyedStringLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }

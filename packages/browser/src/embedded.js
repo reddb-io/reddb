@@ -1,5 +1,4 @@
 import { WASI, File, OpenFile, Directory, PreopenDirectory, ConsoleStdout, SyncOPFSFile, wasi } from '@bjorn3/browser_wasi_shim'
-
 const DATABASE = 'database.rdb'
 function preopen(access, created, journal) {
   const root = new PreopenDirectory('/', [['tmp', new Directory([])]])
@@ -31,7 +30,6 @@ function preopen(access, created, journal) {
     ? wasi.ERRNO_PERM : link(path, entry, allowDir)
   return root
 }
-
 function descriptorLocks(host) {
   const held = new Map()
   return {
@@ -51,7 +49,6 @@ function descriptorLocks(host) {
     },
   }
 }
-
 function providerImports(memory, enabled, ask) {
   const decoder = new TextDecoder()
   let response, sleeper
@@ -91,7 +88,6 @@ function providerImports(memory, enabled, ask) {
     },
   }
 }
-
 export async function openEmbeddedRuntime(source, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false, journal) {
   const root = preopen(access, created, journal)
   const env = ['TMPDIR=/tmp']

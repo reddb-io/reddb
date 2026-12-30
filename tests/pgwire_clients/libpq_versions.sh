@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 lab="$(mktemp -d)"
 port="${PG_TEST_TLS_PORT:-55437}"
@@ -29,7 +28,6 @@ for ((i=0; i<100; i++)); do
   if (echo >"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then break; fi
   sleep 0.1
 done
-
 for image in \
   postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 \
   postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71 \

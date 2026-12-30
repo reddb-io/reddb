@@ -1,7 +1,5 @@
 syntax = "proto3";
-
 package reddb.v1;
-
 service RedDb {
   rpc Health(Empty) returns (HealthReply);
   rpc Ready(Empty) returns (HealthReply);
@@ -123,11 +121,8 @@ service RedDb {
   rpc ApplyRetention(Empty) returns (OperationReply);
   rpc DeleteEntity(DeleteEntityRequest) returns (OperationReply);
   rpc Checkpoint(Empty) returns (OperationReply);
-
   rpc Topology(TopologyRequest) returns (TopologyReply);
-
   rpc ExchangeReplicaVolumes(ReplicaVolume) returns (ReplicaVolumes);
-
   rpc ReplicationStatus(Empty) returns (PayloadReply);
   rpc StreamWalRecords(WalStreamRequest) returns (stream WalStreamChunk);
   rpc StreamWalBidi(stream WalStreamBidiRequest) returns (stream WalStreamChunk);
@@ -135,11 +130,9 @@ service RedDb {
   rpc ReplicationSnapshot(Empty) returns (PayloadReply);
   rpc SubmitAskSideEffects(JsonPayloadRequest) returns (PayloadReply);
   rpc AckReplicaLsn(JsonPayloadRequest) returns (PayloadReply);
-
   rpc CreateCollection(JsonPayloadRequest) returns (PayloadReply);
   rpc DropCollection(JsonPayloadRequest) returns (OperationReply);
   rpc DescribeCollection(CollectionRequest) returns (PayloadReply);
-
   rpc AuthBootstrap(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthLogin(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthCreateUser(JsonPayloadRequest) returns (PayloadReply);
@@ -150,19 +143,15 @@ service RedDb {
   rpc AuthChangePassword(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthWhoAmI(Empty) returns (PayloadReply);
 }
-
 message Empty {}
-
 message DeploymentProfileRequest {
   string profile = 1;
 }
-
 message HealthReply {
   bool healthy = 1;
   string state = 2;
   uint64 checked_at_unix_ms = 3;
 }
-
 message StatsReply {
   uint64 collection_count = 1;
   uint64 total_entities = 2;
@@ -174,58 +163,48 @@ message StatsReply {
   bool paged_mode = 8;
   uint64 started_at_unix_ms = 9;
 }
-
 message CollectionsReply {
   repeated string collections = 1;
 }
-
 message CollectionRequest {
   string collection = 1;
   string artifact_kind = 2;
 }
-
 message IndexNameRequest {
   string name = 1;
 }
-
 message IndexToggleRequest {
   string name = 1;
   bool enabled = 2;
 }
-
 message ManifestRequest {
   string collection = 1;
   string kind = 2;
   optional uint64 since_snapshot = 3;
 }
-
 message ScanRequest {
   string collection = 1;
   uint64 offset = 2;
   uint64 limit = 3;
 }
-
 message ScanEntity {
   uint64 id = 1;
   string kind = 2;
   string collection = 3;
   string json = 4;
 }
-
 message ScanReply {
   string collection = 1;
   uint64 total = 2;
   optional uint64 next_offset = 3;
   repeated ScanEntity items = 4;
 }
-
 message QueryRequest {
   string query = 1;
   repeated string entity_types = 2;
   repeated string capabilities = 3;
   repeated QueryValue params = 4;
 }
-
 message QueryValue {
   oneof kind {
     QueryNull null_value = 1;
@@ -240,17 +219,13 @@ message QueryValue {
     bytes uuid_value = 10;
   }
 }
-
 message QueryNull {}
-
 message QueryVector {
   repeated float values = 1;
 }
-
 message JsonPayloadRequest {
   string payload_json = 1;
 }
-
 message WalStreamRequest {
   uint32 version = 1;
   uint64 since_lsn = 2;
@@ -263,19 +238,16 @@ message WalStreamRequest {
   uint32 max_chunk_bytes = 9;
   optional string installed_snapshot_token = 10;
 }
-
 message WalStreamRecord {
   uint64 lsn = 1;
   bytes data = 2;
 }
-
 message WalCatchup {
   string mode = 1;
   optional uint64 available_from_lsn = 2;
   optional uint64 replica_lsn = 3;
   optional string reason = 4;
 }
-
 message WalStreamChunk {
   uint32 version = 1;
   repeated WalStreamRecord records = 2;
@@ -288,54 +260,44 @@ message WalStreamChunk {
   optional WalCatchup catchup = 9;
   map<string, string> primary_endpoints = 10;
 }
-
 message WalStreamBidiAck {
   uint64 applied_lsn = 1;
   uint64 durable_lsn = 2;
   uint64 apply_errors_total = 3;
   uint64 divergence_total = 4;
 }
-
 message WalStreamBidiRequest {
   optional WalStreamRequest open = 1;
   optional WalStreamBidiAck ack = 2;
 }
-
 message JsonCreateRequest {
   string collection = 1;
   string payload_json = 2;
 }
-
 message TypedCreateRowRequest {
   string collection = 1;
   repeated MutationField fields = 2;
 }
-
 message MutationField {
   string name = 1;
   QueryValue value = 2;
 }
-
 message JsonBulkCreateRequest {
   string collection = 1;
   repeated string payload_json = 2;
 }
-
 message UpdateEntityRequest {
   string collection = 1;
   uint64 id = 2;
   string payload_json = 3;
 }
-
 message DeleteEntityRequest {
   string collection = 1;
   uint64 id = 2;
 }
-
 message ExportRequest {
   string name = 1;
 }
-
 message GraphProjectionUpsertRequest {
   string name = 1;
   string source = 2;
@@ -343,7 +305,6 @@ message GraphProjectionUpsertRequest {
   repeated string node_types = 4;
   repeated string edge_labels = 5;
 }
-
 message QueryReply {
   bool ok = 1;
   string mode = 2;
@@ -354,19 +315,16 @@ message QueryReply {
   string result_json = 7;
   uint64 affected_rows = 8;
 }
-
 message CausalQueryRequest {
   QueryRequest query = 1;
   string bookmark = 2;
   uint64 wait_timeout_ms = 3;
 }
-
 message CausalQueryReply {
   QueryReply query = 1;
   uint64 bookmark_wait_us = 2;
   uint64 execution_us = 3;
 }
-
 message AskRequest {
   string question = 1;
   optional string provider = 2;
@@ -379,7 +337,6 @@ message AskRequest {
   optional uint64 seed = 9;
   optional bool strict = 10;
 }
-
 message AskReply {
   string answer = 1;
   string sources_flat_json = 2;
@@ -398,7 +355,6 @@ message AskReply {
   optional string final_query = 15;
   string final_query_params_json = 16;
 }
-
 message AskStreamEvent {
   oneof event {
     AskSources sources = 1;
@@ -407,70 +363,56 @@ message AskStreamEvent {
     AskStreamError error = 4;
   }
 }
-
 message AskSources {
   string sources_flat_json = 1;
 }
-
 message AskAnswerToken {
   string text = 1;
 }
-
 message AskStreamError {
   uint32 code = 1;
   string message = 2;
 }
-
 message Citation {
   uint32 marker = 1;
   string urn = 2;
 }
-
 message Validation {
   bool ok = 1;
   repeated ValidationItem warnings = 2;
   repeated ValidationItem errors = 3;
 }
-
 message ValidationItem {
   string kind = 1;
   string detail = 2;
 }
-
 message BatchQueryRequest {
   repeated string queries = 1;
 }
-
 message BatchQueryReply {
   repeated QueryReply results = 1;
 }
-
 message PrepareQueryRequest {
   string query = 1;
 }
-
 message PrepareQueryReply {
   uint64 prepared_id = 1;
   uint32 parameter_count = 2;
 }
-
 message ExecutePreparedRequest {
   uint64 prepared_id = 1;
   repeated string bind_json = 2;
 }
-
 message EntityReply {
   bool ok = 1;
   uint64 id = 2;
   string entity_json = 3;
 }
-
 message KvWatchRequest {
   string collection = 1;
   string key = 2;
   uint64 from_lsn = 3;
 }
-
 message KvWatchEvent {
   string key = 1;
   string op = 2;
@@ -480,33 +422,27 @@ message KvWatchEvent {
   uint64 committed_at = 6;
   uint64 dropped_event_count = 7;
 }
-
 message BulkEntityReply {
   bool ok = 1;
   uint64 count = 2;
   repeated EntityReply items = 3;
 }
-
 message PayloadReply {
   bool ok = 1;
   string payload = 2;
 }
-
 message OperationReply {
   bool ok = 1;
   string message = 2;
 }
-
 message BinaryBulkInsertRequest {
   string collection = 1;
   repeated string field_names = 2;
   repeated BinaryRow rows = 3;
 }
-
 message BinaryRow {
   repeated BinaryValue values = 1;
 }
-
 message BinaryValue {
   oneof kind {
     string text_value = 1;
@@ -516,25 +452,20 @@ message BinaryValue {
     bytes blob_value = 5;
   }
 }
-
 message BulkInsertReply {
   bool ok = 1;
   uint64 count = 2;
   uint64 first_id = 3;
 }
-
 message BatchInsertChunk {
   string collection = 1;
   string row_json = 2;
 }
-
 message BatchInsertReply {
   bool ok = 1;
   uint64 count = 2;
 }
-
 message TopologyRequest {}
-
 message ReplicaVolume {
   string node_id = 1;
   optional uint64 total_bytes = 2;
@@ -543,12 +474,10 @@ message ReplicaVolume {
   string http_addr = 5;
   uint64 age_ms = 6;
 }
-
 message ReplicaVolumes {
   string primary_id = 1;
   repeated ReplicaVolume nodes = 2;
 }
-
 message TopologyReply {
   bytes topology_bytes = 1;
 }

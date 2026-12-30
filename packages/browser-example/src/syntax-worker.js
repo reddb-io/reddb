@@ -1,5 +1,4 @@
 const syntaxFiles = new Set(__SYNTAX_FILES__.map(path => new URL(path, self.registration.scope).href))
-
 async function readSyntax(request, cacheName) {
   const cached = await caches.match(request, { cacheName })
   if (cached) return cached

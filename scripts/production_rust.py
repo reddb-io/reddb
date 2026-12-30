@@ -5,7 +5,6 @@ Requires rustfmt, tree-sitter==0.26.1 and tree-sitter-rust==0.24.2.
 Counts source before macro expansion, excluding recognized tests and comments.
 """
 from __future__ import annotations
-
 import argparse
 import io
 import json
@@ -13,10 +12,8 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
-
 import tree_sitter as ts
 import tree_sitter_rust
-
 LANGUAGE = ts.Language(tree_sitter_rust.language())
 QUERY = ts.Query(LANGUAGE, "(attribute_item) @attribute (block_comment) @comment")
 TEST_ATTRIBUTES = {
@@ -24,7 +21,6 @@ TEST_ATTRIBUTES = {
 }
 SKIP_DIRS = {"tests", "benches", "examples", "fuzz", "bench"}
 DECORATORS = {"attribute_item", "line_comment", "block_comment"}
-
 def sources(ref):
     tree = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{tree}"]
@@ -43,7 +39,6 @@ def sources(ref):
             continue
         files[path] = oid
     return files
-
 def analyze(source, parser):
     lines = source.split(b"\n")
     keep = {
@@ -59,7 +54,6 @@ def analyze(source, parser):
         start, end = node.start_point, node.end_point
         if not lines[start.row][:start.column].strip() and not lines[end.row][end.column:].strip():
             keep.difference_update(range(start.row, end.row + 1))
-
     external = set()
     for attr in matches.get("attribute", []):
         name = re.sub(r"\s+", "", attr.text.decode())[2:-1]
@@ -79,7 +73,6 @@ def analyze(source, parser):
         if item.type == "mod_item" and item.child_by_field_name("body") is None:
             external.add(item.child_by_field_name("name").text.decode())
     return len(keep), external
-
 def normalized(blobs):
     """Read and format each distinct blob once, in bounded batches of safe filenames."""
     parser = ts.Parser(LANGUAGE)
@@ -108,7 +101,6 @@ def normalized(blobs):
                 except ValueError as error:
                     raise ValueError(f"{oid.decode()}: {error}") from error
     return counts
-
 def total(files, counts):
     external = set()
     for path, oid in files.items():
@@ -119,7 +111,6 @@ def total(files, counts):
         counts[oid][0] for path, oid in files.items()
         if path.with_suffix("") not in external and external.isdisjoint(path.parents)
     )
-
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("base")
@@ -133,6 +124,5 @@ def main():
     removed = base - candidate
     print(json.dumps(dict(base=base, candidate=candidate, removed=removed,
                           reduction_pct=round(100 * removed / base, 4))))
-
 if __name__ == "__main__":
     main()

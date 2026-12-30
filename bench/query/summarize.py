@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Keep process-run samples separate and retain failed orchestration evidence."""
-
 import argparse
 import collections
 import hashlib
@@ -8,11 +7,8 @@ import json
 import statistics
 import sys
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from summarize import byte_count
-
-
 def summarize(directory):
     manifest = json.loads((directory / "manifest.json").read_text())
     if manifest["status"] == "running":
@@ -70,8 +66,6 @@ def summarize(directory):
             "aggregation": "five-round medians per process, then median of two process samples/version; no pooling or confidence interval",
             "resource_scope": "whole cell including warmups and validation; CPU 100% per core; memory cgroup working set; IO endpoints cumulative",
             "measurements": cells, "comparisons": comparisons, "artifact_sha256": checksums}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
@@ -82,7 +76,5 @@ def main():
         print(cell["case"], cell["workers"],
               "queries/s", round(cell["before"]["queries_s"]["median"], 2), round(cell["after"]["queries_s"]["median"], 2),
               "p99 ms", round(cell["before"]["p99_us"]["median"] / 1000, 3), round(cell["after"]["p99_us"]["median"] / 1000, 3))
-
-
 if __name__ == "__main__":
     main()

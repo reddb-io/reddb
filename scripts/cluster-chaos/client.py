@@ -1,5 +1,4 @@
 """In-cluster workload. Each invocation uses a fresh database and independent evidence."""
-
 import concurrent.futures
 import hashlib
 import http.client
@@ -10,9 +9,7 @@ import time
 import traceback
 from collections import Counter
 from pathlib import Path
-
 import native
-
 NODES = (1, 2, 3)
 ROWS = 1_000
 SIZE = 100_000
@@ -28,12 +25,10 @@ cycles = []
 seen = 0
 result = dict(name=name, issues=issues, cycles=cycles, errors=0, confirmed=0,
               checks=0, restart_checks=0, replays=0, native_queries=0)
-
 def event(stage, **fields):
     with lock:
         print(json.dumps(dict(stage=stage, run=name, seconds=clock() - start,
                               utc=time.time(), **fields)), flush=True)
-
 def call(node, path, data=None, control=False, timeout=20):
     connection = http.client.HTTPConnection(config["nodes"][node - 1], 8080 if control else 5000,
                                             timeout=timeout)
@@ -49,15 +44,12 @@ def call(node, path, data=None, control=False, timeout=20):
         return body
     finally:
         connection.close()
-
 def admin(node, task, **params):
     data = json.dumps(dict(case=name, **params)).encode()
     return json.loads(call(node, "/" + task, data, control=True))
-
 def each(nodes, fn):
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         return dict(zip(nodes, pool.map(fn, nodes)))
-
 def wait(fn, reason):
     deadline = clock() + 80
     last = None
@@ -70,11 +62,9 @@ def wait(fn, reason):
             last = exc
         time.sleep(0.12)
     raise TimeoutError(reason) from last
-
 def ready(node, path="/health/ready"):
     call(node, path, timeout=1)
     return True
-
 def topology(node, *, with_lsn=False):
     state = json.loads(call(node, "/cluster/topology?collection=movimentos_part", timeout=1.2))
     assert state["cluster_id"] == name and state["node_id"] == f"node-{node}"
@@ -90,10 +80,8 @@ def topology(node, *, with_lsn=False):
         assert all(v is None or (isinstance(v, str) and v.isdecimal()) for v in marks.values())
         view["lsn"] = marks
     return view
-
 def agreed(members=None):
     return common_view(each(sorted(live if members is None else members), topology))
-
 def common_view(views):
     view = next(iter(views.values()))
     known = {f"node-{i}" for i in views}
@@ -108,7 +96,6 @@ def common_view(views):
         if owner not in known or (len(known) == 3 and {owner, *mirrors} != known):
             return False
     return view
-
 def current_leader():
     views = each(NODES, topology)
     votes = Counter((s["leader"], s["term"]) for s in views.values() if s["admitted"] and s["lease"])
@@ -117,7 +104,6 @@ def current_leader():
     node = int(leader[-1])
     assert views[node]["leader"] == leader and views[node]["term"] == term and views[node]["lease"]
     return node, views
-
 def watch(node):
     prior = None
     while not stop.is_set():
@@ -129,7 +115,6 @@ def watch(node):
             event("change", node=node, **view)
             prior = view
         stop.wait(0.25)
-
 def submit(node, body):
     data = call(node, "/query", body, timeout=30)
     received = clock()
@@ -137,20 +122,15 @@ def submit(node, body):
     if reply.get("error") or reply.get("ok") is False or "result" not in reply:
         raise RuntimeError(str(reply)[:220])
     return reply, received
-
 def encode(sql):
     return json.dumps(dict(query=sql)).encode()
-
 def values(node, sql):
     return [row["values"] for row in submit(node, encode(sql))[0]["result"]["records"]]
-
 def payload(key):
     return hashlib.shake_256(f"movimento-{key}".encode()).hexdigest(SIZE // 2)
-
 def batch(keys):
     rows = ",".join(f"({k},'{payload(k)}')" for k in keys)
     return encode("INSERT INTO movimentos_part (id,conteudo) VALUES " + rows + " ON CONFLICT (id) DO NOTHING")
-
 def send(node, keys, body, expected, stage="ack", when=None, cycle=0):
     global seen
     sent = clock()
@@ -166,7 +146,6 @@ def send(node, keys, body, expected, stage="ack", when=None, cycle=0):
     if stage == "replay":
         result["replays"] += 1
     return elapsed
-
 def insert(end, cycle):
     for first in range(seen + 1, end + 1, 9):
         keys = range(first, min(first + 9, end + 1))
@@ -174,7 +153,6 @@ def insert(end, cycle):
         send(via, keys, batch(keys), 2 if first == 1 else len(keys), cycle=cycle)
         if first == 1:
             send(3, keys, batch(keys), 0, "replay")
-
 def verify(node, stage):
     rows = values(node, "SELECT id FROM movimentos_part LIMIT 2000")
     actual = Counter(int(row["id"]) for row in rows)
@@ -205,11 +183,9 @@ def verify(node, stage):
         result["checks"] += checked
     if stage == "restart":
         result["restart_checks"] += checked
-
 def boot(node, task="launch"):
     live[node] = admin(node, task)["pid"]
     event(task, node=node, pid=live[node])
-
 def kill(node, cycle=0):
     when = clock()
     event("stop-command", node=node, cycle=cycle)
@@ -218,12 +194,10 @@ def kill(node, cycle=0):
     del live[node]
     event("kill", node=node, cycle=cycle, **response)
     return when
-
 def read_native(node, phase):
     native.check(values, event, node, phase)
     with lock:
         result["native_queries"] += len(native.TABLES) * 3
-
 def native_workload():
     for ddl, _, _, _ in native.TABLES.values():
         submit(1, encode("CREATE " + ddl))
@@ -234,7 +208,6 @@ def native_workload():
     submit(1, encode(native.MORE_NODES))
     time.sleep(2)
     each(NODES, lambda node: read_native(node, "after"))
-
 def wait_for_local_copies(healed):
     limit = result["catchup_limit_s"] = 80
     previous = None
@@ -261,26 +234,22 @@ def wait_for_local_copies(healed):
             event("caught-up", elapsed_s=elapsed, marks=marks)
             return
         time.sleep(0.12)
-
 def partition():
     initial = range(1, 10)
     send(1, initial, batch(initial), 9)
     leader, views = current_leader()
     pair = tuple(i for i in NODES if i != leader)
-
     def links(split):
         actual = each(NODES, lambda i: admin(i, "links", pid=live[i]))
         expected = {i: [j for j in NODES if i != j and (not split or leader not in (i, j))]
                     for i in NODES}
         event("links", split=split, reachable=actual)
         return actual == expected
-
     def fenced():
         majority = agreed(pair)
         if not majority or majority["term"] <= views[leader]["term"]:
             return False
         return majority if not topology(leader)["lease"] else False
-
     wait(lambda: links(False), "connectivity before partition")
     event("isolate", leader=leader, term=views[leader]["term"])
     each(NODES, lambda i: admin(i, "isolate", leader=leader, pid=live[i]))
@@ -307,7 +276,6 @@ def partition():
     for i in NODES:
         verify(i, "rejoin")
     wait_for_local_copies(healed)
-
 def workload():
     seed = [1, 2, 5, 6, 7, 8, 9]
     send(2, seed, batch(seed), 7, "seed")
@@ -376,13 +344,11 @@ def workload():
         drop["cpu"] = min(s["cpu_pct"] for s in active.values())
         if drop["cpu"] < 95 or any(s["duration"] < 9.9 for s in active.values()):
             issues.append(f"insufficient CPU pressure in cycle {cycle}")
-
 def record_error(phase, error):
     issues.append(f"{phase}: {type(error).__name__} {str(error)[:250]}")
     result["errors"] += 1
     event("error", error=issues[-1])
     traceback.print_exc()
-
 def audit():
     each(NODES, kill)
     event("all-stopped")
@@ -401,14 +367,12 @@ def audit():
     if name == "native":
         assert result["native_queries"] == 162
         return
-
     each(NODES, boot)
     wait(lambda: all(ready(i) for i in NODES), "full restart")
     event("restarted", **wait(agreed, "full cluster convergence"))
     for node in NODES:
         verify(node, "restart")
     assert result["checks"] == result["restart_checks"] == seen * 3
-
 try:
     event("setup", rows=18 if name == "partition" else ROWS, size=SIZE, gap_ms=gap_ms)
     states = each(NODES, lambda i: admin(i, "init"))

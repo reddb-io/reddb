@@ -1,13 +1,10 @@
 """Run real, isolated source mutations against the fast Rust regression suite."""
-
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
-
 from check_coverage import HERE, SOURCES, SRC
-
 MUTATIONS = {
     "encoding/base64.rs": [
         ("pairs(URL_SAFE)", "pairs(STANDARD)"),
@@ -56,7 +53,6 @@ MUTATIONS = {
         ("n != 0.0 || !nonzero_mantissa(s)", "n == 0.0 || !nonzero_mantissa(s)"),
     ],
 }
-
 def run_tests(root):
     library = "libprimitive_compat.rlib"
     suite = root / "regressions.exe"
@@ -66,7 +62,6 @@ def run_tests(root):
         ["--test", HERE / "regressions.rs", "--extern", f"primitive_compat={library}", "-o", suite],
     ]:
         subprocess.run(["rustc", "--edition=2021", *args], cwd=root, check=True, timeout=90)
-
     result = subprocess.run([suite, "--test-threads=1", "--color=never"], cwd=root,
                             capture_output=True, text=True, encoding="utf-8", timeout=60)
     outcomes = dict(re.findall(r"^test (\S+) \.\.\. (ok|FAILED)$", result.stdout, re.M))
@@ -75,7 +70,6 @@ def run_tests(root):
             or f"{len(outcomes)-len(failed)} passed; {len(failed)} failed; 0 ignored" not in result.stdout):
         raise RuntimeError(f"Incomplete regression run\n{result.stdout}\n{result.stderr}")
     return set(outcomes), failed
-
 def check(root):
     if set(MUTATIONS) != set(SOURCES) or not all(MUTATIONS.values()):
         raise ValueError("Every coverage source must have mutations")
@@ -83,7 +77,6 @@ def check(root):
         dest = root / path.relative_to(HERE.parents[1])
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
-
     baseline, failed = run_tests(root)
     if failed:
         raise RuntimeError(f"Unmodified tests failed: {sorted(failed)}")
@@ -107,7 +100,6 @@ def check(root):
         print(f"{name}: killed {killed}/{len(changes)}", flush=True)
     if survivors:
         raise SystemExit("Surviving mutations:\n" + "\n".join(survivors))
-
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="reddb-mutants-") as directory:
         check(Path(directory))

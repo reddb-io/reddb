@@ -1,9 +1,7 @@
 import { RedDBError } from './errors.js'
-
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 const MAX_U64 = (1n << 64n) - 1n
-
 export function serializeParam(value) {
   assertSupportedParam(value)
   if (typeof value === 'bigint') {
@@ -27,7 +25,6 @@ export function serializeParam(value) {
   }
   return value
 }
-
 export function serializeJsonValue(value) {
   if (typeof value === 'bigint') {
     return exactIntegerEnvelope(value)
@@ -45,7 +42,6 @@ export function serializeJsonValue(value) {
   }
   return value
 }
-
 export function normalizeExactNumbers(value) {
   if (Array.isArray(value)) return value.map(normalizeExactNumbers)
   if (value && typeof value === 'object') {
@@ -65,7 +61,6 @@ export function normalizeExactNumbers(value) {
   }
   return value
 }
-
 function exactIntegerEnvelope(value) {
   if (value >= MIN_I64 && value <= MAX_I64) {
     return { $int: value.toString() }
@@ -75,7 +70,6 @@ function exactIntegerEnvelope(value) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', 'integer value is outside i64/u64 range')
 }
-
 export function assertSupportedParam(value) {
   if (value == null) return
   if (
@@ -115,7 +109,6 @@ export function assertSupportedParam(value) {
     `cannot encode query parameter of type ${typeof value}`,
   )
 }
-
 function serializeBinaryParam(value) {
   if (value instanceof Uint8Array || value instanceof Float32Array || value instanceof Float64Array) {
     if (value.byteLength === 0) return serializeParam(value)
@@ -123,14 +116,12 @@ function serializeBinaryParam(value) {
   }
   return serializeParam(value)
 }
-
 export function normalizeQueryParams(args, binary = false) {
   if (args.length === 0) return null
   const serialize = binary ? serializeBinaryParam : serializeParam
   if (args.length === 1 && Array.isArray(args[0])) return args[0].map(serialize)
   return args.map(serialize)
 }
-
 export function bytesToBase64(value) {
   const bytes = value instanceof Uint8Array
     ? value
@@ -143,7 +134,6 @@ export function bytesToBase64(value) {
   // eslint-disable-next-line no-undef
   return btoa(text)
 }
-
 export function isUuidString(value) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
 }

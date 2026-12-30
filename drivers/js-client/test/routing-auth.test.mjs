@@ -2,14 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RoutingClient, connectRouted } from '../src/core/routing.js'
 import { CREDENTIALS, bindCredentials, credentialsOf, withSessionToken } from '../src/core/credentials.js'
-
 const HOUR = 3_600_000
-
 class FakeDB {
   constructor(client) { this.client = client }
   async close() { await this.client.close() }
 }
-
 function cluster({ protocol = 'http', primary = `${protocol}://db:5050`, replicas = [], loginUrl, rejectToken = () => false } = {}) {
   const clock = { now: 1_000_000 }
   const stats = { logins: 0, dials: 0, topology: 0, loginUrls: [] }
@@ -51,7 +48,6 @@ function cluster({ protocol = 'http', primary = `${protocol}://db:5050`, replica
   })
   return { clock, stats, connect }
 }
-
 test('(a) a long-lived connection logs in once per token lifetime, not once per refresh', async () => {
   const { clock, stats, connect } = cluster()
   const db = await connect()
@@ -63,7 +59,6 @@ test('(a) a long-lived connection logs in once per token lifetime, not once per 
   assert.equal(stats.topology, 101, 'membership is still refreshed every 30 s')
   assert.equal(stats.logins, 1, '50 minutes of refreshes reuse the first token')
   assert.equal(stats.dials, 0, 'discovery reuses the seed connection')
-
   for (let cycle = 0; cycle < 360; cycle++) {
     clock.now += 30_001
     const result = await db.client.call('query', { sql: 'SELECT 1' })
@@ -72,7 +67,6 @@ test('(a) a long-lived connection logs in once per token lifetime, not once per 
   assert.ok(stats.logins >= 3 && stats.logins <= 5, String(stats.logins))
   await db.close()
 })
-
 test('(a) red:// endpoints and replicas are dialed with the session token, not the password', async () => {
   const loginUrl = 'http://login:5055/auth/login'
   const { clock, stats, connect } = cluster({
@@ -89,7 +83,6 @@ test('(a) red:// endpoints and replicas are dialed with the session token, not t
   assert.equal(stats.dials, 2, 'refreshes neither reconnect nor log in')
   await db.close()
 })
-
 test('(b) concurrent endpoint dials after expiry share one login', async () => {
   const replicas = Array.from({ length: 6 }, (_, index) => `red://replica-${index}:5050`)
   const { clock, stats, connect } = cluster({ protocol: 'red', loginUrl: 'http://login:5055/auth/login' })
@@ -109,7 +102,6 @@ test('(b) concurrent endpoint dials after expiry share one login', async () => {
   assert.equal(stats.logins, 2, 'six dials, one login')
   await db.close()
 })
-
 test('(d) a 401 renews the token once and retries; a persistent 401 is surfaced', async () => {
   const revoked = new Set()
   const { stats, connect } = cluster({ rejectToken: (token, method) => method !== 'topology' && revoked.has(token) })
@@ -118,14 +110,12 @@ test('(d) a 401 renews the token once and retries; a persistent 401 is surfaced'
   const result = await db.client.call('query', { sql: 'SELECT 1' })
   assert.equal(result.token, 'token-2')
   assert.equal(stats.logins, 2)
-
   revoked.add('token-2')
   revoked.add('token-3')
   await assert.rejects(db.client.call('query', { sql: 'SELECT 1' }), { code: 'HTTP_401' })
   assert.equal(stats.logins, 3, 'exactly one re-login for the failure')
   await db.close()
 })
-
 test('(e) while logins are rate limited, calls fail fast and no login is attempted', async () => {
   const { clock, stats, connect } = cluster()
   const db = await connect()
@@ -151,7 +141,6 @@ test('(e) while logins are rate limited, calls fail fast and no login is attempt
   assert.equal(stats.logins, 2)
   await db.close()
 })
-
 test('(f) failed refreshes back off exponentially with full jitter and reset on success', async () => {
   let now = 0
   let topologyCalls = 0
@@ -200,7 +189,6 @@ test('(f) failed refreshes back off exponentially with full jitter and reset on 
   assert.equal(client.refreshAt - now, 30_000, 'success restores the normal 30 s cadence')
   await client.close()
 })
-
 test('(g) discovery reuses the live seed client; a dead seed is redialed once', async () => {
   let now = 0
   let dials = 0
@@ -231,7 +219,6 @@ test('(g) discovery reuses the live seed client; a dead seed is redialed once', 
   assert.equal(dials, 1)
   await client.close()
 })
-
 test('(g) a busy binary seed is not blocked: discovery dials a side connection', async () => {
   const seed = 'red://db:5050'
   let dials = 0
@@ -255,7 +242,6 @@ test('(g) a busy binary seed is not blocked: discovery dials a side connection',
   assert.equal(await waiting, 'queue_wait')
   await client.close()
 })
-
 test('(g) tokens rejected right after login do not turn every operation into a login', async () => {
   let rejecting = false
   const { stats, connect } = cluster({ rejectToken: (token, method) => rejecting && method === 'query' })

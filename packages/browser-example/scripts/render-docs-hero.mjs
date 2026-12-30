@@ -2,7 +2,6 @@ import { fileURLToPath } from 'node:url'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 import { createServer } from 'vite'
-
 export async function renderDocsHero(props) {
   const server = await createServer({
     configFile: false,

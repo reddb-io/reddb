@@ -6,8 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-
-
 def measure(executable, test, args, env):
     return subprocess.run(
         [str(executable), "--exact", test, "--nocapture", "--test-threads=1", *args],
@@ -17,8 +15,6 @@ def measure(executable, test, args, env):
         text=True,
         check=True,
     ).stdout
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
@@ -86,8 +82,6 @@ def main():
             for label, elapsed in lookups:
                 physical[label]["lookup_4096_us"] = int(elapsed)
             dest.write_text(json.dumps(physical), encoding="utf-8")
-
-
 if __name__ == "__main__":
     try:
         main()

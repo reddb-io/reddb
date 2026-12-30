@@ -17,7 +17,6 @@ Quickstart::
 The driver speaks both RedWire (binary TCP / TLS) and HTTP/HTTPS.
 The transport is selected by the URI scheme.
 """
-
 from .client import DocumentClient, KvClient, QueueClient, Reddb, SecretsClient, connect
 from .errors import (
     AuthRefused,
@@ -52,9 +51,7 @@ from .redwire import (
     kind_name,
 )
 from .url import ParsedUri, default_port_for, parse_uri
-
 __version__ = "0.1.0"
-
 __all__ = [
     "__version__",
     "connect",

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Checked HTTP RQL/SQL reads; shared-host diagnostic, never a capacity claim."""
-
 import argparse
 import concurrent.futures
 import json
@@ -10,13 +9,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from compare import ProtocolError, RedClient, payload, percentile
-
 def query(connection, sql):
     return connection.request("POST", "/query", {"query": sql})
-
 def statement(case, index, args):
     if case == "kv":
         return f"KV GET {args.kv_collection}.k{index % args.keys}"
@@ -24,7 +20,6 @@ def statement(case, index, args):
         return f"SELECT seq, item FROM query_perf WHERE seq = {index % args.keys}"
     count = int(case.split("-")[1])
     return f"SELECT seq, item FROM query_perf ORDER BY seq LIMIT {count}"
-
 def validate(result, case, index, args):
     records = result["result"]["records"]
     if case == "kv":
@@ -39,7 +34,6 @@ def validate(result, case, index, args):
         values = record["values"]
         if values.get("seq") != expected_index or values.get("item") != payload(expected_index, args.value_bytes):
             raise ProtocolError("wrong SQL row value or ordering")
-
 def setup(args):
     connection = RedClient(args.host, args.port, args.kv_collection)
     try:
@@ -56,7 +50,6 @@ def setup(args):
         return plan
     finally:
         connection.close()
-
 def verify_table(connection, args):
     result = query(connection, f"SELECT seq, item FROM query_perf ORDER BY seq LIMIT {args.keys}")
     records = result["result"]["records"]
@@ -65,12 +58,10 @@ def verify_table(connection, args):
     for index, record in enumerate(records):
         if record["values"].get("seq") != index or record["values"].get("item") != payload(index, args.value_bytes):
             raise ProtocolError("wrong full SQL dataset")
-
 def sample(args, case, round_index):
     ready = threading.Barrier(args.workers + 1)
     start = threading.Event()
     deadline = [0.0]
-
     def worker(worker_index):
         connection = RedClient(args.host, args.port, args.kv_collection)
         try:
@@ -91,7 +82,6 @@ def sample(args, case, round_index):
             raise
         finally:
             connection.close()
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(worker, index) for index in range(args.workers)]
         ready.wait(timeout=60)
@@ -105,7 +95,6 @@ def sample(args, case, round_index):
     return {"queries": len(latencies), "seconds": elapsed, "queries_s": len(latencies) / elapsed,
             "p50_us": percentile(latencies, .5), "p95_us": percentile(latencies, .95),
             "p99_us": percentile(latencies, .99), "errors": 0}
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
@@ -159,6 +148,5 @@ def main():
         result["finished_unix_ms"] = int(time.time() * 1000)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_bytes((json.dumps(result, indent=2) + "\n").encode())
-
 if __name__ == "__main__":
     main()

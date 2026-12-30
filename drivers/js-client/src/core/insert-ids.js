@@ -1,7 +1,5 @@
 import { RedDBError } from './errors.js'
-
 export const MIN_INSERT_ID_ENGINE_VERSION = '1.0.9'
-
 export function requireInsertId(result, method) {
   if (!result || typeof result !== 'object' || (result.rid == null && result.id == null)) {
     throw new RedDBError(
@@ -13,7 +11,6 @@ export function requireInsertId(result, method) {
   if (result.id == null) result.id = result.rid
   return result
 }
-
 export function requireInsertIds(result, expected) {
   if (
     !result ||

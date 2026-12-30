@@ -1,9 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
-
 namespace Reddb.Tests;
-
 public class RoutingTests
 {
     [Fact]
@@ -23,7 +21,6 @@ public class RoutingTests
             else Assert.True(JsonNode.DeepEquals(fixture["expected"], TopologyCodec.Decode(bytes)), fixture["name"]!.GetValue<string>());
         }
     }
-
     private sealed class Peer(string address, Func<JsonObject> topology, List<(string, string)> calls) : IConn, ITopologySource
     {
         public ValueTask<JsonObject?> TopologyAsync(string protocol, CancellationToken cancellationToken) => ValueTask.FromResult<JsonObject?>(topology());
@@ -42,7 +39,6 @@ public class RoutingTests
         public ValueTask PingAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
-
     [Fact]
     public async Task RoutesReadsPinsTransactionsAndDoesNotReplayWrites()
     {

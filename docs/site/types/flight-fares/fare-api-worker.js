@@ -39,7 +39,6 @@ self.addEventListener('fetch', event => {
   if (syntaxFiles.has(request.url)) event.respondWith(readSyntax(request, cacheName))
   else if (assets.has(target)) event.respondWith(readAsset(request, target))
 })
-
 async function readAsset(request, target) {
   const cached = () => caches.match(target, { cacheName })
   if (!self.navigator.onLine || new URL(target).pathname.includes('/browser/assets/')) {
@@ -55,7 +54,6 @@ async function readAsset(request, target) {
     throw error
   }
 }
-
 async function reply(event) {
   const headers = { 'Cache-Control': 'no-store' }
   if (event.request.method !== 'GET') return new Response(null, { status: 405, headers: { ...headers, Allow: 'GET' } })

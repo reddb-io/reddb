@@ -1,12 +1,9 @@
 #!/usr/bin/env node
-
 import {readdirSync, readFileSync, statSync} from 'node:fs'
 import {join, resolve} from 'node:path'
-
 const root = resolve(import.meta.dirname, '..')
 const workspace = readFileSync(join(root, 'pnpm-workspace.yaml'), 'utf8')
 const patterns = [...workspace.matchAll(/^\s+-\s+["']([^"']+)["']\s*$/gm)].map(match => match[1])
-
 function workspaceDirectories(pattern) {
   if (pattern === '.') return [root]
   if (!pattern.endsWith('/*')) return [join(root, pattern)]
@@ -15,7 +12,6 @@ function workspaceDirectories(pattern) {
     .map(name => join(parent, name))
     .filter(path => statSync(path).isDirectory())
 }
-
 const packages = new Map()
 for (const directory of patterns.flatMap(workspaceDirectories)) {
   let manifest
@@ -30,7 +26,6 @@ for (const directory of patterns.flatMap(workspaceDirectories)) {
   }
   packages.set(manifest.name, {directory, manifest})
 }
-
 const errors = []
 for (const filename of readdirSync(join(root, '.changeset')).filter(name => name.endsWith('.md') && name !== 'README.md')) {
   const source = readFileSync(join(root, '.changeset', filename), 'utf8')
@@ -48,7 +43,6 @@ for (const filename of readdirSync(join(root, '.changeset')).filter(name => name
     }
   }
 }
-
 const dependencySections = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
 for (const [consumer, {manifest}] of packages) {
   for (const section of dependencySections) {
@@ -60,11 +54,9 @@ for (const [consumer, {manifest}] of packages) {
     }
   }
 }
-
 if (errors.length) {
   console.error('changeset workspace contract failed:')
   for (const error of errors) console.error(`  - ${error}`)
   process.exit(1)
 }
-
 console.log(`changeset workspace contract passed (${packages.size} packages)`)

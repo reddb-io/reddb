@@ -8,18 +8,15 @@ from statistics import median
 import subprocess
 import sys
 import tempfile
-
 from perf_gate import (
     LATENCY_LOWER_BETTER, STRUCTURAL_LOWER_BETTER, THROUGHPUT_HIGHER_BETTER, evaluate_gate,
 )
-
 EXTRA = {
     "cpu_s": "Suite CPU (s)",
     "peak_rss_mib": "Suite peak resident memory (MiB)",
     "http_select_indexed_p95_us": "Indexed HTTP SELECT P95 (us)",
     "http_select_indexed_p99_us": "Indexed HTTP SELECT P99 (us)",
 }
-
 def run(binary, probe=None):
     with tempfile.TemporaryDirectory() as tmp:
         result, usage = Path(tmp) / "metrics.json", Path(tmp) / "usage"
@@ -34,7 +31,6 @@ def run(binary, probe=None):
         sample = json.loads(result.read_text())
         sample["latency"].update(cpu_s=user + system, peak_rss_mib=rss / 1024)
         return sample
-
 def summarize(samples):
     for sample in samples:
         if sample["structural"]["growing_segment_should_seal"] is not True:
@@ -50,7 +46,6 @@ def summarize(samples):
     return {section: {key: median(s[section][key] for s in samples)
                       for key in samples[0][section]}
             for section in ("latency", "throughput")}
-
 def compare(pairs, tolerance):
     base, candidate = [summarize(side) for side in zip(*pairs)]
     failures = []
@@ -71,7 +66,6 @@ def compare(pairs, tolerance):
             warnings.append(f"{label}: {change:+.2f}%")
         rows.append(f"| {label} | {a:.3f} | {b:.3f} | {change:+.2f}% | {status} |")
     return rows, failures, warnings
-
 def collect(base, candidate, count):
     run(base)
     run(candidate)
@@ -81,7 +75,6 @@ def collect(base, candidate, count):
         else:
             a, b = run(base), run(candidate)
         yield a, b
-
 def write_controls(base, candidate, rounds=24):
     """Interleave same-binary controls and candidate pairs for the two write probes."""
     results = {}
@@ -91,7 +84,6 @@ def write_controls(base, candidate, rounds=24):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"invalid {key}: {value}")
             return value
-
         measure(base)
         measure(candidate)
         groups = results[key] = {"AA": [], "AB": []}
@@ -105,7 +97,6 @@ def write_controls(base, candidate, rounds=24):
                     a, b = measure(base), measure(other)
                 groups[group].append((a, b))
     return results
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
@@ -152,6 +143,5 @@ def main():
         with open(path, "a", encoding="utf8") as out:
             print(report, file=out)
     return int(bool(failures or (args.strict_timing and warnings)))
-
 if __name__ == "__main__":
     sys.exit(main())

@@ -4,14 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-
 const repoRoot = path.resolve(import.meta.dirname, "..");
-
 function read(relativePath) {
   const text = fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
   return process.platform === "win32" ? text.replaceAll("\r\n", "\n") : text;
 }
-
 test("gRPC uses a single upstream runtime and fixed compression bindings", () => {
   for (const lockfile of ["Cargo.lock", "drivers/node/Cargo.lock", "drivers/python/Cargo.lock"]) {
     const packages = read(lockfile).split("[[package]]");
@@ -27,7 +24,6 @@ test("gRPC uses a single upstream runtime and fixed compression bindings", () =>
     }
   }
 });
-
 test("the release site builds the caller's artifacts with read-only runner access", () => {
   const release = read(".github/workflows/release.yml");
   const site = read(".github/workflows/release-site.yml");
@@ -44,14 +40,12 @@ test("the release site builds the caller's artifacts with read-only runner acces
   assert.match(site, /name: docs-site/);
   assert.match(workflowJob(release, "publish-github"), /needs\.documentation\.result == 'success'/);
 });
-
 test("the MCU package is versioned, qualified and published after its engine dependencies", () => {
   const release = read(".github/workflows/release.yml");
   const enginePublish = release.indexOf("publish_one reddb-io-engine");
   const mcuPublish = release.indexOf("publish_one reddb-io-mcu");
   assert.notEqual(enginePublish, -1);
   assert.ok(enginePublish < mcuPublish, "the engine must reach crates.io before the MCU package");
-
   const sync = read("scripts/sync-version.js");
   assert.match(sync, /crates\/reddb-mcu\/Cargo\.toml/);
   assert.match(sync, /'reddb-io-mcu'/);
@@ -62,7 +56,6 @@ test("the MCU package is versioned, qualified and published after its engine dep
   );
   assert.doesNotMatch(read("crates/reddb-mcu/Cargo.toml"), /^publish = false$/m);
 });
-
 test("Nano ESP32 firmware ships the canonical version from the locked project", () => {
   const dir = "crates/reddb-mcu/firmware/nano-esp32";
   const version = JSON.parse(read("package.json")).version;
@@ -83,24 +76,20 @@ test("Nano ESP32 firmware ships the canonical version from the locked project", 
   assert.match(workflow, /reddb-nano-esp32-\$VERSION\.tar\.gz/);
   assert.match(workflow, /if-no-files-found: error/);
 });
-
 function actionRef(repo, tag) {
   const r = repo.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   const t = tag.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
   return `${r}@(?:${t}|[0-9a-f]{40} # ${t})`;
 }
-
 function workflowJob(workflow, name) {
   const job = workflow.match(new RegExp(`\\n  ${name}:[\\s\\S]*?(?=\\n  [a-zA-Z0-9_-]+:|\\n$)`));
   return job?.[0] ?? "";
 }
-
 test("Python driver CI reports the mirrored lockfile remediation before locked builds", () => {
   const workflow = read(".github/workflows/ci.yml");
   const pythonDriver = workflowJob(workflow, "drivers-python-build");
   const lockGuard = pythonDriver.indexOf("name: Verify drivers/python/Cargo.lock is current");
   const firstLockedBuild = pythonDriver.indexOf("run: cargo check --locked");
-
   assert.ok(lockGuard >= 0, "Python driver CI must check its mirrored lockfile explicitly");
   assert.ok(lockGuard < firstLockedBuild, "the lockfile guard must run before either locked build");
   assert.match(
@@ -116,13 +105,11 @@ test("Python driver CI reports the mirrored lockfile remediation before locked b
     /# Regenerate the intentionally separate lockfile with: cd drivers\/python && cargo check/,
   );
 });
-
 test("red_client size guard is wired to a documented local and CI budget check", () => {
   const budget = read("crates/reddb-client/SIZE_BUDGET").trim();
   const sizeScript = read("scripts/check-red-client-size.sh");
   const ciWorkflow = read(".github/workflows/ci.yml");
   const clientReadme = read("crates/reddb-client/README.md");
-
   assert.match(budget, /^[0-9]+$/);
   assert.match(sizeScript, /cargo build --locked --release --bin "\$BIN_NAME" -p reddb-io-client --no-default-features/);
   assert.match(sizeScript, /strip -s "\$stripped"/);
@@ -130,12 +117,10 @@ test("red_client size guard is wired to a documented local and CI budget check",
   assert.match(ciWorkflow, /red_client size budget[\s\S]*run: \.\/scripts\/check-red-client-size\.sh/);
   assert.match(clientReadme, /SIZE_BUDGET[\s\S]*scripts\/check-red-client-size\.sh/);
 });
-
 test("red_client container release contract uses the thin client Dockerfile and package", () => {
   const dockerfile = read("Dockerfile.client");
   const releaseWorkflow = read(".github/workflows/release.yml");
   const adr = read(".red/adr/0004-red-client-container-image.md");
-
   assert.match(dockerfile, /--bin red_client -p reddb-io-client\s+--no-default-features/);
   assert.match(dockerfile, /FROM gcr\.io\/distroless\/static-debian13:nonroot@sha256:[a-f0-9]{64} AS runtime/);
   assert.match(dockerfile, /ENTRYPOINT \["\/red_client"\]/);
@@ -146,7 +131,6 @@ test("red_client container release contract uses the thin client Dockerfile and 
   assert.match(adr, /ghcr\.io\/reddb-io\/reddb-client:<version>/);
   assert.match(adr, /Target size: < 10 MB/);
 });
-
 test("release images keep executable ownership separate from writable state", () => {
   for (const name of ["Dockerfile", "Dockerfile.client", "docker/Dockerfile.release",
     "docker/Dockerfile.client.release", "docker/Dockerfile.musl"]) {
@@ -168,14 +152,12 @@ test("release images keep executable ownership separate from writable state", ()
   assert.doesNotMatch(musl, /cargo build/);
   assert.match(read("docker/Dockerfile.client.release"), /distroless\/static-debian13:/);
 });
-
 test("Docker release images publish from GitHub Actions under reddb-io GHCR only", () => {
   const releaseWorkflow = read(".github/workflows/release.yml");
   const serverDockerfile = read("docker/Dockerfile.musl");
   const dockerHubHost = new RegExp(["docker", "io"].join("\\."));
   const dockerHubSecretPrefix = new RegExp(["DOCKER", "HUB_"].join(""));
   const legacyPersonalGhcrNamespace = new RegExp(["ghcr\\.io/[^\\s'\"]*foratt", "ini"].join(""), "i");
-
   assert.match(releaseWorkflow, /publish-docker:/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}-client/);
@@ -184,7 +166,6 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
   assert.doesNotMatch(releaseWorkflow, dockerHubHost);
   assert.doesNotMatch(releaseWorkflow, dockerHubSecretPrefix);
   assert.doesNotMatch(releaseWorkflow, legacyPersonalGhcrNamespace);
-
   const jobBlock = (name) => releaseWorkflow.match(new RegExp(`\\n  ${name}:\\n[\\s\\S]*?(?=\\n  [a-z][a-z-]*:\\n)`))?.[0] ?? "";
   const buildServer = jobBlock("build-server-image");
   const buildClient = jobBlock("build-client-image");
@@ -202,7 +183,6 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
   }
   assert.match(buildServer, /file: docker\/Dockerfile\.musl/);
   assert.match(releaseWorkflow, /cosign sign --yes "\$\{IMAGE\}@\$\{DIGEST\}"/);
-
   for (const [jobName, build, imagePattern] of [
     ["publish-docker", buildServer, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}\n/],
     ["publish-client-image", buildClient, /IMAGE: ghcr\.io\/\$\{\{ github\.repository \}\}-client\n/],
@@ -215,19 +195,15 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
     assert.match(publish, /^      - [&*]promote-image$/m, `${jobName} signs and promotes the checked digest`);
   }
 });
-
 test("release workflow uses runnable toolchain and pack commands", () => {
   const releaseWorkflow = read(".github/workflows/release.yml");
-
   assert.doesNotMatch(releaseWorkflow, /1\.100\.0/);
   assert.doesNotMatch(releaseWorkflow, /pnpm pack --dry-run/);
   assert.match(releaseWorkflow, /pnpm pack --pack-destination "\$RUNNER_TEMP"/);
 });
-
 test("main Docker image builds from files present in the repository", () => {
   const dockerfile = read("Dockerfile");
   const compose = read("testdata/compose/replica.yml");
-
   assert.match(dockerfile, /COPY crates\/ crates\//);
   for (const file of [dockerfile, read("Dockerfile.client")]) {
     assert.match(file, /--mount=type=cache,target=\/usr\/local\/cargo\/registry/);
@@ -240,13 +216,11 @@ test("main Docker image builds from files present in the repository", () => {
   assert.doesNotMatch(dockerfile, /COPY benches\//);
   assert.match(compose, /context: \.\.\/\.\./);
 });
-
 test("verify-release-assets gates every npm publish on the binary contract (#418)", () => {
   const script = read("scripts/verify-release-assets.sh");
   const workflow = read(".github/workflows/release.yml");
   const runbook = read("docs/legacy/release-runbook.md");
   const assetName = read("packages/internal-asset-fetcher/src/asset-name.js");
-
   for (const suffix of [
     "linux-x86_64",
     "linux-aarch64",
@@ -268,7 +242,6 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
     /EXTRA_ASSETS=\(\s+checksums\.txt\s+SHA256SUMS\s+"reddb-io-browser-\$\{TAG#v\}\.tgz"\s+"reddb-docs-\$\{TAG#v\}\.tar\.gz"\s+"red-\$\{TAG\}\.spdx\.json"\s+"red-\$\{TAG\}\.cyclonedx\.json"\s+\)/,
   );
   assert.match(script, /gh release view "\$TAG" --repo "\$REPO" --json assets/);
-
   assert.match(workflow, /verify-release-assets:/);
   assert.match(workflow, /-name 'reddb-io-browser-\*\.tgz'/);
   assert.doesNotMatch(script, /reddb-nano-esp32/);
@@ -285,16 +258,13 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
     const re = new RegExp(`${job}:[\\s\\S]*?needs: \\[plan, publish-github, verify-release-assets(, publish-(npm-platforms|js-client))?\\]`);
     assert.match(workflow, re, `${job} must depend on verify-release-assets`);
   }
-
   assert.match(runbook, /Release asset contract/);
   assert.match(runbook, /checksums\.txt/);
   assert.match(runbook, /verify-release-assets\.sh/);
 });
-
 test("npm platform packages publish before cli/sdk and no package runs an install script", () => {
   const workflow = read(".github/workflows/release.yml");
   const rc = workflowJob(workflow, "rc-publish-npm");
-
   assert.match(workflow, /publish-npm-platforms:[\s\S]*?needs: \[plan, publish-github, verify-release-assets\]/);
   for (const job of ["publish-npm", "publish-js-driver"]) {
     assert.match(
@@ -307,7 +277,6 @@ test("npm platform packages publish before cli/sdk and no package runs an instal
   assert.match(workflow, /npm-platform-packages\.mjs inject --version "[^"]+" drivers\/js\/package\.json/);
   assert.match(rc, /npm-platform-packages\.mjs build --allow-missing/);
   assert.match(rc, /npm-platform-packages\.mjs inject/);
-
   for (const manifest of ["package.json", "drivers/js/package.json", "drivers/js-client/package.json"]) {
     const scripts = JSON.parse(read(manifest)).scripts ?? {};
     for (const hook of ["preinstall", "install", "postinstall"]) {
@@ -315,7 +284,6 @@ test("npm platform packages publish before cli/sdk and no package runs an instal
     }
   }
 });
-
 test("each enabled native Node addon must load before publication and after npm installation", () => {
   const workflow = read(".github/workflows/release.yml");
   const addon = workflowJob(workflow, "build-addon");
@@ -337,13 +305,11 @@ test("each enabled native Node addon must load before publication and after npm 
   assert.match(postPublishJob, /wait-for-npm-package\.sh "\$VERSION" @reddb-io\/sdk "\$platform_package"/);
   assert.match(postPublishJob, /test-published-sdk\.mjs/);
 });
-
 test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   const workflow = read(".github/workflows/release.yml");
   const verifier = read("scripts/verify-release-assets.sh");
   const runbook = read("docs/legacy/release-runbook.md");
   const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
-
   assert.match(buildJob, /cargo build --locked --release --target \$\{\{ matrix\.target \}\} -p reddb-io-ffi/);
   assert.match(buildJob, /name: Package shared embedded ABI[\s\S]*reddb_abi_version[\s\S]*reddb_open/);
   assert.match(buildJob, /reddb-ffi-\$\{\{ matrix\.asset_name \}\}\.tar\.gz\*/);
@@ -352,10 +318,8 @@ test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   assert.match(verifier, /reddb-ffi-\$\{suffix\}\.tar\.gz/);
   assert.match(runbook, /shared embedded ABI archive/);
 });
-
 test("stable and RC releases publish aggregate checksum manifests for installers", () => {
   const release = read(".github/workflows/release.yml");
-
   for (const name of ["publish-github", "rc-publish-github"]) {
     const workflow = workflowJob(release, name);
     assert.match(workflow, /name: Generate checksum manifest/);
@@ -384,11 +348,9 @@ test("stable and RC releases publish aggregate checksum manifests for installers
     assert.match(workflow, /grep -E '  \(red\|red_client\)-linux-x86_64\$' SHA256SUMS \| sha256sum -c -/);
   }
 });
-
 test("local DR drill uses the current shell and public make target", () => {
   const makefile = read("Makefile");
   const script = read("scripts/drill-nightly.sh");
-
   assert.match(makefile, /\ndrill-nightly:\n\t@\.\/scripts\/drill-nightly\.sh/);
   assert.match(script, /CMD="cargo test --locked --test grouped_chaos_drill_persistence --no-fail-fast drill_"/);
   assert.match(script, /mktemp -t drill-nightly\.XXXXXX\.log/);
@@ -397,17 +359,14 @@ test("local DR drill uses the current shell and public make target", () => {
   assert.doesNotMatch(script, /bash -lc "\$CMD"/);
   assert.match(script, /issue #116/);
 });
-
 test("changesets checkout leaves no credentials before release PAT handoff", () => {
   const workflow = read(".github/workflows/changesets.yml");
   const checkoutStep = workflow.match(new RegExp(`- uses: actions/checkout@(?:v\\d+|[0-9a-f]{40} # v\\d+)[\\s\\S]*?(?=\\n\\n      - uses: pnpm/action-setup@(?:v[\\d.]+|[0-9a-f]{40} # v[\\d.]+))`))?.[0] ?? "";
-
   assert.match(checkoutStep, /fetch-depth: 0/);
   assert.match(checkoutStep, /^\s*persist-credentials: false$/m);
   assert.doesNotMatch(checkoutStep, /^\s*token:/m);
   assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
 });
-
 test("local coverage gates enforce the line floor and propagate failures", () => {
   const checks = read("scripts/local-checks.mk");
   for (const crate of ["crypto", "types", "file", "wire", "rql"]) {
@@ -415,11 +374,9 @@ test("local coverage gates enforce the line floor and propagate failures", () =>
     assert.match(command, /^cargo llvm-cov .*--fail-under-lines 90$/);
   }
 });
-
 test("manual CI uses read-only repository permissions", () => {
   assert.match(read(".github/workflows/ci.yml"), /\npermissions:\n  contents: read\n\n/);
 });
-
 test("protoc downloads retry transient transport failures", () => {
   const action = read(".github/actions/install-protoc/action.yml");
   assert.match(action, /--retry 5/);
@@ -427,11 +384,9 @@ test("protoc downloads retry transient transport failures", () => {
   assert.match(action, /--connect-timeout 20/);
   assert.match(action, /--max-time 300/);
 });
-
 test("on-demand parser fuzz runs as one bounded smoke check", () => {
   const workflow = read(".github/workflows/ci.yml");
   const fuzzParsers = workflowJob(workflow, "fuzz-parsers");
-
   assert.equal(workflowJob(workflow, "fuzz-targets"), "", "fuzz smoke must not fan out into separate runners");
   assert.match(fuzzParsers, /name: Fuzz Parsers/);
   assert.match(fuzzParsers, /needs:\s*\n\s*- gate\s*\n\s*- platforms\b/);
@@ -452,7 +407,6 @@ test("on-demand parser fuzz runs as one bounded smoke check", () => {
     /cargo \+nightly fuzz run --dev "\$target" -- -max_total_time="\$\{FUZZ_PR_TIME_SECONDS\}" -rss_limit_mb=4096 -malloc_limit_mb=2048/,
   );
 });
-
 test("local fuzzing seeds and bounds all parser targets", () => {
   const checks = read("scripts/local-checks.mk");
   assert.match(checks, /FUZZ_SECONDS \?= 2700/);
@@ -461,7 +415,6 @@ test("local fuzzing seeds and bounds all parser targets", () => {
   assert.match(checks, /cargo \+nightly fuzz run "\$\$target" -- -max_total_time="\$\(FUZZ_SECONDS\)"/);
   assert.match(checks, /-rss_limit_mb=4096 -malloc_limit_mb=2048/);
 });
-
 test("vendored asset-fetcher copies match the source package byte for byte", () => {
   const sourceDir = "packages/internal-asset-fetcher/src";
   const vendored = [
@@ -469,7 +422,6 @@ test("vendored asset-fetcher copies match the source package byte for byte", () 
     "packages/mcp/src/internal/asset-fetcher",
   ];
   const files = ["index.js", "download.js", "checksum.js", "asset-name.js"];
-
   for (const dir of vendored) {
     for (const file of files) {
       const vendoredPath = path.join(repoRoot, dir, file);
@@ -482,13 +434,11 @@ test("vendored asset-fetcher copies match the source package byte for byte", () 
     }
   }
 });
-
 test("the Helm chart's appVersion is synced, not hand-maintained", () => {
   const sync = read("scripts/sync-version.js");
   assert.match(sync, /charts\/reddb\/Chart\.yaml/, "the chart must be a sync target");
   assert.match(sync, /type: 'helm-chart'/, "the chart needs its own target type");
   assert.match(sync, /\^appVersion: "/, "the helm-chart type must rewrite appVersion");
-
   const chart = read("charts/reddb/Chart.yaml");
   const workspace = read("Cargo.toml");
   const appVersion = chart.match(/^appVersion: "(.+?)"/m)?.[1];
@@ -500,12 +450,10 @@ test("the Helm chart's appVersion is synced, not hand-maintained", () => {
     "Chart.yaml appVersion must match the workspace version, or helm pulls a tag that was never published",
   );
 });
-
 test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-attempt cache", () => {
   const script = read("scripts/wait-for-npm-package.sh");
   const workflow = read(".github/workflows/release.yml");
   const verifyJob = workflowJob(workflow, "verify-published-sdk");
-
   const defaultAttempts = Number(script.match(/WAIT_NPM_MAX_ATTEMPTS:-(\d+)/)?.[1] ?? "0");
   assert.ok(
     defaultAttempts >= 30,
@@ -514,7 +462,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
   assert.match(script, /--cache "\$attempt_cache"/, "each poll must use an isolated cache dir");
   assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
   assert.match(verifyJob, /SECONDS >= 600/, "metadata and tarball retries must fit the verification job");
-
   const bashCheck = spawnSync("bash", ["--version"], { encoding: "utf8" });
   if (bashCheck.status !== 0) {
     return;
@@ -541,7 +488,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
       ].join("\n") + "\n",
       { mode: 0o755 },
     );
-
     const envBase = {
       ...process.env,
       PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
@@ -549,7 +495,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
       WAIT_NPM_MAX_ATTEMPTS: "5",
       WAIT_NPM_SLEEP_SECS: "0",
     };
-
     fs.rmSync(counterFile, { force: true });
     const okRes = spawnSync(
       "bash",
@@ -561,7 +506,6 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
     );
     assert.equal(okRes.status, 0, `expected wait-for-npm-package.sh to succeed on attempt 3: ${okRes.stderr}`);
     assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "3");
-
     fs.rmSync(counterFile, { force: true });
     const failRes = spawnSync(
       "bash",

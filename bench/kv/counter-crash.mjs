@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { connect } from '@reddb-io/client'
 import { Agent, setGlobalDispatcher } from 'undici'
-
 const [action, url, file] = process.argv.slice(2)
 const agent = new Agent({ connections: 32, pipelining: 1 })
 setGlobalDispatcher(agent)

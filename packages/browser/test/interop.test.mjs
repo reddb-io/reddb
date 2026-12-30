@@ -7,7 +7,6 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium, firefox, webkit } from 'playwright'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const output = resolve(process.env.REDDB_BROWSER_INTEROP_DIR || resolve(root, 'packages/browser/test/interop-build'))
 const blazor = resolve(output, 'blazor/wwwroot')
@@ -17,7 +16,6 @@ let server
 let origin
 let temporary
 let requests = 0
-
 async function files(directory, prefix) {
   const names = []
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -27,7 +25,6 @@ async function files(directory, prefix) {
   }
   return names
 }
-
 const dartPage = `<!doctype html><meta charset="utf-8"><title>Dart WASM interop conformance</title>
 <script>window.probeResult = new Promise((resolve, reject) => {
   window.probeComplete = resolve; window.probeFailed = reject
@@ -40,7 +37,6 @@ const dartPage = `<!doctype html><meta charset="utf-8"><title>Dart WASM interop 
   script.onerror = () => probeFailed('Dart script failed to load')
   document.head.append(script)
 </script>`
-
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-interop-'))
   const assets = [
@@ -76,12 +72,10 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('interop-v
   await once(server, 'listening')
   origin = `http://127.0.0.1:${server.address().port}`
 })
-
 after(async () => {
   if (server?.listening) await new Promise(resolve => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
-
 for (const name of browsers) {
   test(`${name}: compiled Dart and Blazor use the shared WASM`, { timeout: 180_000 }, async testContext => {
     const profile = resolve(temporary, name)

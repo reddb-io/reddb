@@ -1,6 +1,5 @@
 import { strict as assert } from 'node:assert'
 import { connection, frame } from './frame-fixture'
-
 const { db } = connection()
 function receive() {
   const bytes = frame(Buffer.alloc(1024 * 1024 - 16, 97))
@@ -29,7 +28,6 @@ async function assertCollected(references: WeakRef<ArrayBufferLike>[], message: 
 }
 await assertCollected(weak, 'idle connection retained consumed receive storage')
 assert.equal(value.length, 1024 * 1024 - 16)
-
 function empty() {
   const bytes = Buffer.alloc(1024 * 1024)
   db._onData(bytes.subarray(0, 0))

@@ -1,13 +1,10 @@
 import { get, writable } from 'svelte/store'
 import type { openEmbedded } from '@reddb-io/browser'
-
 export type LocalDB = Awaited<ReturnType<typeof openEmbedded>>
 type Reply = { status: number; headers: Record<string, string>; body: string }
 type Publication = { db: LocalDB; table: string; fields: string[] }
-
 export const publication = writable<Publication | undefined>()
 export function stopRest() { publication.set(undefined) }
-
 export function listenRest() {
   const handle = async (event: MessageEvent) => {
     if (event.source !== navigator.serviceWorker.controller || event.data?.type !== 'rest-request') return
@@ -35,7 +32,6 @@ export function listenRest() {
     navigator.serviceWorker?.removeEventListener('message', handle)
   }
 }
-
 async function controller() {
   const worker = navigator.serviceWorker?.controller
   if (!worker) throw new Error('The local service worker is not ready.')
@@ -49,7 +45,6 @@ async function controller() {
   } finally { port1.close() }
   if (worker !== navigator.serviceWorker.controller) throw new Error('Local worker changed. Try again.')
 }
-
 export async function publish(db: LocalDB, table: string, fields: string[]) {
   await controller()
   publication.set({ db, table, fields })
@@ -59,7 +54,6 @@ export async function publish(db: LocalDB, table: string, fields: string[]) {
     return response
   } catch (error) { stopRest(); throw error }
 }
-
 export async function send(method: string, path: string, body: string) {
   if (!get(publication)) throw new Error('Publish a table first.')
   const url = new URL(path, location.origin)

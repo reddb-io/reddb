@@ -1,22 +1,18 @@
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
-
 const host = process.argv[2] ?? '127.0.0.1'
 const port = Number(process.argv[3] ?? 15050)
 const httpBase = `http://${host}:15000`
 const durSecs = Number(process.argv[4] ?? 600)
-
 const PUTS_PER_CONNECTION = 40
 const CONNECTION_DELAY_MS = 150
 const KEY = "stg:api-queue-worker:organization-usage-delivery"
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-
 async function healthReady() {
   try {
     const res = await fetch(`${httpBase}/health/ready`, { signal: AbortSignal.timeout(4000) })
     return { status: res.status, body: (await res.text()).slice(0, 160) }
   } catch (e) { return { status: 'ERR', body: String(e).slice(0, 100) } }
 }
-
 async function workerWorker(id, stats) {
   let client
   try { client = await connectRedwire({ host, port, clientName: `w${id}` }) }
@@ -34,7 +30,6 @@ async function workerWorker(id, stats) {
     stats.cleanClose++; client.socket.end()
   } catch (e) { stats.errors++; try { client.socket.destroy() } catch {} }
 }
-
 const stats = { puts: 0, errors: 0, abruptDrops: 0, cleanClose: 0, connectFails: 0, putMs: [] }
 console.log(`repro: ${durSecs}s contra ${host}:${port}`)
 const start = Date.now(); let seq = 0

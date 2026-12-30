@@ -7,13 +7,10 @@ Run after `maturin develop`:
     # or, with no pytest:
     python tests/test_smoke.py
 """
-
 import sys
 import tempfile
 from pathlib import Path
-
 import reddb
-
 def test_version_reports_module_version():
     db = reddb.connect("memory://")
     try:
@@ -23,31 +20,25 @@ def test_version_reports_module_version():
         assert isinstance(v["version"], str)
     finally:
         db.close()
-
 def test_health_returns_ok_true():
     with reddb.connect("memory://") as db:
         h = db.health()
         assert h["ok"] is True
         assert "version" in h
-
 def test_insert_then_query_round_trip():
     with reddb.connect("memory://") as db:
         ins = db.insert("users", {"name": "Alice", "age": 30})
         assert ins["affected"] == 1
         assert int(ins["id"]) > 0
-
         ins2 = db.insert("users", {"name": "Bob", "age": 25})
         assert ins2["affected"] == 1
         assert int(ins2["id"]) > int(ins["id"])
-
         result = db.query("SELECT * FROM users")
         assert result["statement"] == "select"
         assert isinstance(result["rows"], list)
         assert len(result["rows"]) == 2
-
         names = sorted(row["name"] for row in result["rows"])
         assert names == ["Alice", "Bob"]
-
 def test_parameterized_query_round_trip():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE params (id INTEGER, name TEXT)")
@@ -55,23 +46,18 @@ def test_parameterized_query_round_trip():
         rows = db.query("SELECT name FROM params WHERE id = $1", 7)["rows"]
         assert len(rows) == 1
         assert rows[0]["name"] == "Ada"
-
 def test_single_file_reopens_with_committed_data():
     with tempfile.TemporaryDirectory(prefix="reddb-python-") as directory:
         path = Path(directory) / "driver-contract.rdb"
         uri = f"file://{path}"
-
         with reddb.connect(uri) as first:
             first.query("CREATE TABLE durable_items (id INTEGER, name TEXT)")
             first.query("INSERT INTO durable_items (id, name) VALUES (1, 'persisted')")
-
         with reddb.connect(uri) as second:
             rows = second.query("SELECT name FROM durable_items WHERE id = 1")["rows"]
             assert len(rows) == 1
             assert rows[0]["name"] == "persisted"
-
         assert list(Path(directory).iterdir()) == [path]
-
 def test_bulk_insert_returns_total_affected():
     with reddb.connect("memory://") as db:
         n = db.bulk_insert(
@@ -81,7 +67,6 @@ def test_bulk_insert_returns_total_affected():
         assert n["affected"] == 3
         rows = db.query("SELECT * FROM items")["rows"]
         assert len(rows) == 3
-
 def test_query_error_raises_value_error():
     with reddb.connect("memory://") as db:
         try:
@@ -90,7 +75,6 @@ def test_query_error_raises_value_error():
             assert "QUERY_ERROR" in str(e)
         else:
             raise AssertionError("expected ValueError")
-
 def test_unsupported_scheme_raises():
     try:
         reddb.connect("mongodb://localhost")
@@ -98,7 +82,6 @@ def test_unsupported_scheme_raises():
         assert "UNSUPPORTED_SCHEME" in str(e)
     else:
         raise AssertionError("expected ValueError")
-
 def test_grpc_uri_fails_when_no_server_is_running():
     try:
         reddb.connect("grpc://127.0.0.1:1")
@@ -106,7 +89,6 @@ def test_grpc_uri_fails_when_no_server_is_running():
         assert "IO_ERROR" in str(e) or "grpc connect failed" in str(e)
     else:
         raise AssertionError("expected ValueError")
-
 def test_calls_after_close_raise_client_closed():
     db = reddb.connect("memory://")
     db.close()
@@ -116,7 +98,6 @@ def test_calls_after_close_raise_client_closed():
         assert "CLIENT_CLOSED" in str(e)
     else:
         raise AssertionError("expected ValueError")
-
 def test_field_value_types_are_validated():
     with reddb.connect("memory://") as db:
         try:
@@ -125,13 +106,11 @@ def test_field_value_types_are_validated():
             assert "INVALID_PARAMS" in str(e)
         else:
             raise AssertionError("expected ValueError")
-
 def test_legacy_classes_are_still_exported():
     assert hasattr(reddb, "legacy_grpc_connect")
     assert hasattr(reddb, "wire_connect")
     assert hasattr(reddb, "Connection")
     assert hasattr(reddb, "WireConnection")
-
 if __name__ == "__main__":
     tests = [
         ("version_reports_module_version", test_version_reports_module_version),

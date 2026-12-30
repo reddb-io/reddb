@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"context"
 	"encoding/binary"
@@ -8,7 +7,6 @@ import (
 	"errors"
 	"testing"
 )
-
 func TestEncodeTypedInsertMatchesRustGoldenBytes(t *testing.T) {
 	payload, err := EncodeTypedInsert("users", []Field{
 		{Name: "name", Value: "Ada"},
@@ -22,11 +20,9 @@ func TestEncodeTypedInsertMatchesRustGoldenBytes(t *testing.T) {
 		t.Fatalf("payload bytes\n got: %s\nwant: %s", got, want)
 	}
 }
-
 func TestTypedInsertRoundTrip(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -41,7 +37,6 @@ func TestTypedInsertRoundTrip(t *testing.T) {
 			"session_id": "typed", "features": float64(FeatureTypedMutations),
 		})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-
 		request := srv.readFrame()
 		if request.Kind != KindTypedInsert {
 			t.Errorf("expected TypedInsert (0x33), got 0x%02x", request.Kind)
@@ -66,7 +61,6 @@ func TestTypedInsertRoundTrip(t *testing.T) {
 			[]byte(`{"affected":1,"ids":["9007199254740993"]}`),
 		))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
@@ -85,11 +79,9 @@ func TestTypedInsertRoundTrip(t *testing.T) {
 		t.Fatalf("result = %#v", result)
 	}
 }
-
 func TestTypedInsertRequiresNegotiatedFeature(t *testing.T) {
 	srv, cli := newFakeServerPair(t)
 	defer srv.close()
-
 	srv.wg.Add(1)
 	go func() {
 		defer srv.wg.Done()
@@ -100,7 +92,6 @@ func TestTypedInsertRequiresNegotiatedFeature(t *testing.T) {
 		_ = srv.readFrame()
 		ok, _ := json.Marshal(map[string]any{"session_id": "old"})
 		srv.writeFrame(NewFrame(KindAuthOk, 1, ok))
-
 		ping := srv.readFrame()
 		if ping.Kind != KindPing {
 			t.Errorf("typed insert wrote a frame before feature check: 0x%02x", ping.Kind)
@@ -108,7 +99,6 @@ func TestTypedInsertRequiresNegotiatedFeature(t *testing.T) {
 		}
 		srv.writeFrame(NewFrame(KindPong, ping.CorrelationID, nil))
 	}()
-
 	c, err := connectViaPipe(t, cli, ConnOptions{Auth: AuthCreds{Method: AuthAnonymous}})
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
@@ -121,7 +111,6 @@ func TestTypedInsertRequiresNegotiatedFeature(t *testing.T) {
 		t.Fatalf("connection should remain usable: %v", err)
 	}
 }
-
 func TestEncodeTypedInsertRejectsAmbiguousFields(t *testing.T) {
 	_, err := EncodeTypedInsert("users", []Field{
 		{Name: "id", Value: 1},

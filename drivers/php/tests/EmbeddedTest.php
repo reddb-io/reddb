@@ -1,13 +1,9 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Tests;
-
 use PHPUnit\Framework\TestCase;
 use Reddb\Reddb;
 use Reddb\RedDBException\EngineError;
-
 final class EmbeddedTest extends TestCase
 {
     protected function setUp(): void
@@ -16,7 +12,6 @@ final class EmbeddedTest extends TestCase
             $this->markTestSkipped('REDDB_EMBEDDED_SMOKE=1 not set');
         }
     }
-
     public function test_memory_and_single_file_journey(): void
     {
         $memory = Reddb::connect('memory://');
@@ -27,7 +22,6 @@ final class EmbeddedTest extends TestCase
             $memory->query('SELECT name FROM php_embedded WHERE id = $1', [7]),
         );
         $memory->close();
-
         $directory = sys_get_temp_dir() . '/reddb-php-' . bin2hex(random_bytes(8));
         self::assertTrue(mkdir($directory));
         $database = $directory . '/driver-contract.rdb';
@@ -38,7 +32,6 @@ final class EmbeddedTest extends TestCase
             $first->query("INSERT INTO durable (id, name) VALUES (1, 'persisted')");
             $this->expectExceptionForSecondWriter($uri);
             $first->close();
-
             $reopened = Reddb::connect($uri);
             self::assertStringContainsString(
                 'persisted',
@@ -51,7 +44,6 @@ final class EmbeddedTest extends TestCase
             if (is_dir($directory)) rmdir($directory);
         }
     }
-
     private function expectExceptionForSecondWriter(string $uri): void
     {
         try {

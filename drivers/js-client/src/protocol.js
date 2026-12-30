@@ -1,11 +1,8 @@
 import { RedDBError } from './core/errors.js'
-
 export { RedDBError }
-
 const NEWLINE = 0x0a // '\n'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8')
-
 export class RpcClient {
   constructor(child) {
     this.child = child
@@ -15,7 +12,6 @@ export class RpcClient {
     this.closeReason = null
     this.readerPromise = this.#readLoop()
   }
-
   call(method, params = {}) {
     if (this.closed) {
       return Promise.reject(
@@ -32,7 +28,6 @@ export class RpcClient {
       })
     })
   }
-
   async close() {
     if (this.closed) return
     try {
@@ -46,7 +41,6 @@ export class RpcClient {
     }
     await this.child.wait()
   }
-
   async #readLoop() {
     let buffer = new Uint8Array(0)
     try {
@@ -55,7 +49,6 @@ export class RpcClient {
         merged.set(buffer, 0)
         merged.set(chunk, buffer.length)
         buffer = merged
-
         let start = 0
         for (let i = 0; i < buffer.length; i++) {
           if (buffer[i] === NEWLINE) {
@@ -74,7 +67,6 @@ export class RpcClient {
     }
     this.#shutdown('server stdout closed')
   }
-
   #dispatchLine(line) {
     if (!line.trim()) return
     let envelope
@@ -105,7 +97,6 @@ export class RpcClient {
       pending.resolve(envelope.result)
     }
   }
-
   #shutdown(reason) {
     if (this.closed) return
     this.closed = true

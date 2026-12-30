@@ -1,18 +1,7 @@
 <?php
-/**
- * Parameter value codec for RedWire `QueryWithParams` frames.
- *
- * Mirrors `reddb_wire::value` and the JS / Go driver codecs: every parameter
- * is encoded as one tag byte followed by either a fixed-width scalar or a
- * little-endian length prefix.
- */
-
 declare(strict_types=1);
-
 namespace Reddb\Redwire;
-
 use Reddb\Value;
-
 final class ValueCodec
 {
     public const TAG_NULL = 0x00;
@@ -25,10 +14,8 @@ final class ValueCodec
     public const TAG_JSON = 0x07;
     public const TAG_TIMESTAMP = 0x08;
     public const TAG_UUID = 0x09;
-
     public const MAX_PARAM_COUNT = 65_536;
     public const MAX_VALUE_PAYLOAD_LEN = Frame::MAX_FRAME_SIZE;
-
     public static function encodeQueryWithParams(string $sql, array $params): string
     {
         if (count($params) > self::MAX_PARAM_COUNT) {
@@ -42,7 +29,6 @@ final class ValueCodec
                 "sql_len {$sqlLen} > " . self::MAX_VALUE_PAYLOAD_LEN
             );
         }
-
         $out = pack('V', $sqlLen) . $sql . pack('V', count($params));
         foreach ($params as $i => $param) {
             try {
@@ -57,7 +43,6 @@ final class ValueCodec
         }
         return $out;
     }
-
     public static function encodeValue(mixed $value): string
     {
         if ($value instanceof Value) {
@@ -90,11 +75,8 @@ final class ValueCodec
         if (is_object($value)) {
             return self::encodeLenPrefixed(self::TAG_JSON, self::canonicalJson($value));
         }
-
         throw new \InvalidArgumentException('unsupported param type ' . get_debug_type($value));
     }
-
-    /** @return array<int,mixed> */
     public static function toHttpParams(array $params): array
     {
         $out = [];
@@ -111,7 +93,6 @@ final class ValueCodec
         }
         return $out;
     }
-
     private static function encodeWrapped(Value $value): string
     {
         return match ($value->kind) {
@@ -122,7 +103,6 @@ final class ValueCodec
             default => throw new \InvalidArgumentException("unknown Value wrapper '{$value->kind}'"),
         };
     }
-
     private static function toHttpParam(mixed $value): mixed
     {
         if ($value instanceof Value) {
@@ -148,7 +128,6 @@ final class ValueCodec
         }
         throw new \InvalidArgumentException('unsupported param type ' . get_debug_type($value));
     }
-
     private static function encodeLenPrefixed(int $tag, string $bytes): string
     {
         $len = strlen($bytes);
@@ -159,8 +138,6 @@ final class ValueCodec
         }
         return chr($tag) . pack('V', $len) . $bytes;
     }
-
-    /** @param array<int,int|float> $values */
     private static function encodeVector(array $values): string
     {
         $bytes = count($values) * 4;
@@ -175,7 +152,6 @@ final class ValueCodec
         }
         return $out;
     }
-
     private static function packI64(int $value): string
     {
         $out = '';
@@ -184,7 +160,6 @@ final class ValueCodec
         }
         return $out;
     }
-
     private static function parseUuid(string $uuid): string
     {
         $hex = str_replace('-', '', strtolower($uuid));
@@ -197,7 +172,6 @@ final class ValueCodec
         }
         return $bytes;
     }
-
     private static function formatUuid(string $bytes): string
     {
         $hex = bin2hex($bytes);
@@ -207,7 +181,6 @@ final class ValueCodec
             . substr($hex, 16, 4) . '-'
             . substr($hex, 20, 12);
     }
-
     private static function canonicalJson(mixed $value): string
     {
         return json_encode(
@@ -215,7 +188,6 @@ final class ValueCodec
             JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
         );
     }
-
     private static function canonicalize(mixed $value): mixed
     {
         if ($value instanceof Value) {
@@ -246,8 +218,6 @@ final class ValueCodec
         }
         throw new \InvalidArgumentException('unsupported JSON param type ' . get_debug_type($value));
     }
-
-    /** @param array<mixed> $value */
     private static function isNumericList(array $value): bool
     {
         if (!array_is_list($value)) {
@@ -260,7 +230,6 @@ final class ValueCodec
         }
         return true;
     }
-
     private static function expectString(mixed $value, string $label): string
     {
         if (!is_string($value)) {
@@ -268,7 +237,6 @@ final class ValueCodec
         }
         return $value;
     }
-
     private static function expectInt(mixed $value, string $label): int
     {
         if (!is_int($value)) {

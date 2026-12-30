@@ -1,5 +1,4 @@
 package main
-
 import (
 	"context"
 	"encoding/json"
@@ -10,11 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
-
 func netbirdPeerDatabase(t *testing.T) (context.Context, *pgx.Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -48,7 +45,6 @@ func netbirdPeerDatabase(t *testing.T) (context.Context, *pgx.Conn) {
 	}
 	return ctx, conn
 }
-
 func TestNetBirdReadOnlySnapshot(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	writer, err := pgx.ConnectConfig(ctx, conn.Config())
@@ -56,7 +52,6 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close(ctx)
-
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +84,6 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-
 	tx, err = conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +106,6 @@ func TestNetBirdReadOnlySnapshot(t *testing.T) {
 		t.Fatalf("write after rollback: %v", err)
 	}
 }
-
 func TestNetBirdNetworkMapGroups(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	for _, statement := range []string{
@@ -191,7 +184,6 @@ func TestNetBirdNetworkMapGroups(t *testing.T) {
 	defer tx.Rollback(ctx)
 	assertPeers([]string{"peer,2", "peer-1", "peer-3"})
 }
-
 func TestNetBirdNetworkMapRouters(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	for _, statement := range []string{
@@ -212,7 +204,6 @@ func TestNetBirdNetworkMapRouters(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
 	const query = `SELECT public_id, peer, network_id, masquerade, metric, enabled, peer_groups, (
 		SELECT array_agg(gp.peer_id) FROM nb_router_group_peers gp
 		WHERE gp.account_id=$1 AND gp.group_id IN (SELECT json_array_elements_text(peer_groups::json))
@@ -227,7 +218,6 @@ func TestNetBirdNetworkMapRouters(t *testing.T) {
 		PeerGroups     *string
 		PeersViaGroups []string
 	}
-
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +254,6 @@ func TestNetBirdNetworkMapRouters(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
 func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	for _, statement := range []string{
@@ -282,7 +271,6 @@ func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
 	const users = `SELECT id, ARRAY (SELECT json_array_elements_text(auto_groups::json)) AS auto_groups
 		FROM nb_allowed_users WHERE account_id=$1 AND NOT blocked AND NOT is_service_user ORDER BY id DESC`
 	rows, err := conn.Query(ctx, users, "account")
@@ -306,7 +294,6 @@ func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
 	if rows.Next() || rows.Err() != nil {
 		t.Fatalf("unexpected allowed user row: %v", rows.Err())
 	}
-
 	const services = `SELECT enabled, private,
 		ARRAY (SELECT json_array_elements_text(access_groups::json)) AS access_groups, proxy_cluster, domain
 		FROM nb_map_services WHERE account_id=$1`
@@ -319,7 +306,6 @@ func TestNetBirdNetworkMapJSONGroupArrays(t *testing.T) {
 		t.Fatalf("service = %v %v %v %q %q: %v", enabled, private, groups, proxy, domain, err)
 	}
 }
-
 func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	for _, table := range []struct {
@@ -349,7 +335,6 @@ func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-
 	const query = `
 	select t.target_id
 	from targets as t
@@ -383,7 +368,6 @@ func TestNetBirdProxyTargetedDomainResources(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
 func TestNetBirdPeerSession(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	const upsert = `WITH incoming (peer_id, account_id, instance_id, session_started_at) AS
@@ -419,7 +403,6 @@ func TestNetBirdPeerSession(t *testing.T) {
 	if instance != "new" || session != 200 || time.Since(lastSeen) > time.Minute {
 		t.Fatalf("stored session: %s, %d, %s", instance, session, lastSeen)
 	}
-
 	batch := strings.Replace(upsert, "CAST($4 AS BIGINT)))", "CAST($4 AS BIGINT)), (CAST($5 AS TEXT), CAST($6 AS TEXT), CAST($7 AS TEXT), CAST($8 AS BIGINT)))", 1)
 	batch = strings.Replace(batch, "session_started_at < excluded", "session_started_at <= excluded", 1)
 	tag, err := conn.Exec(ctx, batch, "peer-1", "account", "reconnected", int64(200), "peer-2", "account", "second", int64(100))
@@ -439,7 +422,6 @@ func TestNetBirdPeerSession(t *testing.T) {
 			t.Fatalf("stored session for %s: %q, %d, %v", tc.peer, instance, session, err)
 		}
 	}
-
 	other, err := pgx.ConnectConfig(ctx, conn.Config())
 	if err != nil {
 		t.Fatal(err)
@@ -462,7 +444,6 @@ func TestNetBirdPeerSession(t *testing.T) {
 		t.Fatalf("concurrent upserts stored %q, %d, %v", instance, session, err)
 	}
 }
-
 func TestNetBirdInstanceHeartbeat(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	if _, err := conn.Exec(ctx, "INSERT INTO nb_management_instances (id,last_seen) VALUES ('live',CURRENT_TIMESTAMP),('expired',$1)", time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
@@ -479,7 +460,6 @@ func TestNetBirdInstanceHeartbeat(t *testing.T) {
 		}
 	}
 }
-
 func TestNetBirdOrphanInstances(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	const orphanQuery = `WITH RECURSIVE ids(id) AS (
@@ -512,7 +492,6 @@ func TestNetBirdOrphanInstances(t *testing.T) {
 	}
 	check([]string{"a", "z"})
 }
-
 func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
 	ctx, conn := netbirdPeerDatabase(t)
 	for _, sql := range []string{
@@ -528,7 +507,6 @@ func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(ctx)
-
 	const q = `SELECT nb_peers.*, pc.session_started_at AS conn_session_started_at,
 		pc.last_seen AS conn_last_seen, mi.last_seen AS conn_instance_last_seen
 		FROM nb_peers LEFT JOIN nb_peer_connections pc ON pc.peer_id = nb_peers.id
@@ -560,7 +538,6 @@ func TestNetBirdPeerReadLocksOnlyPeer(t *testing.T) {
 	if id != "peer-1" || account != "account" || session != 200 || lastSeen.IsZero() || heartbeat.IsZero() {
 		t.Fatalf("locked peer: %s %s %d %s %s", id, account, session, lastSeen, heartbeat)
 	}
-
 	other, err := pgx.ConnectConfig(ctx, conn.Config())
 	if err != nil {
 		t.Fatal(err)

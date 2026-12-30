@@ -1,7 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { createServer } from 'node:net'
 import { connect, RedDBError } from './index'
-
 const queries: number[] = []
 const server = createServer((socket) => {
   socket.setTimeout(5_000, () => socket.destroy())

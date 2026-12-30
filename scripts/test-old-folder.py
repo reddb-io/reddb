@@ -22,7 +22,6 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-
 OLD = {
     "v1.51.5": "db1e70dfe5d51bef4428c0e4802db27c4eee0dde40f6bb098fccf4b2a96ca4c1",
     "v1.61.15": "6323d2283983e1be2090329474d577f120b57619670a50a24cbbe33a4aee7098",
@@ -95,16 +94,13 @@ CHECKS = [
 SKETCHES = {"visitors", "empty_visitors", "hits", "seen", "gone"}
 RUNNING = []
 atexit.register(lambda: [p.kill() for p in RUNNING if p.poll() is None])
-
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 class Server:
     """A server without login, or one with a vault if `vault` is a folder for
     its certificate and passwords."""
-
     def __init__(self, red, folder, *flags, wait=True, vault=None):
         self.port = free_port()
         self.headers = {"content-type": "application/json"}
@@ -135,7 +131,6 @@ class Server:
             session = self.post("/auth/login", {
                 "username": "customer", "password": password.read_text()})
             self.headers["authorization"] = f"Bearer {session['token']}"
-
     def wait_ready(self):
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
@@ -147,10 +142,8 @@ class Server:
             except (OSError, urllib.error.URLError):
                 time.sleep(0.05)
         return False
-
     def tail(self):
         return self.log.read_text(errors="replace")[-1500:]
-
     def post(self, path, body):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", json.dumps(body).encode(), self.headers)
@@ -159,7 +152,6 @@ class Server:
                 return json.load(reply)
         except urllib.error.HTTPError as error:
             raise AssertionError(f"{path}: {error.code} {error.read()[:400]!r}") from None
-
     def query(self, sql):
         try:
             body = self.post("/query", {"query": sql})
@@ -167,15 +159,12 @@ class Server:
             raise AssertionError(f"{sql}: {error}") from None
         assert body.get("ok", True), f"{sql}: {body}"
         return [record.get("values", {}) for record in body["result"]["records"]]
-
     def stop(self, kill=False):
         if self.process.poll() is None:
             self.process.kill() if kill else self.process.terminate()
         return self.process.wait(timeout=60)
-
 def answers(server, checks):
     return {sql: server.query(sql) for sql in checks}
-
 def compare(name, expected, server):
     assert server.ready, f"{name}: no start\n{server.tail()}"
     found = answers(server, expected)
@@ -183,18 +172,15 @@ def compare(name, expected, server):
     assert not wrong, f"{name}: " + "".join(
         f"\n  {sql}\n    old {old}\n    new {new}" for sql, (old, new) in wrong.items())
     print("ok", name, flush=True)
-
 def data_files(folder):
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
             for path in folder.glob("data.rdb*") if path.is_file() and path.suffix != ".warmup"}
-
 def download(release):
     url = f"https://github.com/reddb-io/reddb/releases/download/{release}/red-linux-x86_64-static"
     with urllib.request.urlopen(url, timeout=300) as reply:
         binary = reply.read()
     assert hashlib.sha256(binary).hexdigest() == OLD[release], f"{release}: other SHA-256"
     return binary
-
 def write_fixture(red, folder, flags, kill):
     folder.mkdir()
     server = Server(red, folder, *flags)
@@ -227,20 +213,17 @@ def write_fixture(red, folder, flags, kill):
     for sql in ("HLL COUNT visitors", "SKETCH COUNT hits 'about'"):
         print(f"{folder.name}: {sql}: {expected[sql]}")
     return expected
-
 def check_moved(name, server):
     """The old collections are gone, and the sketches still count."""
     collections = {row["name"] for row in server.query("SHOW COLLECTIONS")}
     assert not collections & SKETCHES, f"{name}: still a collection: {collections & SKETCHES}"
     listed = {row["name"] for row in server.query("SELECT name FROM red.sketches")}
     assert listed == SKETCHES - {"gone"}, f"{name}: red.sketches has {listed}"
-
 def check_upgrade(new, source, flags, expected, work, label):
     def copy(name):
         folder = work / f"{source.name}-{name}"
         shutil.copytree(source, folder)
         return folder
-
     folder = copy("start")
     started = time.monotonic()
     server = Server(new, folder, *flags)
@@ -259,14 +242,12 @@ def check_upgrade(new, source, flags, expected, work, label):
         assert new_count == old + 1, f"{label}: {sql}: {old} -> {new_count}"
     server.stop()
     print("ok", f"{label}: new values are added to the old ones", flush=True)
-
     folder = copy("read-only")
     before = data_files(folder)
     server = Server(new, folder, *flags, "--read-only")
     compare(f"{label}: read-only", expected, server)
     server.stop()
     assert data_files(folder) == before, f"{label}: a read-only start changed the data"
-
     for part in (0.2, 0.4, 0.6, 0.8, 0.95):
         folder = copy(f"kill-{part}")
         server = Server(new, folder, *flags, wait=False)
@@ -276,7 +257,6 @@ def check_upgrade(new, source, flags, expected, work, label):
         compare(f"{label}: killed after {part:.0%} of the first start", expected, server)
         check_moved(label, server)
         server.stop()
-
 def check_vault(old, new, work, release):
     """A first boot with a vault and the cloud preset, and one small HLL."""
     folder, vault = work / f"{release}-vault", work / f"{release}-vault-secrets"
@@ -294,7 +274,6 @@ def check_vault(old, new, work, release):
         assert info[0].get("precision") == 6, f"{release}, vault, {name}: {info}"
         assert server.stop() == 0, server.tail()
         print("ok", f"{release}, vault: {name}", flush=True)
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -325,6 +304,5 @@ def main():
                     print("FAIL", label, error, flush=True)
                     failures.append(label)
     raise SystemExit(f"failed: {'; '.join(failures)}" if failures else 0)
-
 if __name__ == "__main__":
     main()

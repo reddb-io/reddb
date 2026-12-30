@@ -3,11 +3,9 @@ import assert from 'node:assert/strict'
 import * as zlib from 'node:zlib'
 import * as core from '../src/redwire-core.js'
 import { countFrameCopies, openFrameReader } from './fixtures/frame-reader.mjs'
-
 const frame = (value, size = 32) => core.encodeFrame(
   core.MessageKind.Result, BigInt(value), new Uint8Array(size).fill(value), 0, value,
 )
-
 test('frame reader preserves every header/payload split and nonzero view offsets', async () => {
   const { socket, reader } = await openFrameReader(core)
   const bytes = frame(7)
@@ -21,7 +19,6 @@ test('frame reader preserves every header/payload split and nonzero view offsets
     assert.deepEqual(await pending, core.decodeFrame(bytes))
   }
 })
-
 test('length and payload decode across single-byte chunks', async () => {
   const { socket, reader } = await openFrameReader(core)
   for (let value = 1; value <= 3; value++) {
@@ -33,7 +30,6 @@ test('length and payload decode across single-byte chunks', async () => {
     assert.deepEqual(await pending, core.decodeFrame(bytes))
   }
 })
-
 test('a large fragmented frame copies the payload once into its own buffer', async () => {
   const { socket, reader } = await openFrameReader(core)
   const bytes = frame(1, 1024 * 1024 - 16)
@@ -50,7 +46,6 @@ test('a large fragmented frame copies the payload once into its own buffer', asy
   assert.equal(received.payload.buffer.byteLength, received.payload.length)
   assert.ok(copiedBytes <= bytes.length, `copied ${copiedBytes} bytes for ${bytes.length} bytes`)
 })
-
 test('a split header and an empty payload leave the next coalesced frame intact', async () => {
   const { socket, reader } = await openFrameReader(core)
   const empty = frame(2, 0)
@@ -60,7 +55,6 @@ test('a split header and an empty payload leave the next coalesced frame intact'
   socket.emit('data', Buffer.concat([empty.subarray(3), next]))
   assert.deepEqual(await Promise.all(pending), [core.decodeFrame(empty), core.decodeFrame(next)])
 })
-
 test('a maximum-size fragmented frame consumes exactly its bytes before the next frame', async () => {
   const { socket, reader } = await openFrameReader(core)
   const size = 16 * 1024 * 1024
@@ -79,7 +73,6 @@ test('a maximum-size fragmented frame consumes exactly its bytes before the next
   assert.deepEqual(second, core.decodeFrame(next))
   assert.ok(copied <= size + next.length - 16)
 })
-
 test('coalesced Buffer frames retain payload ownership and an incomplete trailing frame', async () => {
   const { socket, reader } = await openFrameReader(core)
   const first = frame(1)
@@ -96,7 +89,6 @@ test('coalesced Buffer frames retain payload ownership and an incomplete trailin
   combined.fill(0)
   assert.deepEqual(received, [core.decodeFrame(first), core.decodeFrame(second)])
 })
-
 test('buffered frames drain in order when their consumer is paused', async () => {
   const { socket, reader } = await openFrameReader(core)
   for (let i = 0; i < 2048; i++) socket.emit('data', frame(i % 200))
@@ -106,7 +98,6 @@ test('buffered frames drain in order when their consumer is paused', async () =>
   }
   await assert.rejects(reader.next(), { code: 'CONNECTION_CLOSED' })
 })
-
 test('invalid lengths and flags reject all waiting reads and future reads', { timeout: 5000 }, async () => {
   for (const length of [0, 15, 16 * 1024 * 1024 + 1, 0xffffffff, null]) {
     const { socket, reader } = await openFrameReader(core)
@@ -120,7 +111,6 @@ test('invalid lengths and flags reject all waiting reads and future reads', { ti
     await assert.rejects(reader.next(), { code })
   }
 })
-
 test('EOF rejects partial headers and partial payloads without leaving a read pending', { timeout: 5000 }, async () => {
   for (const event of ['end', 'close']) {
     for (const length of [1, 15, 16, 47]) {
@@ -133,7 +123,6 @@ test('EOF rejects partial headers and partial payloads without leaving a read pe
     }
   }
 })
-
 test('socket errors reject pending and future reads', { timeout: 5000 }, async () => {
   const { socket, reader } = await openFrameReader(core)
   const error = new Error('probe socket failed')
@@ -143,7 +132,6 @@ test('socket errors reject pending and future reads', { timeout: 5000 }, async (
   await Promise.all(reads)
   await assert.rejects(reader.next(), error)
 })
-
 test('compressed input preserves the missing-provider error', async () => {
   const { socket, reader } = await openFrameReader(core)
   const bytes = frame(1)
@@ -152,7 +140,6 @@ test('compressed input preserves the missing-provider error', async () => {
   socket.emit('data', bytes)
   await pending
 })
-
 test('fragmented compressed frames preserve decoded payloads', async (context) => {
   if (typeof zlib.zstdCompressSync !== 'function') { context.skip('Native zstd unavailable'); return }
   core.setZstdProvider(zlib)

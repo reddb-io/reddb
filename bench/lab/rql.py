@@ -4,10 +4,7 @@ import csv
 import json
 import math
 from pathlib import Path
-
 COUNTERS = ("allocs", "reallocs", "requested_bytes")
-
-
 def index(report):
     result = {}
     fields = COUNTERS if report["check"] else (*COUNTERS, "median_ns")
@@ -33,8 +30,6 @@ def index(report):
     if not result:
         raise ValueError("No RQL results")
     return result
-
-
 def compare(a, b, control=None):
     if control is not None and control["revision"] != a["revision"]:
         raise ValueError("The control must repeat the baseline revision")
@@ -55,8 +50,6 @@ def compare(a, b, control=None):
                 right[key][field] - value,
                 repeat[key][field] - value if repeat else "",
             )
-
-
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("base", type=Path)
@@ -95,7 +88,5 @@ def main():
             ]
         )
         writer.writerows(rows)
-
-
 if __name__ == "__main__":
     main()

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Package a release-profile qualifier without running it or accessing a database."""
-
 import argparse
 import hashlib
 import json
@@ -8,8 +7,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-
-
 def prepare(messages, destination):
     candidates = []
     for line in messages.read_text().splitlines():
@@ -27,7 +24,6 @@ def prepare(messages, destination):
     profile = artifact["profile"]
     if profile["opt_level"] != "3" or profile["debug_assertions"]:
         raise RuntimeError("qualification requires release opt-level 3 without debug assertions")
-
     root = Path(__file__).resolve().parent.parent
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
     if not target.is_absolute():
@@ -42,7 +38,6 @@ def prepare(messages, destination):
     ).strip()
     if os.environ.get("GITHUB_SHA", commit) != commit:
         raise RuntimeError("checkout differs from the workflow source commit")
-
     destination.mkdir(parents=True, exist_ok=False)
     binary = destination / "qualifier"
     shutil.copyfile(executable, binary)
@@ -55,7 +50,6 @@ def prepare(messages, destination):
     )
     if required not in listing:
         raise RuntimeError("the executable lacks the real historical runtime qualification")
-
     compiler = subprocess.check_output(["rustc", "+1.95.0", "-vV"], text=True)
     host = next(line.removeprefix("host: ") for line in compiler.splitlines()
                 if line.startswith("host: "))
@@ -81,8 +75,6 @@ def prepare(messages, destination):
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (destination / "qualifier.sha256").write_text(digest + "  qualifier\n")
     print(json.dumps(manifest, indent=2))
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cargo-messages", type=Path, required=True)

@@ -9,7 +9,6 @@ import { connect } from '../src/index.js'
 import { connect as browserConnect } from '../src/index.browser.js'
 import { encodeFrame, decodeFrame, MessageKind as K } from '../src/redwire-core.js'
 import { REDWIRE_WS_SUBPROTOCOL } from '../src/redwire-ws.js'
-
 function integer(value, size) {
   const bytes = Buffer.alloc(size)
   if (size === 8) bytes.writeBigUInt64LE(BigInt(value))
@@ -37,7 +36,6 @@ function grpcMessage(bytes) {
   return Buffer.concat([header, bytes])
 }
 const result = (node) => ({ statement: 'select', columns: ['node'], records: [{ node }], affected: 0 })
-
 function wireSession(node, membership, calls, send) {
   let buffered = Buffer.alloc(0)
   let preface = false
@@ -83,7 +81,6 @@ function wireSession(node, membership, calls, send) {
     }
   }
 }
-
 function wsPacket(bytes, opcode = 2) {
   const header = Buffer.alloc(bytes.length < 126 ? 2 : 4)
   header[0] = 0x80 | opcode
@@ -91,7 +88,6 @@ function wsPacket(bytes, opcode = 2) {
   if (bytes.length >= 126) header.writeUInt16BE(bytes.length, 2)
   return Buffer.concat([header, bytes])
 }
-
 async function startNode(protocol, node, membership, calls) {
   let server
   if (protocol === 'grpc') {
@@ -175,7 +171,6 @@ async function startNode(protocol, node, membership, calls) {
     },
   }
 }
-
 for (const [protocol, factory, runtime] of [
   ['http', connect, 'Node'], ['grpc', connect, 'Node'], ['red', connect, 'Node'], ['ws', connect, 'Node'],
   ['http', browserConnect, 'browser'], ['ws', browserConnect, 'browser'],
@@ -211,7 +206,6 @@ for (const [protocol, factory, runtime] of [
     }
   })
 }
-
 async function startLoginServer() {
   const server = httpServer(async (request, response) => {
     for await (const _ of request) { /* drain */ }
@@ -226,7 +220,6 @@ async function startLoginServer() {
   login.close = () => new Promise((resolve) => server.close(resolve))
   return login
 }
-
 for (const [protocol, factory, runtime] of [
   ['http', connect, 'Node'], ['grpc', connect, 'Node'], ['red', connect, 'Node'], ['ws', connect, 'Node'],
   ['http', browserConnect, 'browser'], ['ws', browserConnect, 'browser'],

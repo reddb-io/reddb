@@ -1,7 +1,5 @@
 """Shared fixtures for the asyncio driver tests."""
-
 from __future__ import annotations
-
 import asyncio
 import os
 import subprocess
@@ -9,23 +7,17 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-
 import pytest
 import pytest_asyncio
-
 REPO_ROOT = Path(__file__).resolve().parents[3]
-
 def _maybe_skip_smoke():
     if os.environ.get("RED_SKIP_SMOKE") == "1":
         pytest.skip("RED_SKIP_SMOKE=1 set", allow_module_level=False)
-
 def _free_port() -> int:
     import socket as _s
-
     with _s.socket(_s.AF_INET, _s.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
     """Start ``red server --bind 127.0.0.1:<port> --path <db>`` when a
     prebuilt binary is on PATH or via ``$RED_BIN``. Skip otherwise —
@@ -54,7 +46,6 @@ def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
     )
     deadline = time.time() + 10
     import socket as _s
-
     while time.time() < deadline:
         if proc.poll() is not None:
             stderr = proc.stderr.read() if proc.stderr else b""
@@ -68,14 +59,12 @@ def _spawn_red_server(port: int, db_path: str) -> subprocess.Popen[bytes]:
                 time.sleep(0.1)
     proc.kill()
     pytest.skip("red server did not bind in time")
-
 @pytest_asyncio.fixture(scope="module")
 async def running_server() -> AsyncIterator[dict]:
     """Module-level fixture that brings up a `red` server on a free
     port. Yields ``{"host", "port", "http_port"}``. Skips when no
     binary can be found.
     """
-
     _maybe_skip_smoke()
     pre_host = os.environ.get("REDWIRE_TEST_HOST")
     pre_port = os.environ.get("REDWIRE_TEST_PORT")
@@ -88,10 +77,8 @@ async def running_server() -> AsyncIterator[dict]:
             "spawned": False,
         }
         return
-
     port = _free_port()
     import tempfile
-
     tmp = tempfile.TemporaryDirectory(prefix="reddb-asyncio-smoke-")
     db_path = os.path.join(tmp.name, "data.rdb")
     proc = _spawn_red_server(port, db_path)

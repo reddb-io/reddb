@@ -1,5 +1,4 @@
 package dev.reddb
-
 import com.fasterxml.jackson.databind.node.ObjectNode
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -8,7 +7,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.seconds
-
 public enum class ReadConsistency { STRONG, LOCAL, BOUNDED_STALENESS }
 public data class ReadOptions(val consistency: ReadConsistency, val maxLagMs: Long = 0) {
     init { require(maxLagMs >= 0) { "CONSISTENCY_UNSUPPORTED" } }
@@ -16,7 +14,6 @@ public data class ReadOptions(val consistency: ReadConsistency, val maxLagMs: Lo
 public interface TopologySource {
     public suspend fun topology(protocol: String): ObjectNode?
 }
-
 internal class RoutedConn(
     private val seed: String,
     initial: Conn,
@@ -35,7 +32,6 @@ internal class RoutedConn(
     @Volatile private var closed = false
     private var refreshAt = 0L
     private var next = 0L
-
     internal suspend fun initialize() { refresh() }
     private suspend fun endpoint(address: String): Conn {
         clients[address]?.let { return it }

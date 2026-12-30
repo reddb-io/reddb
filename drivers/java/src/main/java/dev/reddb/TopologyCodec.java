@@ -1,5 +1,4 @@
 package dev.reddb;
-
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -8,14 +7,11 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.CodingErrorAction;
-
-/** Translation of reddb-wire::topology, pinned by shared conformance fixtures. */
 public final class TopologyCodec {
     private TopologyCodec() {}
     public static final int KIND = 0x32;
     public static final int FEATURE = 2;
     private static final ObjectMapper JSON = new ObjectMapper();
-
     public static ObjectNode decode(byte[] bytes) {
         try {
             if (bytes.length < 5) throw new IllegalArgumentException("truncated topology");

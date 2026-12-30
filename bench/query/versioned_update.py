@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Checked versioned UPDATE benchmark over loopback HTTP with durable storage."""
-
 import argparse
 import concurrent.futures
 import contextlib
@@ -17,42 +16,33 @@ import sys
 import threading
 import time
 from pathlib import Path
-
 import psutil
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from compare import ProtocolError, RedClient, percentile
-
 TABLE = "update_bench"
 COLUMNS = "id,k1,k2,k3,k4,payload"
 MEMORY_BUDGET = "1GiB"
 CHECKPOINT_HANDLER_TIMEOUT_MS = 120_000
 REPORT = "versioned_update.json"
 PROBE_PREFIX = "versioned_update_probe "
-
 def query(client, sql):
     return client.request("POST", "/query", {"query": sql})
-
 def values(client, sql):
     return [record["values"] for record in query(client, sql)["result"]["records"]]
-
 def checked_write(client, sql, expected):
     result = query(client, sql)
     if result.get("affected_rows") != expected:
         raise ProtocolError(f"expected {expected} affected rows for {sql[:120]}: {result}")
-
 def first_row_rid(client):
     rows = query(client, f"SELECT id FROM {TABLE} WHERE id = 0")["result"]["records"]
     if len(rows) != 1 or rows[0]["values"] != {"id": 0}:
         raise AssertionError(f"expected exactly one visible row with id 0: {rows}")
     return rows[0]["meta"]["rid"]
-
 def connect(port):
     client = RedClient("127.0.0.1", port, TABLE)
     client.connection.sock.settimeout(300)
     client.connection.timeout = 300
     return client
-
 @contextlib.contextmanager
 def server(binary, folder, log_path, handler_timeout_ms=30_000):
     with socket.socket() as listener:
@@ -105,7 +95,6 @@ def server(binary, folder, log_path, handler_timeout_ms=30_000):
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=30)
-
 def expected_row(row_id, count, updated, changed):
     return {
         "id": row_id,
@@ -115,7 +104,6 @@ def expected_row(row_id, count, updated, changed):
         "k4": row_id * 7,
         "payload": int(not changed and row_id < updated),
     }
-
 def verify(client, count, updated, changed, indexes):
     actual = values(client, f"SELECT {COLUMNS} FROM {TABLE} ORDER BY id")
     if len(actual) != count:
@@ -137,7 +125,6 @@ def verify(client, count, updated, changed, indexes):
             raise AssertionError("secondary index range mismatch")
         if changed and values(client, f"SELECT id FROM {TABLE} WHERE k1 = 0"):
             raise AssertionError("retired secondary key is still visible")
-
 def seed(binary, folder, log, count):
     folder.mkdir()
     with server(binary, folder, log) as (client, _, _):
@@ -149,14 +136,12 @@ def seed(binary, folder, log, count):
             checked_write(client, f"INSERT INTO {TABLE} ({COLUMNS}) VALUES {rows}", last - first)
         verify(client, count, 0, False, 0)
         client.request("POST", "/checkpoint")
-
 def add_indexes(binary, folder, log, base, indexes):
     shutil.copytree(base, folder)
     with server(binary, folder, log) as (client, _, _):
         for index in range(1, indexes + 1):
             query(client, f"CREATE INDEX update_k{index} ON {TABLE} (k{index}) USING BTREE")
         client.request("POST", "/checkpoint")
-
 def read_continuously(port, count, stop, ready):
     client = connect(port)
     try:
@@ -171,13 +156,11 @@ def read_continuously(port, count, stop, ready):
         return completed
     finally:
         client.close()
-
 def process_peak(process, stop):
     peak = process.memory_info().rss
     while not stop.wait(0.02):
         peak = max(peak, process.memory_info().rss)
     return peak
-
 def measure(client, port, process, count, updated, batch, changed, reader, indexed_target):
     assignment = f"k1 = k1 + {count}" if changed else "payload = payload + 1"
     target, factor = ("k2", 3) if indexed_target else ("id", 1)
@@ -226,7 +209,6 @@ def measure(client, port, process, count, updated, batch, changed, reader, index
         "server_write_bytes": after_io.write_bytes - before_io.write_bytes,
         "reader_verified_queries": reads,
     }
-
 def read_probe(path, statements):
     entries = [
         json.loads(line.split(PROBE_PREFIX, 1)[1])
@@ -238,7 +220,6 @@ def read_probe(path, statements):
     if len(entries) != statements:
         raise RuntimeError(f"{path}: expected {statements} probe summaries, found {len(entries)}")
     return {field: sum(entry[field] for entry in entries) for field in entries[0]}
-
 def run_case(binary, fixture, log, recovery_log, args, indexes, profile, changed, reader):
     batch = args.updated if profile == "bulk" else args.batch
     folder = log.with_suffix("")
@@ -266,7 +247,6 @@ def run_case(binary, fixture, log, recovery_log, args, indexes, profile, changed
         return record
     finally:
         shutil.rmtree(folder)
-
 def cases(main_only):
     if main_only:
         return [(4, "batch", False, False)]
@@ -277,12 +257,10 @@ def cases(main_only):
         for changed in (False, True)
         if indexes or not changed
     ] + [(4, profile, False, True) for profile in ("batch", "bulk")]
-
 def ratio_interval(ratios):
     randomizer = random.Random(74)
     medians = sorted(statistics.median(randomizer.choices(ratios, k=len(ratios))) for _ in range(10000))
     return {"median": statistics.median(ratios), "bootstrap_95": [medians[250], medians[9749]]}
-
 def summarize(runs, paired):
     summary = {}
     for case, _, _, _ in runs:
@@ -304,13 +282,11 @@ def summarize(runs, paired):
                 for metric in metrics if all(row[metric] > 0 for row in reference.values())
             }
     return summary
-
 def engine(binary, revision):
     return {
         "revision": revision, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "version": subprocess.check_output([str(binary), "--version"], text=True).strip(),
     }
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", type=Path, required=True)
@@ -353,10 +329,8 @@ def main():
         "candidate": engine(candidate, args.candidate_revision) if candidate else None,
         "runs": [],
     }
-
     def save():
         (args.out / REPORT).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
     save()
     try:
         matrix = cases(args.main_only)
@@ -400,6 +374,5 @@ def main():
         raise
     finally:
         save()
-
 if __name__ == "__main__":
     main()

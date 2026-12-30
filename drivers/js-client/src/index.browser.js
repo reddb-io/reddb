@@ -18,7 +18,6 @@ import { HttpRpcClient } from './http.js'
 import { connectRedwireWs, REDWIRE_WS_PATH } from './redwire-ws.js'
 import { createSelectStream, createInputStream } from './streaming-web.js'
 import { connectRouted } from './core/routing.js'
-
 export { RedDBError, EmbeddedNotSupported, EMBEDDED_REJECTION_MESSAGE, isEmbeddedUri }
 export { RowReadable, RowWritable } from './streaming-web.js'
 export { CacheClient, ScopedCacheClient } from './cache.js'
@@ -37,9 +36,7 @@ export {
   hashShardKeyToRangeKey,
   HASH_SLOT_GOLDEN_VECTORS,
 } from './core/blake3.js'
-
 const WEB_STREAMING = { createSelectStream, createInputStream }
-
 function browserTransportError(scheme) {
   return new RedDBError(
     'BROWSER_TRANSPORT_UNSUPPORTED',
@@ -52,20 +49,15 @@ function browserTransportError(scheme) {
       + `in front of the server.`,
   )
 }
-
 export async function connect(uri, options = {}) {
   return connectRouted(uri, options, connectDirect)
 }
-
 async function connectDirect(uri, options = {}, discovery = false) {
   rejectEmbeddedUri(uri)
-
   const parsed = parseUri(uri, Boolean(options.tls))
-
   if (parsed.kind === 'embedded') {
     throw new EmbeddedNotSupported(uri)
   }
-
   if (parsed.kind === 'http' || parsed.kind === 'https') {
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
     const session = credentialsFor(parsed, options).session(() => `${baseUrl}/auth/login`)
@@ -78,7 +70,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(client)
     })
   }
-
   if (parsed.kind === 'redws' || parsed.kind === 'redwss') {
     const httpScheme = parsed.tls === false ? 'http' : 'https'
     const session = credentialsFor(parsed, options).session(() => `${httpScheme}://${parsed.host}:${parsed.port}/auth/login`)
@@ -96,7 +87,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(bindCredentials(client, session))
     })
   }
-
   if (
     parsed.kind === 'grpc'
     || parsed.kind === 'grpcs'
@@ -106,21 +96,17 @@ async function connectDirect(uri, options = {}, discovery = false) {
   ) {
     throw browserTransportError(parsed.kind)
   }
-
   throw new RedDBError(
     'UNSUPPORTED_KIND',
     `internal: parsed kind '${parsed.kind}' has no browser transport`,
   )
 }
-
 function credentialsFor(parsed, options) {
   return options[CREDENTIALS] ?? new CredentialPool(mergeAuthFromUri(parsed, options.auth))
 }
-
 export class RedDB extends CoreRedDB {
   constructor(client) {
     super(client, WEB_STREAMING)
   }
 }
-
 export { Collection }

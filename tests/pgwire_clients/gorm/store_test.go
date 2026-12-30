@@ -1,5 +1,4 @@
 package store_test
-
 import (
 	"context"
 	"errors"
@@ -17,7 +16,6 @@ import (
 	"testing"
 	"time"
 )
-
 func dsn(t *testing.T) string {
 	t.Helper()
 	raw := os.Getenv("REDDB_TEST_DSN")
@@ -27,14 +25,12 @@ func dsn(t *testing.T) string {
 	}
 	return raw
 }
-
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
 	}
 }
-
 func TestCachedInsertAcrossSavepoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -71,12 +67,10 @@ func TestCachedInsertAcrossSavepoint(t *testing.T) {
 	}
 	must(t, rows.Err())
 }
-
 type StoreRecord struct {
 	ID   string `gorm:"type:text;primaryKey"`
 	Name string `gorm:"type:text"`
 }
-
 func TestMigrateAndLock(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(dsn(t)), &gorm.Config{})
 	must(t, err)
@@ -126,7 +120,6 @@ func TestMigrateAndLock(t *testing.T) {
 		t.Fatal("lock owner update lost")
 	}
 }
-
 func TestApplicationTimestamps(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -152,7 +145,6 @@ func TestApplicationTimestamps(t *testing.T) {
 		t.Fatalf("updated timestamps: %v %v", got, changed)
 	}
 }
-
 func TestForeignKeyIntegrity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -203,7 +195,6 @@ func TestForeignKeyIntegrity(t *testing.T) {
 		checkViolation(<-deleted)
 	}
 }
-
 func TestDeleteCascade(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -252,7 +243,6 @@ func TestDeleteCascade(t *testing.T) {
 	count("cascade_child", 2)
 	count("cascade_leaf", 0)
 }
-
 func TestCurrentTimestampDefault(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -294,7 +284,6 @@ func TestCurrentTimestampDefault(t *testing.T) {
 		t.Fatalf("unexpected transaction defaults: %v", stamps)
 	}
 }
-
 func TestUpsertReturning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -323,9 +312,7 @@ func TestUpsertReturning(t *testing.T) {
 	if label != "second" {
 		t.Fatalf("stored label %q", label)
 	}
-
 }
-
 func TestStaleInstances(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -362,7 +349,6 @@ func TestStaleInstances(t *testing.T) {
 		}
 	}
 }
-
 func TestDeleteOrphanedConnections(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -409,7 +395,6 @@ func TestDeleteOrphanedConnections(t *testing.T) {
 	must(t, err)
 	check([]int32{1, 4})
 }
-
 func TestQualifiedProjection(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -432,7 +417,6 @@ func TestQualifiedProjection(t *testing.T) {
 		t.Fatalf("qualified projection: fields=%v values=%v", fields, values)
 	}
 }
-
 func TestLimitedDeleteSubquery(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -455,7 +439,6 @@ func TestLimitedDeleteSubquery(t *testing.T) {
 		t.Fatalf("remaining ids %v", ids)
 	}
 }
-
 func TestDistinctAccountsWithoutParent(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -485,7 +468,6 @@ func TestDistinctAccountsWithoutParent(t *testing.T) {
 	must(t, err)
 	read(nil)
 }
-
 func TestGroupByNameJoin(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -522,9 +504,7 @@ func TestGroupByNameJoin(t *testing.T) {
 	if !errors.As(err, &pgErr) || pgErr.Code != "42803" {
 		t.Fatalf("partial primary key grouping: %v", err)
 	}
-
 }
-
 func TestQualifiedJoinResultLabels(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -552,7 +532,6 @@ func TestQualifiedJoinResultLabels(t *testing.T) {
 		t.Fatalf("join fields=%v values=%v", fields, values)
 	}
 }
-
 func TestParameterizedMembership(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -586,7 +565,6 @@ func TestParameterizedMembership(t *testing.T) {
 		t.Fatalf("scoped membership deleted %d", tag.RowsAffected())
 	}
 }
-
 func TestEmptyWildcardSchema(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -608,7 +586,6 @@ func TestEmptyWildcardSchema(t *testing.T) {
 		rows.Close()
 	}
 }
-
 func TestMigrationCatalogExistence(t *testing.T) {
 	ctx := context.Background()
 	c, err := pgx.Connect(ctx, dsn(t))
@@ -640,14 +617,12 @@ func TestMigrationCatalogExistence(t *testing.T) {
 		}
 	}
 }
-
 type MigrationTypes struct {
 	ID      string  `gorm:"primaryKey"`
 	Token   string  `gorm:"type:varchar(255);unique"`
 	Payload string  `gorm:"type:json"`
 	Cost    float64 `gorm:"type:decimal(12,3)"`
 }
-
 func TestMigrationDeclaredTypes(t *testing.T) {
 	db, err := gorm.Open(postgres.Open(dsn(t)), &gorm.Config{})
 	must(t, err)
@@ -681,7 +656,6 @@ func TestMigrationDeclaredTypes(t *testing.T) {
 	}
 	must(t, db.AutoMigrate(&MigrationTypes{}))
 }
-
 func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 	ctx := context.Background()
 	conn, err := pgx.Connect(ctx, dsn(t))
@@ -709,7 +683,6 @@ func TestQualifiedWildcardAcrossLeftJoins(t *testing.T) {
 		}
 	}
 }
-
 func checkWildcardAcrossLeftJoins(t *testing.T, conn *pgx.Conn, query string) {
 	t.Helper()
 	ctx := context.Background()

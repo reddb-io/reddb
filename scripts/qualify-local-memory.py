@@ -21,16 +21,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-
 MIB = 1024**2
-
 def command(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=45).stdout.strip()
-
 def rows(response):
     result = response.get('result', {})
     return [row['values'] for row in result['records']] if 'records' in result else result.get('rows', [])
-
 def storage(directory):
     allocated = logical = 0
     for path in directory.rglob('*'):
@@ -48,7 +44,6 @@ def storage(directory):
         except FileNotFoundError:
             components[label] = 0
     return {'allocatedBytes': allocated, 'logicalBytes': logical, **components}
-
 class Engine:
     def __init__(self, args):
         self.args = args
@@ -66,14 +61,12 @@ class Engine:
         self.events = []
         self.boot = 0
         self.latencies = []
-
     def log(self, phase, **data):
         event = {'phase': phase, 'at': time.time(), **data}
         self.events.append(event)
         with (self.directory / 'events.jsonl').open('a') as output:
             output.write(json.dumps(event) + '\n')
         print(json.dumps(event), flush=True)
-
     def request(self, path, body):
         if self.failure:
             raise RuntimeError(self.failure)
@@ -86,7 +79,6 @@ class Engine:
                 return json.load(response)
         except urllib.error.HTTPError as error:
             raise RuntimeError(f'HTTP {error.code}: {error.read(2048).decode()}') from error
-
     def query(self, query, params=None):
         started = time.monotonic()
         response = self.request('/query', {'query': query, 'params': params or []})
@@ -94,7 +86,6 @@ class Engine:
         if response.get('ok') is not True:
             raise RuntimeError(str(response.get('error', response))[:1000])
         return rows(response)
-
     def sample(self):
         while not self.sampling_stop.is_set():
             try:
@@ -119,7 +110,6 @@ class Engine:
                 self.failure = 'Sampler failed: ' + str(error)
                 return
             self.sampling_stop.wait(.2)
-
     def start(self):
         self.boot += 1
         self.unit = 'reddb-qualify-' + uuid.uuid4().hex[:12] + '.service'
@@ -189,7 +179,6 @@ class Engine:
         expected = (self.args.budget_mib or self.args.memory_mib) * MIB
         assert metrics['resolved_bytes'] == expected, ('wrong detected budget', metrics, expected)
         assert metrics['source'] == ('config' if self.args.budget_mib else 'cgroup-v2')
-
     def stop(self, crash=False):
         if not self.unit:
             return
@@ -217,13 +206,11 @@ class Engine:
             if hasattr(self, 'sampler'):
                 self.sampler.join(timeout=3)
             self.unit = None
-
 def payload(table, identity, revision):
     if table == 'compressed':
         return f'{identity}:{revision}:' + 'x' * (24 * 1024)
     size = 240 if table == 'inline_rows' else 24 * 1024
     return base64.b64encode(random.Random(f'{table}:{identity}:{revision}').randbytes(size)).decode()[:size]
-
 def insert(engine, table, records):
     items = list(records.items())
     for offset in range(0, len(items), 16):
@@ -233,7 +220,6 @@ def insert(engine, table, records):
             params.extend([identity, *row])
             placeholders.append('(' + ','.join(f'${index}' for index in range(start, start + 4)) + ')')
         engine.query(f'INSERT INTO {table} (id,group_id,payload,revision) VALUES ' + ','.join(placeholders), params)
-
 def verify(engine, expected, counter, documents):
     checked = 0
     for table, records in expected.items():
@@ -250,7 +236,6 @@ def verify(engine, expected, counter, documents):
     actual = engine.query('SELECT * FROM qualification_documents')
     assert sorted(row['payload'] for row in actual) == sorted(documents), 'document payload mismatch'
     return {'checkedRows': checked, 'checkedDocuments': len(documents), 'counter': counter}
-
 def qualify(engine):
     engine.start()
     if engine.args.probe_only:
@@ -340,7 +325,6 @@ def qualify(engine):
     for _ in range(5):
         engine.request('/checkpoint', {})
     engine.log('idle-checkpoints', **storage(engine.data))
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
@@ -390,6 +374,5 @@ def main():
         (engine.directory / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps({key: value for key, value in report.items() if key != 'events'}), flush=True)
     return 0 if report['passed'] else 1
-
 if __name__ == '__main__':
     raise SystemExit(main())

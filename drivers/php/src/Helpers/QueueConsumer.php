@@ -1,27 +1,12 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Helpers;
-
-/** Managed at-least-once worker. Run it in a dedicated PHP process. */
 final class QueueConsumer
 {
     private bool $stopping = false;
     private bool $paused = false;
     private int $inFlight = 0;
     private string $state = 'idle';
-
-    /**
-     * PHP executes one handler per process. Run multiple worker processes for
-     * parallelism. The optional context provides cooperative lease heartbeats.
-     *
-     * @param callable(QueueMessage,QueueHandlerContext):void $handler
-     * @param array{consumer:string, waitMs?:int, group?:string, retryDelay?:string,
-     *   concurrency?:int, leaseHeartbeatMs?:int, handlerTimeoutMs?:int,
-     *   receiveBackoff?:array{initialMs?:int,maxMs?:int,multiplier?:float,jitter?:bool},
-     *   onError?:(callable(\Throwable,?QueueMessage):void)} $opts
-     */
     public function __construct(
         private readonly ScopedQueue $queue,
         private readonly mixed $handler,
@@ -55,8 +40,6 @@ final class QueueConsumer
             throw new InvalidArgument('invalid queue receive backoff');
         }
     }
-
-    /** Blocks the current process until stop is requested or an unhandled error occurs. */
     public function run(): void
     {
         if ($this->state !== 'idle') {
@@ -93,7 +76,6 @@ final class QueueConsumer
             throw $error;
         }
     }
-
     public function stop(): void
     {
         $this->stopping = true;
@@ -102,7 +84,6 @@ final class QueueConsumer
             $this->state = 'stopping';
         }
     }
-
     public function pause(): void
     {
         if ($this->state === 'running') {
@@ -110,7 +91,6 @@ final class QueueConsumer
             $this->state = 'paused';
         }
     }
-
     public function resume(): void
     {
         if ($this->state === 'paused') {
@@ -118,8 +98,6 @@ final class QueueConsumer
             $this->state = 'running';
         }
     }
-
-    /** @return array{state:string,isRunning:bool,isPaused:bool,inFlight:int,concurrency:int} */
     public function status(): array
     {
         return [
@@ -130,7 +108,6 @@ final class QueueConsumer
             'concurrency' => 1,
         ];
     }
-
     private function process(QueueMessage $message): void
     {
         if ($message->deliveryId === '') {
@@ -150,7 +127,6 @@ final class QueueConsumer
             $this->inFlight--;
         }
         if ($context->leaseLost()) {
-            // Ownership is uncertain after EXTEND fails: never ACK or NACK.
             $this->report($handlerError ?? new \RuntimeException('queue lease lost'), $message);
             return;
         }
@@ -173,11 +149,9 @@ final class QueueConsumer
         try {
             $this->queue->ack($message->deliveryId);
         } catch (\Throwable $error) {
-            // An ambiguous ACK must never be followed by a NACK.
             $this->report($error, $message);
         }
     }
-
     private function backoff(int $failures): void
     {
         $options = $this->opts['receiveBackoff'] ?? [];
@@ -190,7 +164,6 @@ final class QueueConsumer
         }
         usleep((int) $delay * 1000);
     }
-
     private function report(\Throwable $error, ?QueueMessage $message): void
     {
         $onError = $this->opts['onError'] ?? null;

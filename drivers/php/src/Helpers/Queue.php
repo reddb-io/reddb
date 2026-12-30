@@ -1,28 +1,14 @@
 <?php
-/**
- * Implements `queues.*` from the SDK Helper Spec (v1.0 §6). The spec
- * namespace is plural; {@see Helpers::queues()} is the canonical accessor and
- * {@see Helpers::queue()} the singular alias.
- */
-
 declare(strict_types=1);
-
 namespace Reddb\Helpers;
-
 final class Queue
 {
     public function __construct(private readonly Querier $q) {}
-
     public function scope(string $name): ScopedQueue
     {
         Sql::assertIdentifier($name, 'queue name');
         return new ScopedQueue($this, $name);
     }
-
-    /**
-     * Create the queue if it does not exist (idempotent). Wraps
-     * `CREATE QUEUE IF NOT EXISTS`.
-     */
     public function create(string $queue): void
     {
         Sql::assertIdentifier($queue, 'queue name');
@@ -33,8 +19,6 @@ final class Queue
             throw $e;
         }
     }
-
-    /** @param array{priority?:int} $opts */
     public function push(string $queue, mixed $value, array $opts = []): QueuePushResult
     {
         Sql::assertIdentifier($queue, 'queue name');
@@ -51,20 +35,14 @@ final class Queue
         $rid = $row === null ? null : Sql::ridString($row['rid'] ?? null);
         return new QueuePushResult($affected, $rid);
     }
-
-    /** @return list<mixed> */
     public function pop(string $queue, ?int $count = null): array
     {
         return $this->fetch('POP', $queue, $count);
     }
-
-    /** @return list<mixed> */
     public function peek(string $queue, ?int $count = null): array
     {
         return $this->fetch('PEEK', $queue, $count);
     }
-
-    /** @return list<mixed> */
     private function fetch(string $verb, string $queue, ?int $count): array
     {
         Sql::assertIdentifier($queue, 'queue name');
@@ -81,7 +59,6 @@ final class Queue
         foreach ($rows as $r) $out[] = $r['payload'] ?? null;
         return $out;
     }
-
     public function len(string $queue): int
     {
         Sql::assertIdentifier($queue, 'queue name');
@@ -93,25 +70,12 @@ final class Queue
         if (is_float($v)) return (int) $v;
         return 0;
     }
-
     public function purge(string $queue): DeleteResult
     {
         Sql::assertIdentifier($queue, 'queue name');
         $body = $this->q->query('QUEUE PURGE ' . Sql::identifier($queue));
         return new DeleteResult(Sql::affectedFromBody($body));
     }
-
-    /**
-     * Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-     * until a message is available for `$consumer` on `$queue`, the
-     * `waitMs` budget elapses, or the server cancels. Timeout returns
-     * an empty list — same shape as an empty pop, never throws.
-     * `waitMs` is required; no infinite-wait default. Cancellation and
-     * cap rejection surface as exceptions from the transport.
-     *
-     * @param array{waitMs:int, group?:string, count?:int} $opts
-     * @return list<mixed>
-     */
     public function readWait(string $queue, string $consumer, array $opts): array
     {
         return array_map(
@@ -119,11 +83,6 @@ final class Queue
             $this->readWaitEntries($queue, $consumer, $opts),
         );
     }
-
-    /**
-     * @param array{waitMs:int, group?:string, count?:int} $opts
-     * @return list<QueueMessage>
-     */
     public function readWaitEntries(string $queue, string $consumer, array $opts): array
     {
         Sql::assertIdentifier($queue, 'queue name');
@@ -170,7 +129,6 @@ final class Queue
         }
         return $out;
     }
-
     public function ack(string $queue, string $deliveryId): void
     {
         if ($deliveryId === '') {
@@ -182,7 +140,6 @@ final class Queue
             Sql::kvTagLiteral($deliveryId),
         ));
     }
-
     public function nack(string $queue, string $deliveryId, ?string $delay = null): void
     {
         if ($deliveryId === '') {
@@ -202,7 +159,6 @@ final class Queue
             $delayClause,
         ));
     }
-
     public function extend(string $queue, string $deliveryId): void
     {
         if ($deliveryId === '') {

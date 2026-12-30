@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-
 import { connect, RedDB, RedDBError, TimeSeriesClient } from '../src/index.js'
 import { resolveNativeAddon } from '../src/native-engine.js'
-
 const start = 1_796_601_600_000_000_001n
 const window = { from: start, to: start + 2n }
 const sample = { metric: 'cpu.usage', timestamp: start, value: 1.25, tags: { host: "srv'a" } }
-
 function fakeSeries(...results) {
   const calls = []
   const db = new RedDB({
@@ -18,7 +15,6 @@ function fakeSeries(...results) {
   })
   return { series: db.timeseries, calls }
 }
-
 test('timeseries.write binds one multi-row insert with exact integer envelopes', async () => {
   const { series, calls } = fakeSeries({ affected: 2 })
   assert.ok(series instanceof TimeSeriesClient)
@@ -34,7 +30,6 @@ test('timeseries.write binds one multi-row insert with exact integer envelopes',
     ],
   }])
 })
-
 test('range and latest bind filters and return only typed sample fields', async () => {
   const { series, calls } = fakeSeries(
     { rows: [{ ...sample, timestamp: { $uint: String(start) }, rid: 4, red_kind: 'timeseries' }] },
@@ -54,7 +49,6 @@ test('range and latest bind filters and return only typed sample fields', async 
   assert.match(calls[2].sql, /ORDER BY timestamp DESC, rid DESC LIMIT 1$/)
   assert.deepEqual(calls[2].params, calls[0].params.slice(0, -1))
 })
-
 test('stream fetches pages on demand and breaks ties with an exact row ID', async () => {
   const rid = { $uint: '9223372036854775810' }
   const { series, calls } = fakeSeries(
@@ -71,7 +65,6 @@ test('stream fetches pages on demand and breaks ties with an exact row ID', asyn
   assert.match(calls[1].sql, /AND \(timestamp > \$3 OR \(timestamp = \$3 AND rid > \$4\)\)/)
   assert.deepEqual(calls[1].params.slice(2), [{ $int: String(start) }, rid, 1])
 })
-
 test('stream rejects a repeated or overlapping page before yielding more points', async () => {
   const first = { ...sample, rid: { $uint: '9223372036854775810' } }
   const second = { ...sample, rid: { $uint: '9223372036854775811' }, value: 2 }
@@ -86,7 +79,6 @@ test('stream rejects a repeated or overlapping page before yielding more points'
     assert.equal(calls.length, 2)
   }
 })
-
 test('stream validates every cursor in a page before yielding its first point', async () => {
   const first = { ...sample, rid: 2 }
   const badIds = [undefined, null, '3', 3.5, -1, Number.MAX_SAFE_INTEGER + 1, 1n << 64n, 2n, 1]
@@ -103,7 +95,6 @@ test('stream validates every cursor in a page before yielding its first point', 
     assert.equal(calls.length, 1)
   }
 })
-
 test('invalid identifiers, samples, windows and page sizes fail before dispatch', async () => {
   const { series, calls } = fakeSeries()
   const invalid = (err) => err instanceof RedDBError && err.code === 'INVALID_ARGUMENT'
@@ -129,7 +120,6 @@ test('invalid identifiers, samples, windows and page sizes fail before dispatch'
   await assert.rejects(series.stream('metrics', { ...window, batchSize: 10_001 }).next(), invalid)
   assert.equal(calls.length, 0)
 })
-
 test('native reads preserve JSON tags inserted through SQL', {
   skip: resolveNativeAddon() ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)',
 }, async () => {
@@ -149,7 +139,6 @@ test('native reads preserve JSON tags inserted through SQL', {
     await db.close()
   }
 })
-
 test('native series preserve nanosecond boundaries and equal timestamps across pages', {
   skip: resolveNativeAddon() ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)',
 }, async () => {

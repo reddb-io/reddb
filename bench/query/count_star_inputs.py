@@ -1,11 +1,7 @@
 """Measure grouped COUNT(*) latency as the number of input rows grows."""
-
 import argparse
 import csv
-
 from group_output import paired_times
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before")
@@ -25,7 +21,5 @@ def main():
                 ):
                     writer.writerow([rows, 64, trial + 1, pair, revision, ms])
                 out.flush()
-
-
 if __name__ == "__main__":
     main()

@@ -17,7 +17,6 @@ import { collectionGroups, families } from '../../docs-site/catalog.mjs'
 import { functionChecks, functionGroups, functionSetup } from '../../docs-site/functions.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
 import { verifyCloudLogin } from './docs-cloud.mjs'
-
 const collectionRoot = 'guide/collection-models/'
 const collectionArticles = Object.values(collectionGroups).flat().filter(item => item.slug !== 'queues')
   .map(item => collectionRoot + item.slug + '/')
@@ -46,11 +45,9 @@ after(async () => {
   await browser?.close()
   if (server) await new Promise(resolve => server.close(resolve))
 })
-
 test('Cloud sign-in confines inference to the authorized local sample', {
   skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
 }, async () => verifyCloudLogin(browser, url))
-
 async function finished(page, { createSample = true } = {}) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
   await dialog.waitFor()
@@ -65,7 +62,6 @@ async function finished(page, { createSample = true } = {}) {
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
   await dialog.locator('[data-table-explorer]').waitFor()
 }
-
 test('a saved quote reopens after a full browser restart offline and expires from the native fare cache', { timeout: 300000 }, async () => {
   await verifyOfflineFares(url, async run => {
     if (!server) return run()
@@ -84,7 +80,6 @@ async function closeExplorer(page) {
   await page.getByRole('button', { name: 'Close explorer' }).click()
   await page.locator('dialog.explorer').waitFor({ state: 'hidden' })
 }
-
 test('every indexed result resolves to a published documentation section', async () => {
   const page = await browser.newPage()
   try {
@@ -133,7 +128,6 @@ test('every indexed result resolves to a published documentation section', async
     assert.deepEqual(failures, [])
   } finally { await page.close() }
 })
-
 test('WebMCP reads a published contract and runs the linked private graph', async () => {
   const agentBrowser = await chromium.launch({
     channel: process.env.REDDB_DOCS_TEST_BROWSER === 'chrome' ? 'chrome' : undefined,
@@ -181,7 +175,6 @@ test('WebMCP reads a published contract and runs the linked private graph', asyn
     assert.ok(!downloads.some(path => path.includes('flight-sample')))
   } finally { await agentBrowser.close() }
 })
-
 test('fare transactions expose the staged and final table reads and each timed SQL call', async () => {
   const page = await browser.newPage()
   try {
@@ -226,7 +219,6 @@ test('fare transactions expose the staged and final table reads and each timed S
     await panel.getByText('Wasm query', { exact: true }).waitFor()
   } finally { await page.close() }
 })
-
 test('the explorer fills the open drawer, announces the graph once and clears a failed editor', async () => {
   const page = await browser.newPage({ viewport: { width: 360, height: 740 }, reducedMotion: 'reduce' })
   const worker = Promise.withResolvers(), graph = Promise.withResolvers(), editor = Promise.withResolvers()
@@ -244,7 +236,6 @@ test('the explorer fills the open drawer, announces the graph once and clears a 
     assert.ok((await initial.boundingBox()).height > (await body.boundingBox()).height / 2)
     assert.ok(await body.evaluate(el => el.scrollHeight <= el.clientHeight + 1))
     worker.resolve()
-
     const pending = drawer.getByRole('status', { name: 'Loading graph' })
     await pending.waitFor()
     assert.equal(await pending.getAttribute('data-shape'), 'graph')
@@ -254,7 +245,6 @@ test('the explorer fills the open drawer, announces the graph once and clears a 
     graph.resolve()
     await drawer.locator('[data-graph-explorer]').waitFor()
     assert.equal(await drawer.locator('[data-skeleton]').count(), 0)
-
     await drawer.getByRole('button', { name: 'Edit SQL', exact: true }).click()
     const placeholder = page.getByRole('status', { name: 'Loading SQL editor' })
     await placeholder.waitFor()
@@ -268,7 +258,6 @@ test('the explorer fills the open drawer, announces the graph once and clears a 
     await page.close()
   }
 })
-
 test('directed path reference opens a shareable private graph experiment', async () => {
   const page = await browser.newPage()
   try {
@@ -327,7 +316,6 @@ test('directed path reference opens a shareable private graph experiment', async
     assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [])
   } finally { await page.close() }
 })
-
 test('navbar search opens the matching heading from the landing, reader and mobile', async () => {
   const page = await browser.newPage()
   try {
@@ -352,7 +340,6 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.keyboard.press('Enter')
     await page.waitForURL(url + 'algorithms/graph/pathfinding/#bfs-traversal')
     assert.equal(await page.locator(':target').textContent(), 'BFS Traversal')
-
     await page.setViewportSize({ width: 320, height: 720 })
     await search.waitFor()
     await page.locator('#docs-search kbd').first().waitFor({ state: 'hidden' })
@@ -388,7 +375,6 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     assert.equal(page.url(), current)
   } finally { await page.close() }
 })
-
 test('hybrid search loads on open, reuses the model and resolves indirect questions', async t => {
   const context = await browser.newContext()
   const page = await context.newPage()
@@ -438,7 +424,6 @@ test('hybrid search loads on open, reuses the model and resolves indirect questi
     assert.ok(!assets.some(path => path.includes('/pagefind/')))
   } finally { await context.close() }
 })
-
 test('keyword search works without the embedding model', async t => {
   const context = await browser.newContext()
   const page = await context.newPage()
@@ -456,7 +441,6 @@ test('keyword search works without the embedding model', async t => {
     assert.ok(blocked)
   } finally { await context.close() }
 })
-
 test('Pagefind takes over if the search worker fails', async () => {
   const context = await browser.newContext()
   const page = await context.newPage()
@@ -471,7 +455,6 @@ test('Pagefind takes over if the search worker fails', async () => {
     await palette.getByRole('option').filter({ hasText: 'GeoPoint · Geo Types' }).first().waitFor()
   } finally { await context.close() }
 })
-
 test('search can still open a section when the full-text index fails', async () => {
   const page = await browser.newPage()
   try {
@@ -486,7 +469,6 @@ test('search can still open a section when the full-text index fails', async () 
     assert.equal(await page.locator(':target').textContent(), 'GeoPoint')
   } finally { await page.close() }
 })
-
 test('Nano installer keeps USB disabled without a release or Web Serial', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
@@ -514,7 +496,6 @@ test('Nano installer keeps USB disabled without a release or Web Serial', async 
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   } finally { await page.close() }
 })
-
 test('Nano installer verifies firmware, target and readback before reporting success', async () => {
   const page = await browser.newPage()
   const bin = Buffer.alloc(16 * 1024 * 1024, 0xff)
@@ -591,7 +572,6 @@ test('Nano installer verifies firmware, target and readback before reporting suc
     assert.equal(await page.locator('#nano progress').getAttribute('value'), '100')
   } finally { await page.close() }
 })
-
 test('guides and the console describe current behavior without RedDB release numbers', async () => {
   const { version } = JSON.parse(await readFile(new URL('../../browser/package.json', import.meta.url), 'utf8'))
   const page = await browser.newPage()
@@ -611,7 +591,6 @@ test('guides and the console describe current behavior without RedDB release num
     assert.ok(await page.locator(`a[href*="/blob/v${serverVersion}/"]`).count())
   } finally { await page.close() }
 })
-
 test('editorial hints, citations and warnings are readable before JavaScript loads', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 390, height: 844 } })
   try {
@@ -638,7 +617,6 @@ test('editorial hints, citations and warnings are readable before JavaScript loa
     assert.match(await page.locator('article [data-callout=neutral]').first().innerText(), /What runs in the browser/)
   } finally { await page.close() }
 })
-
 test('collection articles keep advice in the main column before code without JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 375, height: 780 } })
   try {
@@ -659,7 +637,6 @@ test('collection articles keep advice in the main column before code without Jav
     }
   } finally { await page.close() }
 })
-
 test('old collection bookmarks open the matching articles and preserve the query string', async () => {
   const page = await browser.newPage()
   try {
@@ -675,7 +652,6 @@ test('old collection bookmarks open the matching articles and preserve the query
     }
   } finally { await page.close() }
 })
-
 test('collection tour and type index lead to the corresponding examples', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
@@ -722,7 +698,6 @@ test('collection tour and type index lead to the corresponding examples', async 
     }
   } finally { await page.close() }
 })
-
 test('individual type examples return the highlighted results without the airport sample', async () => {
   const page = await browser.newPage()
   const downloads = []
@@ -748,7 +723,6 @@ test('individual type examples return the highlighted results without the airpor
     assert.deepEqual(downloads, [])
   } finally { await page.close() }
 })
-
 test('multi-statement type examples work in an empty scratch database', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -775,7 +749,6 @@ test('multi-statement type examples work in an empty scratch database', async ()
     })
   } finally { await page.close() }
 })
-
 test('function examples run without a database and need no download', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   const downloads = []
@@ -797,7 +770,6 @@ test('function examples run without a database and need no download', async () =
     assert.deepEqual(downloads, [])
   } finally { await page.close() }
 })
-
 test('every documented function call returns its documented result', async () => {
   const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
     : value.$uint ?? value.$decimal ?? JSON.stringify(value)
@@ -819,7 +791,6 @@ test('every documented function call returns its documented result', async () =>
   })
   assert.deepEqual(failures, [])
 })
-
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/airports/', 'types/', 'types/flight-fares/', 'algorithms/']
@@ -864,7 +835,6 @@ test('published reference pages execute their own examples, including stored and
   assert.deepEqual(failures, [])
   await page.close()
 })
-
 test('Lisbon examples read the local table row, editable JSON guide and graph edges', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   const run = id => page.locator('[data-example=' + id + '] [data-run]').click()
@@ -886,7 +856,6 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS → FCO', '1'])
     await closeExplorer(page)
-
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       await engine.query(`UPDATE airport_guides SET guide = JSON_PARSE('{"airport_code":"LIS","arrival":{"meeting_point":"Gate 7"}}') WHERE airport_code = 'LIS'`)
@@ -897,7 +866,6 @@ test('Lisbon examples read the local table row, editable JSON guide and graph ed
     assert.deepEqual(await cells(page), ['LIS', 'Gate 7'])
   } finally { await page.close() }
 })
-
 test('four airport records, arrival guides and three route presets use the local flight sample', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   const drawer = page.getByRole('dialog', { name: 'Data explorer' })
@@ -916,7 +884,6 @@ test('four airport records, arrival guides and three route presets use the local
     const guide = drawer.getByRole('region', { name: 'Document visualization' }).locator('code')
     assert.equal(JSON.parse(await guide.innerText()).airport_code, 'GIG')
     await closeExplorer(page)
-
     await page.getByRole('link', { name: 'Plan the three trips between these cities.' }).click()
     for (const [name, route] of [
       ['Orlando → São Paulo', 'MCO → JFK → GRU · 1 connection · €492.00'],
@@ -934,7 +901,6 @@ test('four airport records, arrival guides and three route presets use the local
     }
   } finally { await page.close() }
 })
-
 test('itinerary details follow the exact parallel edges returned by Wasm', () => {
   const large = { $uint: '9007199254740993' }
   const legs = flightLegs({ columns: ['step', 'edge_rid', 'from_label', 'to_label', 'weight'],
@@ -948,7 +914,6 @@ test('itinerary details follow the exact parallel edges returned by Wasm', () =>
   assert.deepEqual(result.pathEdges, [2, 1])
   assert.deepEqual(result.rows, [['A', "O'Hare", 30, '€9.00'], ["O'Hare", 'B', 8, '€0.00']])
 })
-
 test('Algorithms opens the current rail online with a previous reader in its offline cache', { timeout: 180000 }, async () => {
   const page = await browser.newPage()
   try {
@@ -972,7 +937,6 @@ test('Algorithms opens the current rail online with a previous reader in its off
     assert.equal(await page.evaluate(() => window.staleWorkspace), undefined)
   } finally { await page.close() }
 })
-
 test('Lisbon to Rome reopens offline and routes from the saved local graph', { timeout: 300000 }, async () => {
   const profile = await mkdtemp(join(tmpdir(), 'reddb-itinerary-'))
   const engine = browser.browserType()
@@ -988,7 +952,6 @@ test('Lisbon to Rome reopens offline and routes from the saved local graph', { t
     await first.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/algorithms/fare-api-worker.js'), undefined, { timeout: 120000 })
     await context.close()
     context = undefined
-
     context = await engine.launchPersistentContext(profile, { offline: true })
     const page = await context.newPage()
     const response = await page.goto(lab)
@@ -1007,7 +970,6 @@ test('Lisbon to Rome reopens offline and routes from the saved local graph', { t
     await rm(profile, { recursive: true, force: true })
   }
 })
-
 test('Lisbon to Rome reads local flights, compares city itineraries and records query and routing timings', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
@@ -1022,7 +984,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     assert.ok(await from.locator('option').count() <= 40)
     assert.deepEqual(await cells(page), ['LIS', 'FCO', '180', '€160.00'])
     assert.match(await drawer.locator('.result-summary').innerText(), /0 connections · €160.00/)
-
     await criterion.selectOption('flight-fare')
     await finished(page)
     assert.deepEqual(await cells(page), ['LIS', 'MAD', '75', '€40.00', 'MAD', 'CIA', '145', '€55.00'])
@@ -1062,7 +1023,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await criterion.selectOption('flight-stops')
     await finished(page)
     assert.deepEqual(await cells(page), ['GRU', 'MAD', '640', '€810.00'])
-
     await search.fill('USH')
     await from.selectOption('Ushuaia · AR-V')
     await finished(page)
@@ -1074,7 +1034,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await to.selectOption('Toronto · CA-ON')
     await finished(page)
     assert.match(await drawer.locator('.result-summary').innerText(), /JFK/)
-
     await search.fill('OSL')
     await to.selectOption('Oslo')
     await finished(page)
@@ -1085,7 +1044,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await criterion.selectOption('flight-fare')
     await drawer.getByText(/No flight route from Ushuaia · AR-V to Oslo/).waitFor()
     assert.equal(await drawer.locator('[data-table-explorer], [data-graph-explorer]').count(), 0)
-
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       await engine.query('UPDATE flight_network EDGES SET weight = 8000 WHERE route_id = 1')
@@ -1103,7 +1061,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     assert.deepEqual(await cells(page), ['42'])
   } finally { await page.close() }
 })
-
 test('fare history fits prior quotes in Wasm and the local GET caches and refreshes the selected file', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
@@ -1117,7 +1074,6 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     assert.deepEqual(await dayFour.locator('td').allTextContents().then(cells => cells.slice(1).map(s => s.trim())),
       ['2026-06-04', '1120', '60', '1080', '40'])
     await closeExplorer(page)
-
     const send = page.getByRole('button', { name: 'Send GET' })
     const advance = await controlWorkerClock(page, 'fare-db-worker.js')
     const endpointResponse = () => page.waitForResponse(
@@ -1183,7 +1139,6 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
     assert.deepEqual(switched[2], [404, 'MISS', { error: 'No quotes for GIG-LHR' }])
   } finally { await page.close() }
 })
-
 test('restoring fare-only files preserves edits and deletions from both older schemas exactly once', async () => {
   const page = await browser.newPage()
   try {
@@ -1219,7 +1174,6 @@ test('restoring fare-only files preserves edits and deletions from both older sc
     }
   } finally { await page.close() }
 })
-
 test('clicking a quote or airport in the article reads its current native value into the drawer', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } })
   try {
@@ -1267,7 +1221,6 @@ test('clicking a quote or airport in the article reads its current native value 
     await page.getByRole('region', { name: 'Request list', exact: true }).getByText(/position FROM flight_airport_points WHERE code = 'MCO'/).first().waitFor()
   } finally { await page.close() }
 })
-
 test('a restored airport file resumes its migration and keeps edits and deletions after reload', async () => {
   const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
@@ -1314,7 +1267,6 @@ test('a restored airport file resumes its migration and keeps edits and deletion
     }
   } finally { await page.close() }
 })
-
 test('a migration retry leaves a conflicting local collection intact', async () => {
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     await db.query('CREATE TABLE flight_sample_import (step TEXT PRIMARY KEY)')
@@ -1327,7 +1279,6 @@ test('a migration retry leaves a conflicting local collection intact', async () 
     assert.deepEqual((await db.query("SELECT name FROM red.collections WHERE name='flight_network'")).rows, [])
   })
 })
-
 test('collection picker opens graph, document, key–value, table, map and time series views from local data', async () => {
   const page = await browser.newPage()
   try {
@@ -1345,7 +1296,6 @@ test('collection picker opens graph, document, key–value, table, map and time 
       assert.equal(await group(name), 'Model · ' + model, name)
       assert.equal(await picker.locator('option[value=' + name + ']').textContent(), name + ' · ' + model)
     }
-
     await picker.selectOption('flight_network')
     await page.locator('[data-graph-explorer]').waitFor()
     await page.getByRole('button', { name: 'Table view' }).click()
@@ -1358,12 +1308,10 @@ test('collection picker opens graph, document, key–value, table, map and time 
     await picker.selectOption('country_names')
     const brazil = page.locator('[data-description-item]').filter({ has: page.getByText('BR', { exact: true }) })
     assert.equal(await brazil.locator('dd').innerText(), 'Brazil')
-
     await picker.selectOption('flight_airport_points')
     await page.getByRole('region', { name: 'Airport map' }).locator('[data-mark-id]').first().waitFor()
     await picker.selectOption('fare_ticks')
     await page.getByRole('region', { name: 'Fare history chart' }).getByRole('slider').waitFor()
-
     await page.evaluate(async root => {
       const e = await import(new URL('browser/docs-engine.js', root))
       await e.query('CREATE TABLE my_pairs ("key" TEXT PRIMARY KEY, "value" TEXT)')
@@ -1397,7 +1345,6 @@ test('collection picker opens graph, document, key–value, table, map and time 
     assert.ok((await cells(page)).includes('Harbor'))
   } finally { await page.close() }
 })
-
 test('reading the docs and previewing setup do not install the labs or download database files', async () => {
   for (const path of ['guide/getting-started/', 'algorithms/', 'types/flight-fares/']) {
     const page = await browser.newPage()
@@ -1414,7 +1361,6 @@ test('reading the docs and previewing setup do not install the labs or download 
     } finally { await page.close() }
   }
 })
-
 test('old browser bookmarks use the reader console and drawer without creating a sample', async () => {
   const page = await browser.newPage()
   try {
@@ -1444,7 +1390,6 @@ test('old browser bookmarks use the reader console and drawer without creating a
     assert.doesNotMatch(worker, /getDirectory|removeEntry/)
   } finally { await page.close() }
 })
-
 test('an existing playground file is offered by name and opens only after selection', async () => {
   const page = await browser.newPage()
   try {
@@ -1487,7 +1432,6 @@ test('an existing playground file is offered by name and opens only after select
     assert.deepEqual(await cells(page), ['saved locally'])
   } finally { await page.close() }
 })
-
 test('offline installers leave the airport sample for explicit database setup', async () => {
   for (const path of ['algorithms/fare-api-worker.js', 'types/flight-fares/fare-api-worker.js', 'lab/rest/fare-api-worker.js']) {
     const response = await fetch(new URL(path, url))
@@ -1499,7 +1443,6 @@ test('offline installers leave the airport sample for explicit database setup', 
     assert.match(script, /const syntaxFiles = .*\/assets\/syntax\/javascript-/, path)
   }
 })
-
 test('confirmed setup installs the complete flight database before a city or graph is selected', async () => {
   const page = await browser.newPage()
   try {
@@ -1526,7 +1469,6 @@ test('confirmed setup installs the complete flight database before a city or gra
     assert.deepEqual(await counts(url), [102, 22653, 36107, 36107, 36107, 36107, 72220, 8])
   } finally { await page.close() }
 })
-
 test('a silent database worker times out and the same explorer can retry setup', async () => {
   const page = await browser.newPage()
   try {
@@ -1557,7 +1499,6 @@ test('a silent database worker times out and the same explorer can retry setup',
     assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), ['reddb-docs-samples-v1-1'])
   } finally { await page.close() }
 })
-
 test('setup stops retrying when consecutive new database names are locked', async () => {
   const page = await browser.newPage()
   try {
@@ -1574,7 +1515,6 @@ test('setup stops retrying when consecutive new database names are locked', asyn
     assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), [])
   } finally { await page.close() }
 })
-
 test('a first-time itinerary recovers from an interrupted sample download after one confirmation', async () => {
   const page = await browser.newPage()
   try {
@@ -1604,7 +1544,6 @@ test('a first-time itinerary recovers from an interrupted sample download after 
     assert.deepEqual(await page.evaluate(async root => (await import(new URL('browser/docs-engine.js', root))).files(), url), ['reddb-docs-samples-v1-1'])
   } finally { await page.close() }
 })
-
 test('a missing remembered file requires confirmation, retries a failed download, then reconnects on reload', async () => {
   const page = await browser.newPage()
   try {
@@ -1655,7 +1594,6 @@ test('a missing remembered file requires confirmation, retries a failed download
     assert.equal(downloads.length, 2)
   } finally { await page.close() }
 })
-
 test('the reader scrolls example actions and the footer above the resized console and mobile dock', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } })
   try {
@@ -1682,7 +1620,6 @@ test('the reader scrolls example actions and the footer above the resized consol
     }
   } finally { await page.close() }
 })
-
 test('canceling setup from a stored example leaves the database and the query history empty', async () => {
   const page = await browser.newPage()
   try {
@@ -1700,7 +1637,6 @@ test('canceling setup from a stored example leaves the database and the query hi
     await page.getByText('1 query this session').waitFor()
   } finally { await page.close() }
 })
-
 test('native value migration copies the existing rows once, preserving edits and deletions', async () => {
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     const tables = new Set(['flight_sample_import', 'flight_airport_locations', 'flight_fare_quotes'])
@@ -1723,7 +1659,6 @@ test('native value migration copies the existing rows once, preserving edits and
     assert.deepEqual((await db.query('SELECT code FROM flight_airport_points')).rows, [])
   })
 })
-
 test('an existing network gains guides once and keeps local changes', async () => {
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
@@ -1734,7 +1669,6 @@ test('an existing network gains guides once and keeps local changes', async () =
     await db.query("INSERT INTO flight_airports VALUES ('LIS'), ('MAD')")
     await db.query('CREATE TABLE flight_airport_guides (airport_code TEXT PRIMARY KEY, guide JSON NOT NULL)')
     await db.query('INSERT INTO flight_airport_guides VALUES ($1, JSON_PARSE($2))', ['LIS', '{"arrival":{"meeting_point":"Gate 7"}}'])
-
     const guides = 'SELECT airport_code, guide.arrival.meeting_point FROM flight_airport_guides ORDER BY airport_code'
     await populateFlights(db, tables, readDirectory)
     assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7'], ['MAD', 'Orange desk']])
@@ -1743,7 +1677,6 @@ test('an existing network gains guides once and keeps local changes', async () =
     assert.deepEqual((await db.query(guides)).rows, [['LIS', 'Gate 7']])
   })
 })
-
 test('an existing network gains typed country codes once for airports it still has', async () => {
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     const tables = new Set(['flight_sample_import', 'flight_airports'])
@@ -1763,7 +1696,6 @@ test('an existing network gains typed country codes once for airports it still h
     assert.deepEqual((await db.query(sql)).rows, [['LHR', 'GB', 'GBR', 'GBP']])
   })
 })
-
 test('the next guide version preserves an edited guide and an earlier deletion', async () => {
   await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
     const tables = new Set(['flight_sample_import', 'flight_airports', 'flight_airport_guides'])
@@ -1784,7 +1716,6 @@ test('the next guide version preserves an edited guide and an earlier deletion',
     assert.deepEqual((await db.query(points)).rows.map(row => row[0]), ['GIG', 'GRU', 'LHR'])
   })
 })
-
 test('the expanded directory extends an existing flight database while preserving local fares and cities', async () => {
   const page = await browser.newPage()
   try {
@@ -1813,7 +1744,6 @@ test('the expanded directory extends an existing flight database while preservin
     assert.match(await drawer.locator('.result-summary').innerText(), /ZZZ → LIS → FCO · 1 connection · €112.00/)
   } finally { await page.close() }
 })
-
 test('the prerendered SQL block preserves executable text and escapes literal HTML', async () => {
   const { renderDocsHero } = await import('../scripts/render-docs-hero.mjs')
   const { editorial } = await renderDocsHero({ getStarted: '/guide/getting-started/', signup: '/signup/' })
@@ -1832,7 +1762,6 @@ test('the prerendered SQL block preserves executable text and escapes literal HT
     ])
   } finally { await page.close() }
 })
-
 test('SQL is highlighted in the static guides, reference and runnable examples', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -1863,7 +1792,6 @@ test('SQL is highlighted in the static guides, reference and runnable examples',
     assert.ok(await page.locator('figure[data-example] code [data-code-token=keyword]').count() > 0)
   } finally { await page.close() }
 })
-
 test('Tables SQL distinguishes every token kind from plain text in both schemes', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -1880,7 +1808,6 @@ test('Tables SQL distinguishes every token kind from plain text in both schemes'
     }
   } finally { await page.close() }
 })
-
 test('editing a route keeps the displayed SQL highlighted', async () => {
   const page = await browser.newPage()
   try {
@@ -1893,7 +1820,6 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
     assert.notEqual(await select.first().evaluate(el => getComputedStyle(el).color), await code.evaluate(el => getComputedStyle(el).color))
   } finally { await page.close() }
 })
-
 test('the navbar centers desktop search and keeps the explorer and console on reader pages only', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   try {
@@ -1939,7 +1865,6 @@ test('the navbar centers desktop search and keeps the explorer and console on re
     assert.equal(await actions[3].getAttribute('href'), 'https://app.reddb.io/register?source=docs')
   } finally { await page.close() }
 })
-
 test('Getting started leads from the hero to the browser example and local setup', async () => {
   const page = await browser.newPage({ viewport: { width: 1366, height: 800 } })
   try {
@@ -1987,7 +1912,6 @@ test('Getting started leads from the hero to the browser example and local setup
     assert.equal(await sidebar.isVisible(), false)
   } finally { await page.close() }
 })
-
 test('the consent banner gates Google measurement and reopens from Cookie settings', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 780 }, serviceWorkers: 'block' })
   try {
@@ -2039,7 +1963,6 @@ test('the consent banner gates Google measurement and reopens from Cookie settin
     assert.equal(tags, 2)
   } finally { await page.close() }
 })
-
 test('the reCAPTCHA badge moves to an inline disclosure when a widget is present', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 } })
   try {
@@ -2062,7 +1985,6 @@ test('the reCAPTCHA badge moves to an inline disclosure when a widget is present
     }
   } finally { await page.close() }
 })
-
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
@@ -2085,7 +2007,6 @@ test('landing links enter the reader without requiring JavaScript', async () => 
   }
   await page.close()
 })
-
 test('previous Guide bookmarks retain their query and heading under the section prefix', async () => {
   const page = await browser.newPage()
   try {
@@ -2100,7 +2021,6 @@ test('previous Guide bookmarks retain their query and heading under the section 
     }
   } finally { await page.close() }
 })
-
 test('the local REST lab routes fetch to the SQL file, including on offline reload', { timeout: 180000 }, async () => {
   const page = await browser.newPage()
   try {
@@ -2158,7 +2078,6 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     assert.equal((await call('GET', 'notes')).status, 404)
   } finally { await page.close() }
 })
-
 test('public controls use Expressive, tools use Tactile and both honor reduced motion', async () => {
   const page = await browser.newPage({ reducedMotion: 'no-preference' })
   try {
@@ -2187,7 +2106,6 @@ test('public controls use Expressive, tools use Tactile and both honor reduced m
     for (const control of [search, rail, tools]) assert.deepEqual(await motion(control), [1, 0, 0])
   } finally { await page.close() }
 })
-
 test('documentation preferences survive links and reloads and keep the landing title readable', async () => {
   const page = await browser.newPage({ colorScheme: 'light' })
   try {
@@ -2229,7 +2147,6 @@ test('documentation preferences survive links and reloads and keep the landing t
     assert.equal(await titleColor(), dark)
   } finally { await page.close() }
 })
-
 test('keyboard users can skip navigation and follow the section trail before JavaScript loads', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false })
   try {
@@ -2247,7 +2164,6 @@ test('keyboard users can skip navigation and follow the section trail before Jav
     await page.waitForURL(url)
   } finally { await page.close() }
 })
-
 test('native sidebar groups the current page and the links within a guide', async () => {
   const page = await browser.newPage()
   try {
@@ -2282,7 +2198,6 @@ test('native sidebar groups the current page and the links within a guide', asyn
     assert.equal(await menu.locator('[aria-current="page"]').innerText(), 'Temporal Types')
   } finally { await page.close() }
 })
-
 test('Article sets the Engine reading scale and measure in both color schemes', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
@@ -2316,7 +2231,6 @@ test('Article sets the Engine reading scale and measure in both color schemes', 
     }
   } finally { await page.close() }
 })
-
 test('reader uses the native panel disclosure, resize keys and quick preferences', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
   try {
@@ -2369,7 +2283,6 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     await popup.waitFor({ state: 'hidden' })
   } finally { await page.close() }
 })
-
 test('the native rail fills its reader column down to the console and scrolls on short screens', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   try {
@@ -2398,7 +2311,6 @@ test('the native rail fills its reader column down to the console and scrolls on
     assert.deepEqual(await rail.boundingBox(), nav)
   } finally { await page.close() }
 })
-
 test('closing contents gives its column to the article on guide and reference pages', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
@@ -2417,7 +2329,6 @@ test('closing contents gives its column to the article on guide and reference pa
     }
   } finally { await page.close() }
 })
-
 test('the rail and dock can reopen contents on the current page or in another section', async () => {
   for (const width of [1280, 375]) {
     const page = await browser.newPage({ viewport: { width, height: 800 } })
@@ -2447,7 +2358,6 @@ test('the rail and dock can reopen contents on the current page or in another se
     } finally { await page.close() }
   }
 })
-
 test('the contents of each article stay in the example column while scrolling', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 800 } })
   try {
@@ -2468,7 +2378,6 @@ test('the contents of each article stay in the example column while scrolling', 
     }
   } finally { await page.close() }
 })
-
 test('the reader keeps graph SQL beside its contract and returns it to reading order on mobile', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   try {
@@ -2502,7 +2411,6 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
     assert.deepEqual(await page.locator('.section-picker a').evaluateAll(links => links.map(link => link.textContent.trim())), sections)
   } finally { await page.close() }
 })
-
 test('reader controls, editable results, recovery and independent tabs', async () => {
   const context = await browser.newContext({ viewport: { width: 1366, height: 800 } })
   const page = await context.newPage()
@@ -2557,7 +2465,6 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.equal(await page.getByLabel('SQL editor').inputValue(), 'SELECT 6 * 7 AS edited')
   const tokenColor = kind => page.locator('.tools-form [data-token-kind=' + kind + ']').first().evaluate(el => getComputedStyle(el).color)
   assert.notEqual(await tokenColor('keyword'), await tokenColor('text'))
-
   const other = await context.newPage()
   await other.goto(url + 'guide/collection-models/airports/')
   await other.locator('[data-example=airport] [data-run]').click()
@@ -2565,7 +2472,6 @@ test('reader controls, editable results, recovery and independent tabs', async (
   assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
 })
-
 test('the static menu reserves the native rail and panel width before the reader mounts', async () => {
   for (const density of ['comfortable', 'compact', 'tiny', 'spacious']) {
     const page = await browser.newPage({ viewport: { width: 1350, height: 940 } })
@@ -2596,7 +2502,6 @@ test('the static menu reserves the native rail and panel width before the reader
     } finally { resume(); await page.close() }
   }
 })
-
 test('the static bottom dock spans the viewport at every density', async () => {
   for (const density of ['tiny', 'compact', 'comfortable', 'spacious']) {
     const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
@@ -2610,7 +2515,6 @@ test('the static bottom dock spans the viewport at every density', async () => {
     } finally { await page.close() }
   }
 })
-
 test('mobile menu starts closed even before the navigation module loads', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
   try {
@@ -2620,7 +2524,6 @@ test('mobile menu starts closed even before the navigation module loads', async 
     assert.equal(await page.locator('#sidebar').isVisible(), false)
   } finally { await page.close() }
 })
-
 test('mobile dock, menu and console support a narrow viewport', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
   await page.goto(url)
@@ -2643,7 +2546,6 @@ test('mobile dock, menu and console support a narrow viewport', async () => {
   assert.equal(await page.getByRole('dialog', { name: 'Data explorer' }).isVisible(), false)
   await page.close()
 })
-
 test('mobile reader keeps the console and every dock action in separate touch areas', async () => {
   const page = await browser.newPage({ viewport: { width: 375, height: 740 }, isMobile: true, hasTouch: true })
   try {
@@ -2690,7 +2592,6 @@ test('mobile reader keeps the console and every dock action in separate touch ar
     assert.equal(await dock.count(), 0)
   } finally { await page.close() }
 })
-
 test('narrow dock keeps its captions inside each action and switches between contents and console', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 }, hasTouch: true })
   try {
@@ -2739,7 +2640,6 @@ test('narrow dock keeps its captions inside each action and switches between con
     assert.equal(await menu.isVisible(), true, 'Desktop contents remain open beside the console')
   } finally { await page.close() }
 })
-
 test('narrow drawer and console keep the query, history and timings reachable', async () => {
   const page = await browser.newPage({ viewport: { width: 320, height: 640 }, hasTouch: true })
   try {
@@ -2773,7 +2673,6 @@ test('narrow drawer and console keep the query, history and timings reachable', 
     await page.getByRole('table', { name: 'Measured phases' }).waitFor()
   } finally { await page.close() }
 })
-
 test('download, restore into a copy, cancel and confirm deletion of only the chosen file', async () => {
   const page = await browser.newPage()
   await page.goto(url + 'guide/getting-started/')
@@ -2853,7 +2752,6 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   await page.getByText('0 queries this session').waitFor()
   await page.close()
 })
-
 test('deleting an older selected file succeeds without a journal directory', async () => {
   const page = await browser.newPage()
   try {
@@ -2871,7 +2769,6 @@ test('deleting an older selected file succeeds without a journal directory', asy
     assert.deepEqual(remaining, [])
   } finally { await page.close() }
 })
-
 test('deleting a closed file removes its residual WAL and preserves a neighboring file and WAL', async () => {
   const page = await browser.newPage()
   try {

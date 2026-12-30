@@ -1,7 +1,6 @@
 import { test } from 'bun:test'
 import { strict as assert } from 'node:assert'
 import { connection, countReceiveCopies, frame } from './test/frame-fixture'
-
 test('every header and UTF-8 payload split preserves query results', async () => {
   const { db } = connection()
   const text = 'Bun 🦊 café'
@@ -14,7 +13,6 @@ test('every header and UTF-8 payload split preserves query results', async () =>
     assert.equal(await pending, text)
   }
 })
-
 test('fragmented receive copies at most one frame plus a header', async () => {
   const { db } = connection()
   const bytes = frame(Buffer.alloc(1024 * 1024 - 16, 97))
@@ -25,7 +23,6 @@ test('fragmented receive copies at most one frame plus a header', async () => {
   assert.equal((await pending).length, bytes.length - 16)
   assert.ok(counts.totalBytes <= bytes.length + 16, `copied ${counts.totalBytes} bytes for ${bytes.length} bytes`)
 })
-
 test('coalesced frames, bytewise headers and trailing data preserve FIFO and payload ownership', async () => {
   const { db } = connection()
   for (let round = 0; round < 128; round++) {
@@ -38,7 +35,6 @@ test('coalesced frames, bytewise headers and trailing data preserve FIFO and pay
     assert.deepEqual(await Promise.all(pending), ['first', 'second', 'third'])
   }
 })
-
 test('engine error frames reject only their own request', async () => {
   const { db } = connection()
   const error = assert.rejects(db.query('bad'), { code: 'ENGINE', message: 'query failed' })
@@ -50,7 +46,6 @@ test('engine error frames reject only their own request', async () => {
   db._onData(frame('still open'))
   assert.equal(await again, 'still open')
 })
-
 test('owned payloads preserve empty responses and JSON/binary bulk counts', async () => {
   const { db } = connection()
   const empty = db.query('empty')
@@ -67,7 +62,6 @@ test('owned payloads preserve empty responses and JSON/binary bulk counts', asyn
     assert.equal(await pending, expected)
   }
 })
-
 test('invalid lengths reject all requests and future writes', async () => {
   for (const length of [0, 15, 16 * 1024 * 1024 + 1, 0xffffffff]) {
     const { db, socket } = connection()
@@ -81,7 +75,6 @@ test('invalid lengths reject all requests and future writes', async () => {
     assert.equal(socket.writes.length, written)
   }
 })
-
 test('partial close and socket errors reject pending and future queries', async () => {
   for (const length of [0, 1, 15, 16, 19]) {
     const { db } = connection()
@@ -98,7 +91,6 @@ test('partial close and socket errors reject pending and future queries', async 
   await pending
   await assert.rejects(db.query('later'), failure)
 })
-
 test('local close is idempotent and rejects pending queries', async () => {
   const { db, socket } = connection()
   const pending = assert.rejects(db.query('probe'), { code: 'CONNECTION_CLOSED' })
@@ -110,7 +102,6 @@ test('local close is idempotent and rejects pending queries', async () => {
   assert.equal(socket.ended, 1)
   await assert.rejects(db.query('later'), { code: 'CONNECTION_CLOSED' })
 })
-
 test('synchronous write failure terminates all queued requests', async () => {
   const { db, socket } = connection()
   const failure = new Error('write failed')
@@ -120,7 +111,6 @@ test('synchronous write failure terminates all queued requests', async () => {
   await first
   await assert.rejects(db.query('later'), failure)
 })
-
 test('local frame-size rejection preserves other pending requests and connection usability', async () => {
   const { db, socket } = connection()
   const first = db.query('first')
@@ -133,7 +123,6 @@ test('local frame-size rejection preserves other pending requests and connection
   db._onData(frame('second result'))
   assert.equal(await second, 'second result')
 })
-
 test('consumed buffers and empty views can be collected while the connection stays alive', () => {
   const result = Bun.spawnSync([process.execPath, `${import.meta.dir}/test/receive-gc.ts`], { stdout: 'pipe', stderr: 'pipe' })
   assert.equal(result.exitCode, 0, result.stderr.toString())

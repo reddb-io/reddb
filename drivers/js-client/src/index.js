@@ -21,7 +21,6 @@ import { connectRedwire } from './redwire.js'
 import { connectRedwireWs, REDWIRE_WS_PATH } from './redwire-ws.js'
 import { connectRouted } from './core/routing.js'
 import { createSelectStream, createInputStream } from './streaming.js'
-
 export { RedDBError, EmbeddedNotSupported, EMBEDDED_REJECTION_MESSAGE, isEmbeddedUri }
 export { splitNdjson, RowReadable, RowWritable } from './streaming.js'
 export { CacheClient, ScopedCacheClient } from './cache.js'
@@ -40,24 +39,17 @@ export {
   hashShardKeyToRangeKey,
   HASH_SLOT_GOLDEN_VECTORS,
 } from './core/blake3.js'
-
 const NODE_STREAMING = { createSelectStream, createInputStream }
-
 export async function connect(uri, options = {}) {
   return connectRouted(uri, options, connectDirect)
 }
-
 async function connectDirect(uri, options = {}, discovery = false) {
   rejectEmbeddedUri(uri)
-
   const parsed = parseUri(uri, Boolean(options.tls))
-
   if (parsed.kind === 'embedded') {
     throw new EmbeddedNotSupported(uri)
   }
-
   const credentials = options[CREDENTIALS] ?? new CredentialPool(mergeAuthFromUri(parsed, options.auth))
-
   if (parsed.kind === 'redws' || parsed.kind === 'redwss') {
     const scheme = parsed.kind === 'redws' ? 'ws' : 'wss'
     const session = credentials.session(() => `${scheme === 'ws' ? 'http' : 'https'}://${parsed.host}:${parsed.port}/auth/login`)
@@ -72,7 +64,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(bindCredentials(client, session))
     })
   }
-
   if (parsed.kind === 'http' || parsed.kind === 'https') {
     const baseUrl = `${parsed.kind}://${parsed.host}:${parsed.port}${parsed.path ?? ''}`
     const session = credentials.session(() => `${baseUrl}/auth/login`)
@@ -85,7 +76,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(client)
     })
   }
-
   if (parsed.kind === 'grpc' || parsed.kind === 'grpcs') {
     const session = credentials.session(() => deriveLoginUrl(parsed))
     const scheme = parsed.kind === 'grpcs' ? 'https' : 'http'
@@ -98,7 +88,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(bindCredentials(client, session))
     })
   }
-
   if (parsed.kind === 'red' || parsed.kind === 'reds') {
     const session = credentials.session(() => deriveLoginUrl(parsed))
     const tls = buildTlsOpts(parsed, options.tls)
@@ -114,7 +103,6 @@ async function connectDirect(uri, options = {}, discovery = false) {
       return new RedDB(bindCredentials(client, session))
     })
   }
-
   if (parsed.kind === 'pg') {
     throw new RedDBError(
       'PG_TRANSPORT_NOT_WIRED',
@@ -123,13 +111,11 @@ async function connectDirect(uri, options = {}, discovery = false) {
         + 'package against the same host:port.',
     )
   }
-
   throw new RedDBError(
     'UNSUPPORTED_KIND',
     `internal: parsed kind '${parsed.kind}' has no transport`,
   )
 }
-
 function buildTlsOpts(parsed, callerTls) {
   if (callerTls && typeof callerTls === 'object') {
     return callerTls
@@ -145,11 +131,9 @@ function buildTlsOpts(parsed, callerTls) {
       params?.get?.('rejectUnauthorized') === 'false' ? false : true,
   }
 }
-
 export class RedDB extends CoreRedDB {
   constructor(client) {
     super(client, NODE_STREAMING)
   }
 }
-
 export { Collection }

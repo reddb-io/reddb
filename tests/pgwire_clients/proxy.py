@@ -6,8 +6,6 @@ import socket
 import socketserver
 import struct
 import threading
-
-
 def read_exact(sock, n):
     chunks = []
     remaining = n
@@ -18,8 +16,6 @@ def read_exact(sock, n):
         chunks.append(data)
         remaining -= len(data)
     return b"".join(chunks)
-
-
 def parse_cstrings(payload):
     parts = payload.split(b"\x00")
     out = {}
@@ -30,33 +26,25 @@ def parse_cstrings(payload):
             break
         out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
     return out
-
-
 def parse_cstring(payload, offset=0):
     end = payload.find(b"\x00", offset)
     if end < 0:
         return ""
     return payload[offset:end].decode("utf-8", "replace")
-
-
 class Proxy(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
-
     def __init__(self, listen, target, log_path, queries_only=False):
         super().__init__(listen, Handler)
         self.target = target
         self.log_path = log_path
         self.queries_only = queries_only
         self.lock = threading.Lock()
-
     def log(self, event):
         if self.queries_only and "query" not in event:
             return
         with self.lock:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event, sort_keys=True) + "\n")
-
-
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         upstream = socket.create_connection(self.server.target)
@@ -77,7 +65,6 @@ class Handler(socketserver.BaseRequestHandler):
                 except OSError:
                     pass
                 sock.close()
-
     def pipe_server_to_client(self, upstream, done):
         while not done.is_set():
             data = upstream.recv(65536)
@@ -85,7 +72,6 @@ class Handler(socketserver.BaseRequestHandler):
                 done.set()
                 return
             self.request.sendall(data)
-
     def pipe_client_to_server(self, upstream, done):
         startup_done = False
         app = "unknown"
@@ -107,7 +93,6 @@ class Handler(socketserver.BaseRequestHandler):
                         startup_done = True
                         self.server.log({"app": app, "tag": "startup", "params": params})
                 continue
-
             tag = read_exact(self.request, 1)
             if tag is None:
                 return
@@ -119,7 +104,6 @@ class Handler(socketserver.BaseRequestHandler):
             if payload is None:
                 return
             upstream.sendall(tag + header + payload)
-
             tag_text = tag.decode("ascii", "replace")
             event = {"app": app, "tag": tag_text}
             if tag == b"Q":
@@ -135,13 +119,9 @@ class Handler(socketserver.BaseRequestHandler):
                 event["statement"] = statement
                 event["query"] = query
             self.server.log(event)
-
-
 def parse_addr(value):
     host, port = value.rsplit(":", 1)
     return host, int(port)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--listen", required=True)
@@ -151,7 +131,5 @@ def main():
     args = parser.parse_args()
     with Proxy(parse_addr(args.listen), parse_addr(args.target), args.log, args.queries_only) as proxy:
         proxy.serve_forever()
-
-
 if __name__ == "__main__":
     main()

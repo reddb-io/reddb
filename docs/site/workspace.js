@@ -7,7 +7,6 @@ if (navigator.onLine && navigator.serviceWorker) {
     }
   }).catch(() => {})
 }
-
 const mobile = matchMedia('(max-width: 48rem)')
 function followMovedSection() {
   const link = document.getElementById(location.hash.slice(1))
@@ -30,7 +29,6 @@ try {
   openOnArrival = sidebar && sessionStorage.getItem('reddb-docs-open-section') === location.pathname
   sessionStorage.removeItem('reddb-docs-open-section')
 } catch {}
-
 function syncPanels() {
   const showMenu = mobile.matches ? mobileMenu : desktopMenu
   if (sidebar) {
@@ -41,7 +39,6 @@ function syncPanels() {
   document.dispatchEvent(new Event('reddb:contents-state'))
   main.inert = mobile.matches && showMenu
 }
-
 function setMenu(open) {
   if (mobile.matches) {
     mobileMenu = open
@@ -56,9 +53,7 @@ function setMenu(open) {
     : disclosure()
   focusTarget?.focus({ preventScroll: true })
 }
-
 function toggleMenu() { setMenu(!(mobile.matches ? mobileMenu : desktopMenu)) }
-
 document.addEventListener('reddb:toggle-contents', toggleMenu)
 document.addEventListener('reddb:sidebar-ready', syncPanels)
 document.addEventListener('click', event => {

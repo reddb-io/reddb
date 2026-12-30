@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"context"
 	"crypto/tls"
@@ -17,21 +16,17 @@ import (
 	"sync/atomic"
 	"time"
 )
-
 const (
 	Magic            byte = 0xFE
 	SupportedVersion byte = 0x01
 )
-
 type AuthMethod int
-
 const (
 	AuthAnonymous AuthMethod = iota
 	AuthBearer
 	AuthScram
 	AuthOAuthJWT
 )
-
 type AuthCreds struct {
 	Method   AuthMethod
 	Token    string
@@ -39,14 +34,12 @@ type AuthCreds struct {
 	Password string
 	JWT      string
 }
-
 type TLSConfig struct {
 	ServerName string
 	RootCAs *x509.CertPool
 	Certificates []tls.Certificate
 	InsecureSkipVerify bool
 }
-
 type ConnOptions struct {
 	Host        string
 	Port        int
@@ -56,7 +49,6 @@ type ConnOptions struct {
 	DialTimeout time.Duration
 	ReadOnly bool
 }
-
 type MovedRedirectError struct {
 	Collection     string  `json:"collection"`
 	RangeID        uint64  `json:"range_id"`
@@ -66,20 +58,16 @@ type MovedRedirectError struct {
 	CatalogVersion uint64  `json:"catalog_version"`
 	Reason         string  `json:"reason"`
 }
-
 func (e *MovedRedirectError) Error() string {
 	if e.Reason != "" {
 		return "redwire: moved: " + e.Reason
 	}
 	return fmt.Sprintf("redwire: moved: collection=%s range=%d owner=%s", e.Collection, e.RangeID, e.OwnerAddr)
 }
-
 type ReadOnlyError struct {
 	Message string
 }
-
 func (e *ReadOnlyError) Error() string { return "redwire: read-only: " + e.Message }
-
 func parseMovedRedirect(payload []byte) *MovedRedirectError {
 	moved := &MovedRedirectError{}
 	if err := json.Unmarshal(payload, moved); err != nil {
@@ -90,7 +78,6 @@ func parseMovedRedirect(payload []byte) *MovedRedirectError {
 	}
 	return moved
 }
-
 func parseEngineError(op string, payload []byte) error {
 	raw := string(payload)
 	msg := raw
@@ -115,7 +102,6 @@ func parseEngineError(op string, payload []byte) error {
 	}
 	return fmt.Errorf("redwire: %s: %s", op, msg)
 }
-
 type Conn struct {
 	raw       net.Conn
 	mu        sync.Mutex
@@ -126,19 +112,16 @@ type Conn struct {
 	role      string
 	features  uint32
 }
-
 type BulkInsertResult struct {
 	Affected uint64   `json:"affected"`
 	IDs      []string `json:"ids,omitempty"`
 }
-
 func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 	addr := fmt.Sprintf("%s:%d", opts.Host, opts.Port)
 	dialer := &net.Dialer{}
 	if opts.DialTimeout > 0 {
 		dialer.Timeout = opts.DialTimeout
 	}
-
 	var raw net.Conn
 	var err error
 	if opts.TLS != nil {
@@ -161,14 +144,11 @@ func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("redwire: dial %s: %w", addr, err)
 	}
-
 	c := &Conn{raw: raw}
 	c.corr.Store(0)
-
 	if dl, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(dl)
 	}
-
 	if err := c.handshake(opts); err != nil {
 		_ = raw.Close()
 		return nil, err
@@ -176,27 +156,19 @@ func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 	_ = raw.SetDeadline(time.Time{})
 	return c, nil
 }
-
 func (c *Conn) Features() uint32 { return c.features }
-
 func (c *Conn) SupportsParams() bool {
 	return c.features&FeatureParams == FeatureParams
 }
-
 func (c *Conn) SupportsTypedMutations() bool {
 	return c.features&FeatureTypedMutations == FeatureTypedMutations
 }
-
 func (c *Conn) SessionID() string { return c.sessionID }
-
 func (c *Conn) Username() string { return c.username }
-
 func (c *Conn) Role() string { return c.role }
-
 func (c *Conn) nextCorr() uint64 {
 	return c.corr.Add(1)
 }
-
 func (c *Conn) applyDeadline(ctx context.Context) func() {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.raw.SetDeadline(dl)
@@ -205,7 +177,6 @@ func (c *Conn) applyDeadline(ctx context.Context) func() {
 	_ = c.raw.SetDeadline(time.Time{})
 	return func() {}
 }
-
 func (c *Conn) writeAll(p []byte) error {
 	for len(p) > 0 {
 		n, err := c.raw.Write(p)
@@ -216,12 +187,10 @@ func (c *Conn) writeAll(p []byte) error {
 	}
 	return nil
 }
-
 func (c *Conn) readFull(p []byte) error {
 	_, err := io.ReadFull(c.raw, p)
 	return err
 }
-
 func (c *Conn) writeFrame(f *Frame) error {
 	enc, err := EncodeFrame(f)
 	if err != nil {
@@ -229,7 +198,6 @@ func (c *Conn) writeFrame(f *Frame) error {
 	}
 	return c.writeAll(enc)
 }
-
 func (c *Conn) readFrame() (*Frame, error) {
 	var header [FrameHeaderSize]byte
 	if err := c.readFull(header[:]); err != nil {
@@ -252,12 +220,10 @@ func (c *Conn) readFrame() (*Frame, error) {
 	frame, _, err := DecodeFrame(buf)
 	return frame, err
 }
-
 func (c *Conn) handshake(opts ConnOptions) error {
 	if err := c.writeAll([]byte{Magic, SupportedVersion}); err != nil {
 		return fmt.Errorf("redwire: write magic: %w", err)
 	}
-
 	methods := authMethodsForCreds(opts.Auth.Method)
 	clientName := opts.ClientName
 	if clientName == "" {
@@ -280,7 +246,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 	if err := c.writeFrame(NewFrame(KindHello, c.nextCorr(), helloPayload)); err != nil {
 		return fmt.Errorf("redwire: write hello: %w", err)
 	}
-
 	ack, err := c.readFrame()
 	if err != nil {
 		return fmt.Errorf("redwire: read hello-ack: %w", err)
@@ -297,7 +262,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 		return err
 	}
 	c.features = parseFeatures(ack.Payload)
-
 	switch chosen {
 	case "anonymous":
 		if err := c.writeFrame(NewFrame(KindAuthResponse, c.nextCorr(), nil)); err != nil {
@@ -329,7 +293,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 	default:
 		return fmt.Errorf("redwire: server picked unsupported auth method: %s", chosen)
 	}
-
 	if c.sessionID == "" {
 		final, err := c.readFrame()
 		if err != nil {
@@ -346,7 +309,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 	}
 	return nil
 }
-
 func (c *Conn) runScram(username, password string) error {
 	sess, err := NewScramSession(username, password)
 	if err != nil {
@@ -400,7 +362,6 @@ func (c *Conn) runScram(username, password string) error {
 	}
 	return fmt.Errorf("redwire: scram: expected AuthOk, got 0x%02x", ok.Kind)
 }
-
 func unwrapScramServerFirst(payload []byte) ([]byte, error) {
 	var asObj map[string]any
 	if err := json.Unmarshal(payload, &asObj); err == nil {
@@ -410,7 +371,6 @@ func unwrapScramServerFirst(payload []byte) ([]byte, error) {
 	}
 	return payload, nil
 }
-
 func extractServerSignature(payload []byte) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
@@ -428,7 +388,6 @@ func extractServerSignature(payload []byte) []byte {
 	}
 	return nil
 }
-
 func decodeHex(s string) ([]byte, error) {
 	if len(s)%2 != 0 {
 		return nil, errors.New("hex length odd")
@@ -447,7 +406,6 @@ func decodeHex(s string) ([]byte, error) {
 	}
 	return out, nil
 }
-
 func hexNibble(b byte) (byte, error) {
 	switch {
 	case b >= '0' && b <= '9':
@@ -459,7 +417,6 @@ func hexNibble(b byte) (byte, error) {
 	}
 	return 0, errors.New("bad hex char")
 }
-
 func (c *Conn) applyAuthOk(payload []byte) {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
@@ -480,7 +437,6 @@ func (c *Conn) applyAuthOk(payload []byte) {
 		c.features = uint32(f)
 	}
 }
-
 func authMethodsForCreds(m AuthMethod) []string {
 	switch m {
 	case AuthBearer:
@@ -493,7 +449,6 @@ func authMethodsForCreds(m AuthMethod) []string {
 		return []string{"anonymous", "bearer"}
 	}
 }
-
 func parseFeatures(payload []byte) uint32 {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
@@ -504,7 +459,6 @@ func parseFeatures(payload []byte) uint32 {
 	}
 	return 0
 }
-
 func parseChosenAuth(payload []byte) (string, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
@@ -515,7 +469,6 @@ func parseChosenAuth(payload []byte) (string, error) {
 	}
 	return "", errors.New("redwire: hello-ack missing 'auth' field")
 }
-
 func parseReason(payload []byte) string {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err == nil {
@@ -528,7 +481,6 @@ func parseReason(payload []byte) string {
 	}
 	return "(no reason)"
 }
-
 func (c *Conn) Topology(ctx context.Context, protocol string) (data []byte, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -559,7 +511,6 @@ func (c *Conn) Topology(ctx context.Context, protocol string) (data []byte, err 
 	}
 	return reply.Payload, nil
 }
-
 func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -568,7 +519,6 @@ func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, er
 	}
 	cleanup := c.applyDeadline(ctx)
 	defer cleanup()
-
 	var frame *Frame
 	if len(params) == 0 && !c.SupportsParams() {
 		frame = NewFrame(KindQuery, c.nextCorr(), []byte(sql))
@@ -599,12 +549,10 @@ func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, er
 	}
 	return nil, fmt.Errorf("redwire: query: unexpected kind 0x%02x", resp.Kind)
 }
-
 var ErrParamsUnsupported = errors.New(
 	"redwire: server did not advertise FEATURE_PARAMS — upgrade the server " +
 		"to one that supports parameterized queries",
 )
-
 func (c *Conn) Insert(ctx context.Context, collection string, payload any) error {
 	body, err := json.Marshal(map[string]any{
 		"collection": collection,
@@ -616,7 +564,6 @@ func (c *Conn) Insert(ctx context.Context, collection string, payload any) error
 	_, err = c.bulkInsertJSON(ctx, body)
 	return err
 }
-
 func (c *Conn) TypedInsert(
 	ctx context.Context,
 	collection string,
@@ -665,7 +612,6 @@ func (c *Conn) TypedInsert(
 		return nil, fmt.Errorf("redwire: typed insert: unexpected kind 0x%02x", resp.Kind)
 	}
 }
-
 func (c *Conn) BulkInsert(ctx context.Context, collection string, rows []any) (*BulkInsertResult, error) {
 	body, err := json.Marshal(map[string]any{
 		"collection": collection,
@@ -676,7 +622,6 @@ func (c *Conn) BulkInsert(ctx context.Context, collection string, rows []any) (*
 	}
 	return c.bulkInsertJSON(ctx, body)
 }
-
 func (c *Conn) bulkInsertJSON(ctx context.Context, body []byte) (*BulkInsertResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -706,7 +651,6 @@ func (c *Conn) bulkInsertJSON(ctx context.Context, body []byte) (*BulkInsertResu
 	}
 	return nil, fmt.Errorf("redwire: bulk_insert: unexpected kind 0x%02x", resp.Kind)
 }
-
 func parseBulkInsertResult(payload []byte) (*BulkInsertResult, error) {
 	if len(payload) == 0 {
 		return &BulkInsertResult{}, nil
@@ -738,7 +682,6 @@ func parseBulkInsertResult(payload []byte) (*BulkInsertResult, error) {
 	}
 	return result, nil
 }
-
 func (c *Conn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	body, _ := json.Marshal(map[string]any{
 		"collection": collection,
@@ -768,7 +711,6 @@ func (c *Conn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("redwire: get: unexpected kind 0x%02x", resp.Kind)
 }
-
 func (c *Conn) Delete(ctx context.Context, collection, id string) error {
 	body, _ := json.Marshal(map[string]any{
 		"collection": collection,
@@ -798,7 +740,6 @@ func (c *Conn) Delete(ctx context.Context, collection, id string) error {
 	}
 	return fmt.Errorf("redwire: delete: unexpected kind 0x%02x", resp.Kind)
 }
-
 func (c *Conn) Ping(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -819,7 +760,6 @@ func (c *Conn) Ping(ctx context.Context) error {
 	}
 	return nil
 }
-
 func (c *Conn) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil

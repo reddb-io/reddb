@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"bytes"
 	"encoding/binary"
@@ -13,7 +12,6 @@ import (
 	"testing"
 	"time"
 )
-
 func TestEncodeValue_Null(t *testing.T) {
 	got, err := EncodeValue(nil)
 	if err != nil {
@@ -23,7 +21,6 @@ func TestEncodeValue_Null(t *testing.T) {
 		t.Errorf("nil encoding: got % x", got)
 	}
 }
-
 func TestEncodeValue_Bool(t *testing.T) {
 	cases := []struct {
 		in   bool
@@ -42,7 +39,6 @@ func TestEncodeValue_Bool(t *testing.T) {
 		}
 	}
 }
-
 func TestEncodeValue_Int(t *testing.T) {
 	cases := []any{
 		int(-1), int8(-1), int16(-1), int32(-1), int64(-1),
@@ -62,7 +58,6 @@ func TestEncodeValue_Int(t *testing.T) {
 		}
 	}
 }
-
 func TestEncodeValue_Int64Wire(t *testing.T) {
 	got, err := EncodeValue(int64(-2))
 	if err != nil {
@@ -73,14 +68,12 @@ func TestEncodeValue_Int64Wire(t *testing.T) {
 		t.Errorf("got % x want % x", got, want)
 	}
 }
-
 func TestEncodeValue_Uint64Overflow(t *testing.T) {
 	_, err := EncodeValue(uint64(math.MaxUint64))
 	if err == nil {
 		t.Fatal("expected error on uint64 > MaxInt64")
 	}
 }
-
 func TestEncodeValue_Float(t *testing.T) {
 	got, err := EncodeValue(float64(3.14))
 	if err != nil {
@@ -93,7 +86,6 @@ func TestEncodeValue_Float(t *testing.T) {
 	if math.Float64frombits(bits) != 3.14 {
 		t.Errorf("roundtrip: got %v", math.Float64frombits(bits))
 	}
-
 	got32, err := EncodeValue(float32(1.5))
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +94,6 @@ func TestEncodeValue_Float(t *testing.T) {
 		t.Errorf("float32 tag: got %#x", got32[0])
 	}
 }
-
 func TestEncodeValue_Text(t *testing.T) {
 	got, err := EncodeValue("hi")
 	if err != nil {
@@ -113,7 +104,6 @@ func TestEncodeValue_Text(t *testing.T) {
 		t.Errorf("got % x want % x", got, want)
 	}
 }
-
 func TestEncodeValue_TextUnicode(t *testing.T) {
 	got, err := EncodeValue("héllo🦀")
 	if err != nil {
@@ -127,7 +117,6 @@ func TestEncodeValue_TextUnicode(t *testing.T) {
 		t.Errorf("len mismatch: header=%d payload=%d", declared, len(got)-5)
 	}
 }
-
 func TestEncodeValue_Bytes(t *testing.T) {
 	got, err := EncodeValue([]byte{0xde, 0xad})
 	if err != nil {
@@ -138,7 +127,6 @@ func TestEncodeValue_Bytes(t *testing.T) {
 		t.Errorf("got % x want % x", got, want)
 	}
 }
-
 func TestEncodeValue_VectorF32(t *testing.T) {
 	got, err := EncodeValue([]float32{1.0, 2.0})
 	if err != nil {
@@ -157,7 +145,6 @@ func TestEncodeValue_VectorF32(t *testing.T) {
 		t.Errorf("values: %v %v", v0, v1)
 	}
 }
-
 func TestEncodeValue_VectorF64Downcasts(t *testing.T) {
 	got, err := EncodeValue([]float64{1.5, -2.5})
 	if err != nil {
@@ -170,7 +157,6 @@ func TestEncodeValue_VectorF64Downcasts(t *testing.T) {
 		t.Errorf("count")
 	}
 }
-
 func TestEncodeValue_Timestamp(t *testing.T) {
 	tm := time.Unix(1_700_000_000, 999)
 	got, err := EncodeValue(tm)
@@ -185,7 +171,6 @@ func TestEncodeValue_Timestamp(t *testing.T) {
 		t.Errorf("secs: %d", secs)
 	}
 }
-
 func TestEncodeValue_UUID(t *testing.T) {
 	u, err := UUIDFromString("550e8400-e29b-41d4-a716-446655440000")
 	if err != nil {
@@ -202,7 +187,6 @@ func TestEncodeValue_UUID(t *testing.T) {
 		t.Errorf("len: %d", len(got))
 	}
 }
-
 func TestUUIDFromString_BadInputs(t *testing.T) {
 	cases := []string{
 		"",
@@ -217,7 +201,6 @@ func TestUUIDFromString_BadInputs(t *testing.T) {
 		}
 	}
 }
-
 func TestEncodeValue_Json_Canonical(t *testing.T) {
 	got, err := EncodeValue(map[string]any{"b": 1.0, "a": "x"})
 	if err != nil {
@@ -232,7 +215,6 @@ func TestEncodeValue_Json_Canonical(t *testing.T) {
 		t.Errorf("canonical body: %q", body)
 	}
 }
-
 func TestEncodeValue_PointerFollowNil(t *testing.T) {
 	var p *string
 	got, err := EncodeValue(p)
@@ -243,7 +225,6 @@ func TestEncodeValue_PointerFollowNil(t *testing.T) {
 		t.Errorf("nil *string: % x", got)
 	}
 }
-
 func TestEncodeValue_PointerFollow(t *testing.T) {
 	s := "hi"
 	got, err := EncodeValue(&s)
@@ -254,7 +235,6 @@ func TestEncodeValue_PointerFollow(t *testing.T) {
 		t.Fatal("tag")
 	}
 }
-
 func TestEncodeValue_Unsupported(t *testing.T) {
 	_, err := EncodeValue(complex(1, 2))
 	if err == nil {
@@ -264,7 +244,6 @@ func TestEncodeValue_Unsupported(t *testing.T) {
 		t.Errorf("expected ErrUnsupportedParam, got %v", err)
 	}
 }
-
 func TestParamFixtureManifest(t *testing.T) {
 	manifest := loadParamFixtures(t)
 	for _, fixture := range manifest.Values {
@@ -280,7 +259,6 @@ func TestParamFixtureManifest(t *testing.T) {
 			t.Fatalf("%s: got %x want %x", fixture.Name, got, want)
 		}
 	}
-
 	for _, fixture := range manifest.Queries {
 		params := make([]any, len(fixture.Params))
 		for i, name := range fixture.Params {
@@ -299,7 +277,6 @@ func TestParamFixtureManifest(t *testing.T) {
 		}
 	}
 }
-
 func TestEncodeQueryWithParams_Empty(t *testing.T) {
 	got, err := EncodeQueryWithParams("SELECT 1", nil)
 	if err != nil {
@@ -314,24 +291,20 @@ func TestEncodeQueryWithParams_Empty(t *testing.T) {
 		t.Errorf("got % x want % x", got, want)
 	}
 }
-
 type paramFixtureManifest struct {
 	Values  []paramValueFixture `json:"values"`
 	Queries []paramQueryFixture `json:"queries"`
 }
-
 type paramValueFixture struct {
 	Name       string `json:"name"`
 	RedwireHex string `json:"redwire_hex"`
 }
-
 type paramQueryFixture struct {
 	Name       string   `json:"name"`
 	SQL        string   `json:"sql"`
 	Params     []string `json:"params"`
 	RedwireHex string   `json:"redwire_hex"`
 }
-
 func loadParamFixtures(t *testing.T) paramFixtureManifest {
 	t.Helper()
 	path := filepath.Join("..", "..", "..", "testdata", "conformance", "redwire", "params", "manifest.json")
@@ -345,7 +318,6 @@ func loadParamFixtures(t *testing.T) paramFixtureManifest {
 	}
 	return manifest
 }
-
 func goFixtureValue(t *testing.T, name string) any {
 	t.Helper()
 	switch name {
@@ -402,7 +374,6 @@ func goFixtureValue(t *testing.T, name string) any {
 		return nil
 	}
 }
-
 func bytes256() []byte {
 	out := make([]byte, 256)
 	for i := range out {
@@ -410,7 +381,6 @@ func bytes256() []byte {
 	}
 	return out
 }
-
 func vector128() []float32 {
 	out := make([]float32, 128)
 	for i := range out {
@@ -418,7 +388,6 @@ func vector128() []float32 {
 	}
 	return out
 }
-
 func TestEncodeQueryWithParams_Mixed(t *testing.T) {
 	got, err := EncodeQueryWithParams("S", []any{int64(1), "x", nil, true})
 	if err != nil {
@@ -453,7 +422,6 @@ func TestEncodeQueryWithParams_Mixed(t *testing.T) {
 		t.Errorf("param3 tag")
 	}
 }
-
 func TestEncodeQueryWithParams_OverParamCount(t *testing.T) {
 	big := make([]any, MaxParamCount+1)
 	for i := range big {
@@ -463,7 +431,6 @@ func TestEncodeQueryWithParams_OverParamCount(t *testing.T) {
 		t.Fatal("expected over-cap error")
 	}
 }
-
 func TestEncodeQueryWithParams_PropagatesValueError(t *testing.T) {
 	_, err := EncodeQueryWithParams("S", []any{complex(1, 2)})
 	if err == nil {

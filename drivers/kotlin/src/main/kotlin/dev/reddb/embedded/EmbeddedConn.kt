@@ -1,5 +1,4 @@
 package dev.reddb.embedded
-
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.sun.jna.Library
@@ -8,8 +7,6 @@ import com.sun.jna.Pointer
 import com.sun.jna.ptr.PointerByReference
 import dev.reddb.Conn
 import dev.reddb.RedDBException
-
-/** Coroutine-shaped Kotlin facade over the versioned RedDB embedded C ABI. */
 public class EmbeddedConn private constructor(
     private val api: NativeApi,
     private var handle: Pointer?,
@@ -27,14 +24,11 @@ public class EmbeddedConn private constructor(
         fun reddb_close(handle: Pointer, error: PointerByReference): Int
         fun reddb_string_free(value: Pointer)
     }
-
     private val lock = Any()
-
     public companion object {
         private const val ABI_VERSION: Int = 1
         private val mapper = jacksonObjectMapper()
         @Volatile private var loadedApi: NativeApi? = null
-
         public fun open(path: String?): EmbeddedConn {
             val api = nativeApi()
             val handle = PointerByReference()
@@ -50,7 +44,6 @@ public class EmbeddedConn private constructor(
                 ?: throw RedDBException.ProtocolError("reddb_open returned a null handle")
             return EmbeddedConn(api, pointer)
         }
-
         @Synchronized
         private fun nativeApi(): NativeApi {
             loadedApi?.let { return it }
@@ -73,7 +66,6 @@ public class EmbeddedConn private constructor(
                 )
             }
         }
-
         private fun takeString(api: NativeApi, pointer: Pointer?): String {
             if (pointer == null) return ""
             return try {
@@ -83,7 +75,6 @@ public class EmbeddedConn private constructor(
             }
         }
     }
-
     private fun invoke(method: String, params: ObjectNode): ByteArray = synchronized(lock) {
         val current = handle ?: throw IllegalStateException("embedded connection is closed")
         try {
@@ -106,9 +97,7 @@ public class EmbeddedConn private constructor(
             throw RedDBException.ProtocolError("embedded call failed: ${e.message}", e)
         }
     }
-
     override suspend fun query(sql: String): ByteArray = query(sql, *emptyArray<Any?>())
-
     override suspend fun query(sql: String, vararg params: Any?): ByteArray {
         val body = mapper.createObjectNode().put("sql", sql)
         if (params.isNotEmpty()) body.set<com.fasterxml.jackson.databind.JsonNode>(
@@ -116,30 +105,24 @@ public class EmbeddedConn private constructor(
         )
         return invoke("query", body)
     }
-
     override suspend fun insert(collection: String, payload: Any) {
         invoke("insert", mapper.createObjectNode().apply {
             put("collection", collection)
             set<com.fasterxml.jackson.databind.JsonNode>("payload", mapper.valueToTree(payload))
         })
     }
-
     override suspend fun bulkInsert(collection: String, rows: List<Any?>) {
         invoke("bulk_insert", mapper.createObjectNode().apply {
             put("collection", collection)
             set<com.fasterxml.jackson.databind.JsonNode>("payloads", mapper.valueToTree(rows))
         })
     }
-
     override suspend fun get(collection: String, id: String): ByteArray =
         invoke("get", mapper.createObjectNode().put("collection", collection).put("id", id))
-
     override suspend fun delete(collection: String, id: String) {
         invoke("delete", mapper.createObjectNode().put("collection", collection).put("id", id))
     }
-
     override suspend fun ping() { invoke("health", mapper.createObjectNode()) }
-
     override fun close(): Unit = synchronized(lock) {
         val current = handle ?: return@synchronized
         handle = null

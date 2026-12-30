@@ -9,9 +9,7 @@ import type { Database } from '@reddb-io/browser'
 import { populateFlights, seedStations } from '../src/flight-directory.ts'
 import { flightSampleMemoryBytes, migrateFlightModels } from '../src/flight-models.ts'
 import { migrateFareSeries } from '../src/fare-series.ts'
-
 type Seed = (db: Pick<Database, 'query'>) => Promise<void>
-
 export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Seed) {
   const require = createRequire(join(root, 'package.json'))
   const wasm = new URL('./src/wasm/reddb_wasm.js', pathToFileURL(require.resolve('@reddb-io/browser/package.json')))
@@ -47,7 +45,6 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
           })
         } finally { native.close() }
       } finally { URL.revokeObjectURL(binary) }
-
       const source = BrowserArtifact.open(handle, 'flight-sample')
       let snapshot: Uint8Array | undefined
       try {
@@ -67,7 +64,6 @@ export async function createDatabaseImage(root: string, seed: Seed, upgrade?: Se
     await rmdir(temporary)
   }
 }
-
 export async function prepareFlightSample(root: string) {
   const image = await createDatabaseImage(root, async db => {
     await seedStations(db)

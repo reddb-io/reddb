@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${1:-replica}"
 MODE="${2:-all}"
-
 KEEP_UP="${KEEP_UP:-0}"
 BUILD="${BUILD:-1}"
-
 COMPOSE_FILE=""
 TEST_COMPOSE_DIR="testdata/compose"
 PRIMARY_HTTP_URL=""
@@ -18,7 +15,6 @@ SECONDARY_REPLICA_HTTP_URL="${REDDB_TEST_SECONDARY_REPLICA_HTTP_URL:-}"
 SECONDARY_REPLICA_GRPC_ADDR="${REDDB_TEST_SECONDARY_REPLICA_GRPC_ADDR:-}"
 FLOCI_URL="${REDDB_TEST_FLOCI_URL:-}"
 HEALTH_URLS=()
-
 usage() {
     cat <<'EOF'
 Usage:
@@ -37,7 +33,6 @@ Environment:
   BUILD=0     skip docker compose --build on startup
 EOF
 }
-
 http_status() {
     local method="$1"
     local url="$2"
@@ -54,7 +49,6 @@ http_status() {
             "${url}"
     fi
 }
-
 assert_http_ok() {
     local method="$1"
     local url="$2"
@@ -67,7 +61,6 @@ assert_http_ok() {
         exit 1
     fi
 }
-
 assert_http_status_one_of() {
     local method="$1"
     local url="$2"
@@ -84,7 +77,6 @@ assert_http_status_one_of() {
             ;;
     esac
 }
-
 wait_for_health() {
     local url="$1"
     local label="$2"
@@ -100,7 +92,6 @@ wait_for_health() {
     echo "Timed out waiting for ${label} at ${url}" >&2
     return 1
 }
-
 configure_profile() {
     case "${PROFILE}" in
         min)
@@ -168,7 +159,6 @@ configure_profile() {
             ;;
     esac
 }
-
 cleanup() {
     if [ "${KEEP_UP}" = "1" ] || [ "${MODE}" = "rust" ]; then
         return 0
@@ -177,7 +167,6 @@ cleanup() {
     echo "==> Tearing down ${PROFILE}"
     docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
 }
-
 start_stack() {
     local build_args=()
     if [ "${BUILD}" = "1" ]; then
@@ -192,7 +181,6 @@ start_stack() {
     done
     docker compose -f "${COMPOSE_FILE}" ps
 }
-
 export_test_env() {
     export REDDB_TEST_PROFILE="${PROFILE}"
     export REDDB_TEST_PRIMARY_HTTP_URL="${PRIMARY_HTTP_URL}"
@@ -203,12 +191,10 @@ export_test_env() {
     export REDDB_TEST_SECONDARY_REPLICA_GRPC_ADDR="${SECONDARY_REPLICA_GRPC_ADDR}"
     export REDDB_TEST_FLOCI_URL="${FLOCI_URL}"
 }
-
 run_shell_checks() {
     echo "==> Running shell checks for ${PROFILE}"
     assert_http_ok GET "${PRIMARY_HTTP_URL}/health"
     assert_http_ok GET "${PRIMARY_HTTP_URL}/ready/query"
-
     case "${PROFILE}" in
         replica|full|remote)
             assert_http_ok GET "${PRIMARY_HTTP_URL}/replication/status"
@@ -218,20 +204,17 @@ run_shell_checks() {
             fi
             ;;
     esac
-
     case "${PROFILE}" in
         remote|backup|pitr|serverless)
             assert_http_ok GET "${PRIMARY_HTTP_URL}/backup/status"
             ;;
     esac
-
     case "${PROFILE}" in
         backup|pitr)
             assert_http_ok POST "${PRIMARY_HTTP_URL}/backup/trigger" "{}"
             assert_http_ok GET "${PRIMARY_HTTP_URL}/recovery/restore-points"
             ;;
     esac
-
     case "${PROFILE}" in
         serverless)
             assert_http_status_one_of GET "${PRIMARY_HTTP_URL}/ready/serverless" "200 503"
@@ -240,23 +223,19 @@ run_shell_checks() {
             assert_http_status_one_of POST "${PRIMARY_HTTP_URL}/serverless/warmup" "200 503" "{\"dry_run\":true}"
             ;;
     esac
-
     if [ -n "${FLOCI_URL}" ]; then
         assert_http_status_one_of GET "${FLOCI_URL}/_localstack/health" "200"
     fi
 }
-
 run_rust_tests() {
     echo "==> Running Rust external-environment tests for ${PROFILE}"
     cargo test --test integration_external_env -- --ignored --nocapture
 }
-
 main() {
     configure_profile
     trap cleanup EXIT
     cd "${PROJECT_DIR}"
     export_test_env
-
     case "${MODE}" in
         all)
             start_stack
@@ -277,5 +256,4 @@ main() {
             ;;
     esac
 }
-
 main "$@"

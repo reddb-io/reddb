@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-
 const read = (file) => fs.readFileSync(file, "utf8");
-
 test("deployment-mode matrix is structurally valid and evidence-backed", () => {
   const result = spawnSync(process.execPath, ["scripts/verify-deployment-mode-matrix.mjs"], {
     encoding: "utf8",
@@ -12,7 +10,6 @@ test("deployment-mode matrix is structurally valid and evidence-backed", () => {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /every official facade accounts for all four modes/);
 });
-
 test("every official language facade has an executable PoC", () => {
   const result = spawnSync(process.execPath, ["scripts/verify-driver-pocs.mjs"], {
     encoding: "utf8",
@@ -20,7 +17,6 @@ test("every official language facade has an executable PoC", () => {
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assert.match(result.stdout, /11 official language facades/);
 });
-
 test("embedded evidence belongs to the correct facade", () => {
   const matrix = JSON.parse(read("docs/legacy/conformance/deployment-mode-matrix.json"));
   const nativeAbiDrivers = new Map([
@@ -40,7 +36,6 @@ test("embedded evidence belongs to the correct facade", () => {
   assert.equal(zig.modes.embedded.status, "qualified");
   assert.deepEqual(zig.modes.embedded.tests, ["drivers/zig/tests/embedded_test.zig"]);
 });
-
 test("CI and release both enforce the four-mode contract", () => {
   const ci = read(".github/workflows/ci.yml");
   const release = read(".github/workflows/release.yml");
@@ -63,7 +58,6 @@ test("CI and release both enforce the four-mode contract", () => {
   assert.match(native, /Zig embedded single-file journey[\s\S]*embedded-test/);
   assert.match(release, /Package shared embedded ABI[\s\S]*reddb_abi_version/);
 });
-
 test("only the release workflow can tolerate the Java embedded smoke failing", () => {
   const ci = read(".github/workflows/ci.yml");
   const drivers = read(".github/actions/driver-release-tests/action.yml");
@@ -77,7 +71,6 @@ test("only the release workflow can tolerate the Java embedded smoke failing", (
   assert.equal(native.match(/continue-on-error:/g)?.length, 1);
   assert.match(native, /steps\.java\.outcome == 'failure'[\s\S]*::warning::/);
 });
-
 test("the contract points at the shared native ABI", () => {
   const adr = read(".red/adr/0081-four-deployment-mode-driver-contract.md");
   const header = read("crates/reddb-ffi/include/reddb.h");

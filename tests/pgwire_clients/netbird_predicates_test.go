@@ -1,5 +1,4 @@
 package main
-
 import (
 	"context"
 	"errors"
@@ -8,12 +7,10 @@ import (
 	"slices"
 	"testing"
 	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
-
 func TestNetBirdStorePredicates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -31,7 +28,6 @@ func TestNetBirdStorePredicates(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(ctx)
-
 	for _, sql := range []string{
 		"DROP TABLE IF EXISTS netbird_predicate_groups",
 		"CREATE TABLE netbird_predicate_groups (id TEXT PRIMARY KEY, account_id TEXT, resources TEXT)",
@@ -42,7 +38,6 @@ func TestNetBirdStorePredicates(t *testing.T) {
 		}
 	}
 	defer conn.Exec(ctx, "DROP TABLE netbird_predicate_groups")
-
 	likeQuery := "SELECT id FROM netbird_predicate_groups WHERE account_id = $1 AND resources LIKE $2"
 	description, err := conn.Prepare(ctx, "", likeQuery)
 	if err != nil {
@@ -58,7 +53,6 @@ func TestNetBirdStorePredicates(t *testing.T) {
 	if err := conn.QueryRow(ctx, likeQuery, "account", nil).Scan(&id); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("a NULL LIKE pattern should select no rows, got %v", err)
 	}
-
 	t.Run("policy rules by resource", func(t *testing.T) {
 		for _, sql := range []string{
 			"CREATE TABLE policies (id TEXT PRIMARY KEY, account_id TEXT)",
@@ -113,7 +107,6 @@ func TestNetBirdStorePredicates(t *testing.T) {
 			}
 		}
 	})
-
 	other, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		t.Fatal(err)

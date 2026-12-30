@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"bytes"
 	"context"
@@ -13,19 +12,16 @@ import (
 	"testing"
 	"time"
 )
-
 type confEngine struct {
 	uri  string
 	cmd  *exec.Cmd
 	logs *bytes.Buffer
 }
-
 var (
 	confOnce sync.Once
 	confEng  *confEngine
 	confSkip string
 )
-
 func startConfEngine(t *testing.T) *confEngine {
 	confOnce.Do(func() {
 		if os.Getenv("RED_SKIP_SMOKE") == "1" {
@@ -45,14 +41,12 @@ func startConfEngine(t *testing.T) *confEngine {
 			confSkip = fmt.Sprintf("RED_BIN %q not found: %v", bin, err)
 			return
 		}
-
 		tmpdir, err := os.MkdirTemp("", "reddb-go-conformance-*")
 		if err != nil {
 			confSkip = fmt.Sprintf("tempdir: %v", err)
 			return
 		}
 		dataPath := filepath.Join(tmpdir, "data.db")
-
 		port, err := pickFreePortConf()
 		if err != nil {
 			confSkip = fmt.Sprintf("free port: %v", err)
@@ -70,7 +64,6 @@ func startConfEngine(t *testing.T) *confEngine {
 			return
 		}
 		uri := fmt.Sprintf("red://127.0.0.1:%d", port)
-
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		c, err := waitForConfConnect(ctx, uri)
@@ -88,7 +81,6 @@ func startConfEngine(t *testing.T) *confEngine {
 	}
 	return confEng
 }
-
 func (e *confEngine) dial(t *testing.T) (Conn, *Helpers) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -100,13 +92,11 @@ func (e *confEngine) dial(t *testing.T) (Conn, *Helpers) {
 	t.Cleanup(func() { _ = c.Close() })
 	return c, NewHelpers(c)
 }
-
 func uniq(t *testing.T) string {
 	t.Helper()
 	name := strings.ReplaceAll(t.Name(), "/", "_")
 	return strings.ToLower(strings.ReplaceAll(name, ".", "_"))
 }
-
 func pickFreePortConf() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -115,7 +105,6 @@ func pickFreePortConf() (int, error) {
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
-
 func waitForConfConnect(ctx context.Context, uri string) (Conn, error) {
 	var lastErr error
 	for {
@@ -139,7 +128,6 @@ func waitForConfConnect(ctx context.Context, uri string) (Conn, error) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
-
 func TestConformance_generic_query_quoted_identifiers(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -162,7 +150,6 @@ func TestConformance_generic_query_quoted_identifiers(t *testing.T) {
 		t.Fatalf("quoted result: %s", body)
 	}
 }
-
 func TestConformance_generic_query_no_params(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -182,7 +169,6 @@ func TestConformance_generic_query_no_params(t *testing.T) {
 		t.Fatalf("missing row in: %s", body)
 	}
 }
-
 func TestConformance_generic_query_with_params(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -206,7 +192,6 @@ func TestConformance_generic_query_with_params(t *testing.T) {
 		t.Fatalf("expected alice row: %s", body)
 	}
 }
-
 func TestConformance_generic_insert_rid(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
@@ -224,7 +209,6 @@ func TestConformance_generic_insert_rid(t *testing.T) {
 	}
 	_ = c
 }
-
 func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)
@@ -233,7 +217,6 @@ func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 	if err := c.Insert(ctx, coll, map[string]any{"seed": true}); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-
 	empty, err := c.BulkInsert(ctx, coll, []any{})
 	if err != nil {
 		t.Fatalf("empty bulk: %v", err)
@@ -241,7 +224,6 @@ func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 	if empty.Affected != 0 || len(empty.IDs) != 0 {
 		t.Fatalf("empty bulk: %+v", empty)
 	}
-
 	payloads := []any{
 		map[string]any{"idx": 0},
 		map[string]any{"idx": 1},
@@ -265,7 +247,6 @@ func TestConformance_generic_bulk_insert_rids(t *testing.T) {
 		seen[id] = true
 	}
 }
-
 func TestConformance_generic_delete(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -283,14 +264,12 @@ func TestConformance_generic_delete(t *testing.T) {
 		t.Fatalf("envelope: %+v", r)
 	}
 }
-
 func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
 	ctx := context.Background()
 	coll := "conf_doc_" + uniq(t)
 	docs := h.Documents()
-
 	ins, err := docs.Insert(ctx, coll, map[string]any{
 		"event_type": "login",
 		"attempts":   2,
@@ -302,7 +281,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	if ins.RID == "" {
 		t.Fatalf("rid empty")
 	}
-
 	got, err := docs.Get(ctx, coll, ins.RID)
 	if err != nil {
 		t.Fatalf("get: %v", err)
@@ -310,7 +288,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	if got["event_type"] != "login" {
 		t.Fatalf("event_type lost: %+v", got)
 	}
-
 	list, err := docs.List(ctx, coll, ListOptions{})
 	if err != nil {
 		t.Fatalf("list: %v", err)
@@ -318,7 +295,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	if len(list.Items) == 0 {
 		t.Fatalf("list empty")
 	}
-
 	patched, err := docs.Patch(ctx, coll, ins.RID, map[string]any{"attempts": 3})
 	if err != nil {
 		t.Fatalf("patch: %v", err)
@@ -326,7 +302,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 	if patched["event_type"] != "login" {
 		t.Fatalf("patch dropped event_type: %+v", patched)
 	}
-
 	del, err := docs.Delete(ctx, coll, ins.RID)
 	if err != nil {
 		t.Fatalf("delete: %v", err)
@@ -335,7 +310,6 @@ func TestConformance_documents_crud_nested_patch(t *testing.T) {
 		t.Fatalf("del envelope: %+v", del)
 	}
 }
-
 func TestConformance_documents_delete_missing_no_error(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -356,7 +330,6 @@ func TestConformance_documents_delete_missing_no_error(t *testing.T) {
 		t.Fatalf("envelope: %+v", r)
 	}
 }
-
 func TestConformance_documents_patch_empty_rejects(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -371,7 +344,6 @@ func TestConformance_documents_patch_empty_rejects(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
 func TestConformance_kv_exact_key_round_trip(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -390,7 +362,6 @@ func TestConformance_kv_exact_key_round_trip(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
-
 func TestConformance_kv_missing_get_returns_none(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -408,7 +379,6 @@ func TestConformance_kv_missing_get_returns_none(t *testing.T) {
 		t.Fatalf("expected nil, got %v", got)
 	}
 }
-
 func TestConformance_kv_delete_returns_envelope(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -433,7 +403,6 @@ func TestConformance_kv_delete_returns_envelope(t *testing.T) {
 		t.Fatalf("second delete envelope: %+v", r2)
 	}
 }
-
 func TestConformance_queues_fifo_peek_pop_len(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -471,7 +440,6 @@ func TestConformance_queues_fifo_peek_pop_len(t *testing.T) {
 		t.Fatalf("len after pop: %d", n)
 	}
 }
-
 func TestConformance_queues_empty_pop_returns_empty(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -489,7 +457,6 @@ func TestConformance_queues_empty_pop_returns_empty(t *testing.T) {
 		t.Fatalf("expected empty, got %+v", out)
 	}
 }
-
 func TestConformance_queues_purge_resets_len(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -514,7 +481,6 @@ func TestConformance_queues_purge_resets_len(t *testing.T) {
 		t.Fatalf("len after purge: %d", n)
 	}
 }
-
 func TestConformance_tx_commit_persists(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
@@ -542,7 +508,6 @@ func TestConformance_tx_commit_persists(t *testing.T) {
 		t.Fatalf("commit did not persist: %s (%v)", body, err)
 	}
 }
-
 func TestConformance_tx_rollback_discards(t *testing.T) {
 	e := startConfEngine(t)
 	c, h := e.dial(t)
@@ -570,7 +535,6 @@ func TestConformance_tx_rollback_discards(t *testing.T) {
 		t.Fatalf("rollback did not discard: %s (%v)", body, err)
 	}
 }
-
 func TestConformance_errors_not_found_document_get(t *testing.T) {
 	e := startConfEngine(t)
 	_, h := e.dial(t)
@@ -588,7 +552,6 @@ func TestConformance_errors_not_found_document_get(t *testing.T) {
 		t.Fatalf("want NOT_FOUND, got %v", err)
 	}
 }
-
 func TestConformance_wire_probabilistic_hll_round_trip(t *testing.T) {
 	e := startConfEngine(t)
 	c, _ := e.dial(t)

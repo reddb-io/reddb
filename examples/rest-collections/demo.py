@@ -14,14 +14,11 @@ import time
 import webbrowser
 from urllib.parse import urlencode
 from urllib.error import URLError
-
 from api import  REST_PAGE_DEFAULTS, query, request
-
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 @contextlib.contextmanager
 def database(executable, port=0, meter=None, directory=None):
     with (contextlib.nullcontext(directory) if directory else tempfile.TemporaryDirectory(prefix="reddb-rest-")) as temp:
@@ -69,7 +66,6 @@ def database(executable, port=0, meter=None, directory=None):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-
 def publish(sql, check=False):
     resources = {
         "forms": {"fields": ["id", "name"], "key": "id", "relations": {
@@ -100,12 +96,10 @@ def publish(sql, check=False):
                                    "delete": True}
     payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
     sql(f"SET CONFIG rest.resources = '{payload}'")
-
 def seed(db, admin, check=False):
     forms = [("site", "Site", "acme"), ("expo", "Expo", "orbit")]
     def sql(statement, *params):
         return query(db, admin, statement, *params)
-
     publish(sql, check)
     for key, value in REST_PAGE_DEFAULTS.items():
         sql(f"SET CONFIG rest.pagination.{key} = {value}")
@@ -166,13 +160,11 @@ def seed(db, admin, check=False):
         sql(f"CREATE QUEUE {tenant}__crm FANOUT")
         sql(f"QUEUE GROUP CREATE {tenant}__crm workers")
     sql("ALTER TABLE leads ENABLE EVENTS (INSERT) TO crm")
-
     def allow(actions, resources, scoped=True):
         rule = {"effect": "allow", "actions": actions, "resources": resources}
         if scoped:
             rule["condition"] = {"tenant_match": True}
         return rule
-
     policies = {
         "reader": [allow(["select"], ["table:" + name for name in [*definitions, "notes", "visits", "settings"]])],
         "capture": [allow(["insert"], ["table:leads"])],
@@ -214,7 +206,6 @@ def seed(db, admin, check=False):
         _, reply = request(db, "POST", "/auth/login", login)
         sessions[f"{tenant}.{name}"] = reply["token"]
     return sessions
-
 def main():
     parser = argparse.ArgumentParser(description="Local REST collections lab")
     parser.add_argument("--red", default="red", help="Path to the RedDB executable")
@@ -263,7 +254,6 @@ def main():
             webbrowser.open(playground)
         while True:
             time.sleep(60)
-
 if __name__ == "__main__":
     try:
         main()

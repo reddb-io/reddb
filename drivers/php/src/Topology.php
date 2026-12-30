@@ -1,15 +1,11 @@
 <?php
 declare(strict_types=1);
 namespace Reddb;
-
 use Reddb\RedDBException\ProtocolError;
-
-/** Translation of reddb-wire::topology, checked by shared fixtures. */
 final class Topology
 {
     public const KIND = 0x32;
     public const FEATURE = 2;
-
     public static function decode(string $bytes): ?array
     {
         if (strlen($bytes) < 5) throw new ProtocolError('truncated topology');
@@ -61,7 +57,6 @@ final class Topology
         }
         return ['version' => 1, 'epoch' => $epoch, 'primary' => $primary, 'replicas' => $replicas];
     }
-
     public static function address(mixed $address, string $protocol): ?string
     {
         if (!is_string($address) || $address === '' || strlen($address) > 4096) return null;

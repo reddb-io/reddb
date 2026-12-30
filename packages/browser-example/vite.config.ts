@@ -4,7 +4,6 @@ import { defineConfig } from 'vite'
 import { prepareFlightSample } from './scripts/prepare-flight-sample.ts'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
-
 export default defineConfig({
   define: { __DOCS_CLOUD__: process.env.REDDB_DOCS_CLOUD === '1' },
   plugins: [{ name: 'flight-sample', async config() {

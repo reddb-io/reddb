@@ -2,17 +2,12 @@
 import json
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
-
 REST_PAGE_DEFAULTS = {"default_size": 25, "max_size": 1000}
 LOCAL_HTTP = build_opener(ProxyHandler({}))
-
-
 class Problem(Exception):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
-
-
 def request(origin, method, path, body=None, token=None):
     headers = {"Content-Type": "application/json"}
     if token:
@@ -29,8 +24,6 @@ def request(origin, method, path, body=None, token=None):
         except (ValueError, AttributeError):
             detail = err.reason
         raise Problem(err.code, detail) from err
-
-
 def query(origin, token, sql, *params):
     _, reply = request(origin, "POST", "/query", {"query": sql, "params": params}, token)
     return [r["values"] for r in reply["result"]["records"]]

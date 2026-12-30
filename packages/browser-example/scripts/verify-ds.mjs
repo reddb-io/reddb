@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const manifest = JSON.parse(await readFile(resolve(repository, 'design-system.manifest.json'), 'utf8'))
 const vendor = resolve(repository, manifest.dest)

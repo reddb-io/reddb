@@ -3,23 +3,19 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-
 import {
   detectLibc,
   platformPackageNames,
   resolvePlatformBinary,
 } from '../src/platform-binary.js'
-
 test('platformPackageNames maps every supported host to its package', () => {
   assert.deepEqual(platformPackageNames({ platform: 'darwin', arch: 'arm64' }), ['@reddb-io/red-darwin-arm64'])
   assert.deepEqual(platformPackageNames({ platform: 'win32', arch: 'x64' }), ['@reddb-io/red-win32-x64'])
 })
-
 test('platformPackageNames rejects hosts without prebuilt packages', () => {
   assert.deepEqual(platformPackageNames({ platform: 'darwin', arch: 'x64' }), [])
   assert.deepEqual(platformPackageNames({ platform: 'linux', arch: 'arm', libc: 'glibc' }), [])
 })
-
 test('linux prefers the matching libc and falls back to the other variant', () => {
   assert.deepEqual(platformPackageNames({ platform: 'linux', arch: 'x64', libc: 'glibc' }), [
     '@reddb-io/red-linux-x64',
@@ -30,12 +26,10 @@ test('linux prefers the matching libc and falls back to the other variant', () =
     '@reddb-io/red-linux-arm64',
   ])
 })
-
 test('detectLibc is null off Linux', () => {
   assert.equal(detectLibc('darwin'), null)
   assert.equal(detectLibc('win32'), null)
 })
-
 async function fakePackage(root, name, binName) {
   const dir = path.join(root, name)
   await mkdir(path.join(dir, 'bin'), { recursive: true })
@@ -43,7 +37,6 @@ async function fakePackage(root, name, binName) {
   await writeFile(path.join(dir, 'bin', binName), '#!/bin/sh\n')
   return path.join(dir, 'bin', binName)
 }
-
 test('resolvePlatformBinary returns the installed package binary', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'reddb-platform-'))
   const bin = await fakePackage(root, 'red-linux-x64', 'red')
@@ -53,7 +46,6 @@ test('resolvePlatformBinary returns the installed package binary', async () => {
   }
   assert.equal(resolvePlatformBinary({ platform: 'linux', arch: 'x64', libc: 'glibc', resolve }), bin)
 })
-
 test('resolvePlatformBinary uses the other libc variant when only it is installed', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'reddb-platform-'))
   const bin = await fakePackage(root, 'red-linux-x64-musl', 'red')
@@ -63,14 +55,12 @@ test('resolvePlatformBinary uses the other libc variant when only it is installe
   }
   assert.equal(resolvePlatformBinary({ platform: 'linux', arch: 'x64', libc: 'glibc', resolve }), bin)
 })
-
 test('resolvePlatformBinary uses red.exe on Windows', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'reddb-platform-'))
   const bin = await fakePackage(root, 'red-win32-x64', 'red.exe')
   const resolve = () => path.join(root, 'red-win32-x64', 'package.json')
   assert.equal(resolvePlatformBinary({ platform: 'win32', arch: 'x64', resolve }), bin)
 })
-
 test('resolvePlatformBinary returns null when no platform package is installed', () => {
   const resolve = () => {
     throw new Error('MODULE_NOT_FOUND')

@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { RedDBError } from '../src/protocol.js'
-
 function mockReadClient(script) {
   const calls = { selectOpts: null, cancelReasons: [] }
   const client = {
@@ -30,7 +28,6 @@ function mockReadClient(script) {
   }
   return { client, calls }
 }
-
 function infiniteRowClient() {
   const calls = { cancelReasons: [] }
   const client = {
@@ -56,7 +53,6 @@ function infiniteRowClient() {
   }
   return { client, calls }
 }
-
 function mockWriteClient(envelope) {
   const calls = { inputOpts: null, rows: [], closed: false, cancelReasons: [] }
   const client = {
@@ -78,7 +74,6 @@ function mockWriteClient(envelope) {
   }
   return { client, calls }
 }
-
 export function runStreamingParitySuite(label, streaming) {
   test(`${label}: select yields typed frames in order, capturing descriptor/cursor/end`, async () => {
     const script = [
@@ -90,10 +85,8 @@ export function runStreamingParitySuite(label, streaming) {
     ]
     const { client, calls } = mockReadClient(script)
     const stream = streaming.createSelectStream(client, 'SELECT id, name FROM users')
-
     const rows = []
     for await (const row of stream) rows.push(row)
-
     assert.deepEqual(rows, [
       { id: 1, name: 'alice' },
       { id: 2, name: 'bob' },
@@ -103,7 +96,6 @@ export function runStreamingParitySuite(label, streaming) {
     assert.equal(stream.endInfo.row_count, 2)
     assert.equal(calls.selectOpts.sql, 'SELECT id, name FROM users')
   })
-
   test(`${label}: a mid-stream error frame rejects the iteration`, async () => {
     const boom = new RedDBError('query_error', 'boom mid-stream')
     const script = [
@@ -113,7 +105,6 @@ export function runStreamingParitySuite(label, streaming) {
     ]
     const { client } = mockReadClient(script)
     const stream = streaming.createSelectStream(client, 'SELECT id FROM users')
-
     const rows = []
     await assert.rejects(
       (async () => {
@@ -124,11 +115,9 @@ export function runStreamingParitySuite(label, streaming) {
     assert.ok(rows.length <= 1, `unexpected rows before error: ${JSON.stringify(rows)}`)
     if (rows.length === 1) assert.deepEqual(rows[0], { id: 1 })
   })
-
   test(`${label}: cancel() mid-stream aborts the transport session and rejects the iteration`, async () => {
     const { client, calls } = infiniteRowClient()
     const stream = streaming.createSelectStream(client, 'SELECT id FROM users')
-
     const rows = []
     await assert.rejects(
       (async () => {
@@ -142,7 +131,6 @@ export function runStreamingParitySuite(label, streaming) {
     assert.equal(rows[0].id, 1)
     assert.deepEqual(calls.cancelReasons, ['done early'])
   })
-
   test(`${label}: select rejects an unsupported transport and an empty query`, () => {
     assert.throws(
       () => streaming.createSelectStream({}, 'SELECT 1'),
@@ -154,16 +142,13 @@ export function runStreamingParitySuite(label, streaming) {
       (err) => err instanceof RedDBError && err.code === 'INVALID_STREAM_QUERY',
     )
   })
-
   test(`${label}: input delivers rows in order and resolves completion() with the terminal envelope`, async () => {
     const { client, calls } = mockWriteClient({ row_count: 2, committed_rid: 100, chunk_count: 2 })
     const sink = streaming.createInputStream(client, 'events')
-
     sink.write({ id: 1, name: 'a' })
     sink.write({ id: 2, name: 'b' })
     sink.end()
     const end = await sink.completion()
-
     assert.equal(end.row_count, 2)
     assert.equal(end.committed_rid, 100)
     assert.ok(calls.closed, 'close() must signal end-of-stream to the transport')
@@ -173,23 +158,19 @@ export function runStreamingParitySuite(label, streaming) {
     ])
     assert.equal(calls.inputOpts.target, 'events')
   })
-
   test(`${label}: input cancel() aborts the session and rejects completion()`, async () => {
     const { client, calls } = mockWriteClient({ row_count: 0 })
     const sink = streaming.createInputStream(client, 'events')
     sink.on('error', () => {})
-
     sink.write({ id: 1 })
     await new Promise((resolve) => setTimeout(resolve, 0))
     await sink.cancel('abort ingest')
-
     await assert.rejects(
       sink.completion(),
       (err) => err instanceof RedDBError && err.code === 'STREAM_CANCELLED',
     )
     assert.deepEqual(calls.cancelReasons, ['abort ingest'])
   })
-
   test(`${label}: input rejects an unsupported transport and an empty target`, () => {
     assert.throws(
       () => streaming.createInputStream({}, 'events'),

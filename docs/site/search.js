@@ -1,6 +1,5 @@
 const slot = document.querySelector('#docs-search')
 const root = new URL('./', import.meta.url)
-
 function stylesheet(href, integrity) {
   const link = document.createElement('link')
   link.rel = 'stylesheet'
@@ -8,7 +7,6 @@ function stylesheet(href, integrity) {
   if (integrity) { link.integrity = integrity; link.crossOrigin = 'anonymous' }
   return link
 }
-
 async function searchSections(query, signal) {
   const api = await import('./pagefind/pagefind.js')
   await api.options({ baseUrl: root.pathname })
@@ -22,7 +20,6 @@ async function searchSections(query, signal) {
     return { id: url.slice(root.pathname.length), label: meta.title, description }
   })
 }
-
 function hybridSearch() {
   let worker, sequence = 0
   const pending = new Map()
@@ -63,13 +60,11 @@ function hybridSearch() {
     return searchSections(query, signal)
   }
 }
-
 async function localSearch() {
   const { mountSearch } = await import('./browser/docs-ui.js')
   slot.replaceChildren()
   mountSearch(slot, slot.hasAttribute('data-hybrid') ? hybridSearch() : searchSections)
 }
-
 function loadAsset(element) {
   return new Promise((resolve, reject) => {
     element.onload = resolve
@@ -77,7 +72,6 @@ function loadAsset(element) {
     document.head.append(element)
   })
 }
-
 async function hostedSearch() {
   const cdn = 'https://cdn.jsdelivr.net/npm/@docsearch/'
   const css = stylesheet(cdn + 'css@5.2.0/dist/style.css', 'sha384-+ZcdQUTKowEFpIPXD2WZud08kttV6S9MyMTAk9GTwgVlJQo+ueh4jqy6uLKFl+kN')
@@ -89,7 +83,6 @@ async function hostedSearch() {
   const { appId, searchKey, index } = slot.dataset
   window.docsearch({ container: slot, appId, apiKey: searchKey, indices: [index] })
 }
-
 if (location.hostname === 'docs.reddb.io' && slot.dataset.appId) {
   await hostedSearch().catch(localSearch)
 } else {

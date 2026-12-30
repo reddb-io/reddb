@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"errors"
@@ -9,14 +8,12 @@ import (
 	"testing"
 	"time"
 )
-
 type routingPeer struct {
 	Conn
 	address    string
 	membership func() *contract.Topology
 	calls      *[][2]string
 }
-
 func (p *routingPeer) Query(_ context.Context, sql string, _ ...any) ([]byte, error) {
 	*p.calls = append(*p.calls, [2]string{p.address, sql})
 	if sql == "UPDATE lost" || strings.Contains(sql, "effectful") {
@@ -104,7 +101,6 @@ func TestRoutingAcrossProtocols(t *testing.T) {
 		})
 	}
 }
-
 func TestCancelDuringReplicaPreparation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	primary, replica := "http://primary:5000", "http://replica:5000"
@@ -128,7 +124,6 @@ func TestCancelDuringReplicaPreparation(t *testing.T) {
 		t.Fatal("published canceled membership")
 	}
 }
-
 func TestConnectRejectsAlreadyCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

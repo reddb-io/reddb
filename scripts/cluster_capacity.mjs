@@ -1,7 +1,6 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-
 function ceiling(budgets, rf) {
   if (budgets.length < rf) return null;
   const sorted = [...budgets].sort((a, b) => a - b);
@@ -14,7 +13,6 @@ function ceiling(budgets, rf) {
   }
   return limit;
 }
-
 function mirrorPreview(topology, nodes, rf) {
   const peers = topology.peers.filter(p => !p.is_witness).map(p => p.node_id);
   const byId = new Map(nodes.map(node => [node.id, node]));
@@ -55,7 +53,6 @@ function mirrorPreview(topology, nodes, rf) {
   }
   return { before, after: counts(), moves };
 }
-
 export function capacity(volumes, rf, reserve, topology) {
   if (!Number.isSafeInteger(rf) || rf < 1) throw Error('RF must be a positive integer');
   if (!Number.isInteger(reserve) || reserve < 0 || reserve > 100) {
@@ -85,7 +82,6 @@ export function capacity(volumes, rf, reserve, topology) {
     equal_range_preview: topology ? mirrorPreview(topology, nodes, rf) : undefined,
   };
 }
-
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
   try {
     const { values, positionals } = parseArgs({

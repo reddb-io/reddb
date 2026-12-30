@@ -1,9 +1,7 @@
 using System.Net.Http;
 using System.Net.Sockets;
 using System.Text.Json.Nodes;
-
 namespace Reddb;
-
 internal sealed class RoutedConn : IConn
 {
     private readonly Func<string, CancellationToken, ValueTask<IConn>> _dial;
@@ -17,16 +15,13 @@ internal sealed class RoutedConn : IConn
     private bool _session, _broken, _closed;
     private DateTimeOffset _refreshAt;
     private uint _next;
-
     internal RoutedConn(string seed, IConn initial, string protocol, bool forcePrimary,
         Func<string, CancellationToken, ValueTask<IConn>> dial)
     {
         _seed = _primary = seed; _clients[seed] = initial; _protocol = protocol;
         _forcePrimary = forcePrimary; _dial = dial;
     }
-
     internal async ValueTask InitializeAsync(CancellationToken cancellationToken) => await RefreshAsync(cancellationToken);
-
     private async ValueTask<IConn> EndpointAsync(string address, CancellationToken cancellationToken)
     {
         if (_clients.TryGetValue(address, out IConn? existing)) return existing;
@@ -38,7 +33,6 @@ internal sealed class RoutedConn : IConn
         _clients[address] = client;
         return client;
     }
-
     private async ValueTask RefreshAsync(CancellationToken cancellationToken)
     {
         if (_pinned != null || _closed) return;
@@ -88,7 +82,6 @@ internal sealed class RoutedConn : IConn
             finally { if (control != null) await control.DisposeAsync(); }
         }
     }
-
     private static bool Network(Exception error)
     {
         for (int depth = 0; depth < 16; depth++)
@@ -99,7 +92,6 @@ internal sealed class RoutedConn : IConn
         }
         return false;
     }
-
     private async ValueTask<T> InvokeAsync<T>(Func<IConn, ValueTask<T>> operation, string? sql = null,
         bool read = false, ReadOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -135,7 +127,6 @@ internal sealed class RoutedConn : IConn
         }
         finally { _lock.Release(); }
     }
-
     public ValueTask<ReadOnlyMemory<byte>> QueryAsync(string sql, CancellationToken cancellationToken = default)
         => InvokeAsync(c => c.QueryAsync(sql, cancellationToken), sql, cancellationToken: cancellationToken);
     public ValueTask<ReadOnlyMemory<byte>> QueryAsync(string sql, params object?[] args)

@@ -2,112 +2,78 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
-
 import 'errors.dart';
-
 abstract class Querier {
   Future<Uint8List> query(String sql, {List<Object?>? params});
 }
-
 class Helpers {
   Helpers(this._q);
-
   static const String helperSpecVersion = '1.0';
-
   final Querier _q;
-
   DocumentClient get documents => DocumentClient(_q);
-
   KvClient get kv => KvClient(_q);
-
   KvClient kvNamed(String collection) => KvClient(_q, collection: collection);
-
   SecretsClient secrets(String collection) => SecretsClient(_q, collection);
-
   QueueClient get queues => QueueClient(_q);
-
   QueueClient get queue => QueueClient(_q);
-
   ScopedQueueClient queueNamed(String name) => QueueClient(_q).scope(name);
-
   TxClient tx() => TxClient(_q);
 }
-
 class InsertResult {
   InsertResult({required this.affected, required this.rid, this.item});
-
   final int affected;
   final String rid;
   final Map<String, Object?>? item;
 }
-
 class DeleteResult {
   DeleteResult(this.affected) : deleted = affected > 0;
-
   final int affected;
-
   final bool deleted;
 }
-
 class BulkInsertResult {
   BulkInsertResult({required this.affected, required this.rids});
-
   final int affected;
   final List<String> rids;
 }
-
 class ExistsResult {
   ExistsResult(this.exists);
-
   final bool exists;
 }
-
 class ListResult {
   ListResult({required this.items, this.nextCursor});
-
   final List<Map<String, Object?>> items;
   final String? nextCursor;
 }
-
 class QueuePushResult {
   QueuePushResult({required this.affected, this.rid});
-
   final int affected;
   final String? rid;
 }
-
 class SecretsClient {
   SecretsClient(this._q, this.collection) {
     _vaultPart(collection, 'vault collection');
   }
-
   final Querier _q;
   final String collection;
-
   Future<void> put(String key, Object? value) async {
     await _q.query('VAULT PUT ${_path(key)} = ${_kvValueLiteral(value)}');
   }
-
   Future<Map<String, Object?>?> get(String key) => _read('GET', key);
   Future<Map<String, Object?>?> reveal(String key) => _read('REVEAL', key);
-
   Future<Map<String, Object?>?> _read(String verb, String key) async {
     final body = await _q.query('VAULT $verb ${_path(key)}');
     return _firstRow(body).$1;
   }
-
   String _path(String key) {
     _vaultPart(key, 'vault key');
     return '$collection.$key';
   }
-
   static void _vaultPart(String value, String label) {
     if (!RegExp(r'^[A-Za-z0-9_.]+$').hasMatch(value)) {
       throw InvalidArgument('invalid $label');
     }
   }
 }
-
 class QueueMessage {
   QueueMessage({
     required this.messageId,
@@ -117,7 +83,6 @@ class QueueMessage {
     required this.deliveryCount,
     required this.raw,
   });
-
   final String messageId;
   final String deliveryId;
   final Object? payload;
@@ -125,12 +90,9 @@ class QueueMessage {
   final int deliveryCount;
   final Map<String, Object?> raw;
 }
-
 class DocumentClient {
   DocumentClient(this._q);
-
   final Querier _q;
-
   Future<InsertResult> insert(
     String collection,
     Map<String, Object?> document,
@@ -153,7 +115,6 @@ class DocumentClient {
       item: row,
     );
   }
-
   Future<Map<String, Object?>> get(String collection, String rid) async {
     final body = await _q.query(
       'SELECT * FROM ${_sqlIdentifierPath(collection)} WHERE rid = \$1 LIMIT 1',
@@ -165,7 +126,6 @@ class DocumentClient {
     }
     return row;
   }
-
   Future<ListResult> list(
     String collection, {
     int? limit,
@@ -181,7 +141,6 @@ class DocumentClient {
     );
     return ListResult(items: _allRows(body));
   }
-
   Future<Map<String, Object?>> patch(
     String collection,
     String rid,
@@ -211,7 +170,6 @@ class DocumentClient {
     }
     return row;
   }
-
   Future<DeleteResult> delete(String collection, String rid) async {
     final body = await _q.query(
       'DELETE FROM ${_sqlIdentifierPath(collection)} WHERE rid = \$1',
@@ -219,7 +177,6 @@ class DocumentClient {
     );
     return DeleteResult(_affectedFromBody(body));
   }
-
   Future<BulkInsertResult> bulkInsert(
     String collection,
     List<Map<String, Object?>> payloads,
@@ -244,7 +201,6 @@ class DocumentClient {
     }
     return BulkInsertResult(affected: rids.length, rids: rids);
   }
-
   Future<void> _ensureCollection(String collection) async {
     try {
       await _q.query('CREATE DOCUMENT ${_sqlIdentifierPath(collection)}');
@@ -254,13 +210,10 @@ class DocumentClient {
     }
   }
 }
-
 class KvClient {
   KvClient(this._q, {this.collection = 'kv_default'});
-
   final Querier _q;
   final String collection;
-
   Future<void> set(
     String key,
     Object? value, {
@@ -269,7 +222,6 @@ class KvClient {
     int? expireMs,
   }) =>
       put(key, value, collection: collection, tags: tags, expireMs: expireMs);
-
   Future<void> put(
     String key,
     Object? value, {
@@ -289,7 +241,6 @@ class KvClient {
     final path = kvPath(coll, key);
     await _q.query('KV PUT $path = $lit$expire$tagClause');
   }
-
   Future<Object?> get(String key, {String? collection}) async {
     final coll = (collection == null || collection.isEmpty)
         ? this.collection
@@ -300,12 +251,10 @@ class KvClient {
     if (row == null) return null;
     return row['value'];
   }
-
   Future<ExistsResult> exists(String key, {String? collection}) async {
     final v = await get(key, collection: collection);
     return ExistsResult(v != null);
   }
-
   Future<DeleteResult> delete(String key, {String? collection}) async {
     final coll = (collection == null || collection.isEmpty)
         ? this.collection
@@ -314,7 +263,6 @@ class KvClient {
     final body = await _q.query('KV DELETE $path');
     return DeleteResult(_affectedFromBody(body));
   }
-
   Future<ListResult> list({
     String? collection,
     int? limit,
@@ -338,22 +286,17 @@ class KvClient {
     return ListResult(items: rows);
   }
 }
-
 class QueueClient {
   QueueClient(this._q);
-
   final Querier _q;
-
   ScopedQueueClient scope(String name) {
     _assertIdentifier(name, 'queue name');
     return ScopedQueueClient(this, name);
   }
-
   Future<void> create(String queue) async {
     _assertIdentifier(queue, 'queue name');
     await _q.query('CREATE QUEUE IF NOT EXISTS ${_sqlIdentifier(queue)}');
   }
-
   Future<QueuePushResult> push(
     String queue,
     Object? value, {
@@ -372,13 +315,10 @@ class QueueClient {
       rid: row == null ? null : _ridString(row['rid']),
     );
   }
-
   Future<List<Object?>> pop(String queue, {int? count}) =>
       _fetch('POP', queue, count);
-
   Future<List<Object?>> peek(String queue, {int? count}) =>
       _fetch('PEEK', queue, count);
-
   Future<List<Object?>> _fetch(String verb, String queue, int? count) async {
     _assertIdentifier(queue, 'queue name');
     var suffix = '';
@@ -393,7 +333,6 @@ class QueueClient {
     );
     return _allRows(body).map((r) => r['payload']).toList();
   }
-
   Future<int> len(String queue) async {
     _assertIdentifier(queue, 'queue name');
     final body = await _q.query('QUEUE LEN ${_sqlIdentifier(queue)}');
@@ -404,13 +343,11 @@ class QueueClient {
     if (v is num) return v.toInt();
     return 0;
   }
-
   Future<DeleteResult> purge(String queue) async {
     _assertIdentifier(queue, 'queue name');
     final body = await _q.query('QUEUE PURGE ${_sqlIdentifier(queue)}');
     return DeleteResult(_affectedFromBody(body));
   }
-
   Future<List<Object?>> readWait(
     String queue,
     String consumer, {
@@ -427,7 +364,6 @@ class QueueClient {
     );
     return messages.map((message) => message.payload).toList();
   }
-
   Future<List<QueueMessage>> readWaitEntries(
     String queue,
     String consumer, {
@@ -471,7 +407,6 @@ class QueueClient {
         )
         .toList();
   }
-
   Future<void> ack(String queue, String deliveryId) async {
     if (deliveryId.isEmpty) {
       throw InvalidArgument('queue delivery_id must be non-empty');
@@ -481,7 +416,6 @@ class QueueClient {
       '${_kvTagLiteral(deliveryId)}',
     );
   }
-
   Future<void> nack(
     String queue,
     String deliveryId, {
@@ -504,7 +438,6 @@ class QueueClient {
       '${_kvTagLiteral(deliveryId)}$delayClause',
     );
   }
-
   Future<void> extend(String queue, String deliveryId) async {
     if (deliveryId.isEmpty) {
       throw InvalidArgument('queue delivery_id must be non-empty');
@@ -515,13 +448,10 @@ class QueueClient {
     );
   }
 }
-
 class ScopedQueueClient {
   ScopedQueueClient(this._queue, this.name);
-
   final QueueClient _queue;
   final String name;
-
   Future<QueuePushResult> push(Object? value, {int? priority}) =>
       _queue.push(name, value, priority: priority);
   Future<List<Object?>> pop({int? count}) => _queue.pop(name, count: count);
@@ -548,7 +478,6 @@ class ScopedQueueClient {
   QueueConsumer consumer(QueueConsumerOptions options) =>
       QueueConsumer(this, options);
 }
-
 typedef QueueMessageHandler = Future<void> Function(QueueMessage message);
 typedef QueueContextMessageHandler = Future<void> Function(
   QueueMessage message,
@@ -558,7 +487,6 @@ typedef QueueErrorHandler = Future<void> Function(
   Object error,
   QueueMessage? message,
 );
-
 class QueueReceiveBackoff {
   const QueueReceiveBackoff({
     this.initial = const Duration(milliseconds: 250),
@@ -566,24 +494,19 @@ class QueueReceiveBackoff {
     this.multiplier = 2,
     this.jitter = true,
   });
-
   final Duration initial;
   final Duration max;
   final double multiplier;
   final bool jitter;
 }
-
 class QueueHandlerContext {
   QueueHandlerContext(this._extend);
-
   final Future<void> Function() _extend;
   bool _cancelled = false;
-
   bool get isCancelled => _cancelled;
   Future<void> extendLease() => _extend();
   void _cancel() => _cancelled = true;
 }
-
 class QueueConsumerOptions {
   QueueConsumerOptions({
     required this.consumer,
@@ -598,7 +521,6 @@ class QueueConsumerOptions {
     this.leaseHeartbeat,
     this.handlerTimeout,
   });
-
   final String consumer;
   final String? group;
   final Duration wait;
@@ -611,9 +533,7 @@ class QueueConsumerOptions {
   final Duration? leaseHeartbeat;
   final Duration? handlerTimeout;
 }
-
 enum QueueConsumerState { idle, running, paused, stopping, stopped, failed }
-
 class QueueConsumerStatus {
   const QueueConsumerStatus({
     required this.state,
@@ -622,14 +542,12 @@ class QueueConsumerStatus {
     required this.inFlight,
     required this.concurrency,
   });
-
   final QueueConsumerState state;
   final bool isRunning;
   final bool isPaused;
   final int inFlight;
   final int concurrency;
 }
-
 class QueueConsumer {
   QueueConsumer(this._queue, this._options) {
     _assertIdentifier(_options.consumer, 'consumer name');
@@ -666,7 +584,6 @@ class QueueConsumer {
       throw InvalidArgument('queue handler timeout must be greater than zero');
     }
   }
-
   final ScopedQueueClient _queue;
   final QueueConsumerOptions _options;
   bool _stopping = false;
@@ -677,7 +594,6 @@ class QueueConsumer {
   Future<void>? _completion;
   Completer<void> _changed = Completer<void>();
   final Random _random = Random();
-
   QueueConsumerStatus get status => QueueConsumerStatus(
         state: _state,
         isRunning: _state == QueueConsumerState.running ||
@@ -686,7 +602,6 @@ class QueueConsumer {
         inFlight: _inFlight,
         concurrency: _options.concurrency,
       );
-
   QueueConsumer start() {
     if (_completion != null) {
       throw InvalidArgument('queue consumer already started');
@@ -701,12 +616,10 @@ class QueueConsumer {
     );
     return this;
   }
-
   Future<void> stop() async {
     requestStop();
     await _completion;
   }
-
   void requestStop() {
     _stopping = true;
     _paused = false;
@@ -717,19 +630,16 @@ class QueueConsumer {
     }
     _signal();
   }
-
   void abort() {
     _aborted = true;
     requestStop();
   }
-
   void pause() {
     if (_state == QueueConsumerState.running) {
       _paused = true;
       _state = QueueConsumerState.paused;
     }
   }
-
   void resume() {
     if (_state == QueueConsumerState.paused) {
       _paused = false;
@@ -737,13 +647,10 @@ class QueueConsumer {
       _signal();
     }
   }
-
   Future<void> get completion => _completion ?? Future.value();
-
   Future<void> _run() async {
     await Future.wait(List.generate(_options.concurrency, (_) => _runLane()));
   }
-
   Future<void> _runLane() async {
     var receiveFailures = 0;
     while (!_stopping) {
@@ -770,7 +677,6 @@ class QueueConsumer {
       await _process(messages.first);
     }
   }
-
   Future<void> _process(QueueMessage message) async {
     if (message.deliveryId.isEmpty) {
       await _report(
@@ -845,7 +751,6 @@ class QueueConsumer {
       await _report(error, message);
     }
   }
-
   Future<void> _heartbeat(
     QueueMessage message,
     QueueHandlerContext context,
@@ -865,13 +770,11 @@ class QueueConsumer {
       }
     }
   }
-
   Future<void> _report(Object error, QueueMessage? message) async {
     final onError = _options.onError;
     if (onError == null) throw error;
     await onError(error, message);
   }
-
   Future<void> _waitUntilReady() async {
     while (_paused && !_stopping) {
       final changed = _changed.future;
@@ -879,7 +782,6 @@ class QueueConsumer {
       await changed;
     }
   }
-
   Future<bool> _backoff(int failures) async {
     final options = _options.receiveBackoff;
     final factor = pow(options.multiplier, failures - 1).toDouble();
@@ -894,37 +796,29 @@ class QueueConsumer {
     await Future.any([timer, _changed.future]);
     return !_stopping;
   }
-
   void _signal() {
     if (!_changed.isCompleted) _changed.complete();
     _changed = Completer<void>();
   }
 }
-
 typedef TxBody = Future<void> Function(TxClient tx);
-
 class TxClient {
   TxClient(this._q);
-
   final Querier _q;
   bool _open = false;
   bool _inRun = false;
-
   Future<void> begin() async {
     await _q.query('BEGIN');
     _open = true;
   }
-
   Future<void> commit() async {
     await _q.query('COMMIT');
     _open = false;
   }
-
   Future<void> rollback() async {
     await _q.query('ROLLBACK');
     _open = false;
   }
-
   Future<void> run(TxBody body) async {
     if (_inRun) {
       throw InvalidArgument('nested tx.run is not supported');
@@ -949,7 +843,6 @@ class TxClient {
     }
   }
 }
-
 String kvPath(String collection, String key) {
   for (final ch in collection.codeUnits) {
     if (!_isIdentChar(ch)) {
@@ -961,12 +854,10 @@ String kvPath(String collection, String key) {
   }
   return '$collection.${_kvKeySegment(key)}';
 }
-
 String _kvKeySegment(String value) {
   if (value.isNotEmpty && _allIdentChars(value)) return value;
   return "'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'";
 }
-
 String _kvValueLiteral(Object? value) {
   if (value == null) return 'NULL';
   if (value is bool) return value ? 'true' : 'false';
@@ -977,10 +868,8 @@ String _kvValueLiteral(Object? value) {
   final s = jsonEncode(value);
   return "'${s.replaceAll('\\', '\\\\').replaceAll("'", "''")}'";
 }
-
 String _kvTagLiteral(String tag) =>
     "'${tag.replaceAll('\\', '\\\\').replaceAll("'", "''")}'";
-
 String _queueValueLiteral(Object? value) {
   if (value == null) return 'NULL';
   if (value is bool) return value ? 'true' : 'false';
@@ -990,21 +879,16 @@ String _queueValueLiteral(Object? value) {
   }
   return jsonEncode(value);
 }
-
 String _valueLiteral(Object? value) => _kvValueLiteral(value);
-
 String _jsonInlineLiteral(Object? value) => jsonEncode(value);
-
 String _sqlIdentifier(String value) {
   if (value.isNotEmpty && _allIdentChars(value)) return value;
   return '"${value.replaceAll('"', '""')}"';
 }
-
 String _sqlIdentifierPath(String value) {
   if (!value.contains('.')) return _sqlIdentifier(value);
   return value.split('.').map(_sqlIdentifier).join('.');
 }
-
 void _assertIdentifier(String value, String label) {
   if (value.isEmpty || !_allIdentChars(value)) {
     throw InvalidArgument(
@@ -1012,7 +896,6 @@ void _assertIdentifier(String value, String label) {
     );
   }
 }
-
 int _normalizeLimit(int? value) {
   if (value == null || value == 0) return 100;
   if (value < 0) {
@@ -1020,20 +903,17 @@ int _normalizeLimit(int? value) {
   }
   return value;
 }
-
 bool _isIdentChar(int r) =>
     (r >= 0x61 && r <= 0x7A) ||
     (r >= 0x41 && r <= 0x5A) ||
     (r >= 0x30 && r <= 0x39) ||
     r == 0x5F;
-
 bool _allIdentChars(String s) {
   for (final ch in s.codeUnits) {
     if (!_isIdentChar(ch)) return false;
   }
   return true;
 }
-
 Map<String, Object?>? _decodeBody(Uint8List body) {
   if (body.isEmpty) return null;
   try {
@@ -1044,14 +924,12 @@ Map<String, Object?>? _decodeBody(Uint8List body) {
     return null;
   }
 }
-
 int _affectedFromMap(Map<String, Object?> obj) {
   final v = obj['affected'];
   if (v is int) return v;
   if (v is num) return v.toInt();
   return 0;
 }
-
 (Map<String, Object?>?, int) _firstRow(Uint8List body) {
   final obj = _decodeBody(body);
   if (obj == null) return (null, 0);
@@ -1069,7 +947,6 @@ int _affectedFromMap(Map<String, Object?> obj) {
   if (first is Map<String, Object?>) return (first, affected);
   return (null, affected);
 }
-
 List<Map<String, Object?>> _allRows(Uint8List body) {
   final obj = _decodeBody(body);
   if (obj == null) return const [];
@@ -1084,7 +961,6 @@ List<Map<String, Object?>> _allRows(Uint8List body) {
       if (r is Map<String, Object?>) r,
   ];
 }
-
 int _affectedFromBody(Uint8List body) {
   final obj = _decodeBody(body);
   if (obj == null) return 0;
@@ -1094,7 +970,6 @@ int _affectedFromBody(Uint8List body) {
   if (nested is Map<String, Object?>) return _affectedFromMap(nested);
   return 0;
 }
-
 String? _ridString(Object? value) {
   if (value is String) return value;
   if (value is num) {

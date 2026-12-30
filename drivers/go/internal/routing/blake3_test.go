@@ -1,10 +1,8 @@
 package routing
-
 import (
 	"encoding/binary"
 	"testing"
 )
-
 func TestHashShardKeyToSlotGoldenVectors(t *testing.T) {
 	if HashSlotCount != 16384 {
 		t.Fatalf("HashSlotCount=%d want 16384", HashSlotCount)

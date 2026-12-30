@@ -1,6 +1,5 @@
 import { RedDBError } from './errors.js'
 import { normalizeExactNumbers } from './serialization.js'
-
 export function classifyNdjsonFrame(line) {
   const trimmed = line.trim()
   if (trimmed.length === 0) return null
@@ -22,7 +21,6 @@ export function classifyNdjsonFrame(line) {
   }
   throw new RedDBError('STREAM_PROTOCOL', `unrecognised stream frame: ${trimmed.slice(0, 120)}`)
 }
-
 export function splitLines(buffer) {
   const lines = []
   let nl

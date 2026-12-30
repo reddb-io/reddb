@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs'
-
 const report = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b)
@@ -20,7 +19,6 @@ function speedup(baseline, candidate) {
   ratios.sort((a, b) => a - b)
   return `${(median(baseline) / median(candidate)).toFixed(2)}× [${ratios[50].toFixed(2)}, ${ratios[1949].toFixed(2)}]`
 }
-
 const columns = ['Runtime', 'Input', 'Original µs', 'JS µs']
 if (report.wasm) columns.push('WASM µs')
 columns.push('JS speedup [95% CI]')

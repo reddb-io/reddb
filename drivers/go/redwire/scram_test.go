@@ -1,11 +1,9 @@
 package redwire
-
 import (
 	"bytes"
 	"encoding/hex"
 	"testing"
 )
-
 func TestHMACSHA256_RFC4231Case1(t *testing.T) {
 	key := bytes.Repeat([]byte{0x0b}, 20)
 	mac := HMACSHA256(key, []byte("Hi There"))
@@ -14,7 +12,6 @@ func TestHMACSHA256_RFC4231Case1(t *testing.T) {
 		t.Errorf("HMAC mismatch: got %x", mac)
 	}
 }
-
 func TestHMACSHA256_RFC4231Case4(t *testing.T) {
 	key := make([]byte, 25)
 	for i := range key {
@@ -27,7 +24,6 @@ func TestHMACSHA256_RFC4231Case4(t *testing.T) {
 		t.Errorf("HMAC mismatch: got %x", mac)
 	}
 }
-
 func TestPBKDF2_Deterministic(t *testing.T) {
 	a := PBKDF2SHA256([]byte("password"), []byte("salt"), 1024)
 	b := PBKDF2SHA256([]byte("password"), []byte("salt"), 1024)
@@ -43,7 +39,6 @@ func TestPBKDF2_Deterministic(t *testing.T) {
 		t.Errorf("different iter must produce different key")
 	}
 }
-
 func TestSCRAM_RFC7677Vector(t *testing.T) {
 	password := []byte("pencil")
 	saltB64 := "W22ZaJ0SNY7soEsUEjb6gQ=="
@@ -61,13 +56,11 @@ func TestSCRAM_RFC7677Vector(t *testing.T) {
 	}
 	_ = want
 }
-
 func TestSCRAM_ProofRoundTrip(t *testing.T) {
 	salt := []byte("reddb-test-salt")
 	iter := uint32(4096)
 	password := []byte("hunter2")
 	authMessage := []byte("client-first-bare,server-first,client-final-no-proof")
-
 	a := ClientProof(password, salt, iter, authMessage)
 	b := ClientProof(password, salt, iter, authMessage)
 	if !bytes.Equal(a, b) {
@@ -78,7 +71,6 @@ func TestSCRAM_ProofRoundTrip(t *testing.T) {
 		t.Errorf("wrong password must change proof")
 	}
 }
-
 func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 	sess, err := NewScramSession("alice", "hunter2")
 	if err != nil {
@@ -88,12 +80,10 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 	if !bytes.HasPrefix([]byte(clientFirst), []byte("n,,n=alice,r=")) {
 		t.Errorf("client-first format wrong: %s", clientFirst)
 	}
-
 	salt := []byte("server-side-salt-bytes")
 	saltB64 := EncodeBase64Std(salt)
 	combined := sess.ClientNonce + "ServerNoncePart"
 	serverFirst := []byte("r=" + combined + ",s=" + saltB64 + ",i=4096")
-
 	sf, err := ParseServerFirst(serverFirst)
 	if err != nil {
 		t.Fatalf("parse server-first: %v", err)
@@ -101,7 +91,6 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 	if sf.Iter != 4096 || !bytes.Equal(sf.Salt, salt) {
 		t.Errorf("server-first parsed wrong: iter=%d salt=%x", sf.Iter, sf.Salt)
 	}
-
 	final, am, err := sess.BuildClientFinal(sf)
 	if err != nil {
 		t.Fatalf("build client-final: %v", err)
@@ -109,7 +98,6 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 	if !bytes.HasPrefix([]byte(final), []byte("c=biws,r="+combined+",p=")) {
 		t.Errorf("client-final format wrong: %s", final)
 	}
-
 	salted := PBKDF2SHA256([]byte("hunter2"), salt, 4096)
 	serverKey := HMACSHA256(salted[:], []byte("Server Key"))
 	sig := HMACSHA256(serverKey[:], am)
@@ -120,7 +108,6 @@ func TestSCRAM_ClientSession_FullFlow(t *testing.T) {
 		t.Errorf("wrong password must not verify")
 	}
 }
-
 func TestSCRAM_ParseServerFirst_RejectsMissingFields(t *testing.T) {
 	if _, err := ParseServerFirst([]byte("s=YWJj,i=4096")); err == nil {
 		t.Errorf("missing r= should fail")
@@ -132,7 +119,6 @@ func TestSCRAM_ParseServerFirst_RejectsMissingFields(t *testing.T) {
 		t.Errorf("missing i= should fail")
 	}
 }
-
 func TestSCRAM_BuildClientFinal_RejectsBadNonce(t *testing.T) {
 	sess, err := NewScramSession("alice", "p")
 	if err != nil {
@@ -148,7 +134,6 @@ func TestSCRAM_BuildClientFinal_RejectsBadNonce(t *testing.T) {
 		t.Errorf("expected error on bad nonce")
 	}
 }
-
 func TestSCRAM_BuildClientFinal_RejectsLowIter(t *testing.T) {
 	sess, err := NewScramSession("alice", "p")
 	if err != nil {

@@ -1,31 +1,24 @@
 syntax = "proto3";
-
 package reddb.v1;
-
 option go_package = "github.com/reddb-io/reddb-go/grpcx/proto;proto";
-
 service RedDb {
   rpc Health(Empty) returns (HealthReply);
   rpc Query(QueryRequest) returns (QueryReply);
   rpc Ask(AskRequest) returns (AskReply);
   rpc AskStream(AskRequest) returns (stream AskStreamEvent);
 }
-
 message Empty {}
-
 message HealthReply {
   bool healthy = 1;
   string state = 2;
   uint64 checked_at_unix_ms = 3;
 }
-
 message QueryRequest {
   string query = 1;
   repeated string entity_types = 2;
   repeated string capabilities = 3;
   repeated QueryValue params = 4;
 }
-
 message QueryValue {
   oneof kind {
     QueryNull null_value = 1;
@@ -40,13 +33,10 @@ message QueryValue {
     bytes uuid_value = 10;
   }
 }
-
 message QueryNull {}
-
 message QueryVector {
   repeated float values = 1;
 }
-
 message QueryReply {
   bool ok = 1;
   string mode = 2;
@@ -56,7 +46,6 @@ message QueryReply {
   uint64 record_count = 6;
   string result_json = 7;
 }
-
 message AskRequest {
   string question = 1;
   optional string provider = 2;
@@ -69,7 +58,6 @@ message AskRequest {
   optional uint64 seed = 9;
   optional bool strict = 10;
 }
-
 message AskReply {
   string answer = 1;
   string sources_flat_json = 2;
@@ -88,7 +76,6 @@ message AskReply {
   optional string final_query = 15;
   string final_query_params_json = 16;
 }
-
 message AskStreamEvent {
   oneof event {
     AskSources sources = 1;
@@ -97,31 +84,25 @@ message AskStreamEvent {
     AskStreamError error = 4;
   }
 }
-
 message AskSources {
   string sources_flat_json = 1;
 }
-
 message AskAnswerToken {
   string text = 1;
 }
-
 message AskStreamError {
   uint32 code = 1;
   string message = 2;
 }
-
 message Citation {
   uint32 marker = 1;
   string urn = 2;
 }
-
 message Validation {
   bool ok = 1;
   repeated ValidationItem warnings = 2;
   repeated ValidationItem errors = 3;
 }
-
 message ValidationItem {
   string kind = 1;
   string detail = 2;

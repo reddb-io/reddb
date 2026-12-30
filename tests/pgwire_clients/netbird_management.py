@@ -14,34 +14,26 @@ import secrets
 import subprocess
 import tempfile
 import time
-
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
-
 MANAGEMENT = "netbirdio/management@sha256:608c638914440799bf811bed9642ded3ffbd1f4294b5d70c69e8ac8cf867ef2e"
 PYTHON = "python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
 POSTGRES = "postgres:17.12-trixie"
 ISSUER = "http://127.0.0.1:19100"
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
 def start(stack, *args):
     cid = docker("run", "-d", *args)
     stack.callback(subprocess.run, ["docker", "rm", "-fv", cid],
                    stdout=subprocess.DEVNULL, check=False)
     return cid
-
 def mount(source, target):
     return f"type=bind,src={source},dst={target},readonly"
-
 def b64(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
 def number(n):
     return b64(n.to_bytes((n.bit_length() + 7) // 8, "big"))
-
 def identity(root):
     public = root / "jwks"
     public.mkdir()
@@ -59,7 +51,6 @@ def identity(root):
     unsigned = b64(json.dumps(header).encode()) + "." + b64(json.dumps(claims).encode())
     signature = key.sign(unsigned.encode(), padding.PKCS1v15(), hashes.SHA256())
     (root / "token").write_text(unsigned + "." + b64(signature))
-
 API = """
 import json, time, urllib.error, urllib.request
 def request(method, path, data=None):
@@ -91,7 +82,6 @@ assert any(item["id"] == network["id"] for item in request("GET", "networks"))
 request("DELETE", network_path)
 print("Management API passed: account read, group CRUD, network listing, creation and read-back")
 """
-
 def tls_credentials(root):
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
@@ -108,7 +98,6 @@ def tls_credentials(root):
     (root / "database.env").write_text(f"REDDB_USERNAME=wiretest\nREDDB_PASSWORD={password}\n")
     dsn = f"postgres://wiretest:{password}@127.0.0.1:15432/reddb?sslmode=verify-full&sslrootcert=/root.crt&default_query_exec_mode=describe_exec"
     (root / "management.env").write_text(f"NETBIRD_STORE_ENGINE_POSTGRES_DSN={dsn}\n")
-
 def qualify(red, tls=False, *, exercise=API, query_log=None):
     if tls and query_log:
         raise ValueError("SQL tracing requires the disposable plaintext loopback fixture")
@@ -228,7 +217,6 @@ def qualify(red, tls=False, *, exercise=API, query_log=None):
                                   stderr=subprocess.STDOUT, check=True, text=True).stdout
             errors = [line for line in logs.splitlines() if "SQLSTATE" in line]
     return observations, errors
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     choice = parser.add_mutually_exclusive_group(required=True)

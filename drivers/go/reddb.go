@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"crypto/tls"
@@ -11,42 +10,31 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
 	"github.com/reddb-io/reddb-go/grpcx"
 	"github.com/reddb-io/reddb-go/httpx"
 	contract "github.com/reddb-io/reddb-go/internal/routing"
 	"github.com/reddb-io/reddb-go/redwire"
 )
-
 const HashSlotCount = contract.HashSlotCount
-
 type HashSlotGoldenVector = contract.HashSlotGoldenVector
-
 var HashSlotGoldenVectors = contract.HashSlotGoldenVectors
-
 func HashShardKeyToSlot(shardKey []byte) uint16 {
 	return contract.HashShardKeyToSlot(shardKey)
 }
-
 func HashShardKeyToRangeKey(shardKey []byte) [2]byte {
 	return contract.HashShardKeyToRangeKey(shardKey)
 }
-
 type ConnectionMode string
-
 const (
 	ModeReadWrite ConnectionMode = "read-write"
 	ModeReadOnly  ConnectionMode = "read-only"
 )
-
 type RoutingMode string
-
 const (
 	RoutingAuto           RoutingMode = "auto"
 	RoutingDirect         RoutingMode = "direct"
 	RoutingSingleEndpoint RoutingMode = "single-endpoint"
 )
-
 type Conn interface {
 	Query(ctx context.Context, sql string, params ...any) ([]byte, error)
 	Exec(ctx context.Context, sql string, params ...any) (Result, error)
@@ -57,19 +45,15 @@ type Conn interface {
 	Ping(ctx context.Context) error
 	Close() error
 }
-
 type BulkInsertResult struct {
 	Affected uint64   `json:"affected"`
 	IDs      []string `json:"ids,omitempty"`
 }
-
 type Result struct {
 	Affected uint64          `json:"affected"`
 	Raw      json.RawMessage `json:"-"`
 }
-
 func (r Result) RowsAffected() uint64 { return r.Affected }
-
 type Options struct {
 	ClientName string
 	DialTimeout time.Duration
@@ -89,36 +73,28 @@ type Options struct {
 	AllowPrimaryFallback *bool
 	ClusterHTTPSeed string
 }
-
 type Option func(*Options)
-
 func WithClientName(name string) Option {
 	return func(o *Options) { o.ClientName = name }
 }
-
 func WithToken(token string) Option {
 	return func(o *Options) { o.Token = token }
 }
-
 func WithBasicAuth(username, password string) Option {
 	return func(o *Options) {
 		o.Username = username
 		o.Password = password
 	}
 }
-
 func WithJWT(jwt string) Option {
 	return func(o *Options) { o.JWT = jwt }
 }
-
 func WithDialTimeout(d time.Duration) Option {
 	return func(o *Options) { o.DialTimeout = d }
 }
-
 func WithHTTPTimeout(d time.Duration) Option {
 	return func(o *Options) { o.HTTPTimeout = d }
 }
-
 func WithTLSConfig(rootCAs *x509.CertPool, certs []tls.Certificate, serverName string, insecure bool) Option {
 	return func(o *Options) {
 		o.TLSRootCAs = rootCAs
@@ -127,39 +103,32 @@ func WithTLSConfig(rootCAs *x509.CertPool, certs []tls.Certificate, serverName s
 		o.TLSInsecureSkipVerify = insecure
 	}
 }
-
 func WithMode(mode ConnectionMode) Option {
 	return func(o *Options) { o.Mode = mode }
 }
-
 func WithRouting(routing RoutingMode) Option {
 	return func(o *Options) { o.Routing = routing }
 }
-
 func WithMaxLag(d time.Duration) Option {
 	return func(o *Options) {
 		o.MaxLag = d
 		o.HasMaxLag = true
 	}
 }
-
 func WithAllowPrimaryFallback(allow bool) Option {
 	return func(o *Options) {
 		v := allow
 		o.AllowPrimaryFallback = &v
 	}
 }
-
 func WithClusterHTTPSeed(seed string) Option {
 	return func(o *Options) { o.ClusterHTTPSeed = seed }
 }
-
 func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	o := Options{}
 	for _, fn := range opts {
 		fn(&o)
 	}
-
 	parsed, err := ParseURI(uri)
 	if err != nil {
 		return nil, err
@@ -176,7 +145,6 @@ func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	if o.Password == "" && parsed.Password != "" {
 		o.Password = parsed.Password
 	}
-
 	if parsed.Kind == KindEmbedded {
 		return connectEmbedded(parsed.Path)
 	}
@@ -187,7 +155,6 @@ func Connect(ctx context.Context, uri string, opts ...Option) (Conn, error) {
 	}
 	return connectRouted(ctx, parsed, &o)
 }
-
 func connectDirect(ctx context.Context, parsed *ParsedURI, o *Options) (Conn, error) {
 	switch parsed.Kind {
 	case KindRedWire, KindRedWires:
@@ -202,7 +169,6 @@ func connectDirect(ctx context.Context, parsed *ParsedURI, o *Options) (Conn, er
 	return nil, NewError(CodeUnsupportedScheme,
 		fmt.Sprintf("kind %q has no transport", parsed.Kind))
 }
-
 func connectRedWire(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	auth := redwire.AuthCreds{Method: redwire.AuthAnonymous}
 	switch {
@@ -217,7 +183,6 @@ func connectRedWire(ctx context.Context, p *ParsedURI, o *Options) (Conn, error)
 	case o.Token != "":
 		auth = redwire.AuthCreds{Method: redwire.AuthBearer, Token: o.Token}
 	}
-
 	connOpts := redwire.ConnOptions{
 		Host:        p.Host,
 		Port:        p.Port,
@@ -240,11 +205,9 @@ func connectRedWire(ctx context.Context, p *ParsedURI, o *Options) (Conn, error)
 	}
 	return &redwireFacade{conn: c}, nil
 }
-
 type redwireFacade struct {
 	conn *redwire.Conn
 }
-
 func mapRedwireError(err error) error {
 	if err == nil {
 		return nil
@@ -262,7 +225,6 @@ func mapRedwireError(err error) error {
 	}
 	return err
 }
-
 func (r *redwireFacade) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	body, err := r.conn.Query(ctx, sql, params...)
 	if err != nil {
@@ -299,7 +261,6 @@ func (r *redwireFacade) Delete(ctx context.Context, collection, id string) error
 }
 func (r *redwireFacade) Ping(ctx context.Context) error { return r.conn.Ping(ctx) }
 func (r *redwireFacade) Close() error                   { return r.conn.Close() }
-
 func connectHTTP(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	c, err := httpx.NewClient(httpx.Options{
 		BaseURL:            p.HTTPBaseURL(),
@@ -321,9 +282,7 @@ func connectHTTP(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	}
 	return &httpFacade{c: c}, nil
 }
-
 type httpFacade struct{ c *httpx.Client }
-
 func mapHTTPError(err error) error {
 	if err == nil {
 		return nil
@@ -351,7 +310,6 @@ func mapHTTPError(err error) error {
 	}
 	return err
 }
-
 func (h *httpFacade) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	httpParams, err := convertParamsForHTTP(params)
 	if err != nil {
@@ -370,7 +328,6 @@ func (h *httpFacade) Exec(ctx context.Context, sql string, params ...any) (Resul
 	}
 	return execResultFromJSON(body)
 }
-
 func convertParamsForHTTP(params []any) ([]any, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -413,7 +370,6 @@ func (h *httpFacade) Ping(ctx context.Context) error {
 	return err
 }
 func (h *httpFacade) Close() error { return h.c.Close() }
-
 func jsonBytes(v any) ([]byte, error) {
 	if v == nil {
 		return nil, nil
@@ -423,7 +379,6 @@ func jsonBytes(v any) ([]byte, error) {
 	}
 	return json.Marshal(v)
 }
-
 func execResultFromJSON(body []byte) (Result, error) {
 	result := Result{Raw: append(json.RawMessage(nil), body...)}
 	if len(body) == 0 {
@@ -441,7 +396,6 @@ func execResultFromJSON(body []byte) (Result, error) {
 	}
 	return result, nil
 }
-
 func affectedFromMap(obj map[string]any) uint64 {
 	for _, key := range []string{"affected_rows", "affected"} {
 		switch v := obj[key].(type) {
@@ -458,7 +412,6 @@ func affectedFromMap(obj map[string]any) uint64 {
 	}
 	return 0
 }
-
 func parseBulkInsertResult(v any) (*BulkInsertResult, error) {
 	obj, ok := v.(map[string]any)
 	if !ok {
@@ -505,7 +458,6 @@ func parseBulkInsertResult(v any) (*BulkInsertResult, error) {
 	}
 	return result, nil
 }
-
 func connectGRPC(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	c, err := grpcx.Dial(ctx, grpcx.Options{
 		Addr:                  net.JoinHostPort(p.Host, strconv.Itoa(p.Port)),
@@ -522,9 +474,7 @@ func connectGRPC(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	}
 	return &grpcFacade{c: c}, nil
 }
-
 type grpcFacade struct{ c *grpcx.Client }
-
 func (g *grpcFacade) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	reply, err := g.c.Query(ctx, sql, params...)
 	if err != nil {
@@ -532,7 +482,6 @@ func (g *grpcFacade) Query(ctx context.Context, sql string, params ...any) ([]by
 	}
 	return []byte(reply.GetResultJson()), nil
 }
-
 func (g *grpcFacade) Exec(ctx context.Context, sql string, params ...any) (Result, error) {
 	body, err := g.Query(ctx, sql, params...)
 	if err != nil {
@@ -540,22 +489,17 @@ func (g *grpcFacade) Exec(ctx context.Context, sql string, params ...any) (Resul
 	}
 	return execResultFromJSON(body)
 }
-
 func (g *grpcFacade) Insert(context.Context, string, any) error {
 	return NewError(CodeProtocol, "grpc Insert is not implemented in the Go driver")
 }
-
 func (g *grpcFacade) BulkInsert(context.Context, string, []any) (*BulkInsertResult, error) {
 	return nil, NewError(CodeProtocol, "grpc BulkInsert is not implemented in the Go driver")
 }
-
 func (g *grpcFacade) Get(context.Context, string, string) ([]byte, error) {
 	return nil, NewError(CodeProtocol, "grpc Get is not implemented in the Go driver")
 }
-
 func (g *grpcFacade) Delete(context.Context, string, string) error {
 	return NewError(CodeProtocol, "grpc Delete is not implemented in the Go driver")
 }
-
 func (g *grpcFacade) Ping(ctx context.Context) error { return g.c.Ping(ctx) }
 func (g *grpcFacade) Close() error                   { return g.c.Close() }

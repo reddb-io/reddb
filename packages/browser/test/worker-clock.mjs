@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-
 export async function controlWorkerClock(page, script) {
   const workers = page.workers().filter(worker => new URL(worker.url(), page.url()).pathname.endsWith('/' + script))
   assert.equal(workers.length, 1, 'Expected one active ' + script)

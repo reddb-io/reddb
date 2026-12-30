@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import { createRuntime, createInteropRuntime, createDatabaseSession, openDatabase, restoreDatabase, BrowserError } from '../src/index.js'
-
 const info = {
   abiVersion: 1,
   valueEncoding: 'reddb-json-v1',
@@ -30,7 +29,6 @@ after(() => {
   if (originalWorker) Object.defineProperty(globalThis, 'Worker', originalWorker)
   else delete globalThis.Worker
 })
-
 test('a runtime initializes without OPFS and advertises only supported operations', async () => {
   const worker = new ScriptedWorker()
   const runtime = await createRuntime({ worker })
@@ -42,7 +40,6 @@ test('a runtime initializes without OPFS and advertises only supported operation
   assert.equal(worker.terminated, 1)
   await assert.rejects(runtime.info(), { code: 'CLOSED' })
 })
-
 test('database parameters retain bigint values and require a matching runtime before opening storage', async () => {
   const originals = new Map(['isSecureContext', 'navigator'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true })
@@ -73,7 +70,6 @@ test('database parameters retain bigint values and require a matching runtime be
     }
   }
 })
-
 test('worker and WASM ABI mismatches fail before opening storage', async () => {
   for (const mismatch of ['worker', 'wasm', 'encoding', 'capability']) {
     const worker = new ScriptedWorker()
@@ -86,7 +82,6 @@ test('worker and WASM ABI mismatches fail before opening storage', async () => {
     assert.deepEqual(worker.messages.map(request => request.method), ['initialize'])
   }
 })
-
 test('database backup restoration validates input and runtime before touching storage', async () => {
   const originals = new Map(['isSecureContext', 'navigator'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true })
@@ -116,7 +111,6 @@ test('database backup restoration validates input and runtime before touching st
     }
   }
 })
-
 test('close rejects pending calls without waiting for a worker reply', async () => {
   const worker = new ScriptedWorker()
   const runtime = await createRuntime({ worker })
@@ -126,7 +120,6 @@ test('close rejects pending calls without waiting for a worker reply', async () 
   await pending
   assert.equal(worker.terminated, 1)
 })
-
 test('worker failures reject pending and future runtime calls', async () => {
   const worker = new ScriptedWorker()
   const runtime = await createRuntime({ worker })
@@ -137,7 +130,6 @@ test('worker failures reject pending and future runtime calls', async () => {
   await assert.rejects(runtime.info(), { code: 'CLOSED' })
   assert.equal(worker.terminated, 1)
 })
-
 test('the interop boundary preserves exact tags and structured errors', async () => {
   const worker = new ScriptedWorker()
   const runtime = createInteropRuntime({ worker })
@@ -153,7 +145,6 @@ test('the interop boundary preserves exact tags and structured errors', async ()
   assert.equal((await runtime.invoke('info')).error.code, 'CLOSED')
   assert.equal(worker.terminated, 1)
 })
-
 test('an interop bridge can close during initialization and report startup failures', async () => {
   const worker = new ScriptedWorker()
   worker.defer = true
@@ -167,7 +158,6 @@ test('an interop bridge can close during initialization and report startup failu
   assert.equal(failure.error.code, 'INVALID_ARGUMENT')
   invalid.close()
 })
-
 test('public runtime validates SQL arguments before cloning them to a worker', async () => {
   const worker = new ScriptedWorker()
   const runtime = await createRuntime({ worker })
@@ -176,7 +166,6 @@ test('public runtime validates SQL arguments before cloning them to a worker', a
   assert.deepEqual(worker.messages.map(request => request.method), ['initialize'])
   await runtime.close()
 })
-
 async function withStorage(run) {
   const originals = new Map(['isSecureContext', 'navigator'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
   Object.defineProperty(globalThis, 'isSecureContext', { value: true, configurable: true })
@@ -189,11 +178,9 @@ async function withStorage(run) {
     }
   }
 }
-
 function reply(worker, request, error) {
   worker.onmessage({ data: { abiVersion: 1, id: request.id, ...(error ? { error } : { result: undefined }) } })
 }
-
 test('a session initializes once, releases each file, and fences handles across reuse', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })
@@ -219,7 +206,6 @@ test('a session initializes once, releases each file, and fences handles across 
   await assert.rejects(second.query('SELECT 1'), { code: 'CLOSED' })
   await assert.rejects(session.openDatabase({ name: 'third' }), { code: 'CLOSED' })
 }))
-
 test('a session refuses a second owner during open, use and asynchronous release', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })
@@ -239,7 +225,6 @@ test('a session refuses a second owner during open, use and asynchronous release
   await second.close()
   await session.close()
 }))
-
 test('open failures leave a healthy session reusable without another initialization', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })
@@ -260,7 +245,6 @@ test('open failures leave a healthy session reusable without another initializat
   await session.close()
   assert.equal(worker.messages.filter(message => message.method === 'initialize').length, 1)
 }))
-
 test('closing a session during open drains the file release and never returns a live handle', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })
@@ -278,7 +262,6 @@ test('closing a session during open drains the file release and never returns a 
   await closing
   assert.equal(worker.terminated, 1)
 }))
-
 test('a failed release fences the session and terminates its Worker', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })
@@ -293,7 +276,6 @@ test('a failed release fences the session and terminates its Worker', () => with
   await session.close()
   assert.equal(worker.terminated, 1)
 }))
-
 test('a Worker crash rejects session queries and cannot lend an old handle to another file', () => withStorage(async () => {
   const worker = new ScriptedWorker()
   const session = await createDatabaseSession({ worker })

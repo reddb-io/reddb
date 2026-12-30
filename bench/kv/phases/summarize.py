@@ -5,13 +5,10 @@ import json
 import math
 import statistics
 import sys
-
 PHASES = (
     "client", "admission_queue", "key_lock", "publication_lock", "wal_frame_sync",
     "superblock_sync", "other_wal", "other_kv", "other_route", "outside_route_and_queue",
 )
-
-
 def summarize(path, unavailable=()):
     samples = []
     frame_calls = superblock_calls = 0
@@ -48,8 +45,6 @@ def summarize(path, unavailable=()):
         "p99_request_ms": dict(zip(PHASES, samples[math.ceil(count * .99) - 1])),
         "slowest_one_percent_mean_ms": average(samples[-math.ceil(count / 100):]),
     }
-
-
 if __name__ == "__main__":
     unavailable = []
     if len(sys.argv) > 2:

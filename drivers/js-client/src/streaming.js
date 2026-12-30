@@ -1,14 +1,11 @@
 import { Readable, Writable, Transform } from 'node:stream'
 import { RedDBError } from './protocol.js'
 import { classifyNdjsonFrame } from './core/ndjson.js'
-
 export { classifyNdjsonFrame }
-
 function cancelError(reason) {
   const suffix = typeof reason === 'string' && reason.length > 0 ? `: ${reason}` : ''
   return new RedDBError('STREAM_CANCELLED', `stream cancelled${suffix}`)
 }
-
 export class RowReadable extends Readable {
   constructor(sessionPromise, { signal } = {}) {
     super({ objectMode: true })
@@ -29,14 +26,12 @@ export class RowReadable extends Readable {
       }
     }
   }
-
   async _resolveIter() {
     if (this._iter) return this._iter
     this._session = await this._sessionPromise
     this._iter = this._session[Symbol.asyncIterator]()
     return this._iter
   }
-
   _read() {
     if (this._pumping) return
     this._pumping = true
@@ -50,7 +45,6 @@ export class RowReadable extends Readable {
       },
     )
   }
-
   async _pump() {
     const iter = await this._resolveIter()
     for (;;) {
@@ -81,7 +75,6 @@ export class RowReadable extends Readable {
       }
     }
   }
-
   _destroy(err, callback) {
     const session = this._ended ? null : this._session
     const reason = this._cancelReason
@@ -89,7 +82,6 @@ export class RowReadable extends Readable {
       .catch(() => {})
       .finally(() => callback(err))
   }
-
   cancel(reason) {
     if (this.destroyed) return Promise.resolve()
     this._cancelReason = reason
@@ -99,7 +91,6 @@ export class RowReadable extends Readable {
     })
   }
 }
-
 export class RowWritable extends Writable {
   constructor(sessionPromise, { signal } = {}) {
     super({ objectMode: true })
@@ -120,18 +111,15 @@ export class RowWritable extends Writable {
       }
     }
   }
-
   async _resolveSession() {
     if (!this._session) this._session = await this._sessionPromise
     return this._session
   }
-
   _write(row, _enc, callback) {
     this._resolveSession()
       .then((session) => session.write(row))
       .then(() => callback(), (err) => callback(err))
   }
-
   _final(callback) {
     this._resolveSession()
       .then((session) => session.close())
@@ -147,7 +135,6 @@ export class RowWritable extends Writable {
         },
       )
   }
-
   _destroy(err, callback) {
     if (err) this._completion.reject(err)
     const session = this._finished ? null : this._session
@@ -156,11 +143,9 @@ export class RowWritable extends Writable {
       .catch(() => {})
       .finally(() => callback(err))
   }
-
   completion() {
     return this._completionPromise
   }
-
   cancel(reason) {
     if (this.destroyed) return Promise.resolve()
     this._cancelReason = reason
@@ -170,14 +155,12 @@ export class RowWritable extends Writable {
     })
   }
 }
-
 function abortReason(signal) {
   const reason = signal?.reason
   if (typeof reason === 'string') return reason
   if (reason && typeof reason.message === 'string') return reason.message
   return 'aborted'
 }
-
 export function splitNdjson() {
   let buffer = ''
   const parseLine = (line, push, callback) => {
@@ -212,7 +195,6 @@ export function splitNdjson() {
     },
   })
 }
-
 export function createSelectStream(client, sql, opts = {}) {
   if (typeof client.streamSelect !== 'function') {
     throw new RedDBError(
@@ -228,7 +210,6 @@ export function createSelectStream(client, sql, opts = {}) {
   )
   return new RowReadable(sessionPromise, { signal: opts.signal })
 }
-
 export function createInputStream(client, target, opts = {}) {
   if (typeof client.streamInput !== 'function') {
     throw new RedDBError(

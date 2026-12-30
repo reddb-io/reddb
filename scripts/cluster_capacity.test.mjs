@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { capacity } from './cluster_capacity.mjs';
-
 const volume = (total, free = total) => ({
   volume_total_bytes: total, volume_available_bytes: free,
 });
 const gb = 1_000_000_000;
-
 test('add a fourth node, then grow its disk and the remaining disks', () => {
   for (const [sizes, full, rebuild] of [
     [[50, 50, 50], 50 * gb, null],
@@ -21,7 +19,6 @@ test('add a fourth node, then grow its disk and the remaining disks', () => {
     assert.equal(plan.rebuild_ceiling_after_one_loss_bytes, rebuild);
   }
 });
-
 test('subtract the per-volume reserve from available space without counting existing files twice', () => {
   const plan = capacity([volume(50, 9), volume(50, 20), volume(50, 20), volume(50, 20)], 3, 20);
   assert.equal(plan.full_copy_ceiling_bytes, 53);
@@ -29,7 +26,6 @@ test('subtract the per-volume reserve from available space without counting exis
   assert.equal(plan.additional_full_copy_ceiling_bytes, 10);
   assert.equal(capacity([volume(30, 0)], 1, 0).additional_full_copy_ceiling_bytes, 0);
 });
-
 test('unknown storage and invalid assumptions never silently increase capacity', () => {
   assert.throws(() => capacity([volume(50, { available: false })], 1, 0));
   assert.throws(() => capacity([volume(10, 20)], 1, 0));
@@ -37,7 +33,6 @@ test('unknown storage and invalid assumptions never silently increase capacity',
   assert.throws(() => capacity([volume(50)], 1, -1));
   assert.equal(capacity([volume(50)], 2, 0).full_copy_ceiling_bytes, null);
 });
-
 test('a fourth node can receive mirrors even when all owners are balanced', () => {
   const ids = ['a', 'b', 'c', 'd'];
   const volumes = ids.map(node_id => ({ node_id, ...volume(50) }));

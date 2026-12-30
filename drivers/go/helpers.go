@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"bytes"
 	"context"
@@ -13,74 +12,55 @@ import (
 	"sync"
 	"time"
 )
-
 const HelperSpecVersion = "1.0"
-
 type Querier interface {
 	Query(ctx context.Context, sql string, params ...any) ([]byte, error)
 }
-
 type Helpers struct{ q Querier }
-
 func NewHelpers(q Querier) *Helpers { return &Helpers{q: q} }
-
 func (h *Helpers) Documents() *DocumentClient { return &DocumentClient{q: h.q} }
-
 func (h *Helpers) KV() *KVClient { return &KVClient{q: h.q, Collection: "kv_default"} }
-
 func (h *Helpers) KVScope(collection string) (*KVClient, error) {
 	if err := assertIdentifier(collection, "KV collection"); err != nil {
 		return nil, err
 	}
 	return &KVClient{q: h.q, Collection: collection}, nil
 }
-
 func (h *Helpers) Queue() *QueueClient { return &QueueClient{q: h.q} }
-
 func (h *Helpers) Queues() *QueueClient { return h.Queue() }
-
 func (h *Helpers) QueueScope(name string) (*ScopedQueueClient, error) {
 	return h.Queue().Scope(name)
 }
-
 func (h *Helpers) Secrets(collection string) (*SecretsClient, error) {
 	if !vaultIdentifierPattern.MatchString(collection) {
 		return nil, NewError(CodeInvalidArgument, "invalid vault collection")
 	}
 	return &SecretsClient{q: h.q, Collection: collection}, nil
 }
-
 func (h *Helpers) Vault(collection string) (*SecretsClient, error) {
 	return h.Secrets(collection)
 }
-
 func (h *Helpers) Tx() *TxClient { return &TxClient{q: h.q} }
-
 type InsertResult struct {
 	Affected uint64         `json:"affected"`
 	RID      string         `json:"rid"`
 	Item     map[string]any `json:"item,omitempty"`
 }
-
 type DeleteResult struct {
 	Affected uint64 `json:"affected"`
 	Deleted  bool   `json:"deleted"`
 }
-
 type ExistsResult struct {
 	Exists bool `json:"exists"`
 }
-
 type ListResult struct {
 	Items      []map[string]any `json:"items"`
 	NextCursor string           `json:"next_cursor,omitempty"`
 }
-
 type QueuePushResult struct {
 	Affected uint64 `json:"affected"`
 	RID      string `json:"rid,omitempty"`
 }
-
 type QueueMessage struct {
 	MessageID     string
 	DeliveryID    string
@@ -89,14 +69,11 @@ type QueueMessage struct {
 	DeliveryCount uint64
 	Raw           map[string]any
 }
-
 type SecretsClient struct {
 	q          Querier
 	Collection string
 }
-
 var vaultIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9_.]+$`)
-
 func (v *SecretsClient) Put(ctx context.Context, key string, value any) error {
 	path, err := v.path(key)
 	if err != nil {
@@ -109,15 +86,12 @@ func (v *SecretsClient) Put(ctx context.Context, key string, value any) error {
 	_, err = v.q.Query(ctx, "VAULT PUT "+path+" = "+literal)
 	return err
 }
-
 func (v *SecretsClient) Get(ctx context.Context, key string) (map[string]any, error) {
 	return v.read(ctx, "GET", key)
 }
-
 func (v *SecretsClient) Reveal(ctx context.Context, key string) (map[string]any, error) {
 	return v.read(ctx, "REVEAL", key)
 }
-
 func (v *SecretsClient) read(ctx context.Context, verb, key string) (map[string]any, error) {
 	path, err := v.path(key)
 	if err != nil {
@@ -136,16 +110,13 @@ func (v *SecretsClient) read(ctx context.Context, verb, key string) (map[string]
 	}
 	return row, nil
 }
-
 func (v *SecretsClient) path(key string) (string, error) {
 	if !vaultIdentifierPattern.MatchString(key) {
 		return "", NewError(CodeInvalidArgument, "invalid vault key")
 	}
 	return v.Collection + "." + key, nil
 }
-
 type DocumentClient struct{ q Querier }
-
 func (d *DocumentClient) Insert(ctx context.Context, collection string, document map[string]any) (*InsertResult, error) {
 	if document == nil {
 		return nil, NewError(CodeInvalidArgument, "documents.insert document must be an object")
@@ -176,7 +147,6 @@ func (d *DocumentClient) Insert(ctx context.Context, collection string, document
 	}
 	return &InsertResult{Affected: affected, RID: rid, Item: row}, nil
 }
-
 func (d *DocumentClient) Get(ctx context.Context, collection, rid string) (map[string]any, error) {
 	sql := fmt.Sprintf("SELECT * FROM %s WHERE rid = $1 LIMIT 1", sqlIdentifierPath(collection))
 	body, err := d.q.Query(ctx, sql, rid)
@@ -192,13 +162,11 @@ func (d *DocumentClient) Get(ctx context.Context, collection, rid string) (map[s
 	}
 	return row, nil
 }
-
 type ListOptions struct {
 	Limit   int
 	OrderBy string
 	Filter  string
 }
-
 func (d *DocumentClient) List(ctx context.Context, collection string, opts ListOptions) (*ListResult, error) {
 	limit, err := normalizeLimit(opts.Limit)
 	if err != nil {
@@ -224,7 +192,6 @@ func (d *DocumentClient) List(ctx context.Context, collection string, opts ListO
 	}
 	return &ListResult{Items: rows}, nil
 }
-
 func (d *DocumentClient) Patch(ctx context.Context, collection, rid string, patch map[string]any) (map[string]any, error) {
 	if patch == nil {
 		return nil, NewError(CodeInvalidArgument, "documents.patch patch must be an object")
@@ -259,7 +226,6 @@ func (d *DocumentClient) Patch(ctx context.Context, collection, rid string, patc
 	}
 	return row, nil
 }
-
 func (d *DocumentClient) Delete(ctx context.Context, collection, rid string) (*DeleteResult, error) {
 	sql := fmt.Sprintf("DELETE FROM %s WHERE rid = $1", sqlIdentifierPath(collection))
 	body, err := d.q.Query(ctx, sql, rid)
@@ -272,7 +238,6 @@ func (d *DocumentClient) Delete(ctx context.Context, collection, rid string) (*D
 	}
 	return &DeleteResult{Affected: n, Deleted: n > 0}, nil
 }
-
 func (d *DocumentClient) ensureCollection(ctx context.Context, collection string) error {
 	sql := fmt.Sprintf("CREATE DOCUMENT %s", sqlIdentifierPath(collection))
 	_, err := d.q.Query(ctx, sql)
@@ -284,22 +249,18 @@ func (d *DocumentClient) ensureCollection(ctx context.Context, collection string
 	}
 	return err
 }
-
 type KVClient struct {
 	q          Querier
 	Collection string
 }
-
 type SetOptions struct {
 	Collection string
 	Tags       []string
 	ExpireMs   int64
 }
-
 func (k *KVClient) Set(ctx context.Context, key string, value any, opts ...SetOptions) error {
 	return k.Put(ctx, key, value, opts...)
 }
-
 func (k *KVClient) Put(ctx context.Context, key string, value any, opts ...SetOptions) error {
 	opt := SetOptions{}
 	if len(opts) > 0 {
@@ -333,7 +294,6 @@ func (k *KVClient) Put(ctx context.Context, key string, value any, opts ...SetOp
 	_, err = k.q.Query(ctx, sql)
 	return err
 }
-
 func (k *KVClient) Get(ctx context.Context, key string, collection ...string) (any, error) {
 	coll := k.Collection
 	if len(collection) > 0 && collection[0] != "" {
@@ -356,7 +316,6 @@ func (k *KVClient) Get(ctx context.Context, key string, collection ...string) (a
 	}
 	return row["value"], nil
 }
-
 func (k *KVClient) Exists(ctx context.Context, key string, collection ...string) (*ExistsResult, error) {
 	val, err := k.Get(ctx, key, collection...)
 	if err != nil {
@@ -364,7 +323,6 @@ func (k *KVClient) Exists(ctx context.Context, key string, collection ...string)
 	}
 	return &ExistsResult{Exists: val != nil}, nil
 }
-
 func (k *KVClient) Delete(ctx context.Context, key string, collection ...string) (*DeleteResult, error) {
 	coll := k.Collection
 	if len(collection) > 0 && collection[0] != "" {
@@ -384,13 +342,11 @@ func (k *KVClient) Delete(ctx context.Context, key string, collection ...string)
 	}
 	return &DeleteResult{Affected: n, Deleted: n > 0}, nil
 }
-
 type KVListOptions struct {
 	Collection string
 	Limit      int
 	Prefix     string
 }
-
 func (k *KVClient) List(ctx context.Context, opts KVListOptions) (*ListResult, error) {
 	coll := opts.Collection
 	if coll == "" {
@@ -422,25 +378,20 @@ func (k *KVClient) List(ctx context.Context, opts KVListOptions) (*ListResult, e
 	}
 	return &ListResult{Items: rows}, nil
 }
-
 type QueueClient struct{ q Querier }
-
 type ScopedQueueClient struct {
 	queue *QueueClient
 	Name  string
 }
-
 func (qc *QueueClient) Scope(name string) (*ScopedQueueClient, error) {
 	if err := assertIdentifier(name, "queue name"); err != nil {
 		return nil, err
 	}
 	return &ScopedQueueClient{queue: qc, Name: name}, nil
 }
-
 type PushOptions struct {
 	Priority *int
 }
-
 func (qc *QueueClient) Push(ctx context.Context, queue string, value any, opts ...PushOptions) (*QueuePushResult, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return nil, err
@@ -479,15 +430,12 @@ func (qc *QueueClient) Push(ctx context.Context, queue string, value any, opts .
 	}
 	return res, nil
 }
-
 func (qc *QueueClient) Pop(ctx context.Context, queue string, count ...int) ([]any, error) {
 	return qc.fetch(ctx, "POP", queue, count)
 }
-
 func (qc *QueueClient) Peek(ctx context.Context, queue string, count ...int) ([]any, error) {
 	return qc.fetch(ctx, "PEEK", queue, count)
 }
-
 func (qc *QueueClient) fetch(ctx context.Context, verb, queue string, count []int) ([]any, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return nil, err
@@ -514,7 +462,6 @@ func (qc *QueueClient) fetch(ctx context.Context, verb, queue string, count []in
 	}
 	return out, nil
 }
-
 func (qc *QueueClient) Len(ctx context.Context, queue string) (uint64, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return 0, err
@@ -543,7 +490,6 @@ func (qc *QueueClient) Len(ctx context.Context, queue string) (uint64, error) {
 	}
 	return 0, nil
 }
-
 func (qc *QueueClient) Purge(ctx context.Context, queue string) (*DeleteResult, error) {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return nil, err
@@ -558,12 +504,10 @@ func (qc *QueueClient) Purge(ctx context.Context, queue string) (*DeleteResult, 
 	}
 	return &DeleteResult{Affected: n, Deleted: n > 0}, nil
 }
-
 type ReadWaitOptions struct {
 	Group string
 	Count int
 }
-
 func (qc *QueueClient) ReadWait(
 	ctx context.Context,
 	queue, consumer string,
@@ -580,7 +524,6 @@ func (qc *QueueClient) ReadWait(
 	}
 	return out, nil
 }
-
 func (qc *QueueClient) ReadWaitEntries(
 	ctx context.Context,
 	queue, consumer string,
@@ -633,7 +576,6 @@ func (qc *QueueClient) ReadWaitEntries(
 	}
 	return out, nil
 }
-
 func queueMessageFromRow(row map[string]any) QueueMessage {
 	return QueueMessage{
 		MessageID:     stringValue(row["message_id"]),
@@ -644,14 +586,12 @@ func queueMessageFromRow(row map[string]any) QueueMessage {
 		Raw:           row,
 	}
 }
-
 func stringValue(value any) string {
 	if value == nil {
 		return ""
 	}
 	return fmt.Sprint(value)
 }
-
 func uintValue(value any) uint64 {
 	switch typed := value.(type) {
 	case uint64:
@@ -672,7 +612,6 @@ func uintValue(value any) uint64 {
 	}
 	return 0
 }
-
 func (qc *QueueClient) Create(ctx context.Context, queue string) error {
 	if err := assertIdentifier(queue, "queue name"); err != nil {
 		return err
@@ -686,27 +625,21 @@ func (qc *QueueClient) Create(ctx context.Context, queue string) error {
 	}
 	return err
 }
-
 func (q *ScopedQueueClient) Push(ctx context.Context, value any, opts ...PushOptions) (*QueuePushResult, error) {
 	return q.queue.Push(ctx, q.Name, value, opts...)
 }
-
 func (q *ScopedQueueClient) Pop(ctx context.Context, count ...int) ([]any, error) {
 	return q.queue.Pop(ctx, q.Name, count...)
 }
-
 func (q *ScopedQueueClient) Peek(ctx context.Context, count ...int) ([]any, error) {
 	return q.queue.Peek(ctx, q.Name, count...)
 }
-
 func (q *ScopedQueueClient) Len(ctx context.Context) (uint64, error) {
 	return q.queue.Len(ctx, q.Name)
 }
-
 func (q *ScopedQueueClient) Purge(ctx context.Context) (*DeleteResult, error) {
 	return q.queue.Purge(ctx, q.Name)
 }
-
 func (q *ScopedQueueClient) ReadWaitEntries(
 	ctx context.Context,
 	consumer string,
@@ -715,7 +648,6 @@ func (q *ScopedQueueClient) ReadWaitEntries(
 ) ([]QueueMessage, error) {
 	return q.queue.ReadWaitEntries(ctx, q.Name, consumer, wait, opts...)
 }
-
 func (q *ScopedQueueClient) Ack(ctx context.Context, deliveryID string) error {
 	if deliveryID == "" {
 		return NewError(CodeInvalidArgument, "queue delivery_id must be non-empty")
@@ -724,9 +656,7 @@ func (q *ScopedQueueClient) Ack(ctx context.Context, deliveryID string) error {
 		"QUEUE ACK %s WITH delivery_id = %s", sqlIdentifier(q.Name), kvTagLiteral(deliveryID)))
 	return err
 }
-
 var queueRetryDelayPattern = regexp.MustCompile(`^(?:\d+(?:\.\d+)?)(?:ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$`)
-
 func (q *ScopedQueueClient) Nack(ctx context.Context, deliveryID, delay string) error {
 	if deliveryID == "" {
 		return NewError(CodeInvalidArgument, "queue delivery_id must be non-empty")
@@ -743,7 +673,6 @@ func (q *ScopedQueueClient) Nack(ctx context.Context, deliveryID, delay string) 
 		sqlIdentifier(q.Name), kvTagLiteral(deliveryID), delayClause))
 	return err
 }
-
 func (q *ScopedQueueClient) Extend(ctx context.Context, deliveryID string) error {
 	if deliveryID == "" {
 		return NewError(CodeInvalidArgument, "queue delivery_id must be non-empty")
@@ -753,14 +682,12 @@ func (q *ScopedQueueClient) Extend(ctx context.Context, deliveryID string) error
 		sqlIdentifier(q.Name), kvTagLiteral(deliveryID)))
 	return err
 }
-
 type QueueReceiveBackoffOptions struct {
 	Initial    time.Duration
 	Max        time.Duration
 	Multiplier float64
 	Jitter     bool
 }
-
 type QueueConsumerOptions struct {
 	Consumer       string
 	Group          string
@@ -773,9 +700,7 @@ type QueueConsumerOptions struct {
 	Handle         func(context.Context, QueueMessage) error
 	HandleError    func(context.Context, error, *QueueMessage) error
 }
-
 type QueueConsumerState string
-
 const (
 	QueueConsumerIdle     QueueConsumerState = "idle"
 	QueueConsumerRunning  QueueConsumerState = "running"
@@ -784,7 +709,6 @@ const (
 	QueueConsumerStopped  QueueConsumerState = "stopped"
 	QueueConsumerFailed   QueueConsumerState = "failed"
 )
-
 type QueueConsumerStatus struct {
 	State       QueueConsumerState
 	IsRunning   bool
@@ -792,7 +716,6 @@ type QueueConsumerStatus struct {
 	InFlight    int
 	Concurrency int
 }
-
 type QueueConsumer struct {
 	queue    *ScopedQueueClient
 	options  QueueConsumerOptions
@@ -808,7 +731,6 @@ type QueueConsumer struct {
 	done     chan struct{}
 	err      error
 }
-
 func (q *ScopedQueueClient) Consumer(options QueueConsumerOptions) (*QueueConsumer, error) {
 	if options.Consumer == "" {
 		return nil, NewError(CodeInvalidArgument, "queue consumer name must be non-empty")
@@ -860,7 +782,6 @@ func (q *ScopedQueueClient) Consumer(options QueueConsumerOptions) (*QueueConsum
 		wake: make(chan struct{}, 1), stop: make(chan struct{}),
 	}, nil
 }
-
 func (c *QueueConsumer) Start(parent context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -884,7 +805,6 @@ func (c *QueueConsumer) Start(parent context.Context) error {
 	}()
 	return nil
 }
-
 func (c *QueueConsumer) Stop() {
 	c.mu.Lock()
 	if c.state == QueueConsumerIdle || c.state == QueueConsumerStopped || c.state == QueueConsumerFailed {
@@ -898,7 +818,6 @@ func (c *QueueConsumer) Stop() {
 	c.stopOnce.Do(func() { close(c.stop) })
 	c.signal()
 }
-
 func (c *QueueConsumer) Pause() {
 	c.mu.Lock()
 	if c.state == QueueConsumerRunning {
@@ -907,7 +826,6 @@ func (c *QueueConsumer) Pause() {
 	}
 	c.mu.Unlock()
 }
-
 func (c *QueueConsumer) Resume() {
 	c.mu.Lock()
 	if c.state == QueueConsumerPaused {
@@ -917,7 +835,6 @@ func (c *QueueConsumer) Resume() {
 	c.mu.Unlock()
 	c.signal()
 }
-
 func (c *QueueConsumer) Abort() {
 	c.Stop()
 	c.mu.Lock()
@@ -926,7 +843,6 @@ func (c *QueueConsumer) Abort() {
 	}
 	c.mu.Unlock()
 }
-
 func (c *QueueConsumer) Wait() error {
 	c.mu.Lock()
 	done := c.done
@@ -937,7 +853,6 @@ func (c *QueueConsumer) Wait() error {
 	<-done
 	return c.err
 }
-
 func (c *QueueConsumer) run(ctx context.Context) error {
 	errors := make(chan error, c.options.Concurrency)
 	for range c.options.Concurrency {
@@ -956,7 +871,6 @@ func (c *QueueConsumer) run(ctx context.Context) error {
 	}
 	return first
 }
-
 func (c *QueueConsumer) runLane(ctx context.Context) error {
 	readOptions := ReadWaitOptions{Group: c.options.Group, Count: 1}
 	receiveFailures := 0
@@ -991,7 +905,6 @@ func (c *QueueConsumer) runLane(ctx context.Context) error {
 		}
 	}
 }
-
 func (c *QueueConsumer) processMessage(ctx context.Context, message QueueMessage) error {
 	if message.DeliveryID == "" {
 		return c.reportError(ctx,
@@ -1003,7 +916,6 @@ func (c *QueueConsumer) processMessage(ctx context.Context, message QueueMessage
 	defer cancelHandler()
 	handlerDone := make(chan error, 1)
 	go func() { handlerDone <- c.options.Handle(handlerCtx, message) }()
-
 	var heartbeat *time.Ticker
 	var heartbeatC <-chan time.Time
 	if c.options.LeaseHeartbeat > 0 {
@@ -1018,7 +930,6 @@ func (c *QueueConsumer) processMessage(ctx context.Context, message QueueMessage
 		timeoutC = timeout.C
 		defer timeout.Stop()
 	}
-
 	for {
 		select {
 		case handlerErr := <-handlerDone:
@@ -1055,7 +966,6 @@ func (c *QueueConsumer) processMessage(ctx context.Context, message QueueMessage
 		}
 	}
 }
-
 func (c *QueueConsumer) waitUntilReady(ctx context.Context) bool {
 	for {
 		c.mu.Lock()
@@ -1077,7 +987,6 @@ func (c *QueueConsumer) waitUntilReady(ctx context.Context) bool {
 		}
 	}
 }
-
 func (c *QueueConsumer) backoff(ctx context.Context, failures int) bool {
 	options := c.options.ReceiveBackoff
 	delay := float64(options.Initial) * math.Pow(options.Multiplier, float64(failures-1))
@@ -1098,20 +1007,17 @@ func (c *QueueConsumer) backoff(ctx context.Context, failures int) bool {
 		return true
 	}
 }
-
 func (c *QueueConsumer) signal() {
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
 }
-
 func (c *QueueConsumer) addInFlight(delta int) {
 	c.mu.Lock()
 	c.inFlight += delta
 	c.mu.Unlock()
 }
-
 func (c *QueueConsumer) Status() QueueConsumerStatus {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1120,7 +1026,6 @@ func (c *QueueConsumer) Status() QueueConsumerStatus {
 		IsPaused: c.paused, InFlight: c.inFlight, Concurrency: c.options.Concurrency,
 	}
 }
-
 func (c *QueueConsumer) reportError(
 	ctx context.Context,
 	err error,
@@ -1131,27 +1036,22 @@ func (c *QueueConsumer) reportError(
 	}
 	return c.options.HandleError(ctx, err, message)
 }
-
 type TxClient struct {
 	q    Querier
 	inTx bool
 }
-
 func (t *TxClient) Begin(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "BEGIN")
 	return err
 }
-
 func (t *TxClient) Commit(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "COMMIT")
 	return err
 }
-
 func (t *TxClient) Rollback(ctx context.Context) error {
 	_, err := t.q.Query(ctx, "ROLLBACK")
 	return err
 }
-
 func (t *TxClient) Run(ctx context.Context, fn func(*TxClient) error) error {
 	if t.inTx {
 		return NewError(CodeInvalidArgument, "tx.run does not support nested transactions; use SAVEPOINT explicitly")
@@ -1166,7 +1066,6 @@ func (t *TxClient) Run(ctx context.Context, fn func(*TxClient) error) error {
 	}
 	return t.Commit(ctx)
 }
-
 func KVPath(collection, key string) (string, error) {
 	ident, err := kvIdentifier(collection)
 	if err != nil {
@@ -1174,7 +1073,6 @@ func KVPath(collection, key string) (string, error) {
 	}
 	return ident + "." + kvKeySegment(key), nil
 }
-
 func kvIdentifier(value string) (string, error) {
 	for _, ch := range value {
 		if !isIdentChar(ch) {
@@ -1185,14 +1083,12 @@ func kvIdentifier(value string) (string, error) {
 	}
 	return value, nil
 }
-
 func kvKeySegment(value string) string {
 	if value != "" && allIdentChars(value) {
 		return value
 	}
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(value, "\\", "\\\\"), "'", "''") + "'"
 }
-
 func kvValueLiteral(value any) (string, error) {
 	switch v := value.(type) {
 	case nil:
@@ -1217,11 +1113,9 @@ func kvValueLiteral(value any) (string, error) {
 	}
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(string(bs), "\\", "\\\\"), "'", "''") + "'", nil
 }
-
 func kvTagLiteral(tag string) string {
 	return "'" + strings.ReplaceAll(strings.ReplaceAll(tag, "\\", "\\\\"), "'", "''") + "'"
 }
-
 func queueValueLiteral(value any) (string, error) {
 	switch v := value.(type) {
 	case nil:
@@ -1246,11 +1140,9 @@ func queueValueLiteral(value any) (string, error) {
 	}
 	return string(bs), nil
 }
-
 func valueLiteral(value any) (string, error) {
 	return kvValueLiteral(value)
 }
-
 func jsonInlineLiteral(value any) (string, error) {
 	bs, err := json.Marshal(value)
 	if err != nil {
@@ -1258,14 +1150,12 @@ func jsonInlineLiteral(value any) (string, error) {
 	}
 	return string(bs), nil
 }
-
 func sqlIdentifier(value string) string {
 	if value != "" && allIdentChars(value) {
 		return value
 	}
 	return "\"" + strings.ReplaceAll(value, "\"", "\"\"") + "\""
 }
-
 func sqlIdentifierPath(value string) string {
 	if !strings.Contains(value, ".") {
 		return sqlIdentifier(value)
@@ -1276,7 +1166,6 @@ func sqlIdentifierPath(value string) string {
 	}
 	return strings.Join(parts, ".")
 }
-
 func assertIdentifier(value, label string) error {
 	if value == "" || !allIdentChars(value) {
 		return NewError(CodeInvalidArgument,
@@ -1284,7 +1173,6 @@ func assertIdentifier(value, label string) error {
 	}
 	return nil
 }
-
 func normalizeLimit(value int) (int, error) {
 	if value == 0 {
 		return 100, nil
@@ -1294,12 +1182,10 @@ func normalizeLimit(value int) (int, error) {
 	}
 	return value, nil
 }
-
 func isIdentChar(r rune) bool {
 	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
 		(r >= '0' && r <= '9') || r == '_'
 }
-
 func allIdentChars(s string) bool {
 	for _, r := range s {
 		if !isIdentChar(r) {
@@ -1308,7 +1194,6 @@ func allIdentChars(s string) bool {
 	}
 	return true
 }
-
 func decodeBody(body []byte) (map[string]any, error) {
 	if len(body) == 0 {
 		return nil, nil
@@ -1326,7 +1211,6 @@ func decodeBody(body []byte) (map[string]any, error) {
 	obj, _ = normalized.(map[string]any)
 	return obj, nil
 }
-
 func normalizeExactJSONValue(value any) (any, error) {
 	switch v := value.(type) {
 	case []any:
@@ -1377,7 +1261,6 @@ func normalizeExactJSONValue(value any) (any, error) {
 	}
 	return value, nil
 }
-
 func firstRow(body []byte) (map[string]any, uint64, error) {
 	obj, err := decodeBody(body)
 	if err != nil || obj == nil {
@@ -1395,7 +1278,6 @@ func firstRow(body []byte) (map[string]any, uint64, error) {
 	}
 	return rows[0], affected, nil
 }
-
 func allRows(body []byte) ([]map[string]any, error) {
 	obj, err := decodeBody(body)
 	if err != nil || obj == nil {
@@ -1403,7 +1285,6 @@ func allRows(body []byte) ([]map[string]any, error) {
 	}
 	return resultRows(obj), nil
 }
-
 func resultRows(obj map[string]any) []map[string]any {
 	raw, legacy := obj["rows"].([]any)
 	if !legacy {
@@ -1453,7 +1334,6 @@ func resultRows(obj map[string]any) []map[string]any {
 	}
 	return out
 }
-
 func affectedFromBody(body []byte) (uint64, error) {
 	obj, err := decodeBody(body)
 	if err != nil || obj == nil {
@@ -1467,7 +1347,6 @@ func affectedFromBody(body []byte) (uint64, error) {
 	}
 	return 0, nil
 }
-
 func ridString(value any) (string, bool) {
 	switch v := value.(type) {
 	case string:

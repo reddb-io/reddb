@@ -1,16 +1,11 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Helpers;
-
-/** Cooperative controls for synchronous PHP queue handlers. */
 final class QueueHandlerContext
 {
     private bool $cancelled = false;
     private bool $leaseLost = false;
     private float $lastHeartbeat;
-
     public function __construct(
         private readonly ScopedQueue $queue,
         private readonly string $deliveryId,
@@ -18,11 +13,9 @@ final class QueueHandlerContext
     ) {
         $this->lastHeartbeat = microtime(true);
     }
-
     public function isCancelled(): bool { return $this->cancelled; }
     public function leaseLost(): bool { return $this->leaseLost; }
     public function cancel(): void { $this->cancelled = true; }
-
     public function extendLease(): void
     {
         try {
@@ -34,8 +27,6 @@ final class QueueHandlerContext
             throw $error;
         }
     }
-
-    /** Extend the lease when its configured heartbeat interval has elapsed. */
     public function checkpoint(): void
     {
         if ($this->heartbeatMs > 0
@@ -43,8 +34,6 @@ final class QueueHandlerContext
             $this->extendLease();
         }
     }
-
-    /** Cooperative sleep that keeps the delivery lease alive. */
     public function sleep(int $milliseconds): void
     {
         $remaining = $milliseconds;

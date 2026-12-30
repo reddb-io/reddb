@@ -6,10 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import { parseFragment } from 'parse5'
 import { decodeHTML } from 'entities'
-
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const file = name => fileURLToPath(new URL(name, import.meta.url))
-
 function sections({ path, article, title: pageTitle }) {
   const records = []
   let current
@@ -39,7 +37,6 @@ function sections({ path, article, title: pageTitle }) {
     return { id, label, body: parts.join(' ').replace(/\s+/g, ' ').trim() }
   })
 }
-
 export async function buildHybridSearch(pages, output) {
   const directory = join(output, 'search')
   await mkdir(directory, { recursive: true })

@@ -1,15 +1,12 @@
 package main
-
 import (
 	"context"
 	"fmt"
 	"os"
 	"strings"
 	"time"
-
 	"github.com/jackc/pgx/v5"
 )
-
 func main() {
 	ctx := context.Background()
 	port := os.Getenv("PGPORT")
@@ -26,7 +23,6 @@ func main() {
 	if err := conn.Ping(ctx); err != nil {
 		panic(err)
 	}
-
 	if _, err := conn.Exec(ctx, "CREATE TABLE pgx_items (id INT, name TEXT)"); err != nil {
 		panic(err)
 	}
@@ -78,7 +74,6 @@ func main() {
 		panic("expected vector row")
 	}
 	rows.Close()
-
 	askRows, err := conn.Query(ctx,
 		"ASK $1::text STRICT OFF LIMIT 1",
 		"why did incident FDD-12313 fail?",

@@ -3,7 +3,6 @@ import { flightQuery } from './docs-flights'
 import { mount, unmount } from 'svelte'
 import { fromStore, writable } from 'svelte/store'
 import { CodeBlock } from '@reddb-io/design-system/base'
-
 export async function openRouteLab(direct: number) {
   if (!Number.isSafeInteger(direct) || direct < 0 || direct > 1000000) throw new Error('Enter a direct fare between 0 and 1000000 cents.')
   const initialSql = [
@@ -14,9 +13,7 @@ export async function openRouteLab(direct: number) {
   ]
   return openPrivateLab(initialSql)
 }
-
 type LabSubmit = SubmitEvent & { agentInvoked?: boolean; respondWith: (result: Promise<unknown>) => void }
-
 export function bindRouteLab(form: HTMLFormElement, run: (sql: string, direct: number) => Promise<unknown>) {
   const params = new URLSearchParams(location.search)
   const selects = [...form.querySelectorAll('select')]

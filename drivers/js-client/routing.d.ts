@@ -1,6 +1,5 @@
 export type ConnectionMode = 'read-write' | 'read-only'
 export type RoutingMode = 'auto' | 'direct' | 'single-endpoint'
-
 export interface RoutingTransport {
   binaryQueryParams?: boolean
   call(method: string, params?: Record<string, unknown>): Promise<any>
@@ -41,7 +40,6 @@ export const HASH_SLOT_GOLDEN_VECTORS: ReadonlyArray<readonly [Uint8Array, numbe
 export function blake3(input: Uint8Array | string): Uint8Array
 export function hashShardKeyToSlot(shardKey: Uint8Array | string): number
 export function hashShardKeyToRangeKey(shardKey: Uint8Array | string): Uint8Array
-
 export class ClusterRoutingCache {
   readonly size: number
   applyTopology(json: Record<string, unknown>, protocol: string): number
@@ -59,7 +57,6 @@ export class ClusterRoutingCache {
     shardColumn: string
   } | null
 }
-
 export class RoutingClient implements RoutingTransport {
   constructor(
     seed: string,

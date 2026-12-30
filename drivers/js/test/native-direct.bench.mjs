@@ -1,17 +1,14 @@
 import { performance } from 'node:perf_hooks'
 import { connect } from '../src/index.js'
 import { resolveNativeAddon } from '../src/native-engine.js'
-
 const ITERATIONS = Number(process.env.BENCH_ITERATIONS ?? 1_000)
 const ROWS = Number(process.env.BENCH_ROWS ?? 1_000)
 const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY ?? 32)
-
 const addon = resolveNativeAddon()
 if (!addon) {
   console.error('ERROR: no reddb.node found. Build drivers/node and set REDDB_NATIVE_ADDON=/path/to/reddb.node')
   process.exit(1)
 }
-
 function fmt(label, count, elapsedMs, baselineMs) {
   const opsSec = (count / elapsedMs) * 1000
   const usPerOp = (elapsedMs * 1000) / count
@@ -20,7 +17,6 @@ function fmt(label, count, elapsedMs, baselineMs) {
     `${label.padEnd(42)} | ${elapsedMs.toFixed(2).padStart(8)} ms | ${usPerOp.toFixed(1).padStart(7)} us/op | ${Math.round(opsSec).toLocaleString().padStart(10)} ops/s | ${speedup}`,
   )
 }
-
 async function runBench() {
   const db = await connect('memory://')
   try {
@@ -34,20 +30,16 @@ async function runBench() {
       ins.executeSync(i, `User ${i}`, `user${i}@example.com`, i * 1.25, i % 2 === 0)
     }
     ins.close()
-
     const pointSql = 'SELECT id, name, email, score, active FROM bench_users WHERE id = $1'
     const scanSql = 'SELECT id, name, email, score, active FROM bench_users WHERE id <= $1 ORDER BY id LIMIT 25'
-
     for (let i = 1; i <= 50; i++) {
       await db.client.call('query', { sql: pointSql, params: [i] })
       await db.query(pointSql, i)
       db.querySync(pointSql, i)
     }
-
     console.log(`\nRedDB Node N-API Microbenchmark (iterations=${ITERATIONS}, rows=${ROWS}, concurrency=${CONCURRENCY})`)
     console.log(`Addon: ${addon}\n`)
     console.log('--- Point Lookup (SELECT ... WHERE id = $1) ---')
-
     let t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const id = (i % ROWS) + 1
@@ -56,7 +48,6 @@ async function runBench() {
     }
     const legacyPointMs = performance.now() - t0
     fmt('1. Legacy JSON-RPC call("query")', ITERATIONS, legacyPointMs, null)
-
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const id = (i % ROWS) + 1
@@ -65,7 +56,6 @@ async function runBench() {
     }
     const directAsyncSeqMs = performance.now() - t0
     fmt('2. Direct binary queryDirect (seq)', ITERATIONS, directAsyncSeqMs, legacyPointMs)
-
     t0 = performance.now()
     for (let start = 0; start < ITERATIONS; start += CONCURRENCY) {
       const end = Math.min(start + CONCURRENCY, ITERATIONS)
@@ -78,7 +68,6 @@ async function runBench() {
     }
     const directAsyncConcMs = performance.now() - t0
     fmt(`3. Direct binary queryDirect (conc=${CONCURRENCY})`, ITERATIONS, directAsyncConcMs, legacyPointMs)
-
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const id = (i % ROWS) + 1
@@ -87,7 +76,6 @@ async function runBench() {
     }
     const directSyncMs = performance.now() - t0
     fmt('4. Direct binary queryDirectSync', ITERATIONS, directSyncMs, legacyPointMs)
-
     const stmt = db.prepare(pointSql)
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
@@ -98,9 +86,7 @@ async function runBench() {
     const preparedSyncMs = performance.now() - t0
     stmt.close()
     fmt('5. Prepared binary executePreparedSync', ITERATIONS, preparedSyncMs, legacyPointMs)
-
     console.log('\n--- 25-Row Scan (SELECT ... LIMIT 25) ---')
-
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const r = await db.client.call('query', { sql: scanSql, params: [25] })
@@ -108,7 +94,6 @@ async function runBench() {
     }
     const legacyScanMs = performance.now() - t0
     fmt('1. Legacy JSON-RPC 25-row scan', ITERATIONS, legacyScanMs, null)
-
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const r = await db.query(scanSql, 25)
@@ -116,7 +101,6 @@ async function runBench() {
     }
     const directScanAsyncMs = performance.now() - t0
     fmt('2. Direct binary queryDirect 25-row', ITERATIONS, directScanAsyncMs, legacyScanMs)
-
     t0 = performance.now()
     for (let i = 0; i < ITERATIONS; i++) {
       const r = db.querySync(scanSql, 25)
@@ -128,5 +112,4 @@ async function runBench() {
     await db.close()
   }
 }
-
 await runBench()

@@ -1,5 +1,4 @@
 """Compare real psql clients and extended-query traces on disposable servers."""
-
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -9,9 +8,7 @@ import re
 import subprocess
 from textwrap import dedent
 import time
-
 from psql_cases import CASES
-
 IMAGES = {
     "17.12": "postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9",
     "18.7": "postgres:18.7-trixie@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
@@ -21,12 +18,10 @@ PYTHON = "python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f
 DSN = "postgres://reddb@127.0.0.1:15432/reddb?sslmode=disable&connect_timeout=3"
 HERE = Path(__file__).resolve().parent
 SQLSTATE = re.compile(r"^ERROR:\s+([0-9A-Z]{5}):", re.MULTILINE)
-
 def docker(*args, **options):
     return subprocess.run(
         ["docker", *args], capture_output=True, encoding="utf-8", **options
     )
-
 @contextmanager
 def database(image, red=None):
     common = ["run", "-d", "--network", "none"]
@@ -63,7 +58,6 @@ def database(image, red=None):
         yield container
     finally:
         docker("rm", "-fv", container, timeout=20)
-
 def sql_observation(container, sql):
     try:
         reply = docker(
@@ -88,7 +82,6 @@ def sql_observation(container, sql):
     if reply.returncode:
         observation["error"] = reply.stderr.strip()
     return observation
-
 def observations(image, red=None):
     with database(image, red) as container:
         sql = {name: sql_observation(container, statement) for name, statement, *_ in CASES}
@@ -103,7 +96,6 @@ def observations(image, red=None):
             return sql, {"connection": trace.stderr.strip() or "trace client exited with an error"}
         except subprocess.TimeoutExpired:
             return sql, {"connection": "trace timed out"}
-
 def compare(version, image, red):
     control_sql, control_trace = observations(image)
     red_sql, red_trace = observations(image, red)
@@ -133,7 +125,6 @@ def compare(version, image, red):
             "reddb": candidate,
         })
     return results
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--red", required=True, type=Path, help="Linux red executable")
@@ -142,7 +133,6 @@ def main():
     red = args.red.resolve(strict=True)
     if not red.is_file():
         parser.error("--red must point to an executable file")
-
     results = []
     with ThreadPoolExecutor(max_workers=len(IMAGES)) as workers:
         jobs = {version: workers.submit(compare, version, image, red)
@@ -155,7 +145,6 @@ def main():
                     "client": f"psql {version}", "case": "environment",
                     "result": "environment_failed", "error": str(exc),
                 })
-
     for case in results:
         print(f"{case['result']:18} {case['client']:34} {case['case']}")
         if case["result"] != "match":
@@ -166,6 +155,5 @@ def main():
     if args.json:
         args.json.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0 if passed == len(results) else 1
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -1,5 +1,4 @@
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
-
 const host = process.argv[2] ?? '127.0.0.1'
 const port = Number(process.argv[3] ?? 15050)
 const durSecs = Number(process.argv[4] ?? 300)
@@ -7,9 +6,7 @@ const ENV = 'stg'
 const POD = 'api-queue-worker-795674fb7b'
 const NAME = 'organization-usage-delivery'
 const KEY = `${ENV}:${POD}:${NAME}`
-
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-
 async function svcWorker(id, stats, deadline) {
   let client
   try { client = await connectRedwire({ host, port, clientName: `svc${id}` }) }
@@ -39,7 +36,6 @@ async function svcWorker(id, stats, deadline) {
     stats.errors++; try { client?.socket.destroy() } catch {}
   }
 }
-
 async function readerLoop(stats, deadline) {
   let client
   try { client = await connectRedwire({ host, port, clientName: 'reader' }) }
@@ -53,7 +49,6 @@ async function readerLoop(stats, deadline) {
     }
   } catch { stats.errors++ }
 }
-
 const stats = { puts: 0, putMs: [], gets: 0, getMs: [], sessionDrops: 0, errors: 0 }
 const deadline = Date.now() + durSecs * 1000
 console.log(`repro5: 3 workers svc-style + reader por ${durSecs}s`)

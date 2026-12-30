@@ -1,7 +1,6 @@
 import { latestFare } from './docs-engine'
 import { timestampNs } from './fare-series'
 import type { Rows, Result } from './docs-graph'
-
 export async function priceHistory(data: Rows): Promise<Result> {
   const timeCol = data.columns.indexOf('timestamp'), priceCol = data.columns.indexOf('value'), avgCol = data.columns.indexOf('trailing_cents')
   if ([timeCol, priceCol, avgCol].includes(-1)) throw new Error('Select timestamp, value and trailing_cents to plot the moving average.')
@@ -21,7 +20,6 @@ export async function priceHistory(data: Rows): Promise<Result> {
   return { columns: ['Date (UTC)', 'Fare (€)', 'Change (€)', 'Forecast (€)', 'Error (€)'], rows,
     series: [{ id: 'quote', label: 'Quoted fare', data: samples }, { id: 'forecast', label: 'Three-quote forecast', data: forecasts }] }
 }
-
 export function serveFareRequests(event: MessageEvent) {
   if (event.source !== navigator.serviceWorker.controller || event.data?.type !== 'read-latest-fare' || !event.ports.length) return
   const port = event.ports[0]
@@ -29,7 +27,6 @@ export function serveFareRequests(event: MessageEvent) {
     .then(reply => port.postMessage(reply), () => port.postMessage({ status: 503, cache: 'MISS', body: { error: 'Could not read the local fare database.' } }))
     .finally(() => port.close())
 }
-
 export async function prepareLabWorker() {
   if (!navigator.serviceWorker) throw new Error('This browser requires service workers on HTTPS or localhost for the local API.')
   const worker = new URL('./fare-api-worker.js', document.baseURI).href
@@ -54,7 +51,6 @@ export async function prepareLabWorker() {
     })
   }
 }
-
 export async function fetchFare(refresh: boolean) {
   await prepareLabWorker()
   return fetch(new URL('./api/latest-fare', document.baseURI), {

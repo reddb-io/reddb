@@ -1,5 +1,4 @@
 import { RedDBError } from './errors.js'
-
 export function parseUri(uri, tls = false) {
   const parsed = parseByScheme(uri)
   if (parsed.kind === 'embedded') return parsed
@@ -16,9 +15,7 @@ export function parseUri(uri, tls = false) {
   }
   return parsed
 }
-
 const TLS_KIND = { red: 'reds', redws: 'redwss', grpc: 'grpcs', http: 'https' }
-
 function withTls(parsed) {
   const kind = TLS_KIND[parsed.kind]
   if (!kind) return parsed
@@ -26,7 +23,6 @@ function withTls(parsed) {
   const port = /:\d+$/.test(authority) ? parsed.port : defaultPortFor(kind)
   return { ...parsed, kind, port, ...('tls' in parsed ? { tls: true } : {}) }
 }
-
 function asksForTls(params, name, yes, no) {
   const value = params.get(name)?.toLowerCase()
   if (value === undefined || no.includes(value)) return false
@@ -36,7 +32,6 @@ function asksForTls(params, name, yes, no) {
     `unknown ${name}='${value}'. Supported: ${[...yes, ...no].filter(Boolean).join(' | ')}`,
   )
 }
-
 function parseByScheme(uri) {
   if (typeof uri !== 'string' || uri.length === 0) {
     throw new TypeError(
@@ -60,11 +55,9 @@ function parseByScheme(uri) {
   }
   return parseLegacyUrl(uri)
 }
-
 export function parseRedWssUrl(uri) {
   return parseRedWebSocketUrl(uri, 'red+wss')
 }
-
 function parseRedWebSocketUrl(uri, scheme) {
   const tls = scheme === 'red+wss' || scheme === 'wss'
   const prefix = `${scheme}://`
@@ -93,7 +86,6 @@ function parseRedWebSocketUrl(uri, scheme) {
     originalUri: uri,
   }
 }
-
 export function parseRedUrl(uri) {
   let normalised = uri
   if (uri === 'red:' || uri === 'red:/' || uri === 'red://') {
@@ -108,18 +100,15 @@ export function parseRedUrl(uri) {
   ) {
     normalised = 'red://embedded.local'
   }
-
   let parsed
   try {
     parsed = new URL(normalised)
   } catch (err) {
     throw new RedDBError('UNPARSEABLE_URI', `failed to parse '${uri}': ${err.message}`)
   }
-
   const params = parsed.searchParams
   const proto = (params.get('proto') || '').toLowerCase()
   const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
-
   if (parsed.hostname === 'embedded.local') {
     if (path) {
       return {
@@ -135,12 +124,10 @@ export function parseRedUrl(uri) {
       originalUri: uri,
     }
   }
-
   const kind = resolveKind(proto)
   const port = parsed.port ? Number(parsed.port) : defaultPortFor(kind)
   const username = parsed.username ? decodeURIComponent(parsed.username) : undefined
   const password = parsed.password ? decodeURIComponent(parsed.password) : undefined
-
   return {
     kind,
     host: parsed.hostname,
@@ -155,7 +142,6 @@ export function parseRedUrl(uri) {
     originalUri: uri,
   }
 }
-
 export function parseLegacyUrl(uri) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
@@ -225,7 +211,6 @@ export function parseLegacyUrl(uri) {
     `unsupported URI: '${uri}'. Use 'red://...' or one of memory://, file://, grpc://, http(s)://, ws(s)://`,
   )
 }
-
 function resolveKind(protoQueryParam) {
   switch (protoQueryParam) {
     case '':
@@ -254,7 +239,6 @@ function resolveKind(protoQueryParam) {
       )
   }
 }
-
 function defaultPortFor(kind) {
   switch (kind) {
     case 'http':
@@ -281,7 +265,6 @@ function defaultPortFor(kind) {
       return undefined
   }
 }
-
 export function deriveLoginUrl(parsed) {
   if (parsed.loginUrl) return parsed.loginUrl
   if (!parsed.host) {

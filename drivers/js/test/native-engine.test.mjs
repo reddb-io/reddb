@@ -3,10 +3,8 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-
 import { NativeRpcClient, resolveNativeAddon } from '../src/native-engine.js'
 import { RedDBError } from '../src/protocol.js'
-
 function fakeEngine(handler = (req) => ({ jsonrpc: '2.0', id: req.id, result: { ok: req.method } })) {
   const seen = []
   let closed = 0
@@ -26,7 +24,6 @@ function fakeEngine(handler = (req) => ({ jsonrpc: '2.0', id: req.id, result: { 
     },
   }
 }
-
 test('requests reach the engine in call order even when not awaited', async () => {
   const engine = fakeEngine()
   const client = new NativeRpcClient(engine)
@@ -34,7 +31,6 @@ test('requests reach the engine in call order even when not awaited', async () =
   assert.deepEqual(engine.seen, ['first', 'second', 'third'])
   assert.deepEqual(results, [{ ok: 'first' }, { ok: 'second' }, { ok: 'third' }])
 })
-
 test('an error envelope rejects with a RedDBError carrying code and data', async () => {
   const engine = fakeEngine((req) => ({
     jsonrpc: '2.0',
@@ -49,7 +45,6 @@ test('an error envelope rejects with a RedDBError carrying code and data', async
     return true
   })
 })
-
 test('one failing request does not wedge the queue', async () => {
   let n = 0
   const engine = fakeEngine((req) =>
@@ -60,7 +55,6 @@ test('one failing request does not wedge the queue', async () => {
   assert.equal(a.status, 'rejected')
   assert.equal(b.status, 'fulfilled')
 })
-
 test('close sends the close RPC, releases the engine once, and rejects later calls', async () => {
   const engine = fakeEngine()
   const client = new NativeRpcClient(engine)
@@ -70,17 +64,14 @@ test('close sends the close RPC, releases the engine once, and rejects later cal
   assert.equal(engine.closed, 1)
   await assert.rejects(client.call('query'), (err) => err.code === 'CLIENT_CLOSED')
 })
-
 test('a close RPC issued by the caller also marks the client closed', async () => {
   const client = new NativeRpcClient(fakeEngine())
   await client.call('close')
   await assert.rejects(client.call('query'), (err) => err.code === 'CLIENT_CLOSED')
 })
-
 test('resolveNativeAddon honours REDDB_NATIVE_ADDON before any package', () => {
   assert.equal(resolveNativeAddon({ env: { REDDB_NATIVE_ADDON: '/x/reddb.node' }, names: [] }), '/x/reddb.node')
 })
-
 test('resolveNativeAddon finds reddb.node in the platform package, else null', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'reddb-addon-'))
   const dir = path.join(root, 'red-linux-x64')

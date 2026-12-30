@@ -7,7 +7,6 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
-
 static uint64_t *counters;
 __attribute__((constructor)) static void init_counters(void) {
     const char *path = getenv("KV_BENCH_SYNC_COUNTER");
@@ -19,13 +18,11 @@ __attribute__((constructor)) static void init_counters(void) {
     close(fd);
     counters = memory;
 }
-
 static uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
-
 static int timed_sync(int fd, long number) {
     if (!counters) return syscall(number, fd);
     uint64_t start = now_ns();
@@ -37,6 +34,5 @@ static int timed_sync(int fd, long number) {
     errno = saved;
     return result;
 }
-
 int fsync(int fd) { return timed_sync(fd, SYS_fsync); }
 int fdatasync(int fd) { return timed_sync(fd, SYS_fdatasync); }

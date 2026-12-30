@@ -2,10 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { encodeValue } from '../../drivers/js-client/src/redwire-core.js'
-
 const path = new URL('../../testdata/conformance/redwire/params/pgwire.json', import.meta.url)
 const vectors = JSON.parse(readFileSync(path, 'utf8'))
-
 function parameter(oid, bytes) {
   if (bytes === null) return null
   const text = typeof bytes === 'string'
@@ -32,7 +30,6 @@ function parameter(oid, bytes) {
     default: assert.fail('Unhandled PostgreSQL OID ' + oid)
   }
 }
-
 test('PostgreSQL text and binary fields agree with the JS RedWire encoder', () => {
   assert.ok(vectors.length > 0)
   for (const { oid, text, pg_hex, redwire_hex } of vectors) {

@@ -11,15 +11,12 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-
 from local_matrix import Resources, inspect
-
 def command(*args, timeout=180):
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{args[:5]}: {result.stdout[-1000:]} {result.stderr[-1000:]}")
     return result.stdout
-
 def wait_ready(client, server, port):
     deadline = time.monotonic() + 60
     while True:
@@ -32,7 +29,6 @@ def wait_ready(client, server, port):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(.5)
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--prefix", default="reddb-batch")
@@ -177,6 +173,5 @@ def main():
         finally:
             resources.close()
     save("complete", {"status": "passed", "finished_unix_ms": int(time.time() * 1000)})
-
 if __name__ == "__main__":
     main()

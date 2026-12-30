@@ -3,7 +3,6 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { connection, countReceiveCopies, frame } from './test/frame-fixture'
 import { RedDBConnection } from './index'
-
 const root = resolve(import.meta.dir, '../..')
 const baselineRoot = resolve(process.env.REDDB_BENCH_BASELINE || root)
 const baseline = await import(pathToFileURL(resolve(baselineRoot, 'drivers/bun/index.ts')).href)

@@ -8,44 +8,33 @@ import sys
 import tempfile
 import time
 from typing import Any, Callable
-
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
-
-
 DEFAULT_LOCK_FILE = Path(tempfile.gettempdir()) / "reddb-adr0089-chaos.lock"
 SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
-
-
 class LockTimeoutError(TimeoutError):
     """Raised when the cross-process chaos lock cannot be acquired within timeout."""
-
-
 class FileLock:
     """Cross-platform advisory file lock (Windows msvcrt / POSIX fcntl)."""
-
     def __init__(self, path=DEFAULT_LOCK_FILE, *, timeout=None, poll_interval=0.05):
         self.path = Path(path)
         self.timeout = timeout
         self.poll_interval = float(poll_interval)
         self._fd = None
-
     def _try_lock_fd(self, fd):
         if os.name == "nt":
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
     def _unlock_fd(self, fd):
         if os.name == "nt":
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             fcntl.flock(fd, fcntl.LOCK_UN)
-
     def acquire(self, *, blocking=True, timeout=None):
         if self._fd is not None:
             return True
@@ -80,7 +69,6 @@ class FileLock:
                 except OSError:
                     pass
             raise
-
     def release(self):
         fd = self._fd
         if fd is None:
@@ -90,18 +78,14 @@ class FileLock:
             self._unlock_fd(fd)
         finally:
             os.close(fd)
-
     def __enter__(self):
         acquired = self.acquire(blocking=self.timeout != 0, timeout=self.timeout)
         if not acquired:
             raise LockTimeoutError(f"chaos lock {self.path} is held by another process")
         return self
-
     def __exit__(self, exc_type, exc, tb):
         self.release()
         return False
-
-
 @dataclass(frozen=True)
 class Scenario:
     name: str
@@ -110,7 +94,6 @@ class Scenario:
     description: str
     fn: Callable[..., Any]
     ci: bool = True
-
     def to_metadata(self):
         return {
             "name": self.name,
@@ -119,8 +102,6 @@ class Scenario:
             "ci": self.ci,
             "description": self.description,
         }
-
-
 def _matching_scenario_files(directory):
     if not directory.is_dir():
         return []
@@ -132,8 +113,6 @@ def _matching_scenario_files(directory):
         if file_path.is_file() and not file_path.name.startswith("_"):
             seen[file_path.name] = file_path
     return [seen[name] for name in sorted(seen)]
-
-
 def _load_scenario_module(file_path, default_dir):
     resolved_file = file_path.resolve()
     if resolved_file.parent == default_dir.resolve():
@@ -141,7 +120,6 @@ def _load_scenario_module(file_path, default_dir):
         if chaos_root not in sys.path:
             sys.path.insert(0, chaos_root)
         return importlib.import_module(f"scenarios.{resolved_file.stem}")
-
     module_name = f"_adr0089_discovered_{resolved_file.stem}_{abs(hash(str(resolved_file)))}"
     spec = importlib.util.spec_from_file_location(module_name, resolved_file)
     if spec is None or spec.loader is None:
@@ -149,8 +127,6 @@ def _load_scenario_module(file_path, default_dir):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
 def discover_scenarios(scenarios_dir=None):
     target_dir = Path(scenarios_dir) if scenarios_dir is not None else SCENARIOS_DIR
     discovered = []
@@ -171,8 +147,6 @@ def discover_scenarios(scenarios_dir=None):
             seen_names.add(item.name)
             discovered.append(item)
     return discovered
-
-
 def select_scenarios(scenarios, *, suites=None, names=None, ci_only=False):
     selected = list(scenarios)
     if ci_only:
@@ -197,8 +171,6 @@ def select_scenarios(scenarios, *, suites=None, names=None, ci_only=False):
             raise ValueError(f"no scenario matched: {', '.join(sorted(wanted_names))}")
         selected = matched
     return selected
-
-
 def run_scenarios(
     scenarios,
     binary,
@@ -215,9 +187,7 @@ def run_scenarios(
     output_path = Path(output)
     output_path.mkdir(parents=True, exist_ok=True)
     output_resolved = output_path.resolve()
-
     results = []
-
     def execute_all():
         for scenario in scenarios:
             folder_name = dir_name_fn(scenario) if dir_name_fn else scenario.name
@@ -238,13 +208,11 @@ def run_scenarios(
                 }
             )
             print("passed", root, flush=True)
-
     if use_lock and lock_file is not None:
         with FileLock(lock_file, timeout=lock_timeout):
             execute_all()
     else:
         execute_all()
-
     summary = {
         "binary": str(binary_path),
         "output": str(output_resolved),

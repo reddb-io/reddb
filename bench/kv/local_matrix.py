@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Run compare.py against pre-created, isolated Docker containers sequentially."""
-
 import argparse
 import json
 import platform
@@ -9,13 +8,11 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-
 def command(*parts, timeout=180):
     result = subprocess.run(parts, text=True, capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{' '.join(parts[:5])}: {result.stderr[-1500:]} {result.stdout[-1000:]}")
     return result.stdout.strip()
-
 def inspect(name):
     value = json.loads(command("docker", "inspect", name))[0]
     limits = value["HostConfig"]
@@ -24,10 +21,8 @@ def inspect(name):
             "command": value["Config"]["Cmd"], "environment": value["Config"]["Env"],
             "cpu_set": limits["CpusetCpus"], "nano_cpus": limits["NanoCpus"],
             "memory_limit": limits["Memory"], "mounts": value["Mounts"]}
-
 def resource_sample(line):
     return json.loads(re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line))
-
 class Resources:
     def __init__(self, directory, server, client):
         label = server if isinstance(server, str) else "matrix"
@@ -39,7 +34,6 @@ class Resources:
             stdout=subprocess.PIPE, stderr=self.error_file, text=True, bufsize=1)
         self.thread = threading.Thread(target=self.consume, daemon=True)
         self.thread.start()
-
     def consume(self):
         with self.path.open("w", encoding="utf-8") as output:
             for line in self.process.stdout:
@@ -49,7 +43,6 @@ class Resources:
                     continue
                 output.write(json.dumps({"unix_ms": int(time.time() * 1000), **value}) + "\n")
                 output.flush()
-
     def close(self):
         self.process.terminate()
         try:
@@ -60,7 +53,6 @@ class Resources:
         self.thread.join(timeout=10)
         self.process.stdout.close()
         self.error_file.close()
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", default="reddb-kv-client-20261020")
@@ -125,15 +117,12 @@ def main():
             "only": args.only, "only_put": args.only_put, "containers": list(manifest["containers"])})
         previous["status"] = "running"
         manifest = previous
-
     def filename(name):
         return f"{args.label}-{name}" if args.label else name
-
     def save():
         temporary = args.out / "manifest.tmp"
         temporary.write_text(json.dumps(manifest, indent=2) + "\n")
         temporary.replace(args.out / "manifest.json")
-
     def run(engine, container, port, collection, keys, name, extra=(), allow_failure=False):
         name = filename(name)
         target = f"/results/{name}.json"
@@ -156,7 +145,6 @@ def main():
                                   "engine": engine, "operation": result["operation"]})
         save()
         print(f"{name}: {result['status']} {result.get('median_throughput_ops_s', '')}", flush=True)
-
     def probe(container, engine):
         if engine.startswith("reddb"):
             code = "from compare import RedClient;c=RedClient('" + container + "',5000,'probe');print(c.request('GET','/health/live'));c.close()"
@@ -167,7 +155,6 @@ def main():
                     "print(c.command('CONFIG','GET','appendfsync'));c.close()")
         return command("docker", "exec", args.client, "python", "-c",
                        "import sys;sys.path.insert(0,'/bench');" + code, timeout=40)
-
     def ready(container, engine):
         for _ in range(30):
             try:
@@ -175,7 +162,6 @@ def main():
             except RuntimeError:
                 time.sleep(1)
         raise RuntimeError(f"{container} did not become ready")
-
     def recover(container, engine, port, collection, keys, name, previous=None):
         command("docker", "kill", container)
         command("docker", "start", container)
@@ -184,7 +170,6 @@ def main():
         if previous:
             extra += ["--recovery-from", f"/results/{filename(previous)}.json"]
         run(engine, container, port, collection, keys, name, extra)
-
     save()
     try:
         for container in servers:
@@ -237,6 +222,5 @@ def main():
         manifest["finished_unix_ms"] = int(time.time() * 1000)
         save()
         command("docker", "stop", args.client)
-
 if __name__ == "__main__":
     main()

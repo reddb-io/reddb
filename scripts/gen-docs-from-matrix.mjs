@@ -1,21 +1,16 @@
 #!/usr/bin/env node
-
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const MATRIX_REL = "docs/legacy/conformance/public-surface-contract-matrix.json";
-
 const BEGIN = "<!-- contract-matrix:begin -->";
 const END = "<!-- contract-matrix:end -->";
-
 const STATUS_LABEL = {
   supported: "✅ supported",
   partial: "⚠️ partial",
   unsupported: "❌ unsupported",
 };
-
 export function loadMatrix(absPath) {
   const matrix = JSON.parse(fs.readFileSync(absPath, "utf8"));
   if (!matrix || !Array.isArray(matrix.promises) || !matrix.surfaces) {
@@ -23,7 +18,6 @@ export function loadMatrix(absPath) {
   }
   return matrix;
 }
-
 export function resolveSource(source) {
   const candidates = [
     source,
@@ -37,11 +31,9 @@ export function resolveSource(source) {
   }
   return null;
 }
-
 function shortPromise(p) {
   return p.promise.replace(/\s+/g, " ").trim();
 }
-
 export function renderBlock(matrix, { surfaces, promises, intro }) {
   const cols = surfaces;
   const header = `| Promise | ${cols.join(" | ")} |`;
@@ -65,7 +57,6 @@ export function renderBlock(matrix, { surfaces, promises, intro }) {
     "_Status legend: ✅ supported · ⚠️ partial (known gaps) · ❌ unsupported._",
   ].join("\n");
 }
-
 export function applyBlock(fileText, innerContent) {
   const newline = fileText.includes("\r\n") ? "\r\n" : "\n";
   const managed = [BEGIN, innerContent, END].join("\n").replaceAll("\n", newline);
@@ -79,14 +70,12 @@ export function applyBlock(fileText, innerContent) {
   const trimmed = fileText.replace(/\s*$/, "");
   return [trimmed, "", managed, ""].join(newline);
 }
-
 export function extractBlock(fileText) {
   const beginIdx = fileText.indexOf(BEGIN);
   const endIdx = fileText.indexOf(END);
   if (beginIdx === -1 || endIdx === -1 || endIdx <= beginIdx) return null;
   return fileText.slice(beginIdx, endIdx + END.length);
 }
-
 const GEN_NOTE =
   "> Generated from " +
   "[`docs/legacy/conformance/public-surface-contract-matrix.json`](" +
@@ -94,15 +83,12 @@ const GEN_NOTE =
   "`scripts/gen-docs-from-matrix.mjs`. Do not edit between the markers by hand — " +
   "run `node scripts/gen-docs-from-matrix.mjs --write`. The matrix is the source " +
   "of truth; this block can never claim more than it, and CI (`docs-matrix`) fails on drift.";
-
 const ALL_SURFACES_INTRO =
   GEN_NOTE +
   "\n>\n> Every public RedDB promise and the status of each public surface that offers it.";
-
 export function buildTargets(matrix) {
   const surfaceKeys = Object.keys(matrix.surfaces);
   const targets = [];
-
   targets.push({
     file: "README.md",
     inner: renderBlock(matrix, {
@@ -111,7 +97,6 @@ export function buildTargets(matrix) {
       intro: ALL_SURFACES_INTRO,
     }),
   });
-
   const bySource = new Map();
   for (const p of matrix.promises) {
     const resolved = resolveSource(p.source);
@@ -131,7 +116,6 @@ export function buildTargets(matrix) {
       }),
     });
   }
-
   const driverReadmes = [];
   const clientReadme = "crates/reddb-client/README.md";
   if (fs.existsSync(path.resolve(repoRoot, clientReadme))) driverReadmes.push(clientReadme);
@@ -155,10 +139,8 @@ export function buildTargets(matrix) {
       }),
     });
   }
-
   return targets;
 }
-
 function main() {
   const mode = process.argv.includes("--write") ? "write" : "check";
   let matrix;
@@ -168,11 +150,9 @@ function main() {
     console.error(`docs-matrix: cannot load matrix: ${err.message}`);
     process.exit(2);
   }
-
   const targets = buildTargets(matrix);
   const drift = [];
   let written = 0;
-
   for (const { file, inner } of targets) {
     const abs = path.resolve(repoRoot, file);
     if (!fs.existsSync(abs)) {
@@ -196,14 +176,12 @@ function main() {
       );
     }
   }
-
   if (mode === "write") {
     console.log(
       `docs-matrix: ${targets.length} target(s) checked, ${written} updated.`,
     );
     process.exit(0);
   }
-
   console.log(`docs-matrix: ${targets.length} doc target(s) checked against ${MATRIX_REL}.`);
   if (drift.length > 0) {
     console.error(`\ndocs-matrix: ${drift.length} doc(s) out of sync with the contract matrix:`);
@@ -216,7 +194,6 @@ function main() {
   }
   console.log("docs-matrix: OK — every public doc matches the contract matrix.");
 }
-
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main();
 }

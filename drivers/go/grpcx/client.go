@@ -1,5 +1,4 @@
 package grpcx
-
 import (
 	"context"
 	"crypto/tls"
@@ -8,14 +7,12 @@ import (
 	contract "github.com/reddb-io/reddb-go/internal/routing"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"time"
-
 	pb "github.com/reddb-io/reddb-go/grpcx/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 )
-
 type Options struct {
 	Addr                  string
 	Token                 string
@@ -26,13 +23,11 @@ type Options struct {
 	TLSServerName         string
 	Plaintext             bool
 }
-
 type Client struct {
 	conn   *grpc.ClientConn
 	client pb.RedDbClient
 	token  string
 }
-
 func Dial(ctx context.Context, opts Options) (*Client, error) {
 	if opts.Addr == "" {
 		return nil, fmt.Errorf("grpc address is required")
@@ -43,7 +38,6 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		dialCtx, cancel = context.WithTimeout(ctx, opts.Timeout)
 	}
 	defer cancel()
-
 	dialOpts := []grpc.DialOption{}
 	if opts.Plaintext {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -56,7 +50,6 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		}
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
 	}
-
 	dialOpts = append(dialOpts, grpc.WithBlock())
 	conn, err := grpc.DialContext(dialCtx, opts.Addr, dialOpts...)
 	if err != nil {
@@ -68,7 +61,6 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		token:  opts.Token,
 	}, nil
 }
-
 func (c *Client) Query(ctx context.Context, sql string, params ...any) (*pb.QueryReply, error) {
 	encoded, err := EncodeParams(params)
 	if err != nil {
@@ -80,7 +72,6 @@ func (c *Client) Query(ctx context.Context, sql string, params ...any) (*pb.Quer
 		Params: encoded,
 	})
 }
-
 func (c *Client) Ask(ctx context.Context, req *pb.AskRequest) (*pb.AskReply, error) {
 	if req == nil {
 		req = &pb.AskRequest{}
@@ -88,7 +79,6 @@ func (c *Client) Ask(ctx context.Context, req *pb.AskRequest) (*pb.AskReply, err
 	ctx = c.authContext(ctx)
 	return c.client.Ask(ctx, req)
 }
-
 func (c *Client) AskStream(ctx context.Context, req *pb.AskRequest) (pb.RedDb_AskStreamClient, error) {
 	if req == nil {
 		req = &pb.AskRequest{}
@@ -96,27 +86,23 @@ func (c *Client) AskStream(ctx context.Context, req *pb.AskRequest) (pb.RedDb_As
 	ctx = c.authContext(ctx)
 	return c.client.AskStream(ctx, req)
 }
-
 func (c *Client) Ping(ctx context.Context) error {
 	ctx = c.authContext(ctx)
 	_, err := c.client.Health(ctx, &pb.Empty{})
 	return err
 }
-
 func (c *Client) Topology(ctx context.Context, protocol string) ([]byte, error) {
 	ctx = metadata.AppendToOutgoingContext(c.authContext(ctx), contract.MetadataKey, protocol)
 	reply := new(wrapperspb.BytesValue)
 	err := c.conn.Invoke(ctx, "/reddb.v1.RedDb/Topology", &pb.Empty{}, reply)
 	return reply.Value, err
 }
-
 func (c *Client) authContext(ctx context.Context) context.Context {
 	if c == nil || c.token == "" {
 		return ctx
 	}
 	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+c.token)
 }
-
 func (c *Client) Close() error {
 	if c == nil || c.conn == nil {
 		return nil

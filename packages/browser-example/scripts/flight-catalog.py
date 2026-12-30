@@ -8,18 +8,14 @@ import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.request import urlopen
-
 AIRPORTS = "https://raw.githubusercontent.com/davidmegginson/ourairports-data/21987acd95a115b5eed0238bf2a7efc07dbfd767/"
 PLACES = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/ca96624a56bd078437bca8184e78163e5039ad19/geojson/ne_10m_populated_places_simple.geojson"
 OUTPUT = Path(__file__).resolve().parents[1] / "src" / "flight-directory.json"
-
 def csv_rows(filename):
     with urlopen(AIRPORTS + filename) as response:
         return list(csv.DictReader(io.TextIOWrapper(response, encoding="utf-8-sig")))
-
 def fold(name):
     return "".join(c for c in unicodedata.normalize("NFKD", name.casefold()) if not unicodedata.combining(c))
-
 def main():
     with urlopen(PLACES) as response:
         places = json.load(response)["features"]
@@ -30,7 +26,6 @@ def main():
             for field in ("name", "nameascii", "namepar", "namealt", "ls_name"):
                 if p[field]:
                     capitals[p["iso_a2"], fold(p[field])].append((p["latitude"], p["longitude"]))
-
     airports = [a for a in csv_rows("airports.csv")
                 if a["continent"] in {"EU", "NA", "SA"} and a["municipality"].strip()
                 and a["type"] in {"large_airport", "medium_airport", "small_airport", "seaplane_base"}]
@@ -73,6 +68,5 @@ def main():
                       json.dumps(city, ensure_ascii=False, separators=(",", ":")))
         out.write("\n}}\n")
     print(f"{len(cities):,} city/region entries, {len(codes):,} airports, {len(used)} countries and territories")
-
 if __name__ == "__main__":
     main()

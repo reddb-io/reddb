@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-
 BASE_CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 if [ -n "${REDDB_FAST_TARGET_DIR:-}" ]; then
   CARGO_TARGET_DIR="$REDDB_FAST_TARGET_DIR"
@@ -14,7 +12,6 @@ else
 fi
 export CARGO_TARGET_DIR
 mkdir -p "$CARGO_TARGET_DIR"
-
 LOCK_FILE="$CARGO_TARGET_DIR/.reddb-test-fast.lock"
 exec 9>"$LOCK_FILE"
 if command -v flock >/dev/null 2>&1; then
@@ -24,7 +21,6 @@ if command -v flock >/dev/null 2>&1; then
     exit 75
   fi
 fi
-
 FAST_TESTS=(
   grouped_materialized_views_events_config_audit:audit_structured::
   grouped_auth_iam_security:auth_tenant_isolation::
@@ -41,8 +37,6 @@ FAST_TESTS=(
   grouped_documents_kv_queues:e2e_issue_555_documents_sql_aggregates::
   grouped_general_multimodel:e2e_issue_751_json_patch_path_helpers::
   grouped_chaos_drill_persistence:e2e_fold_dwb_into_wal_policy::
-  # Critical user journeys. These reuse harnesses already linked above so the
-  # fast lane gains behavioural coverage without adding integration binaries.
   grouped_sql_core:e2e_index_replay::persistent_reopen_restores_indexed_query_results
   grouped_sql_core:e2e_statement_execution_contract::table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop
   grouped_auth_iam_security:e2e_rls_universal::policy_on_messages_of_queue_gates_consumers
@@ -53,21 +47,15 @@ FAST_TESTS=(
   grouped_chaos_drill_persistence:e2e_logical_wal_crash::truncated_tail_after_append_returns_valid_prefix_only
   grouped_general_multimodel:e2e_concurrent_writes::twenty_threads_five_collections_do_not_deadlock
 )
-
 if [ -n "${REDDB_FAST_TESTS:-}" ]; then
-  # Space-separated targets or target:filter entries. Overrides the
-  # default curated list for targeted runner diagnostics.
   # shellcheck disable=SC2206
   FAST_TESTS=(${REDDB_FAST_TESTS})
 fi
-
 if [ -n "${REDDB_FAST_EXTRA_TESTS:-}" ]; then
-  # Space-separated targets or target:filter entries.
   # shellcheck disable=SC2206
   EXTRA_TESTS=(${REDDB_FAST_EXTRA_TESTS})
   FAST_TESTS+=("${EXTRA_TESTS[@]}")
 fi
-
 run_step() {
   local label="$1"
   shift
@@ -75,7 +63,6 @@ run_step() {
   safe_label="${label//[^A-Za-z0-9_.-]/_}"
   log_file="$CARGO_TARGET_DIR/test-fast-logs/${safe_label}.log"
   mkdir -p "$CARGO_TARGET_DIR/test-fast-logs"
-
   if command -v lsof >/dev/null 2>&1 && [ -e "$CARGO_TARGET_DIR/debug/.cargo-lock" ]; then
     local holders
     holders="$(lsof "$CARGO_TARGET_DIR/debug/.cargo-lock" 2>/dev/null || true)"
@@ -85,7 +72,6 @@ run_step() {
       exit 75
     fi
   fi
-
   start="$(date +%s)"
   echo "[test-fast] $label"
   set +e
@@ -121,13 +107,10 @@ run_step() {
   elapsed=$((end - start))
   echo "[test-fast] $label ok (${elapsed}s)"
 }
-
 total_start="$(date +%s)"
-
 run_step "unit+bin" ./scripts/cargo-fast.sh test --quiet --locked --workspace --lib --bins \
   --test legacy_row --test primitive_wire_compat
 run_step "red_client" ./scripts/cargo-fast.sh build --quiet --locked -p reddb-io-client --no-default-features --bin red_client
-
 for test_entry in "${FAST_TESTS[@]}"; do
   test_name="${test_entry%%:*}"
   test_args=(test --quiet --locked --test "$test_name")
@@ -136,6 +119,5 @@ for test_entry in "${FAST_TESTS[@]}"; do
   fi
   run_step "$test_entry" ./scripts/cargo-fast.sh "${test_args[@]}"
 done
-
 total_end="$(date +%s)"
 echo "[test-fast] all ok ($((total_end - total_start))s)"

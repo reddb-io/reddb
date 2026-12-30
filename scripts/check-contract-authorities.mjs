@@ -2,21 +2,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const manifestPath = "testdata/conformance/contract-authorities.json";
 const readmePath = "testdata/conformance/README.md";
 const indexDir = "testdata/conformance";
 const allowedIndexFiles = new Set([manifestPath, readmePath]);
-
 function absolute(relativePath) {
   return path.join(repoRoot, relativePath);
 }
-
 function readJson(relativePath) {
   return JSON.parse(fs.readFileSync(absolute(relativePath), "utf8"));
 }
-
 function walkFiles(relativeDir) {
   const root = absolute(relativeDir);
   if (!fs.existsSync(root)) return [];
@@ -35,7 +31,6 @@ function walkFiles(relativeDir) {
   }
   return out.sort();
 }
-
 function assertSafeRelativePath(label, relativePath) {
   assert.equal(
     path.isAbsolute(relativePath),
@@ -54,16 +49,13 @@ function assertSafeRelativePath(label, relativePath) {
     `${label} must not escape the repository: ${relativePath}`,
   );
 }
-
 const manifest = readJson(manifestPath);
 assert.equal(manifest.version, 1, `${manifestPath} must use version 1`);
 assert.ok(Array.isArray(manifest.authorities), `${manifestPath} must list authorities`);
 assert.ok(manifest.authorities.length > 0, `${manifestPath} must not be empty`);
-
 const seenIds = new Set();
 const seenPaths = new Set();
 const readme = fs.readFileSync(absolute(readmePath), "utf8");
-
 for (const authority of manifest.authorities) {
   assert.match(
     authority.id,
@@ -72,7 +64,6 @@ for (const authority of manifest.authorities) {
   );
   assert.equal(seenIds.has(authority.id), false, `duplicate authority id: ${authority.id}`);
   seenIds.add(authority.id);
-
   assert.ok(
     authority.type === "file" || authority.type === "directory",
     `${authority.id}: type must be file or directory`,
@@ -84,7 +75,6 @@ for (const authority of manifest.authorities) {
     `${authority.id}: duplicate authority path ${authority.path}`,
   );
   seenPaths.add(authority.path);
-
   const stat = fs.statSync(absolute(authority.path), {
     throwIfNoEntry: false,
   });
@@ -103,14 +93,12 @@ for (const authority of manifest.authorities) {
     `${readmePath} must document authority path ${authority.path}`,
   );
 }
-
 const allowedConformanceRoots = manifest.authorities
   .filter((authority) => authority.path.startsWith(`${indexDir}/`))
   .map((authority) => ({
     path: authority.path,
     type: authority.type,
   }));
-
 for (const file of walkFiles(indexDir)) {
   const listedAuthority = allowedConformanceRoots.some((authority) => {
     if (authority.type === "file") return file === authority.path;
@@ -121,5 +109,4 @@ for (const file of walkFiles(indexDir)) {
     `${indexDir} file is not listed as a contract authority: ${file}`,
   );
 }
-
 console.log(`contract authorities are canonical (${manifest.authorities.length} authorities)`);

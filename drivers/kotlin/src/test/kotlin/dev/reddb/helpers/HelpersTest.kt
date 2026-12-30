@@ -1,5 +1,4 @@
 package dev.reddb.helpers
-
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import kotlinx.coroutines.CompletableDeferred
@@ -10,10 +9,6 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-
-/**
- * Mirrors `drivers/go/helpers_test.go` 1:1.
- */
 private class FakeQuerier(
     val replies: ArrayDeque<ByteArray> = ArrayDeque(),
     val errs: ArrayDeque<Throwable> = ArrayDeque(),
@@ -26,28 +21,20 @@ private class FakeQuerier(
         return replies.removeFirstOrNull() ?: ByteArray(0)
     }
 }
-
 private val mapper: ObjectMapper = jacksonObjectMapper()
 private fun reply(v: Any): ByteArray = mapper.writeValueAsBytes(v)
-
 class HelpersTest {
-
-    // KV path ---------------------------------------------------------------
-
     @Test fun kvPathQuotesNamespacedKeys() {
         assertEquals("kv_default.'corpus:version'", Sql.kvPath("kv_default", "corpus:version"))
     }
-
     @Test fun kvPathPreservesDotsAndSlashes() {
         assertEquals("kv_default.'a/b.c'", Sql.kvPath("kv_default", "a/b.c"))
     }
-
     @Test fun kvPathRejectsBadCollection() {
         assertThrows(HelperException.InvalidArgument::class.java) {
             Sql.kvPath("bad-name!", "k")
         }
     }
-
     @Test fun kvValueLiteralCases() {
         assertEquals("NULL", Sql.kvValueLiteral(null))
         assertEquals("true", Sql.kvValueLiteral(true))
@@ -57,9 +44,6 @@ class HelpersTest {
         assertEquals("'o''reilly'", Sql.kvValueLiteral("o'reilly"))
         assertEquals("'{\"a\":1}'", Sql.kvValueLiteral(mapOf("a" to 1)))
     }
-
-    // KV ops ----------------------------------------------------------------
-
     @Test fun kvSetEmitsExactKeyPath() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(emptyMap<String, Any>()))))
         val h = Helpers(fq).kv()
@@ -68,7 +52,6 @@ class HelpersTest {
         assertTrue("kv_default.'characters:hansel'" in sql) { sql }
         assertTrue("= 'ok'" in sql) { sql }
     }
-
     @Test fun kvGetReturnsValueOrNull() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(
             reply(mapOf("rows" to listOf(mapOf("value" to "v")))),
@@ -78,7 +61,6 @@ class HelpersTest {
         assertEquals("v", h.get("k"))
         assertNull(h.get("k2"))
     }
-
     @Test fun kvExistsUsesGet() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(
             reply(mapOf("rows" to listOf(mapOf("value" to "v")))),
@@ -88,7 +70,6 @@ class HelpersTest {
         assertTrue(h.exists("k").exists)
         assertTrue(!h.exists("k2").exists)
     }
-
     @Test fun kvListFiltersByPrefixWithoutRewriting() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("rows" to listOf(
             mapOf("key" to "a:1", "value" to 1),
@@ -100,14 +81,12 @@ class HelpersTest {
         assertEquals("a:1", out.items[0]["key"])
         assertEquals("a:2", out.items[1]["key"])
     }
-
     @Test fun kvListRejectsNegativeLimit() {
         val h = Helpers(FakeQuerier()).kv()
         assertThrows(HelperException.InvalidArgument::class.java) {
             runBlocking { h.list(KvClient.ListOpts(limit = -1)) }
         }
     }
-
     @Test fun secretsAreBoundToExplicitCollection() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(
             reply(mapOf("affected" to 1)),
@@ -119,9 +98,6 @@ class HelpersTest {
         assertTrue(fq.calls[0].first.startsWith("VAULT PUT app.prod.token"))
         assertEquals("VAULT GET app.prod.token", fq.calls[1].first)
     }
-
-    // Queue -----------------------------------------------------------------
-
     @Test fun queuePushEmitsPriorityAndPayload() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("affected" to 1)))))
         Helpers(fq).queue().push("jobs", mapOf("id" to 1), QueueClient.PushOptions(priority = 5))
@@ -130,12 +106,10 @@ class HelpersTest {
         assertTrue("PRIORITY 5" in sql) { sql }
         assertTrue("{\"id\":1}" in sql) { sql }
     }
-
     @Test fun queueLenReturnsInt() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("rows" to listOf(mapOf("len" to 3)))))))
         assertEquals(3L, Helpers(fq).queue().len("jobs"))
     }
-
     @Test fun queuePopReturnsPayloads() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("rows" to listOf(
             mapOf("payload" to "a"),
@@ -144,21 +118,18 @@ class HelpersTest {
         val out = Helpers(fq).queue().pop("jobs", 2)
         assertEquals(listOf<Any?>("a", "b"), out)
     }
-
     @Test fun queuePopRejectsNegativeCount() {
         val q = Helpers(FakeQuerier()).queue()
         assertThrows(HelperException.InvalidArgument::class.java) {
             runBlocking { q.pop("jobs", -1) }
         }
     }
-
     @Test fun queuePushRejectsInvalidIdentifier() {
         val q = Helpers(FakeQuerier()).queue()
         assertThrows(HelperException.InvalidArgument::class.java) {
             runBlocking { q.push("bad-name!", "x") }
         }
     }
-
     @Test fun scopedQueuePreservesDeliveryIdAndAcks() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(
             reply(mapOf("rows" to listOf(mapOf(
@@ -177,7 +148,6 @@ class HelpersTest {
         queue.extend("d1")
         assertEquals("QUEUE EXTEND jobs WITH delivery_id = 'd1'", fq.calls[2].first)
     }
-
     @Test fun queueConsumerHeartbeatsAndExposesLifecycle() = runBlocking {
         val extended = CompletableDeferred<Unit>()
         val calls = mutableListOf<String>()
@@ -207,20 +177,15 @@ class HelpersTest {
                 consumer.requestStop()
             },
         ))
-
         val job = consumer.start(this)
         consumer.pause()
         assertTrue(consumer.status().isPaused)
         consumer.resume()
         job.join()
-
         assertTrue("QUEUE EXTEND jobs WITH delivery_id = 'd1'" in calls)
         assertTrue("QUEUE ACK jobs WITH delivery_id = 'd1'" in calls)
         assertEquals("stopped", consumer.status().state)
     }
-
-    // Documents -------------------------------------------------------------
-
     @Test fun documentsInsertReturnsRidEnvelope() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(
             reply(mapOf("rows" to emptyList<Any>(), "affected" to 0)),
@@ -235,7 +200,6 @@ class HelpersTest {
         assertNotNull(out.item)
         assertEquals("doc-1", out.item!!["rid"])
     }
-
     @Test fun documentsGetRaisesNotFoundOnMissing() {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("rows" to emptyList<Any>())))))
         val d = Helpers(fq).documents()
@@ -243,14 +207,12 @@ class HelpersTest {
             runBlocking { d.get("people", "doc-1") }
         }
     }
-
     @Test fun documentsPatchRejectsJsonPointerPaths() {
         val d = Helpers(FakeQuerier()).documents()
         assertThrows(HelperException.InvalidArgument::class.java) {
             runBlocking { d.patch("people", "doc-1", mapOf("a/b" to 1)) }
         }
     }
-
     @Test fun documentsListOrdersByRidByDefault() = runBlocking {
         val fq = FakeQuerier(ArrayDeque(listOf(reply(mapOf("rows" to listOf(
             mapOf("rid" to "a"),
@@ -260,7 +222,6 @@ class HelpersTest {
         assertEquals(2, out.items.size)
         assertTrue("ORDER BY rid ASC" in fq.calls[0].first) { fq.calls[0].first }
     }
-
     @Test fun documentsInsertPassesThroughExistingCollection() = runBlocking {
         val fq = FakeQuerier(
             ArrayDeque(listOf(
@@ -271,9 +232,6 @@ class HelpersTest {
         )
         Helpers(fq).documents().insert("people", mapOf("a" to 1))
     }
-
-    // Decode helpers --------------------------------------------------------
-
     @Test fun affectedFromBodyHandlesNestedResult() {
         val body = reply(mapOf("result" to mapOf("affected" to 7)))
         assertEquals(7L, Sql.affectedFromBody(body))

@@ -1,13 +1,11 @@
 import { RedDBError } from './core/errors.js'
 import { normalizeQueryResult } from './core/result.js'
 import { decodeTopology } from './core/topology.js'
-
 const MAGIC = 0xfe
 const SUPPORTED_VERSION = 0x01
 const FRAME_HEADER_SIZE = 16
 const MAX_FRAME_SIZE = 16 * 1024 * 1024
 const KNOWN_FLAGS = 0b00000011
-
 export const MessageKind = Object.freeze({
   MovedRedirect: 0x31,
   Topology: 0x32,
@@ -43,21 +41,17 @@ export const MessageKind = Object.freeze({
   QueueEventPush: 0x2F,
   QueueWaitTimeout: 0x30,
 })
-
 export const Features = Object.freeze({
   PARAMS: 0x0000_0001,
   TOPOLOGY: 0x0000_0002,
   READ_ONLY: 0x0000_0020,
 })
-
 export const ValueTag = Object.freeze({
   Null: 0x00, Bool: 0x01, Int: 0x02, Float: 0x03, Text: 0x04,
   Bytes: 0x05, Vector: 0x06, Json: 0x07, Timestamp: 0x08, Uuid: 0x09,
 })
-
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
-
 export const BinaryTag = Object.freeze({
   Null: 0,
   I64: 1,
@@ -66,28 +60,22 @@ export const BinaryTag = Object.freeze({
   Bool: 4,
   U64: 5,
 })
-
 const KIND_NAME = Object.fromEntries(
   Object.entries(MessageKind).map(([k, v]) => [v, k]),
 )
-
 export const Flags = Object.freeze({
   COMPRESSED: 0b00000001,
   MORE_FRAMES: 0b00000010,
 })
-
 const ZSTD_LEVEL = (() => {
   const env = typeof process !== 'undefined' ? process.env?.RED_REDWIRE_ZSTD_LEVEL : null
   const n = env ? Number(env) : NaN
   return Number.isFinite(n) && n >= 1 && n <= 22 ? n : 1
 })()
-
 let _zstdMod = null
-
 export function setZstdProvider(mod) {
   _zstdMod = mod ?? null
 }
-
 export async function connectRedwireOverSocket(socket, opts = {}) {
   const abort = () => socket.end()
   if (opts.signal?.aborted) { abort(); throw new RedDBError('CLOSED', 'connection cancelled') }
@@ -95,13 +83,10 @@ export async function connectRedwireOverSocket(socket, opts = {}) {
   try { return await handshakeOverSocket(socket, opts) }
   finally { opts.signal?.removeEventListener('abort', abort) }
 }
-
 async function handshakeOverSocket(socket, opts) {
   const auth = opts.auth ?? { kind: 'anonymous' }
   const reader = new FrameReader(socket)
-
   await writeAll(socket, Uint8Array.from([MAGIC, SUPPORTED_VERSION]))
-
   const methods = auth.kind === 'bearer' ? ['bearer'] : ['anonymous', 'bearer']
   const readOnly = opts.readOnly === true
   const helloObj = {
@@ -113,7 +98,6 @@ async function handshakeOverSocket(socket, opts) {
   if (readOnly) helloObj.read_only = true
   const helloPayload = jsonBytes(helloObj)
   await writeFrame(socket, MessageKind.Hello, 1n, helloPayload)
-
   const ack = await reader.next()
   if (ack.kind === MessageKind.AuthFail) {
     socket.end()
@@ -133,7 +117,6 @@ async function handshakeOverSocket(socket, opts) {
     socket.end()
     throw new RedDBError('PROTOCOL', 'HelloAck missing `auth` field')
   }
-
   let respPayload
   if (chosenAuth === 'anonymous') {
     respPayload = new Uint8Array()
@@ -154,7 +137,6 @@ async function handshakeOverSocket(socket, opts) {
     )
   }
   await writeFrame(socket, MessageKind.AuthResponse, 2n, respPayload)
-
   const final = await reader.next()
   if (final.kind === MessageKind.AuthFail) {
     socket.end()
@@ -170,14 +152,11 @@ async function handshakeOverSocket(socket, opts) {
   }
   const session = jsonOf(final.payload) ?? {}
   const features = numberOr(session.features, numberOr(ackParsed?.features, 0))
-
   return new RedWireClient(socket, reader, session, features)
 }
-
 function numberOr(v, fallback) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback
 }
-
 export class RedWireClient {
   constructor(socket, reader, session, serverFeatures = 0) {
     this.socket = socket
@@ -190,15 +169,12 @@ export class RedWireClient {
     this.nextStream = 1
     this.closed = false
   }
-
   features() {
     return this.serverFeatures
   }
-
   supportsParams() {
     return (this.serverFeatures & Features.PARAMS) === Features.PARAMS
   }
-
   async call(method, params = {}) {
     if (method === 'topology') {
       if ((this.serverFeatures & Features.TOPOLOGY) === 0) return null
@@ -227,7 +203,6 @@ export class RedWireClient {
       `RedWire transport doesn't bridge '${method}' yet`,
     )
   }
-
   async bulkInsertBinary(collection, columns, rows) {
     if (!Array.isArray(columns) || !Array.isArray(rows)) {
       throw new TypeError('bulkInsertBinary: columns and rows must be arrays')
@@ -258,7 +233,6 @@ export class RedWireClient {
       `expected BulkOk/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #getOrDelete(reqKind, okKind, params) {
     const corr = this.#corr()
     const payload = jsonBytes({ collection: params.collection, id: String(params.id) })
@@ -276,7 +250,6 @@ export class RedWireClient {
       `expected ${KIND_NAME[okKind]}/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #insert(body) {
     const corr = this.#corr()
     const payload = jsonBytes(body)
@@ -296,7 +269,6 @@ export class RedWireClient {
       `expected BulkOk/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #query(sql, params) {
     const corr = this.#corr()
     const hasParams = Array.isArray(params) && params.length > 0
@@ -336,7 +308,6 @@ export class RedWireClient {
       `expected Result/Error, got ${KIND_NAME[resp.kind] ?? resp.kind}`,
     )
   }
-
   async #queueWait(params) {
     if (params.count !== 1) {
       throw new RedDBError(
@@ -354,7 +325,6 @@ export class RedWireClient {
     }
     if (params.group != null) payload.group = params.group
     await this.#writeStreamFrame(MessageKind.QueueWaitOpen, corr, jsonBytes(payload), streamId)
-
     const response = await this.reader.next()
     if (response.streamId !== streamId || response.correlationId !== corr) {
       throw new RedDBError(
@@ -383,7 +353,6 @@ export class RedWireClient {
       `expected QueueEventPush/QueueWaitTimeout/StreamError, got ${KIND_NAME[response.kind] ?? response.kind}`,
     )
   }
-
   async #ping() {
     const corr = this.#corr()
     await writeFrame(this.socket, MessageKind.Ping, corr, new Uint8Array())
@@ -396,7 +365,6 @@ export class RedWireClient {
     }
     return { ok: true }
   }
-
   async streamSelect({ sql, cursor } = {}) {
     if (cursor != null) {
       throw new RedDBError(
@@ -407,7 +375,6 @@ export class RedWireClient {
     const streamId = this.#stream()
     const corr = this.#corr()
     await this.#writeStreamFrame(MessageKind.OpenStream, corr, jsonBytes({ sql }), streamId)
-
     const reader = this.reader
     const client = this
     return {
@@ -452,7 +419,6 @@ export class RedWireClient {
       },
     }
   }
-
   async streamInput({ target, columns } = {}) {
     const streamId = this.#stream()
     const corr = this.#corr()
@@ -460,7 +426,6 @@ export class RedWireClient {
     let opened = false
     let seq = 0
     let cols = Array.isArray(columns) && columns.length > 0 ? columns.slice() : null
-
     const ensureOpen = async (row) => {
       if (opened) return
       if (!cols) {
@@ -491,7 +456,6 @@ export class RedWireClient {
       }
       opened = true
     }
-
     return {
       async write(row) {
         await ensureOpen(row)
@@ -529,7 +493,6 @@ export class RedWireClient {
       },
     }
   }
-
   async #cancelStream(streamId, reason) {
     if (this.closed) return
     const payload = typeof reason === 'string' && reason.length > 0
@@ -540,12 +503,10 @@ export class RedWireClient {
     } catch {
     }
   }
-
   #writeStreamFrame(kind, corr, payload, streamId) {
     const buf = encodeFrame(kind, corr, payload, 0, streamId)
     return writeAll(this.socket, buf)
   }
-
   async close() {
     if (this.closed) return
     this.closed = true
@@ -556,20 +517,17 @@ export class RedWireClient {
     }
     this.socket.end()
   }
-
   #corr() {
     const c = this.nextCorr
     this.nextCorr = this.nextCorr + 1n
     return c
   }
-
   #stream() {
     const id = this.nextStream
     this.nextStream = this.nextStream >= 0xffff ? 1 : this.nextStream + 1
     return id
   }
 }
-
 export function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
   if (!(payload instanceof Uint8Array)) {
     payload = new Uint8Array(payload)
@@ -600,12 +558,10 @@ export function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 
   buf.set(onWire, FRAME_HEADER_SIZE)
   return buf
 }
-
 function writeFrame(socket, kind, correlationId, payload) {
   const buf = encodeFrame(kind, correlationId, payload)
   return writeAll(socket, buf)
 }
-
 export function decodeFrame(buf) {
   if (buf.length < FRAME_HEADER_SIZE) return null
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
@@ -616,7 +572,6 @@ export function decodeFrame(buf) {
   if (buf.length < length) return null
   return decodeCompleteFrame(buf, view, length)
 }
-
 function decodeCompleteFrame(header, view, length, payload) {
   const kind = header[4]
   const flags = header[5]
@@ -642,7 +597,6 @@ function decodeCompleteFrame(header, view, length, payload) {
   }
   return { kind, flags, streamId, correlationId, payload, consumed: length }
 }
-
 class FrameReader {
   constructor(socket) {
     this.chunks = []
@@ -671,7 +625,6 @@ class FrameReader {
       this.#tryDeliver()
     })
   }
-
   next() {
     if (this.error) return Promise.reject(this.error)
     return new Promise((resolve, reject) => {
@@ -679,7 +632,6 @@ class FrameReader {
       this.#tryDeliver()
     })
   }
-
   #tryDeliver() {
     while (this.waiters.length > 0 && this.totalLen >= FRAME_HEADER_SIZE) {
       let frame
@@ -703,7 +655,6 @@ class FrameReader {
       this.#fail(new RedDBError('CONNECTION_CLOSED', 'redwire: connection closed'))
     }
   }
-
   #readLength() {
     let length = 0
     let shift = 0
@@ -719,7 +670,6 @@ class FrameReader {
     }
     return length
   }
-
   #fail(error) {
     this.error ??= error
     this.chunks = []
@@ -731,7 +681,6 @@ class FrameReader {
       this.waiters.shift().reject(this.error)
     }
   }
-
   #takeFrame(length) {
     const first = this.chunks[this.chunkIndex]
     if (first.length - this.chunkOffset >= length) {
@@ -743,7 +692,6 @@ class FrameReader {
     const payload = this.#copy(length - FRAME_HEADER_SIZE)
     return decodeCompleteFrame(header, new DataView(header.buffer), length, payload)
   }
-
   #copy(length) {
     const bytes = new Uint8Array(length)
     let written = 0
@@ -757,7 +705,6 @@ class FrameReader {
     }
     return bytes
   }
-
   #advance(length) {
     this.totalLen -= length
     this.chunkOffset += length
@@ -766,17 +713,14 @@ class FrameReader {
     this.chunkOffset = 0
   }
 }
-
 function writeAll(socket, bytes) {
   return new Promise((resolve, reject) => {
     socket.write(bytes, (err) => (err ? reject(err) : resolve()))
   })
 }
-
 function jsonBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj))
 }
-
 function jsonOf(bytes) {
   if (!bytes || bytes.length === 0) return null
   try {
@@ -785,17 +729,14 @@ function jsonOf(bytes) {
     return null
   }
 }
-
 function isSelectQuery(sql) {
   return typeof sql === 'string' && /^\s*select\b/i.test(sql)
 }
-
 export function decodeResultPayload(payload) {
   const json = jsonOf(payload)
   if (json) return json
   return decodeBinaryResultPayload(payload)
 }
-
 function decodeBinaryResultPayload(payload) {
   if (!(payload instanceof Uint8Array)) {
     payload = new Uint8Array(payload)
@@ -803,7 +744,6 @@ function decodeBinaryResultPayload(payload) {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength)
   const dec = new TextDecoder()
   let pos = 0
-
   const read = (n, label) => {
     if (pos + n > payload.length) {
       throw new RedDBError('PROTOCOL', `Result payload truncated while reading ${label}`)
@@ -818,14 +758,12 @@ function decodeBinaryResultPayload(payload) {
   const readU64 = (label) => safeBigIntToJs(view.getBigUint64(read(8, label), true))
   const readF64 = (label) => view.getFloat64(read(8, label), true)
   const readText = (n, label) => dec.decode(payload.subarray(read(n, label), pos))
-
   const columnCount = readU16('column count')
   const columns = []
   for (let i = 0; i < columnCount; i += 1) {
     const len = readU16(`column ${i} length`)
     columns.push(readText(len, `column ${i} name`))
   }
-
   const rowCount = readU32('row count')
   const rows = []
   for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
@@ -835,7 +773,6 @@ function decodeBinaryResultPayload(payload) {
     }
     rows.push(row)
   }
-
   return {
     ok: true,
     statement: 'SELECT',
@@ -843,7 +780,6 @@ function decodeBinaryResultPayload(payload) {
     columns,
     rows,
   }
-
   function readBinaryValue() {
     const tag = payload[read(1, 'value tag')]
     switch (tag) {
@@ -866,7 +802,6 @@ function decodeBinaryResultPayload(payload) {
     }
   }
 }
-
 function safeBigIntToJs(value) {
   if (
     value >= BigInt(Number.MIN_SAFE_INTEGER)
@@ -876,7 +811,6 @@ function safeBigIntToJs(value) {
   }
   return value
 }
-
 function encodeBinaryBulk(collection, columns, rows) {
   const enc = new TextEncoder()
   const collBytes = enc.encode(collection)
@@ -912,7 +846,6 @@ function encodeBinaryBulk(collection, columns, rows) {
   }
   return buf
 }
-
 function sizeOfBinaryCell(cell) {
   if (!Array.isArray(cell) || cell.length !== 2) {
     throw new TypeError('bulkInsertBinary cell must be [tag, value]')
@@ -932,7 +865,6 @@ function sizeOfBinaryCell(cell) {
     default: throw new RedDBError('UNKNOWN_BINARY_TAG', `tag=${tag}`)
   }
 }
-
 function writeBinaryCell(buf, view, pos, cell, enc) {
   const [tag, value] = cell
   buf[pos++] = tag
@@ -967,10 +899,8 @@ function writeBinaryCell(buf, view, pos, cell, enc) {
       throw new RedDBError('UNKNOWN_BINARY_TAG', `tag=${tag}`)
   }
 }
-
 const MAX_VALUE_PAYLOAD_LEN = MAX_FRAME_SIZE
 const MAX_PARAM_COUNT = 65_536
-
 export function encodeQueryWithParams(sql, params) {
   if (typeof sql !== 'string') throw new TypeError('encodeQueryWithParams: sql must be a string')
   if (!Array.isArray(params)) throw new TypeError('encodeQueryWithParams: params must be an array')
@@ -993,7 +923,6 @@ export function encodeQueryWithParams(sql, params) {
   for (const vb of valueBlobs) { buf.set(vb, pos); pos += vb.length }
   return buf
 }
-
 export function encodeValue(v) {
   if (v === null || v === undefined) return Uint8Array.of(ValueTag.Null)
   if (typeof v === 'boolean') return Uint8Array.of(ValueTag.Bool, v ? 1 : 0)
@@ -1057,7 +986,6 @@ export function encodeValue(v) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode param of type ${typeof v}`)
 }
-
 function encodeInt(value) {
   if (value < MIN_I64 || value > MAX_I64) {
     throw new RedDBError('UNSUPPORTED_PARAM', 'integer param is outside i64 range')
@@ -1067,7 +995,6 @@ function encodeInt(value) {
   new DataView(out.buffer).setBigInt64(1, value, true)
   return out
 }
-
 function encodeLenPrefixed(tag, bytes) {
   if (bytes.length > MAX_VALUE_PAYLOAD_LEN) {
     throw new RedDBError('PAYLOAD_TOO_LARGE', `value len ${bytes.length} > ${MAX_VALUE_PAYLOAD_LEN}`)
@@ -1078,7 +1005,6 @@ function encodeLenPrefixed(tag, bytes) {
   out.set(bytes, 5)
   return out
 }
-
 function encodeVector(f32) {
   if (f32.length * 4 > MAX_VALUE_PAYLOAD_LEN) {
     throw new RedDBError('PAYLOAD_TOO_LARGE', `vector bytes ${f32.length * 4} > ${MAX_VALUE_PAYLOAD_LEN}`)
@@ -1092,7 +1018,6 @@ function encodeVector(f32) {
   }
   return out
 }
-
 function base64ToBytes(s) {
   if (typeof Buffer !== 'undefined') {
     const b = Buffer.from(s, 'base64')
@@ -1104,7 +1029,6 @@ function base64ToBytes(s) {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
   return out
 }
-
 function parseUuidHyphenated(s) {
   const hex = s.replace(/-/g, '')
   if (hex.length !== 32 || /[^0-9a-fA-F]/.test(hex)) {
@@ -1114,7 +1038,6 @@ function parseUuidHyphenated(s) {
   for (let i = 0; i < 16; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
   return out
 }
-
 function canonicalJson(v) {
   if (v === null) return 'null'
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null'
@@ -1127,7 +1050,6 @@ function canonicalJson(v) {
   }
   return 'null'
 }
-
 function jsonReason(bytes) {
   const v = jsonOf(bytes)
   if (v && typeof v === 'object' && typeof v.reason === 'string') {
@@ -1135,7 +1057,6 @@ function jsonReason(bytes) {
   }
   return null
 }
-
 function engineErrorFromPayload(payload) {
   const raw = new TextDecoder().decode(payload)
   const parsed = jsonOf(payload)
@@ -1150,7 +1071,6 @@ function engineErrorFromPayload(payload) {
   }
   return new RedDBError(typeof code === 'string' && code ? code : 'ENGINE', String(message), parsed ?? undefined)
 }
-
 function movedRedirectError(payload) {
   const parsed = jsonOf(payload)
   const reason = parsed?.reason || new TextDecoder().decode(payload) || 'range moved'

@@ -1,23 +1,18 @@
 package redwire
-
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 )
-
 const typedInsertVersion byte = 1
-
 type Field struct {
 	Name  string
 	Value any
 }
-
 var ErrTypedMutationsUnsupported = errors.New(
 	"redwire: server did not advertise FEATURE_TYPED_MUTATIONS — upgrade the server",
 )
-
 func EncodeTypedInsert(collection string, fields []Field) ([]byte, error) {
 	if len(collection) == 0 {
 		return nil, errors.New("redwire: typed insert: collection cannot be empty")
@@ -28,7 +23,6 @@ func EncodeTypedInsert(collection string, fields []Field) ([]byte, error) {
 	if len(fields) > math.MaxUint16 {
 		return nil, errors.New("redwire: typed insert: too many fields")
 	}
-
 	out := make([]byte, 0, 5+len(collection))
 	out = append(out, typedInsertVersion)
 	out = binary.LittleEndian.AppendUint16(out, uint16(len(collection)))

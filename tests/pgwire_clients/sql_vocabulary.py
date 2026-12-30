@@ -1,21 +1,15 @@
 """Measure RedDB against a versioned corpus of PostgreSQL SQL forms."""
-
 import argparse
 import json
 from pathlib import Path
-
 from client_matrix import IMAGES, database, sql_observation
 from vocabulary_cases import KNOWN_GAPS, SQL_FORMS
-
-
 def observe(image, executable=None):
     with database(image, executable) as server:
         return {
             name: sql_observation(server, sql)
             for _, name, sql in SQL_FORMS
         }
-
-
 def compare(reference, executable):
     form_names = {name for _, name, _ in SQL_FORMS}
     if len(form_names) != len(SQL_FORMS) or not KNOWN_GAPS <= form_names:
@@ -44,8 +38,6 @@ def compare(reference, executable):
             "postgresql": expected, "reddb": actual,
         })
     return results
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--red", type=Path, required=True, help="Linux red executable")
@@ -55,12 +47,10 @@ def main():
     gate.add_argument("--require-all", action="store_true", help="fail unless every SQL form matches")
     gate.add_argument("--require-baseline", action="store_true", help="fail on any regression outside the known gaps")
     args = parser.parse_args()
-
     try:
         results = compare(args.postgres, args.red.resolve(strict=True))
     except (OSError, RuntimeError) as error:
         parser.exit(2, f"Could not run SQL vocabulary comparison: {error}\n")
-
     valid = sum(result["result"] not in {"invalid_control", "test_error"} for result in results)
     matched = sum(result["result"] == "match" for result in results)
     required = [result for result in results if result["required"]]
@@ -86,7 +76,5 @@ def main():
     if args.require_all and matched != valid:
         return 1
     return int(args.require_baseline and required_matched != len(required))
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

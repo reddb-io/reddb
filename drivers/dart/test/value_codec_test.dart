@@ -1,11 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-
 import 'package:reddb/reddb.dart';
 import 'package:reddb/src/redwire/value_codec.dart';
 import 'package:test/test.dart';
-
 void main() {
   group('ValueCodec', () {
     test('value tag table is pinned', () {
@@ -20,7 +18,6 @@ void main() {
       expect(ValueCodec.tagTimestamp, 0x08);
       expect(ValueCodec.tagUuid, 0x09);
     });
-
     test('encodes scalar values', () {
       expect(ValueCodec.encodeValue(null), equals(<int>[0x00]));
       expect(ValueCodec.encodeValue(true), equals(<int>[0x01, 0x01]));
@@ -38,13 +35,11 @@ void main() {
         equals(<int>[0x04, 0x01, 0, 0, 0, 0x78]),
       );
     });
-
     test('encodes bytes timestamp uuid and json', () {
       expect(
         ValueCodec.encodeValue(Uint8List.fromList([0xde, 0xad, 0xbe, 0xef])),
         equals(<int>[0x05, 0x04, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef]),
       );
-
       final ts = ValueCodec.encodeValue(
         DateTime.fromMillisecondsSinceEpoch(1700000000123, isUtc: true),
       );
@@ -53,7 +48,6 @@ void main() {
         ByteData.sublistView(ts, 1).getInt64(0, Endian.little),
         1700000000,
       );
-
       final uuid = ValueCodec.encodeValue(
         Value.uuid('00112233-4455-6677-8899-aabbccddeeff'),
       );
@@ -79,13 +73,11 @@ void main() {
           0xff,
         ]),
       );
-
       final json = ValueCodec.encodeValue(Value.json({'b': 2, 'a': 1}));
       expect(json[0], ValueCodec.tagJson);
       expect(ByteData.sublistView(json, 1).getUint32(0, Endian.little), 13);
       expect(utf8.decode(Uint8List.sublistView(json, 5)), '{"a":1,"b":2}');
     });
-
     test('encodes vector from Float32List and List<double>', () {
       final encoded = ValueCodec.encodeValue(
         Float32List.fromList([1.0, 2.0, -0.5]),
@@ -104,12 +96,10 @@ void main() {
         ByteData.sublistView(encoded, 13).getFloat32(0, Endian.little),
         -0.5,
       );
-
       final fromList = ValueCodec.encodeValue(<double>[1.5, -2.5]);
       expect(fromList[0], ValueCodec.tagVector);
       expect(ByteData.sublistView(fromList, 1).getUint32(0, Endian.little), 2);
     });
-
     test('encodes query with params payload', () {
       final encoded = ValueCodec.encodeQueryWithParams('Q', [42, 'x', null]);
       expect(ByteData.sublistView(encoded, 0).getUint32(0, Endian.little), 1);
@@ -125,7 +115,6 @@ void main() {
       expect(encoded[24], ValueCodec.tagNull);
       expect(encoded.length, 25);
     });
-
     test('http params use JSON envelopes for tagged values', () {
       final params = ValueCodec.toHttpParams([
         null,
@@ -139,7 +128,6 @@ void main() {
         DateTime.fromMillisecondsSinceEpoch(1700000000123, isUtc: true),
         Value.uuid('00112233-4455-6677-8899-aabbccddeeff'),
       ]);
-
       expect(params, [
         null,
         true,
@@ -153,13 +141,11 @@ void main() {
         {'\$uuid': '00112233-4455-6677-8899-aabbccddeeff'},
       ]);
     });
-
     test('shared parameter fixtures match manifest', () {
       final manifest = jsonDecode(
         File('../../testdata/conformance/redwire/params/manifest.json')
             .readAsStringSync(),
       ) as Map<String, dynamic>;
-
       for (final fixture in manifest['values'] as List<dynamic>) {
         final item = fixture as Map<String, dynamic>;
         expect(
@@ -168,7 +154,6 @@ void main() {
           reason: item['name'] as String,
         );
       }
-
       final query = (manifest['queries'] as List<dynamic>).first as Map<String, dynamic>;
       final params = [
         for (final name in query['params'] as List<dynamic>) _fixtureValue(name as String),
@@ -181,7 +166,6 @@ void main() {
     });
   });
 }
-
 Object? _fixtureValue(String name) {
   switch (name) {
     case 'null':
@@ -237,11 +221,9 @@ Object? _fixtureValue(String name) {
       throw ArgumentError('unknown fixture $name');
   }
 }
-
 double _doubleFromBits(int bits) {
   final bytes = ByteData(8)..setUint64(0, bits, Endian.host);
   return bytes.getFloat64(0, Endian.host);
 }
-
 String _hex(Uint8List bytes) =>
     bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();

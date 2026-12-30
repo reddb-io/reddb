@@ -17,25 +17,17 @@ from threading import Barrier
 import time
 from urllib.parse import urlsplit
 from urllib.request import Request
-
 from api import LOCAL_HTTP, query, request
 from benchmark import TENANTS, admission_limits
 from demo import database, publish
-
-
 PATH = "/rest/v1/leads"
 QUOTA = 1_000_000
-
-
 def address(mode, slot):
     prefix = "n" if mode == "new" else "d"
     return f"{prefix}{slot:06}@example.test"
-
-
 def provision(origin, admin, count):
     def sql(statement):
         return query(origin, admin, statement)
-
     publish(sql)
     sql("CREATE TABLE forms (id TEXT PRIMARY KEY, name TEXT, org TEXT, accepting BOOLEAN)")
     sql("CREATE TABLE leads (id TEXT PRIMARY KEY, form_id TEXT NOT NULL, email EMAIL NOT NULL, "
@@ -78,8 +70,6 @@ def provision(origin, admin, count):
                 if response.read() != b"" or response.status != 201:
                     raise ValueError(f"Unexpected warm-up receipt (HTTP {response.status})")
     return readers
-
-
 def inspect_rows(origin, readers):
     rows = {}
     for tenant, token in enumerate(readers):
@@ -96,14 +86,11 @@ def inspect_rows(origin, readers):
                 rows[key] = row["id"]
             path = re.fullmatch(r'<(/rest/v1/[^>]+)>; rel="next"', link)[1] if link else None
     return rows
-
-
 def measure(host, clients, count, mode):
     bodies = [json.dumps({"form_id": f"form{i % TENANTS}", "email": address(mode, i // TENANTS)},
                          separators=(",", ":")).encode() for i in range(count)]
     start = []
     gate = Barrier(clients, action=lambda: start.append(time.perf_counter_ns()), timeout=45)
-
     def worker(index):
         accepted, errors = [], Counter()
         conn = HTTPConnection(host, timeout=30)
@@ -129,7 +116,6 @@ def measure(host, clients, count, mode):
             return accepted, errors, time.perf_counter_ns()
         finally:
             conn.close()
-
     cpu_start = time.process_time()
     with ThreadPoolExecutor(clients) as pool:
         results = list(pool.map(worker, range(clients)))
@@ -137,8 +123,6 @@ def measure(host, clients, count, mode):
             "errors": sum((errors for _, errors, _ in results), Counter()),
             "elapsed_s": (max(end for _, _, end in results) - start[0]) / 1e9,
             "client_cpu_s": time.process_time() - cpu_start}
-
-
 def summarize(runs):
     latencies = sorted(ns for run in runs for _, ns in run["accepted"])
     elapsed = sum(run["elapsed_s"] for run in runs)
@@ -147,8 +131,6 @@ def summarize(runs):
             "p95_ms": round(latencies[math.ceil(.95 * len(latencies)) - 1] / 1e6, 3) if latencies else None,
             "errors": dict(sum((r["errors"] for r in runs), Counter())),
             "client_cpu_cores": round(sum(r["client_cpu_s"] for r in runs) / elapsed, 2)}
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--red", type=Path, required=True)
@@ -207,7 +189,5 @@ def main():
                     checkpoint.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
                     checkpoint.replace(args.output)
                     print(json.dumps(row), flush=True)
-
-
 if __name__ == "__main__":
     main()

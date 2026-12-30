@@ -1,15 +1,12 @@
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-
 const require = createRequire(import.meta.url)
-
 export function detectLibc(platform = process.platform) {
   if (platform !== 'linux') return null
   const header = process.report?.getReport?.()?.header
   return header?.glibcVersionRuntime ? 'glibc' : 'musl'
 }
-
 export function platformPackageNames({
   platform = process.platform,
   arch = process.arch,
@@ -24,7 +21,6 @@ export function platformPackageNames({
   if (platform !== 'linux') return [base]
   return libc === 'musl' ? [`${base}-musl`, base] : [base, `${base}-musl`]
 }
-
 export function resolvePlatformBinary({
   platform = process.platform,
   arch = process.arch,
