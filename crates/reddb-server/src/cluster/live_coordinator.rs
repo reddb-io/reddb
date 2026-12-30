@@ -3821,6 +3821,7 @@ impl LiveClusterCoordinator {
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
+        let mut promoted_resumes = Vec::new();
         let mut release_displaced = Vec::new();
         let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
         {
@@ -3841,6 +3842,16 @@ impl LiveClusterCoordinator {
                                 && old.epoch().value().checked_add(1) == Some(range.ownership_epoch)
                         })
                         .map(|old| old.epoch().value());
+                    let promoted_from = prior
+                        .filter(|old| {
+                            failover
+                                && previous == RangeRole::Replica
+                                && current == RangeRole::Owner
+                                && old.bounds() == entry.bounds()
+                                && old.owner() != entry.owner()
+                                && old.epoch().value().checked_add(1) == Some(range.ownership_epoch)
+                        })
+                        .map(|old| (old.epoch().value(), range.slot_end));
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
                     if catalog.apply_update(entry).is_err() {
@@ -3854,7 +3865,10 @@ impl LiveClusterCoordinator {
                     if current != RangeRole::NoCopy {
                         evictions.remove(&key);
                         if let Some(old_epoch) = resume_from {
-                            resume_epochs.push((key, old_epoch, range.ownership_epoch));
+                            resume_epochs.push((key.clone(), old_epoch, range.ownership_epoch));
+                        }
+                        if let Some((old_epoch, slot_end)) = promoted_from {
+                            promoted_resumes.push((key, old_epoch, slot_end));
                         }
                     } else if previous != RangeRole::NoCopy {
                         self.range_watermarks.write().remove(&key);
@@ -3903,6 +3917,28 @@ impl LiveClusterCoordinator {
                     range.slot_end,
                 );
                 evictions.insert(key, (range, false));
+            }
+        }
+        for (key, old_epoch, slot_end) in promoted_resumes {
+            let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
+                continue;
+            };
+            let clear_restart_fence = {
+                let state = mirror.state.lock();
+                state.resume_epoch == Some(old_epoch)
+                    && matches!(state.snapshot, SnapshotInstall::Idle)
+            };
+            if clear_restart_fence {
+                {
+                    let mut mirrors = self.range_mirrors.lock();
+                    if mirrors
+                        .get(&key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &mirror))
+                    {
+                        mirrors.remove(&key);
+                    }
+                }
+                let _ = self.finish_snapshot_install(None, &key.0, key.1, slot_end);
             }
         }
         for (key, old_epoch, new_epoch) in resume_epochs {
@@ -37842,5 +37878,218 @@ mod tests {
         let watermarks = mem_coord.local_range_watermarks_proto();
         assert!(!watermarks.is_empty());
         assert!(watermarks.iter().all(|wm| wm.indexed_lsn == 0));
+    }
+
+    #[tokio::test]
+    async fn restarted_replica_promoted_to_owner_clears_restart_fence_and_preserves_durable_install_fence(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("n2.rdb");
+        let peers = vec![
+            ClusterPeerInfo::data("n1", "http://127.0.0.1:19981", "", ""),
+            ClusterPeerInfo::data("n2", "http://127.0.0.1:19982", "", ""),
+            ClusterPeerInfo::data("n3", "http://127.0.0.1:19983", "", ""),
+        ];
+        let sup_peers: Vec<_> = peers
+            .iter()
+            .map(ClusterPeerInfo::to_supervisor_peer)
+            .collect();
+
+        let make_wire = |collection: &str, range_id: u64, owner: &str, replicas: &[&str], epoch| {
+            WireRangeOwnership {
+                collection: collection.to_owned(),
+                range_id,
+                shard_key_mode: "hash".to_owned(),
+                slot_start: 0,
+                slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                owner_id: owner.to_owned(),
+                hot_mirror_replicas: replicas.iter().map(|s| (*s).to_owned()).collect(),
+                replication_factor: 3,
+                ownership_epoch: epoch,
+                catalog_version: epoch,
+            }
+        };
+
+        // Seed control log on n2 with committed EstablishCollection entries (indices 1..=2)
+        // where n2 is Replica for both `orders/1` and `ledger/2`, PLUS an uncommitted
+        // FailoverRanges entry (index 3, commit_index still 2) promoting n2 -> Owner.
+        // Write a durable on-disk incomplete install ONLY for `ledger/2`.
+        let orders_init = make_wire("orders", 1, "n1", &["n2", "n3"], 1);
+        let ledger_init = make_wire("ledger", 2, "n1", &["n2", "n3"], 1);
+        let orders_failover = make_wire("orders", 1, "n2", &["n3"], 2);
+        let ledger_failover = make_wire("ledger", 2, "n2", &["n3"], 2);
+        {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+                .expect("seed runtime");
+            let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                "n2",
+                "http://127.0.0.1:19982",
+                sup_peers.clone(),
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let establish_orders = ClusterCatalogEvent::EstablishCollection {
+                collection: "orders".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                time_bucket_ns: None,
+                ranges: vec![orders_init],
+            };
+            let establish_ledger = ClusterCatalogEvent::EstablishCollection {
+                collection: "ledger".into(),
+                shard_column: "id".into(),
+                shard_key_mode: "hash".into(),
+                time_bucket_ns: None,
+                ranges: vec![ledger_init],
+            };
+            let failover_evt = ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![orders_failover, ledger_failover],
+            };
+            let cp_kind = u32::from(DurableControlPlaneKind::OwnershipTransition.as_u8());
+            let hb_reply =
+                sup.handle_heartbeat(reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
+                    leader_id: "n1".into(),
+                    leader_addr: "http://127.0.0.1:19981".into(),
+                    term: 1,
+                    control_plane_commit_index: 2,
+                    control_plane_entries: vec![
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 1,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&establish_orders)
+                                .expect("serialize establish orders"),
+                        },
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 2,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&establish_ledger)
+                                .expect("serialize establish ledger"),
+                        },
+                        reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                            index: 3,
+                            term: 1,
+                            kind: cp_kind,
+                            payload: serde_json::to_vec(&failover_evt).expect("serialize failover"),
+                        },
+                    ],
+                    ..Default::default()
+                });
+            assert!(hb_reply.accepted, "seed heartbeat must be accepted");
+
+            let seed_coord = LiveClusterCoordinator::new(
+                ClusterConfig::new(
+                    "test-restart-fence",
+                    "n2",
+                    "http://127.0.0.1:19982",
+                    "",
+                    "",
+                    peers.clone(),
+                ),
+                Arc::clone(&sup),
+            );
+            seed_coord
+                .snapshot_installs
+                .begin(
+                    Some(db_path.as_path()),
+                    "ledger",
+                    2,
+                    PRODUCTION_HASH_SLOT_COUNT,
+                )
+                .expect("persist durable install fence for ledger/2");
+            let _ = rt.graceful_shutdown(false);
+        }
+
+        // Reopen runtime and attach coordinator: `orders/1` gets an in-memory-only restart
+        // fence with `resume_epoch = Some(1)`, whereas `ledger/2` reloads its durable on-disk
+        // incomplete install fence (`resume_epoch = None`).
+        let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+            .expect("reopen runtime");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n2",
+            "http://127.0.0.1:19982",
+            sup_peers,
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "test-restart-fence",
+                "n2",
+                "http://127.0.0.1:19982",
+                "",
+                "",
+                peers,
+            ),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach restarted runtime");
+
+        assert!(
+            coord.range_install_incomplete("orders", 1),
+            "restarted Replica orders/1 must carry in-memory restart fence before failover"
+        );
+        assert!(
+            coord.range_install_incomplete("ledger", 2),
+            "restarted Replica ledger/2 must carry durable incomplete install fence"
+        );
+
+        // Commit index 3 via full-prefix heartbeat after restart (the exact Phase 4/5 race
+        // where FailoverRanges was replicated before crash and committed after restart).
+        let (commit_before, entries) = sup
+            .control_log_entries()
+            .expect("read persisted control log");
+        assert_eq!(commit_before, 2);
+        assert_eq!(entries.len(), 3);
+        let proto_entries = entries
+            .into_iter()
+            .map(
+                |e| reddb_grpc_proto::supervisor::SupervisorControlPlaneEntry {
+                    index: e.index,
+                    term: e.term,
+                    kind: u32::from(e.kind.as_u8()),
+                    payload: e.payload,
+                },
+            )
+            .collect();
+        let commit_reply =
+            sup.handle_heartbeat(reddb_grpc_proto::supervisor::SupervisorHeartbeatRequest {
+                leader_id: "n3".into(),
+                leader_addr: "http://127.0.0.1:19983".into(),
+                term: 2,
+                control_plane_commit_index: 3,
+                control_plane_entries: proto_entries,
+                ..Default::default()
+            });
+        assert!(
+            commit_reply.accepted,
+            "post-restart commit heartbeat must be accepted"
+        );
+        coord.sync_from_supervisor_log();
+
+        assert!(
+            !coord.range_install_incomplete("orders", 1),
+            "promoting restarted clean Replica to Owner must clear its in-memory restart fence"
+        );
+        assert!(
+            coord
+                .range_mirrors
+                .lock()
+                .get(&("orders".to_owned(), 1))
+                .is_none(),
+            "promoted Owner orders/1 should drop its stale mirror state"
+        );
+        assert!(
+            coord.range_install_incomplete("ledger", 2),
+            "durable on-disk incomplete install fence must NOT be cleared on failover promotion"
+        );
+        sup.stop();
+        rt.detach_cluster_coordinator();
+        let _ = rt.graceful_shutdown(false);
     }
 }
