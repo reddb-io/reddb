@@ -1,5 +1,15 @@
 # @reddb-io/client
 
+## 1.64.0
+
+### Patch Changes
+
+- [#4401](https://github.com/reddb-io/reddb/pull/4401) [`bad39e5`](https://github.com/reddb-io/reddb/commit/bad39e5313d02bda7c47091ec65db6cae15f1df7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve the grouping of each condition in chained `where()` calls so an `OR` cannot change which rows the other filters select. Accept `bigint` query parameters in the Node and browser TypeScript declarations. Return large integer values in gRPC query rows as `bigint` without rounding them.
+
+  The gRPC server uses exponent notation for large whole-valued floats so clients can distinguish them from integer tokens. Upgrade the server before the JavaScript client when reading these floats. Convert `bigint` values to decimal strings before serializing rows as JSON.
+
+- [#4399](https://github.com/reddb-io/reddb/pull/4399) [`43bcf19`](https://github.com/reddb-io/reddb/commit/43bcf19014b8141aea36d5fe9dd2e880ecbca7a9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Resume HTTP key and prefix watches after pages with no matching changes. The JavaScript client exposes the scanned position through an optional `onCursor` callback after the page is consumed. Invalid `since_lsn` values now return HTTP 400.
+
 ## 1.63.0
 
 ## 1.62.37

@@ -1,5 +1,105 @@
 # Changelog
 
+## 1.64.0
+
+### Minor Changes
+
+- [#4447](https://github.com/reddb-io/reddb/pull/4447) [`38fc7ce`](https://github.com/reddb-io/reddb/commit/38fc7ce9c6e2e92c4dbd00887e241b049447e36c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Implement production Durable Streams (`CREATE STREAM`, `STREAM APPEND/READ/GET/LEN/SEEK/TRIM/COMPACT/ACK/NACK/GROUP`, transactional SQL `INSERT INTO <stream>` and `TABLE LEFT JOIN STREAM`, opt-in atomic CDC via `WITH EVENTS ... TARGET STREAM`, universal typed payloads including `VECTOR(...)` and `BLOB`, durable consumer groups with cooperative rebalance, Kafka `read_committed` LSO visibility, live `WAIT` tailing, `red.stream_*` virtual views, Prometheus `/metrics`, and Express Binary RedWire opcodes `0x37..=0x3B` with `StreamSubscribe` server push).
+
+- [#4409](https://github.com/reddb-io/reddb/pull/4409) [`dcb7f81`](https://github.com/reddb-io/reddb/commit/dcb7f81e10e5629d05db87e969e3941a1f34139a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Select the newest row per tag or combination of columns with `LATEST ON timestamp PARTITION BY tags.host`. Filters apply before ranking and limits apply to the resulting groups.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`f10d119`](https://github.com/reddb-io/reddb/commit/f10d119f0f6662240a010e01fca2fbe1b52c7616) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Discover metric names and labels with GET /api/v1/labels and GET /api/v1/label/:name/values. Both routes honor tenant, namespace and collection access, with optional time bounds, selectors and a result limit.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`f10d119`](https://github.com/reddb-io/reddb/commit/f10d119f0f6662240a010e01fca2fbe1b52c7616) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add PromQL avg_over_time, min_over_time, max_over_time, count_over_time, and sum_over_time to instant and range metric queries.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`a9ec413`](https://github.com/reddb-io/reddb/commit/a9ec4131ab6dc00ee5c8543117949bc95761905c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Pass a lookback duration to `CA_REFRESH(name, '2m')` or `CA_REFRESH(name, now_ns, '2m')` to include late samples in recent buckets as each refresh advances. The job limit covers both the lookback and new buckets. Lookback returns `NULL` if the job limit is shorter than one bucket or the statement lacks a current, unfiltered autocommit snapshot.
+
+- [#4402](https://github.com/reddb-io/reddb/pull/4402) [`69134bf`](https://github.com/reddb-io/reddb/commit/69134bf473b85750af60f9e85973599dba8a93c9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Build JSON arrays and objects in SQL with `JSON_BUILD_ARRAY` and `JSON_BUILD_OBJECT`. Read nested values with `JSON_EXTRACT_PATH_TEXT` or `JSONB_EXTRACT_PATH_TEXT`, including negative array indexes, and inspect JSON types with `JSONB_TYPEOF`.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`a9ec413`](https://github.com/reddb-io/reddb/commit/a9ec4131ab6dc00ee5c8543117949bc95761905c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fill missing time buckets within an explicit query window with `time_bucket_gapfill`. Use `LOCF` to carry the previous observation forward or `INTERPOLATE` to estimate values between observations in each series.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`a9ec413`](https://github.com/reddb-io/reddb/commit/a9ec4131ab6dc00ee5c8543117949bc95761905c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use ASOF JOIN to match each row with the latest right-hand timestamp at or before it, optionally within one equality key. ASOF LEFT JOIN also keeps unmatched rows. The largest right-hand row ID wins timestamp ties.
+
+### Patch Changes
+
+- [#4419](https://github.com/reddb-io/reddb/pull/4419) [`401b34f`](https://github.com/reddb-io/reddb/commit/401b34fbb60559d104eb7fa1f8f5f009865d0ba1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow admitted HTTP ASK turns to outlive the handler deadline. Clients can stream progress and tool names, set planner effort and a USD budget per turn, and stop waiting without starting further provider requests after cancellation is detected.
+
+- [#4444](https://github.com/reddb-io/reddb/pull/4444) [`924bbdd`](https://github.com/reddb-io/reddb/commit/924bbdd83b28c52e26ac6abe25840ab06afe5877) Thanks [@filipeforattini](https://github.com/filipeforattini)! - ASK limits exploratory SQL samples to 20 rows, reads resident data in batches and releases intermediate results before calling the model. Final queries keep their requested result size, and exact aggregates still use every matching row.
+
+- [#4396](https://github.com/reddb-io/reddb/pull/4396) [`2e9abe9`](https://github.com/reddb-io/reddb/commit/2e9abe9f66df70184e37d9dc3cd4dc9d3b6f1a3d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `INSERT … ON CONFLICT DO UPDATE … RETURNING *` returns all columns when the row was already there. It returned only `rid` (B-1163).
+
+- [#4396](https://github.com/reddb-io/reddb/pull/4396) [`2e9abe9`](https://github.com/reddb-io/reddb/commit/2e9abe9f66df70184e37d9dc3cd4dc9d3b6f1a3d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A PostgreSQL client that prepares an `INSERT … RETURNING *` gets the description of its columns. It was told that there are none, and then got rows (B-1164).
+
+- [#4377](https://github.com/reddb-io/reddb/pull/4377) [`7f08376`](https://github.com/reddb-io/reddb/commit/7f0837608756d19b03443b258075d01d27fd35b7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A server with replicas commits transactions, `KV DELETE` and `KV INCR` without going through the changes that wait to be sent. There can be about 2,000 of them, and each such statement went through all of them twice, partly while the other writers waited.
+
+- [#4387](https://github.com/reddb-io/reddb/pull/4387) [`19527ba`](https://github.com/reddb-io/reddb/commit/19527bad7ec16275a489bfe3f99778061a6dec15) Thanks [@filipeforattini](https://github.com/filipeforattini)! - After a checkpoint, metrics writes update the affected periods and series using saved points as well as recent ones. This also repairs duplicate rollups when their raw samples are still available. Retention removes expired samples from disk and keeps completed rollups, including when a late sample arrives for a retired period.
+
+  When a legacy summary lacks enough information to reconstruct its value, retention preserves the affected raw samples and reports an error. Other series can still expire.
+
+  Truncating a metrics collection starts a new set of summaries and write receipts. A reset that cannot fit its rollback data in memory is refused before deleting samples.
+
+  Upgrade replicas before the primary. Avoid truncating or recreating metrics collections while nodes run different versions. Older replicas cannot apply the new reset records, and an upgraded replica stops if an older primary sends an ambiguous reset. Check that replication has caught up before resuming these operations.
+
+- [#4388](https://github.com/reddb-io/reddb/pull/4388) [`ca9c39a`](https://github.com/reddb-io/reddb/commit/ca9c39a1ebdd9eecc1a42f634f85a6dfb6876393) Thanks [@filipeforattini](https://github.com/filipeforattini)! - RedDB reloads saved counter fields, modes, aggregation rules and worker intervals on restart and database replacement. Replicas keep pending amounts until the primary consolidates them or the replica is promoted. The primary commits each counter value with its applied markers and refuses a new amount before saving if the group would exceed the replication limit.
+
+  Upgrade all nodes and verify counter state against the primary before failover. Older primaries did not replicate counter writes, and older replicas could consolidate amounts independently.
+
+- [#4420](https://github.com/reddb-io/reddb/pull/4420) [`76d9523`](https://github.com/reddb-io/reddb/commit/76d952333387a0e62363ee9139c2e88eca107654) Thanks [@filipeforattini](https://github.com/filipeforattini)! - The Helm chart now requires a persistent volume per cluster member and rejects conflicting cluster and serverless storage settings. Before upgrading an ephemeral cluster, preserve its data and migrate to a persistent StatefulSet. Existing persistent clusters keep their claim names and sizes.
+
+- [#4444](https://github.com/reddb-io/reddb/pull/4444) [`924bbdd`](https://github.com/reddb-io/reddb/commit/924bbdd83b28c52e26ac6abe25840ab06afe5877) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up the first time-window query after reopening a hypertable. When full projection verification exceeds the memory budget, recovery can still build compact time bounds from disk and skip historical blocks outside the requested window.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`842a904`](https://github.com/reddb-io/reddb/commit/842a9045fddd2192b5ef720b2cf0478a42c4f5a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce the size of irregular gauge blocks by choosing a smaller existing encoding when the default encoding compresses poorly. Previously written blocks remain readable.
+
+- [#4375](https://github.com/reddb-io/reddb/pull/4375) [`c327e68`](https://github.com/reddb-io/reddb/commit/c327e68a8498ba74b84a4870412c9984fe09a144) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A `KV DELETE` inside a transaction is no longer lost when another client changes the same key during the `COMMIT` (B-1207). A `KV INCR` in that moment could read the old value and store it again, one higher. Now it waits for the `COMMIT` and starts from nothing.
+
+- [#4413](https://github.com/reddb-io/reddb/pull/4413) [`42c10a3`](https://github.com/reddb-io/reddb/commit/42c10a3c0e4447d37e00954e52d5cfdfc55f0cca) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Account for pending and deferred time-series points when estimating disk space for checkpoints.
+
+- [#4444](https://github.com/reddb-io/reddb/pull/4444) [`924bbdd`](https://github.com/reddb-io/reddb/commit/924bbdd83b28c52e26ac6abe25840ab06afe5877) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accelerate embedded SQLite-parity workloads: fix aliased/`rid` index-seek bypass and truthful parameterized `EXPLAIN`, add cardinality-aware multi-predicate index selection and paged hash intersection, skip Zstd decompression on narrow paged projections, add lossless covering paged B-tree scans, wire the persisted BM25 inverted index and `$1` parameters to `SEARCH TEXT`, add zero-JSON binary N-API `queryDirect`/`querySync`/`prepare` with concurrent reads, coalesce bulk checkpoints and advance `SERIAL` on `bulkInsert`, and optimize `WHERE rid IN (...)` + expression hash joins.
+
+- [#4411](https://github.com/reddb-io/reddb/pull/4411) [`53eb26a`](https://github.com/reddb-io/reddb/commit/53eb26a4a8e948a6692f4fbd4eb9b4e3d2309998) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce allocations when queries filter or return time-series tags, preserving the JSON representation of tag values.
+
+- [#4390](https://github.com/reddb-io/reddb/pull/4390) [`4d842e7`](https://github.com/reddb-io/reddb/commit/4d842e712805971ca861a7c203a30f9a7de1c5a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A disk that gets full no longer stops all writes until a restart (B-1151). Before, the first write that didn't fit failed in the middle of a save, and the server refused every later write even when there was space again. Now `INSERT`, `UPDATE` and `CREATE` are refused with `507` before anything is written when less than 64 MB is left, or less than a tenth of a small disk. `DELETE`, `DROP` and `TRUNCATE` go on until half of that is left, so space can be made from inside. Reads always work. Rows that were deleted are room for new ones. Writes go on by themselves when there is a little more space than that again. `/health` stays at `200` with the state `degraded`, and `/ready` and `/ready/write` answer `503` in the meantime.
+
+  The server also takes a checkpoint before its log needs the space that is left. A checkpoint that has to write a whole table again is refused if that doesn't fit, and one in the background writes the other tables. On a primary the error also says how much space the log for the replicas holds. `RED_DISK_RESERVE_BYTES` changes the 64 MB; `0` turns the check off. If another program fills the disk to the last byte during a write, a restart is still needed.
+
+- [#4409](https://github.com/reddb-io/reddb/pull/4409) [`dcb7f81`](https://github.com/reddb-io/reddb/commit/dcb7f81e10e5629d05db87e969e3941a1f34139a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Group time series by stored tags, including qualified names and aliases, and keep missing tags distinct from same-named sample fields in aggregate queries.
+
+- [#4401](https://github.com/reddb-io/reddb/pull/4401) [`bad39e5`](https://github.com/reddb-io/reddb/commit/bad39e5313d02bda7c47091ec65db6cae15f1df7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve the grouping of each condition in chained `where()` calls so an `OR` cannot change which rows the other filters select. Accept `bigint` query parameters in the Node and browser TypeScript declarations. Return large integer values in gRPC query rows as `bigint` without rounding them.
+
+  The gRPC server uses exponent notation for large whole-valued floats so clients can distinguish them from integer tokens. Upgrade the server before the JavaScript client when reading these floats. Convert `bigint` values to decimal strings before serializing rows as JSON.
+
+- [#4399](https://github.com/reddb-io/reddb/pull/4399) [`43bcf19`](https://github.com/reddb-io/reddb/commit/43bcf19014b8141aea36d5fe9dd2e880ecbca7a9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Resume HTTP key and prefix watches after pages with no matching changes. The JavaScript client exposes the scanned position through an optional `onCursor` callback after the page is consumed. Invalid `since_lsn` values now return HTTP 400.
+
+- [#4372](https://github.com/reddb-io/reddb/pull/4372) [`f06b40b`](https://github.com/reddb-io/reddb/commit/f06b40bd152c7231526960390ae2de7922b9e8c7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster, a read failed with "range ownership changed during distributed read" after 16 seconds whenever one server had more than 4 MiB to answer, also with a `LIMIT`. Servers now accept answers from each other up to the limit that they send with (`REDDB_GRPC_MAX_MESSAGE_BYTES`, 32 MiB unless set). A larger answer is refused at once with a message that says so, and no server counts as lost because of it. The gRPC client of the Rust library and of `red` accepts the same size; until now it refused an answer above 4 MiB (B-1210).
+
+- [#4382](https://github.com/reddb-io/reddb/pull/4382) [`4c4a6ea`](https://github.com/reddb-io/reddb/commit/4c4a6ead760afc1c32dea73f317869af1f8452ea) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a cluster, `SELECT ... LIMIT n` without `ORDER BY` now takes at most `n` rows (and those that `OFFSET` skips) from each server. Until now every server sent all rows that matched, and the first one threw most of them away (B-1210).
+
+- [#4257](https://github.com/reddb-io/reddb/pull/4257) [`297c13a`](https://github.com/reddb-io/reddb/commit/297c13a05a5ea63f70980d88835f6f9b01f5a84c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An error that a RedWire or PostgreSQL client sees as "internal error; see the server log" is now in the server log.
+
+- [#4393](https://github.com/reddb-io/reddb/pull/4393) [`2187f56`](https://github.com/reddb-io/reddb/commit/2187f560860e0d958816e0f18a4118695719db3d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - An `UPDATE` or a `PATCH` of a document no longer changes the numbers in its other fields. A number beyond 64 bits, or with more digits than a floating-point number holds, was stored as the object `{"$decimal": "..."}` when any field of the document changed: the digits stayed, but `WHERE` no longer found it. `SET n = 9007199254740993` and larger numbers had the same fault, and so had `red dump`. A `PATCH` with `operations` on a table no longer writes the columns that it doesn't name. Documents that already have such an object keep it until the field is set again.
+
+- [#4411](https://github.com/reddb-io/reddb/pull/4411) [`af247cb`](https://github.com/reddb-io/reddb/commit/af247cb0755de317d866ec415424343dd77d0e02) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce write stalls on large time series by checkpointing new points in bounded batches while preserving existing compressed blocks.
+
+- [#4412](https://github.com/reddb-io/reddb/pull/4412) [`c96f730`](https://github.com/reddb-io/reddb/commit/c96f7301eecf781fdc58a4e45c522ab9b5b04353) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Wait for an in-flight queue removal to reach the write-ahead log before reporting an empty queue to another client.
+
+- [#4369](https://github.com/reddb-io/reddb/pull/4369) [`34e0442`](https://github.com/reddb-io/reddb/commit/34e0442244fcaea2af64d44a078edad299c2d400) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A replica that receives changes faster than it applies them no longer loses a part of them and asks for it again. Until now it logged `stopped following the primary` with a gap, wrote `operator/replication_broken` to the audit log and could show old data for up to 30 seconds, although it went on by itself.
+
+- [#4391](https://github.com/reddb-io/reddb/pull/4391) [`c7ada0d`](https://github.com/reddb-io/reddb/commit/c7ada0d5021d61751a057ffaf9676044a655e8f8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A replica saves before so many rows of a table have changed that the save writes the whole table again. A primary did so already. The saves of a replica are therefore shorter, and need less room on the disk.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`842a904`](https://github.com/reddb-io/reddb/commit/842a9045fddd2192b5ef720b2cf0478a42c4f5a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up repeated latest-point queries for a single in-memory time series while preserving visibility checks and timestamp tie ordering.
+
+- [#4400](https://github.com/reddb-io/reddb/pull/4400) [`510f870`](https://github.com/reddb-io/reddb/commit/510f870e54224c57dd4dfdcf7512a4056d38c0c7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Return calendar values for `EXTRACT` on dates and timestamps instead of silently returning null. This covers year, month, day, quarter, day of week and ISO day of week, including dates before 1970.
+
+- [#4437](https://github.com/reddb-io/reddb/pull/4437) [`7af6520`](https://github.com/reddb-io/reddb/commit/7af652001e3fccc0113d8fe27c9b433e975fd509) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Set `primary.persistence.existingClaim` in the Helm chart to mount an existing PersistentVolumeClaim on a standalone writer. The claim stays under its owner's control.
+
+- [#4409](https://github.com/reddb-io/reddb/pull/4409) [`dcb7f81`](https://github.com/reddb-io/reddb/commit/dcb7f81e10e5629d05db87e969e3941a1f34139a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Read fewer pages when finding the latest measurements for a tag, including queries with a time range.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`842a904`](https://github.com/reddb-io/reddb/commit/842a9045fddd2192b5ef720b2cf0478a42c4f5a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse repeated tag sets within a multi-row time-series INSERT to reduce JSON processing and series lookups.
+
+- [#4410](https://github.com/reddb-io/reddb/pull/4410) [`842a904`](https://github.com/reddb-io/reddb/commit/842a9045fddd2192b5ef720b2cf0478a42c4f5a4) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reuse a bounded time-series dictionary for tag filters and sample reads. Dictionary changes invalidate cached matches, including previously missing tags.
+
+- [#4412](https://github.com/reddb-io/reddb/pull/4412) [`95a78d5`](https://github.com/reddb-io/reddb/commit/95a78d5d170542a6b311038f91ad623bea03df1e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up repeated counts on saved tables and time ranges. Reduce temporary allocations in foreign key checks and replica acknowledgments, and spend less time classifying RedWire queries.
+
 ## 1.63.0
 
 ### Minor Changes

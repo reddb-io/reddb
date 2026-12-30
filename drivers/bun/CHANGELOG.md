@@ -1,5 +1,12 @@
 # @reddb-io/client-bun
 
+## 1.64.0
+
+### Patch Changes
+
+- Updated dependencies [[`bad39e5`](https://github.com/reddb-io/reddb/commit/bad39e5313d02bda7c47091ec65db6cae15f1df7), [`43bcf19`](https://github.com/reddb-io/reddb/commit/43bcf19014b8141aea36d5fe9dd2e880ecbca7a9)]:
+  - @reddb-io/client@1.64.0
+
 ## 1.63.0
 
 ### Patch Changes
