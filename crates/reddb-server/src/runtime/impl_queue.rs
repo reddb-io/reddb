@@ -1,3 +1,4 @@
+#[cfg(not(target_family = "wasm"))]
 use crate::auth::browser_token::{BrowserTokenError, VerifiedBrowserCredential};
 use crate::auth::store::AccountWatch;
 use crate::catalog::CollectionModel;

@@ -6,6 +6,7 @@ use super::execution_context::{
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
 use crate::catalog::CollectionModel;
+#[cfg(not(target_family = "wasm"))]
 use crate::cluster::LiveClusterCoordinator;
 use crate::replication::CommitPolicy;
 use crate::runtime::retention_sweeper::SweeperState;

@@ -3,6 +3,7 @@ use super::*;
 use crate::application::vcs::AsOfSpec;
 use crate::auth::UserId;
 use crate::catalog::CollectionModel;
+#[cfg(not(target_family = "wasm"))]
 use crate::cluster::live_coordinator::ClusterBloomShadowMode;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::swap_db::RebootstrapInProgress;

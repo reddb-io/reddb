@@ -1,5 +1,6 @@
 use super::impl_config_secret::seed_storage_deploy_config;
 use super::*;
+#[cfg(not(target_family = "wasm"))]
 use crate::auth::browser_token::BrowserTokenAuthority;
 use crate::auth::credential_registry::CredentialRegistry;
 use crate::auth::oauth::OAuthValidator;
