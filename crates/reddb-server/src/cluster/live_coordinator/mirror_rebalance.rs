@@ -166,7 +166,6 @@ impl RangeWriteState {
         }
         Ok(())
     }
-
     pub(super) fn targets(
         &mut self,
         coord: &LiveClusterCoordinator,

@@ -2789,12 +2789,10 @@ impl RedDBRuntime {
             _ => Vec::new(),
         };
         let projected_opt = (!projected_refs.is_empty()).then_some(projected_refs.as_slice());
-
         #[cfg(all(test, not(target_family = "wasm")))]
         let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
         #[cfg(not(all(test, not(target_family = "wasm"))))]
         let sim_hook_active = false;
-
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
         let mut records: Vec<T> = Vec::new();
         let mut scanned = 0u64;

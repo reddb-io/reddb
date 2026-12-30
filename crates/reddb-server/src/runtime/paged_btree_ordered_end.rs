@@ -205,7 +205,6 @@ impl OrderedEnd {
         } else {
             Included(self.prefix.as_slice())
         };
-
         let mut family = published
             .ordered_range(Included(prefix_first.as_slice()), prefix_upper)?
             .next_posting(&mut posting)?
@@ -567,7 +566,6 @@ impl IndexStore {
                     .then_with(|| right.order_filtered.cmp(&left.order_filtered))
                     .then_with(|| left.index.name.cmp(&right.index.name))
             })?;
-
         let Candidate {
             index,
             prefix,
@@ -575,7 +573,6 @@ impl IndexStore {
             range,
             order_filtered,
         } = chosen;
-
         if let Some(filter) = filter {
             let others: Vec<_> = self
                 .registry
@@ -608,7 +605,6 @@ impl IndexStore {
                 }
             }
         }
-
         let filtered = order_filtered;
         let prefix_len = prefix.len();
         let prefix_families: Vec<ScopedFamily> = range

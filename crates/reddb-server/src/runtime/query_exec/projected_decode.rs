@@ -856,13 +856,11 @@ mod tests {
             );
         });
     }
-
     #[test]
     fn optimizer_index_hint_preserves_projected_decode_and_fast_point_lookup_projects_wide_rows() {
         let dir = tempfile::tempdir().expect("invariant: tempdir");
         let path = dir.path().join("hint_and_fast_proj.rdb");
-        let wide_payload = "{\"chunk\":\"0123456789abcdef\"}".repeat(4_096); // ~114 KiB
-
+        let wide_payload = "{\"chunk\":\"0123456789abcdef\"}".repeat(4_096);
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
@@ -896,15 +894,11 @@ mod tests {
             seed.checkpoint()
                 .expect("invariant: checkpoint wide_threads");
         }
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
         )
         .expect("invariant: reopen runtime");
         exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
-
-        // 1. Optimizer-attached index_hint alone must NOT disable projected decode,
-        //    whereas actual graph/cross_refs expansion MUST still disable it.
         let parsed = reddb_rql::modes::parse_multi(
             "SELECT id, title FROM wide_threads WHERE group_id = 'hot-group'",
         )
@@ -929,7 +923,6 @@ mod tests {
         assert!(cols.iter().any(|c| c == "title"));
         assert!(cols.iter().any(|c| c == "group_id"));
         assert!(!cols.iter().any(|c| c == "payload_json"));
-
         planned_tq.expand.as_mut().expect("expand").graph = true;
         assert!(
             compute_required_columns(&db, &planned_tq).is_none(),
@@ -941,8 +934,6 @@ mod tests {
             compute_required_columns(&db, &planned_tq).is_none(),
             "cross_refs expansion must opt out of projected decode"
         );
-
-        // 2. Narrow single-row PK lookup and >8-row FK lookup on paged wide rows match full decode.
         let pk_sql = "SELECT id, title FROM wide_threads WHERE id = $1";
         let pk_proj = runtime
             .execute_query_with_params(pk_sql, &[Value::text("thread-05")])
@@ -962,7 +953,6 @@ mod tests {
             pk_full.result.records[0].get("payload_json"),
             Some(&Value::text(wide_payload))
         );
-
         let fk_sql = "SELECT id, title FROM wide_threads WHERE group_id = $1";
         let fk_proj = runtime
             .execute_query_with_params(fk_sql, &[Value::text("hot-group")])
@@ -988,8 +978,6 @@ mod tests {
         proj_titles.sort_by_key(|pair| format!("{pair:?}"));
         full_titles.sort_by_key(|pair| format!("{pair:?}"));
         assert_eq!(proj_titles, full_titles);
-
-        // 3. Bounded LIMIT on high-fanout (> 8 rows) paged HASH index stops early and matches full decode.
         for limit in [1usize, 3] {
             let lim_sql =
                 format!("SELECT id, title FROM wide_threads WHERE group_id = $1 LIMIT {limit}");

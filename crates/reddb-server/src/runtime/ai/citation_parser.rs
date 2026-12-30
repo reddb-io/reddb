@@ -181,7 +181,6 @@ fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
             reason: "marker must be ≥ 1".to_string(),
         };
     }
-
     MarkerScan::Ok { marker, end: j + 1 }
 }
 fn is_line_start(bytes: &[u8], i: usize) -> bool {

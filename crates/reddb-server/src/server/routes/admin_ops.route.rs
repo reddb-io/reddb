@@ -2079,7 +2079,6 @@ mod placement_advice_route_tests {
     use crate::RedDBRuntime;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
     fn send(
         server: &RedDBServer,
         method: &str,
@@ -2104,11 +2103,9 @@ mod placement_advice_route_tests {
             response.body.to_vec(),
         )
     }
-
     fn parse_json(body: &[u8]) -> serde_json::Value {
         serde_json::from_slice(body).expect("response body must be valid JSON")
     }
-
     #[test]
     fn placement_advice_route_registered_with_canonical_alias_and_ops_read_cluster_auth() {
         let catalog = crate::server::routes::discovered_route_catalog();
@@ -2140,12 +2137,10 @@ mod placement_advice_route_tests {
             Some("/cluster/placement/advice")
         );
     }
-
     #[test]
     fn placement_advice_standalone_returns_503_and_rejects_post_with_405() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         let server = RedDBServer::new(runtime);
-
         for path in [
             "/v1/ops/cluster/placement/advice",
             "/cluster/placement/advice",
@@ -2159,7 +2154,6 @@ mod placement_advice_route_tests {
                 json.get("code").and_then(serde_json::Value::as_str),
                 Some("cluster_unavailable")
             );
-
             let mut query = BTreeMap::new();
             query.insert("collection".to_string(), "orders".to_string());
             let (filtered_status, _, filtered_body) = send(&server, "GET", path, query, None);
@@ -2170,12 +2164,10 @@ mod placement_advice_route_tests {
                     .and_then(serde_json::Value::as_str),
                 Some("cluster_unavailable")
             );
-
             let (post_status, _, _) = send(&server, "POST", path, BTreeMap::new(), None);
             assert_eq!(post_status, 405, "POST {path} must return 405");
         }
     }
-
     #[test]
     fn placement_advice_enforces_auth_and_ops_read_cluster_capability() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
@@ -2190,7 +2182,6 @@ mod placement_advice_route_tests {
             .expect("create wrong_resource user");
         auth.create_user("advice_reader", "pw", Role::Read)
             .expect("create advice_reader user");
-
         let wrong_resource_policy = Policy::from_json_str(
             r#"{"id":"p_cluster_status_only","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-status"]}]}"#,
         )
@@ -2202,7 +2193,6 @@ mod placement_advice_route_tests {
             "p_cluster_status_only",
         )
         .expect("attach wrong_resource policy");
-
         let advice_policy = Policy::from_json_str(
             r#"{"id":"p_cluster_advice_read","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-advice"]}]}"#,
         )
@@ -2214,11 +2204,9 @@ mod placement_advice_route_tests {
             "p_cluster_advice_read",
         )
         .expect("attach advice policy");
-
         auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&auth));
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-
         let no_cap_token = auth
             .authenticate("no_cap", "pw")
             .expect("login no_cap")
@@ -2231,21 +2219,18 @@ mod placement_advice_route_tests {
             .authenticate("advice_reader", "pw")
             .expect("login advice_reader")
             .token;
-
         for path in [
             "/v1/ops/cluster/placement/advice",
             "/cluster/placement/advice",
         ] {
             let (anon_status, _, _) = send(&server, "GET", path, BTreeMap::new(), None);
             assert_eq!(anon_status, 401, "anonymous GET {path} must return 401");
-
             let (invalid_status, _, _) =
                 send(&server, "GET", path, BTreeMap::new(), Some("invalid-token"));
             assert_eq!(
                 invalid_status, 401,
                 "invalid bearer GET {path} must return 401"
             );
-
             let (no_cap_status, _, no_cap_body) =
                 send(&server, "GET", path, BTreeMap::new(), Some(&no_cap_token));
             assert_eq!(
@@ -2271,7 +2256,6 @@ mod placement_advice_route_tests {
                     .and_then(serde_json::Value::as_str),
                 Some("cluster-placement-advice")
             );
-
             let (wrong_res_status, _, _) = send(
                 &server,
                 "GET",
@@ -2283,7 +2267,6 @@ mod placement_advice_route_tests {
                 wrong_res_status, 403,
                 "caller with only ops:cluster-status on {path} must return 403"
             );
-
             let (allowed_status, _, allowed_body) = send(
                 &server,
                 "GET",

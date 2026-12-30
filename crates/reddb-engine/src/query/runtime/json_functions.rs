@@ -557,7 +557,6 @@ mod tests {
             Some(Value::Null)
         );
     }
-
     #[test]
     fn sqlite_json_remove_semantics() {
         let doc = Value::text(r#"{"a":1,"b":{"x":10,"y":20},"arr":[10,20,30,40]}"#);
@@ -569,7 +568,6 @@ mod tests {
                 other => panic!("expected Value::Json, got {other:?}"),
             }
         };
-
         let removed_multi = parse_out(json_remove_impl(
             &doc,
             &[Value::text("$.a"), Value::text("$.b.x")],
@@ -577,15 +575,11 @@ mod tests {
         assert!(removed_multi.get("a").is_none());
         assert!(removed_multi["b"].get("x").is_none());
         assert_eq!(removed_multi["b"]["y"].as_i64(), Some(20));
-
-        // Sequential removal shifts array indices just like SQLite.
         let removed_arr = parse_out(json_remove_impl(
             &Value::text("[10,20,30,40]"),
             &[Value::text("$[1]"), Value::text("$[1]")],
         ));
         assert_eq!(removed_arr.to_string_compact(), "[10,40]");
-
-        // Zero paths or missing/wide/null paths keep the JSON intact.
         assert_eq!(
             parse_out(json_remove_impl(&Value::text(r#"{"k":1}"#), &[])).to_string_compact(),
             r#"{"k":1}"#
@@ -602,8 +596,6 @@ mod tests {
             .to_string_compact(),
             r#"{"k":1}"#
         );
-
-        // Removing the root '$' or passing NULL input yields NULL.
         assert_eq!(
             json_remove_impl(&Value::text(r#"{"k":1}"#), &[Value::text("$")]),
             Some(Value::Null)
@@ -612,8 +604,6 @@ mod tests {
             json_remove_impl(&Value::Null, &[Value::text("$.k")]),
             Some(Value::Null)
         );
-
-        // Invalid JSON, non-text path, or malformed path errors (None).
         assert_eq!(
             json_remove_impl(&Value::text("not-json"), &[Value::text("$.k")]),
             None

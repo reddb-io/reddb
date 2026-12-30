@@ -1189,8 +1189,6 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
             payload TEXT\
         )",
     );
-    // Deliberately create BOTH a HASH index on stream_id and a composite BTREE on
-    // (stream_id, stream_version) to mirror real multi-index schemas.
     run(
         &runtime,
         "CREATE INDEX idx_ev_stream_hash ON events (stream_id) USING HASH",
@@ -1199,7 +1197,6 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
         &runtime,
         "CREATE INDEX idx_ev_stream_ver ON events (stream_id, stream_version) USING BTREE",
     );
-
     let mut values = Vec::new();
     let mut id = 1_i64;
     for stream in ["s-1", "s-2", "s-3"] {
@@ -1218,7 +1215,6 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
             ),
         );
     }
-
     let check_events = |rt: &RedDBRuntime, label: &str| {
         for sql in [
             "SELECT id, stream_version AS at, payload FROM events WHERE stream_id = 's-2' ORDER BY stream_version DESC LIMIT 1",
@@ -1236,12 +1232,9 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
             assert!(used, "{label}: expected composite OrderedEnd for {sql}");
         }
     };
-
     check_events(&runtime, "in-memory");
     runtime.flush().expect("checkpoint events");
     check_events(&runtime, "checkpointed");
-
-    // Mutate overlay: insert higher version, update an existing version, delete the previous top.
     run(
         &runtime,
         "INSERT INTO events (id, stream_id, stream_version, kind, payload) VALUES (9001, 's-2', 250, 'keep', 'new-top')",
@@ -1257,12 +1250,9 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
     check_events(&runtime, "overlay-mutated");
     runtime.flush().expect("checkpoint mutated events");
     drop(runtime);
-
     runtime = open(&directory);
     run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     check_events(&runtime, "reopened");
-
-    // Multi-column IS NULL prefix: (deleted_at, archived_at, active_order_key)
     run(
         &runtime,
         "CREATE TABLE threads (\
@@ -1298,7 +1288,6 @@ fn composite_prefix_btree_serves_ordered_end_for_equality_and_is_null_prefixes()
         ),
     );
     runtime.flush().expect("checkpoint threads");
-
     let active_sql = "SELECT id, active_order_key AS at, title FROM threads \
                       WHERE deleted_at IS NULL AND archived_at IS NULL \
                       ORDER BY active_order_key DESC LIMIT 15";
