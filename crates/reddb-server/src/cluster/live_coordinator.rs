@@ -16525,9 +16525,9 @@ impl LiveClusterCoordinator {
             })??;
         }
 
-        for (coll, &rid, &lsn) in &committed_ranges {
-            persist_range_committed_lsn(&store_for_fsync, coll, rid, lsn)?;
-            self.record_local_range_committed_lsn(coll, rid, lsn);
+        for (coll, rid, lsn) in &committed_ranges {
+            persist_range_committed_lsn(&store_for_fsync, coll, *rid, *lsn)?;
+            self.record_local_range_committed_lsn(coll, *rid, *lsn);
         }
         if let Some((coll, rid, op_record)) = staged_op_dedup {
             self.op_dedup.record_committed(&coll, rid, op_record);
