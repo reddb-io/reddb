@@ -1,7 +1,5 @@
 name: Tests
 
-# The unit and integration tests. Pull requests run them in quick-checks.yml and
-# the night in ci.yml, both from here.
 on:
   workflow_call:
 
@@ -12,160 +10,233 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: 2
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  shards:
-    # Issue #2171 — the integration lane is split deterministically across four
-    # free public runners. A separate unit lane keeps the complete crash matrices
-    # from consuming shard 1's integration window. Shards 2-3 also run the
-    # doctest and persistent lanes. The release-size gate runs separately.
-    # Individual durations are
-    # visible in the matrix; a shard above 2x the median is the signal to
-    # revisit the assignment.
-    name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}
-    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && github.workflow_ref == 'reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main' && startsWith(matrix.shard, 'unit') && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-24.04' }}
-    # A part of the unit tests took 26 to 30 min on 25 December 2026, in one job
-    # all of them took 74. A busy shared runner is up to 1.7x slower.
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [unit-1, unit-2, unit-3, 1, 2, 3, 4]
+  build-unit:
+    name: Build unit tests
+    runs-on: &unit-runner ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && github.workflow_ref == 'reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
     env:
+      SUITE: unit
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
-      # Hundreds of statically linked integration binaries exhausted runner disk.
-      # Keep test assertions; only omit debug symbols in this correctness lane.
-      CARGO_PROFILE_DEV_DEBUG: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+    outputs: &archive-outputs
+      archive: ${{ steps.bundle.outputs.artifact-id }}
+    steps: &build
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         if: runner.environment == 'self-hosted'
         with:
           node-version: '22'
-      - name: Prepare unit test tools on the organization runner
+      - name: Prepare build tools on the organization runner
         if: runner.environment == 'self-hosted'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends cmake wget python-is-python3
-      - name: Reserve disk for Rust test binaries
-        if: runner.environment == 'github-hosted'
-        # Hosted images include unused Android, .NET and Haskell SDKs. Their
-        # preinstalled files left only 56 MiB while linking integration tests.
-        # Remove them before restoring Rust caches; preserve all test coverage.
+      - &space
+        name: Reserve disk for integration binaries
+        if: runner.environment == 'github-hosted' && env.SUITE == 'integration'
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
           df -h . "$RUNNER_TEMP"
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
+      - &rust
+        uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e
+      - &protoc
+        uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - &mold
+        uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36
+      - &sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          # Do not restore the old cache containing mixed release/test outputs.
           shared-key: ubuntu-tests-nodebug-v2
-          cache-on-failure: "true"
-          save-if: ${{ github.event_name != 'pull_request' && matrix.shard == 3 }}
-          workspaces: |
-            . -> target
-            . -> target/persistent-tests
-      - uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941 # v2.89.1
+          save-if: ${{ github.event_name != 'pull_request' && env.SUITE == 'integration' }}
+      - &nextest
+        uses: taiki-e/install-action@682ce6c3c696a4cd5168a05f98e51aa02b877941
         with:
-          tool: nextest
-      - name: Prepare isolated temp dir
+          tool: nextest@0.9.150
+      - name: Archive library and binary tests
+        if: env.SUITE == 'unit'
+        run: >-
+          cargo nextest archive --workspace --lib --bins --locked --profile ci
+          --zstd-level 1 --archive-file "$RUNNER_TEMP/unit.tar.zst"
+      - name: Build red_client and archive integration tests
+        if: env.SUITE == 'integration'
         run: |
-          mkdir -p "$RUNNER_TEMP/reddb-test-suite-tmp"
-          echo "TMPDIR=$RUNNER_TEMP/reddb-test-suite-tmp" >> "$GITHUB_ENV"
-          rm -rf target/nextest # The cache must not bring back an old result.
-      - name: Report storage before tests
+          cargo build --locked --bin red_client -p reddb-io-client --no-default-features
+          cargo nextest archive --workspace --locked --profile ci -E 'kind(test)' \
+            --zstd-level 1 --zstd-long --archive-file "$RUNNER_TEMP/integration.tar.zst"
+      - name: Record archive size and digest
+        run: |
+          cd "$RUNNER_TEMP"
+          du -h "$SUITE.tar.zst" | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum "$SUITE.tar.zst" > "$SUITE.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: bundle
+        with:
+          name: nextest-${{ env.SUITE }}-linux-x64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/${{ env.SUITE }}.tar.zst
+            ${{ runner.temp }}/${{ env.SUITE }}.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - &stats
+        name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
+      - &storage
+        name: Report storage after tests
+        if: always()
         run: |
           df -h . "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
-      - name: Build red_client (cross-binary smoke prereq)
-        run: cargo build --locked --bin red_client -p reddb-io-client --no-default-features
-      - name: Run non-integration test layer
-        if: startsWith(matrix.shard, 'unit')
-        env:
-          RUST_MIN_STACK: "8388608"
-          SHARD: ${{ matrix.shard }}
-        # Without `--lib --bins` it would compile all integration tests as well.
-        run: cargo nextest run --workspace --lib --bins --locked --profile ci --partition "count:${SHARD#unit-}/3"
-      - name: Run integration-test shard
-        if: ${{ !startsWith(matrix.shard, 'unit') }}
-        # cargo test runs the grouped integration binaries sequentially, so the
-        # per-test sleeps (replication/timing tests) sum and blew past the 20m
-        # cap. nextest runs every test in a global parallel process pool (sleeps
-        # overlap). The count partition assigns every integration test to one
-        # and only one runner, while the `ci` profile enforces a hard per-test
-        # timeout (.config/nextest.toml).
-        #
-        # RUST_MIN_STACK=8M: libtest spawns each #[test] fn in a new thread
-        # with Rust's 2 MiB default stack.  Query-execution paths (view
-        # refresh chains, StatementExecutionFrame guards) need more headroom;
-        # 8 MiB matches the OS main-thread default and prevents SIGABRT on
-        # overflow without changing production behaviour.
-        env:
-          RUST_MIN_STACK: "8388608"
-        run: scripts/nextest-e2e-shard.sh "${{ matrix.shard }}" 4
-      # Before the next step, whose tests would overwrite the result.
+
+  build-integration:
+    name: Build integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SUITE: integration
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    outputs: *archive-outputs
+    steps: *build
+
+  units:
+    name: unit-${{ matrix.part }}
+    needs: build-unit
+    runs-on: *unit-runner
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      SUITE: unit
+      ARCHIVE_ID: ${{ needs.build-unit.outputs.archive }}
+      SHARD: unit-${{ matrix.part }}
+      PARTITION: count:${{ matrix.part }}/3
+      RUST_MIN_STACK: "8388608"
+    steps: &run
+      - *checkout
+      - *node
+      - *space
+      - *rust
+      - *nextest
+      - &temp
+        name: Prepare isolated temp dir
+        run: |
+          mkdir -p "$RUNNER_TEMP/reddb-test-suite-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/reddb-test-suite-tmp" >> "$GITHUB_ENV"
+      - name: Require the build artifact ID
+        run: test -n "$ARCHIVE_ID"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ env.ARCHIVE_ID }}
+          merge-multiple: true
+          path: ${{ runner.temp }}
+      - name: Verify the test archive
+        working-directory: ${{ runner.temp }}
+        run: sha256sum --check "$SUITE.sha256"
+      - name: Run the partition without compiling
+        run: >-
+          cargo nextest run --archive-file "$RUNNER_TEMP/$SUITE.tar.zst"
+          --extract-to "$GITHUB_WORKSPACE" --workspace-remap "$GITHUB_WORKSPACE"
+          --profile ci --partition "$PARTITION"
       - name: Upload the test result
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: test-results-${{ matrix.shard }}
+          name: test-results-${{ env.SHARD }}
           path: target/nextest/ci/junit.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
           overwrite: true
           retention-days: 7
-      # The steps below test other things, so a failed test above must not hide them.
+      - &residue
+        name: Report temp-file residue
+        run: bash scripts/check-temp-residue.sh
+      - *storage
+
+  shards:
+    name: shard (${{ matrix.part }}/4)
+    needs: build-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      SUITE: integration
+      ARCHIVE_ID: ${{ needs.build-integration.outputs.archive }}
+      SHARD: ${{ matrix.part }}
+      PARTITION: count:${{ matrix.part }}/4
+      RUST_MIN_STACK: "8388608"
+    steps: *run
+
+  extra:
+    name: MCU, doctests and persistence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - *checkout
+      - *rust
+      - *protoc
+      - *mold
+      - *sccache
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: ubuntu-tests-extra-nodebug
+          save-if: ${{ github.event_name != 'pull_request' }}
+          workspaces: |
+            . -> target
+            . -> target/persistent-tests
+      - *nextest
+      - *temp
       - name: Qualify bounded MCU flash profiles
-        if: ${{ !cancelled() && matrix.shard == 'unit-1' }}
+        if: ${{ !cancelled() }}
         run: cargo nextest run --locked -p reddb-io-mcu --features host-flash-model --profile ci
-      - name: Doctests (nextest does not execute doctests)
-        if: ${{ !cancelled() && matrix.shard == 2 }}
+      - name: Doctests
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --locked --doc
       - name: Run persistent multimodel layer
-        if: ${{ !cancelled() && matrix.shard == 3 }}
+        if: ${{ !cancelled() }}
         env:
           CARGO_TARGET_DIR: target/persistent-tests
         run: >-
           cargo test --locked --test grouped_general_multimodel integration_persistent_multimodel -- --ignored
-      - name: Report temp-file residue (advisory leak guard)
-        # Issue #972 — report reddb-*/reddb_*/*.rdb/*.wal residue left in the
-        # dedicated per-run TMPDIR after the full test suite. The TMPDIR
-        # (RUNNER_TEMP/reddb-test-suite-tmp) is ephemeral, so individual test
-        # leaks are harmless; the guard now cleans them wholesale and emits a
-        # CI warning rather than failing the build (see the script header).
-        # Per-test cleanup via tests/support/mod.rs remains the hygiene goal,
-        # surfaced as a warning instead of a merge gate.
-        run: bash scripts/check-temp-residue.sh
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats
-      - name: Report storage after tests
-        if: always()
-        run: |
-          df -h . "$RUNNER_TEMP"
-          if [ -d target ]; then du -sh target; fi
-          if [ -d "$TMPDIR" ]; then du -sh "$TMPDIR"; fi
+      - *residue
+      - *stats
+      - *storage
 
   report:
     name: report
-    needs: shards
+    needs: [units, shards, extra]
     if: always()
     runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && github.workflow_ref == 'reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main' && ((github.event_name == 'schedule' && vars.REDDB_NIGHTLY_RUNNERS == 'true') || (github.event_name == 'workflow_dispatch' && vars.REDDB_NIGHTLY_RUNNERS == 'trial')) && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: test-results-*
           path: test-results
       - name: Tell failed tests from tests that did not run
         run: python3 .github/scripts/test_suite_report.py test-results unit-1 unit-2 unit-3 1 2 3 4
+      - name: Require all test jobs to succeed
+        run: test "${{ needs.units.result }}" = success && test "${{ needs.shards.result }}" = success && test "${{ needs.extra.result }}" = success

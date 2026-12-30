@@ -149,22 +149,25 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
 
 test("Test Suite keeps integration shards hosted and reports one failure-propagating required context", () => {
   const jobs = jobBlocks(read(CI));
-  const shards = jobBlocks(read(TESTS)).get("shards");
+  const suite = jobBlocks(read(TESTS));
+  const build = suite.get("build-unit");
   const aggregate = jobs.get("tests");
 
   assert.match(jobs.get("test-shards"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
-  assert.ok(shards, "tests.yml must define the matrix job");
-  assert.ok(shards.includes(
-    "name: ${{ startsWith(matrix.shard, 'unit') && matrix.shard || format('shard ({0}/4)', matrix.shard) }}",
-  ));
-  assert.match(shards, /^ {4}runs-on: .*startsWith\(matrix\.shard, 'unit'\).*\|\| 'ubuntu-24\.04' \}\}$/m);
-  assert.match(shards, /save-if: .*matrix\.shard == 3 \}\}/);
-  assert.match(shards, /shard: \[unit-1, unit-2, unit-3, 1, 2, 3, 4\]/);
-  assert.match(shards, /name: Run non-integration test layer\n\s+if: startsWith\(matrix\.shard, 'unit'\)/);
-  assert.match(shards, /--partition "count:\$\{SHARD#unit-\}\/3"/);
-  assert.match(read(TESTS), /test_suite_report\.py test-results unit-1 unit-2 unit-3 1 2 3 4$/m);
-  assert.match(shards, /name: Run integration-test shard\n\s+if: \$\{\{ !startsWith\(matrix\.shard, 'unit'\) \}\}/);
-  assert.match(shards, /scripts\/nextest-e2e-shard\.sh "\$\{\{ matrix\.shard \}\}" 4/);
+  assert.match(build, /cargo nextest archive --workspace --lib --bins --locked --profile ci/);
+  assert.match(build, /cargo nextest archive --workspace --locked --profile ci -E 'kind\(test\)'/);
+  assert.match(build, /cargo build --locked --bin red_client .* --no-default-features/);
+  assert.match(build, /save-if: .*env\.SUITE == 'integration'/);
+  assert.match(suite.get("units"), /SHARD: unit-\$\{\{ matrix\.part \}\}/);
+  assert.match(suite.get("shards"), /SHARD: \$\{\{ matrix\.part \}\}/);
+  const report = suite.get("report");
+  assert.match(report, /test_suite_report\.py test-results unit-1 unit-2 unit-3 1 2 3 4$/m);
+  for (const job of ["units", "shards", "extra"]) {
+    assert.ok(report.includes("needs." + job + ".result"));
+  }
+  const extra = suite.get("extra");
+  assert.match(extra, /cargo test --workspace --locked --doc/);
+  assert.match(extra, /cargo test --locked --test grouped_general_multimodel integration_persistent_multimodel -- --ignored/);
 
   assert.ok(aggregate, "ci.yml must preserve a Test Suite aggregate job");
   assert.match(aggregate, /^ {4}name: Test Suite$/m);
@@ -179,12 +182,12 @@ test("Test Suite keeps integration shards hosted and reports one failure-propaga
   const clientSize = jobs.get("client-size-budget");
   assert.ok(clientSize, "the release-size build must have a separate runner");
   assert.match(clientSize, /run: \.\/scripts\/check-red-client-size\.sh/);
-  assert.doesNotMatch(shards, /check-red-client-size\.sh/,
+  assert.doesNotMatch(read(TESTS), /check-red-client-size\.sh/,
     "release artifacts must not fill the integration runner's disk");
   const cacheKey = (block) => block.match(/shared-key: (.+)/)?.[1];
   assert.ok(cacheKey(clientSize));
-  assert.ok(cacheKey(shards));
-  assert.notEqual(cacheKey(clientSize), cacheKey(shards),
+  assert.ok(cacheKey(build));
+  assert.notEqual(cacheKey(clientSize), cacheKey(build),
     "test shards must not restore a cache containing the release-size build");
 });
 
@@ -211,10 +214,10 @@ test("a failed test does not hide the checks after it", () => {
   const steps = (id) => stepsOf(jobs.get(id));
   const always = (step) => /^ {8}if: \$\{\{ !cancelled\(\)/m.test(step);
 
-  const shards = stepsOf(jobBlocks(read(TESTS)).get("shards"));
+  const extra = stepsOf(jobBlocks(read(TESTS)).get("extra"));
   for (const name of ["Qualify bounded MCU flash profiles", "Doctests", "Run persistent multimodel layer"]) {
-    const step = shards.find((text) => text.startsWith("name: " + name));
-    assert.ok(step, `the test shards lost the step ${name}`);
+    const step = extra.find((text) => text.startsWith("name: " + name));
+    assert.ok(step, `the additional checks lost the step ${name}`);
     assert.ok(always(step), `${name} is skipped when a test before it fails`);
   }
 

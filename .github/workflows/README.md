@@ -206,16 +206,31 @@ the unit jobs fit, set the variable to `true` for the schedule. Unset it to
 restore the previous routing. Trial mode leaves the schedule unchanged.
 
 The organization runs selection, lint, version and contract checks, Helm,
-the validation sidecar, three unit partitions and test reporting. The four
+the validation sidecar, the unit build and its three partitions, and test reporting. The four
 integration shards alone used 52–54 GiB each in run 52533340678. Keep them
 and the other heavy jobs on hosted runners until larger workers are verified.
 The issue reporter stays hosted so a worker failure can still be reported.
 PRs and release publishing keep their existing runners.
 
-Each worker starts fresh. All seven partitions can restore Rust dependencies
-from Actions cache. Only integration shard 3 saves the shared snapshot because
-it also builds the persistent tests. The compiler cache has separate statistics
-in each job's `Show sccache stats` step.
+### Sharing Linux test binaries
+
+Two Linux x64 builds start independently. One archives library and binary
+tests for the three unit jobs. The other archives integration tests and their
+helper programs for four jobs. Each build uses the same runner pool as its
+consumers. Only the build jobs and the separate MCU, doctest and persistent
+checks restore Rust dependencies. No release job consumes a test archive.
+
+Each partition checks out the same revision, downloads its producer's artifact
+by ID, verifies the checksum and runs its share with the same version of
+Nextest. Extraction restores `target/debug` at the original workspace path
+for tests that start programs through paths embedded by Cargo. Artifacts expire
+after one day. If a retry needs an expired archive, rerun the full workflow.
+
+Use the build summaries for archive sizes and the step timings for transfer
+and execution costs. The report must show results from all seven partitions.
+Compare the totals and elapsed time with a run on equivalent source before
+judging the speedup. Windows, ARM, WebAssembly and release checks keep their
+own builds because the target or build profile differs.
 
 ### Contract and release runners
 
