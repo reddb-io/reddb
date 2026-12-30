@@ -1,25 +1,34 @@
 #!/usr/bin/env node
+
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
 export const PLATFORMS = [
-  { key: 'linux-x64', os: 'linux', cpu: 'x64', libc: 'glibc', asset: 'red-linux-x86_64', required: true },
-  { key: 'linux-x64-musl', os: 'linux', cpu: 'x64', libc: 'musl', asset: 'red-linux-x86_64-static', required: true },
-  { key: 'linux-arm64', os: 'linux', cpu: 'arm64', libc: 'glibc', asset: 'red-linux-aarch64', required: true },
-  { key: 'linux-arm64-musl', os: 'linux', cpu: 'arm64', libc: 'musl', asset: 'red-linux-aarch64-static', required: true },
-  { key: 'darwin-arm64', os: 'darwin', cpu: 'arm64', asset: 'red-macos-aarch64', required: false },
-  { key: 'win32-x64', os: 'win32', cpu: 'x64', asset: 'red-windows-x86_64.exe', required: false },
+  { key: 'linux-x64', os: 'linux', cpu: 'x64', libc: 'glibc', asset: 'red-linux-x86_64', required: true, hasAddon: true },
+  { key: 'linux-x64-musl', os: 'linux', cpu: 'x64', libc: 'musl', asset: 'red-linux-x86_64-static', required: true, hasAddon: false },
+  { key: 'linux-arm64', os: 'linux', cpu: 'arm64', libc: 'glibc', asset: 'red-linux-aarch64', required: true, hasAddon: true },
+  { key: 'linux-arm64-musl', os: 'linux', cpu: 'arm64', libc: 'musl', asset: 'red-linux-aarch64-static', required: true, hasAddon: false },
+  { key: 'darwin-arm64', os: 'darwin', cpu: 'arm64', asset: 'red-macos-aarch64', required: false, hasAddon: true },
+  { key: 'win32-x64', os: 'win32', cpu: 'x64', asset: 'red-windows-x86_64.exe', required: false, hasAddon: true },
 ]
+
 export function enabledPlatforms(env = process.env) {
   return PLATFORMS.filter((p) => {
     const os = p.os === 'win32' ? 'WINDOWS' : p.os === 'darwin' ? 'MACOS' : 'LINUX'
     return env[`ENABLE_${os}_${p.cpu.toUpperCase()}`] !== 'false'
   })
 }
+
 export const packageName = (p) => `@reddb-io/red-${p.key}`
+
+export const addonPackageName = (p) => `@reddb-io/red-addon-${p.key}`
+
 export const MAX_UNPACKED_PACKAGE_BYTES = 95 * 1024 * 1024
+
 export const addonAssetName = (p) => `${p.asset.replace(/^red-/, 'reddb-node-').replace(/\.exe$/, '')}.node`
+
 export function parseSha256Sums(text) {
   const sums = new Map()
   for (const line of text.split('\n')) {
@@ -28,8 +37,9 @@ export function parseSha256Sums(text) {
   }
   return sums
 }
-export function platformManifest(p, version, { addon = false } = {}) {
-  const manifest = {
+
+export function platformManifest(p, version) {
+  return {
     name: packageName(p),
     version,
     description: `The RedDB \`red\` binary for ${p.os} ${p.cpu}${p.libc ? ` (${p.libc})` : ''}. Installed automatically by @reddb-io/cli and @reddb-io/sdk; do not depend on it directly.`,
@@ -37,15 +47,42 @@ export function platformManifest(p, version, { addon = false } = {}) {
     os: [p.os],
     cpu: [p.cpu],
     ...(p.libc ? { libc: [p.libc] } : {}),
-    files: addon ? ['bin/', 'reddb.node'] : ['bin/'],
+    files: ['bin/'],
     bin: { red: `bin/${p.os === 'win32' ? 'red.exe' : 'red'}` },
     license: 'MIT',
     homepage: 'https://github.com/reddb-io/reddb',
     repository: { type: 'git', url: 'git+https://github.com/reddb-io/reddb.git' },
     publishConfig: { access: 'public' },
   }
-  return manifest
 }
+
+export function addonManifest(p, version) {
+  return {
+    name: addonPackageName(p),
+    version,
+    description: `The embedded RedDB native Node addon for ${p.os} ${p.cpu}${p.libc ? ` (${p.libc})` : ''}. Installed automatically by @reddb-io/sdk; do not depend on it directly.`,
+    engines: { node: '>=22' },
+    os: [p.os],
+    cpu: [p.cpu],
+    ...(p.libc ? { libc: [p.libc] } : {}),
+    files: ['reddb.node'],
+    license: 'MIT',
+    homepage: 'https://github.com/reddb-io/reddb',
+    repository: { type: 'git', url: 'git+https://github.com/reddb-io/reddb.git' },
+    publishConfig: { access: 'public' },
+  }
+}
+
+function assertSizeBudget(name, assetName, payloadBytes, manifestBytes, maxUnpackedBytes) {
+  const unpackedBytes = payloadBytes + manifestBytes
+  if (maxUnpackedBytes != null && unpackedBytes > maxUnpackedBytes) {
+    const mib = (n) => `${(n / (1024 * 1024)).toFixed(2)} MiB`
+    throw new Error(
+      `unpacked size budget exceeded for ${name}: ${unpackedBytes} bytes (${mib(unpackedBytes)}; ${assetName}=${mib(payloadBytes)}) exceeds max ${maxUnpackedBytes} bytes (${mib(maxUnpackedBytes)})`,
+    )
+  }
+}
+
 export function buildPackages({
   version,
   assetsDir,
@@ -57,6 +94,7 @@ export function buildPackages({
   const sumsPath = join(assetsDir, 'SHA256SUMS')
   if (!existsSync(sumsPath)) throw new Error(`SHA256SUMS not found in ${assetsDir}`)
   const sums = parseSha256Sums(readFileSync(sumsPath, 'utf8'))
+
   const built = []
   for (const p of platforms) {
     const assetPath = join(assetsDir, p.asset)
@@ -69,46 +107,63 @@ export function buildPackages({
     const body = readFileSync(assetPath)
     const actual = createHash('sha256').update(body).digest('hex')
     if (actual !== expected) throw new Error(`sha256 mismatch for ${p.asset}: expected ${expected}, got ${actual}`)
-    let addon = false
-    let addonBody = null
-    const addonName = addonAssetName(p)
-    const addonPath = join(assetsDir, addonName)
-    if (existsSync(addonPath)) {
-      addonBody = readFileSync(addonPath)
-      const addonExpected = sums.get(addonName)
-      if (!addonExpected) throw new Error(`no SHA256SUMS entry for ${addonName}; refusing to package an unverified addon`)
-      const addonActual = createHash('sha256').update(addonBody).digest('hex')
-      if (addonActual !== addonExpected) throw new Error(`sha256 mismatch for ${addonName}: expected ${addonExpected}, got ${addonActual}`)
-      addon = true
-    }
-    const manifestJson = JSON.stringify(platformManifest(p, version, { addon }), null, 2) + '\n'
+
+    const manifestJson = JSON.stringify(platformManifest(p, version), null, 2) + '\n'
     const manifestBytes = Buffer.byteLength(manifestJson, 'utf8')
-    const unpackedBytes = body.length + (addonBody ? addonBody.length : 0) + manifestBytes
-    if (maxUnpackedBytes != null && unpackedBytes > maxUnpackedBytes) {
-      const mib = (n) => `${(n / (1024 * 1024)).toFixed(2)} MiB`
-      const addonPart = addonBody ? ` + ${addonName}=${mib(addonBody.length)}` : ''
-      throw new Error(
-        `unpacked size budget exceeded for ${packageName(p)}: ${unpackedBytes} bytes (${mib(unpackedBytes)}; ${p.asset}=${mib(body.length)}${addonPart}) exceeds max ${maxUnpackedBytes} bytes (${mib(maxUnpackedBytes)})`,
-      )
-    }
+    assertSizeBudget(packageName(p), p.asset, body.length, manifestBytes, maxUnpackedBytes)
+
     const dir = join(outDir, `red-${p.key}`)
     mkdirSync(join(dir, 'bin'), { recursive: true })
     const binary = join(dir, 'bin', p.os === 'win32' ? 'red.exe' : 'red')
     writeFileSync(binary, body)
     chmodSync(binary, 0o755)
-    if (addonBody) writeFileSync(join(dir, 'reddb.node'), addonBody)
     writeFileSync(join(dir, 'package.json'), manifestJson)
     built.push(dir)
+
+    const addonName = addonAssetName(p)
+    const addonPath = join(assetsDir, addonName)
+    if (existsSync(addonPath)) {
+      const addonBody = readFileSync(addonPath)
+      const addonExpected = sums.get(addonName)
+      if (!addonExpected) throw new Error(`no SHA256SUMS entry for ${addonName}; refusing to package an unverified addon`)
+      const addonActual = createHash('sha256').update(addonBody).digest('hex')
+      if (addonActual !== addonExpected) throw new Error(`sha256 mismatch for ${addonName}: expected ${addonExpected}, got ${addonActual}`)
+
+      const addonManifestJson = JSON.stringify(addonManifest(p, version), null, 2) + '\n'
+      const addonManifestBytes = Buffer.byteLength(addonManifestJson, 'utf8')
+      assertSizeBudget(addonPackageName(p), addonName, addonBody.length, addonManifestBytes, maxUnpackedBytes)
+
+      const addonDir = join(outDir, `red-addon-${p.key}`)
+      mkdirSync(addonDir, { recursive: true })
+      writeFileSync(join(addonDir, 'reddb.node'), addonBody)
+      writeFileSync(join(addonDir, 'package.json'), addonManifestJson)
+      built.push(addonDir)
+    }
   }
   return built
 }
-export function injectOptionalDependencies(manifestPath, version, platforms = PLATFORMS) {
+
+export function injectOptionalDependencies(
+  manifestPath,
+  version,
+  platforms = PLATFORMS,
+  { includeAddons } = {},
+) {
   const json = JSON.parse(readFileSync(manifestPath, 'utf8'))
   json.optionalDependencies = { ...json.optionalDependencies }
-  for (const p of PLATFORMS) delete json.optionalDependencies[packageName(p)]
+  for (const p of PLATFORMS) {
+    delete json.optionalDependencies[packageName(p)]
+    delete json.optionalDependencies[addonPackageName(p)]
+  }
   for (const p of platforms) json.optionalDependencies[packageName(p)] = version
+  if (includeAddons ?? (json.name === '@reddb-io/sdk')) {
+    for (const p of platforms) {
+      if (p.hasAddon) json.optionalDependencies[addonPackageName(p)] = version
+    }
+  }
   writeFileSync(manifestPath, JSON.stringify(json, null, 2) + '\n')
 }
+
 function parseArgs(argv) {
   const opts = { _: [] }
   for (let i = 0; i < argv.length; i++) {
@@ -119,6 +174,7 @@ function parseArgs(argv) {
   }
   return opts
 }
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [cmd, ...rest] = process.argv.slice(2)
   const opts = parseArgs(rest)

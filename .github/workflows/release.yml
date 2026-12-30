@@ -1027,11 +1027,14 @@ jobs:
             const [binPath, addonPath] = process.argv.slice(1)
             const binSize = fs.statSync(binPath).size
             const addonSize = fs.statSync(addonPath).size
-            const total = binSize + addonSize
             const mb = (n) => `${(n / (1024 * 1024)).toFixed(2)} MiB`
-            console.log(`Unpacked npm payload: ${path.basename(binPath)}=${mb(binSize)} + ${path.basename(addonPath)}=${mb(addonSize)} => total=${mb(total)} (budget ${mb(maxBytes)})`)
-            if (total > maxBytes) {
-              console.error(`ERROR: unpacked platform payload (${mb(total)}) exceeds ${mb(maxBytes)} budget`)
+            console.log(`Unpacked npm packages: ${path.basename(binPath)}=${mb(binSize)}, ${path.basename(addonPath)}=${mb(addonSize)} (budget ${mb(maxBytes)} each)`)
+            if (binSize > maxBytes) {
+              console.error(`ERROR: unpacked binary package (${mb(binSize)}) exceeds ${mb(maxBytes)} budget`)
+              process.exit(1)
+            }
+            if (addonSize > maxBytes) {
+              console.error(`ERROR: unpacked addon package (${mb(addonSize)}) exceeds ${mb(maxBytes)} budget`)
               process.exit(1)
             }
           ' "$binary" "$addon"
@@ -1725,23 +1728,24 @@ jobs:
           VERSION: ${{ needs.plan.outputs.package_version }}
         run: |
           platform_package="$(node -p '"@reddb-io/red-" + process.platform + "-" + process.arch')"
-          bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package"
+          addon_package="$(node -p '"@reddb-io/red-addon-" + process.platform + "-" + process.arch')"
+          bash scripts/wait-for-npm-package.sh "$VERSION" @reddb-io/sdk "$platform_package" "$addon_package"
           # Metadata may precede the tarballs. Share ten minutes with the metadata
           # check above, leaving two minutes for the final install and native query.
           for ((install_attempt = 1; ; install_attempt++)); do
             consumer="$(mktemp -d)"
             install_cache="$(mktemp -d)"
             if npm install --prefix "$consumer" --cache "$install_cache" --prefer-online --fetch-retries=0 --fetch-timeout=60000 --include=optional --ignore-scripts --no-audit --no-fund "@reddb-io/sdk@$VERSION" &&
-              [[ -f "$consumer/node_modules/$platform_package/reddb.node" ]]; then
+              [[ -f "$consumer/node_modules/$addon_package/reddb.node" ]]; then
               rm -rf "$install_cache"
               break
             fi
             rm -rf "$install_cache" "$consumer"
             if (( SECONDS >= 600 )); then
-              echo "Failed to install @reddb-io/sdk@$VERSION with $platform_package after $install_attempt attempts" >&2
+              echo "Failed to install @reddb-io/sdk@$VERSION with $addon_package after $install_attempt attempts" >&2
               exit 1
             fi
-            echo "SDK tarball or $platform_package unavailable on attempt $install_attempt; retrying in 15s"
+            echo "SDK tarball or $addon_package unavailable on attempt $install_attempt; retrying in 15s"
             sleep 15
           done
           cp scripts/test-published-sdk.mjs "$consumer/"

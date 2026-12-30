@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.64.3
+
+### Patch Changes
+
+- [#4488](https://github.com/reddb-io/reddb/pull/4488) [`3dcf30d`](https://github.com/reddb-io/reddb/commit/3dcf30d4fbd9c81a9455aab1adf0a8b54ddd0479) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accelerate Durable Streams and WAL durability on Linux (`ext4`/`xfs`) with 4 KiB fresh-sector `O_DIRECT | O_DSYNC` V4 WAL waves, immediate OS page-cache WAL writes with off-lock background `fdatasync` for `REDDB_DURABILITY=everysec` (preserving committed events across `SIGKILL`), and bounded cold-segment `SegmentArena` residency with lean stream indexing.
+
+- [#4483](https://github.com/reddb-io/reddb/pull/4483) [`84c1009`](https://github.com/reddb-io/reddb/commit/84c100950185065d80f3c5b5641fdc73012c20c1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - When reopening a hypertable with historical chunks, RedDB can rebuild time bounds for the rows on disk before accepting queries, even if the chunks are still in row storage. This can add startup time and keeps the first filtered query from spending its deadline scanning the entire history. Queries still include any replayed appends.
+
+- [#4493](https://github.com/reddb-io/reddb/pull/4493) [`b3dfdfb`](https://github.com/reddb-io/reddb/commit/b3dfdfb141f55bb47048f8225f409ba4412114ba) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Split the embedded Node addon (`reddb.node`) into dedicated per-platform optional npm packages (`@reddb-io/red-addon-<platform>`) separate from the CLI binary packages (`@reddb-io/red-<platform>`). This keeps every npm platform package well below the 95 MiB unpacked budget and avoids downloading `reddb.node` when installing `@reddb-io/cli`.
+
 ## 1.64.2
 
 ### Patch Changes

@@ -1,13 +1,17 @@
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
+
 import { RedDBError } from './protocol.js'
-import { platformPackageNames } from './platform-binary.js'
+import { addonPackageNames, platformPackageNames } from './platform-binary.js'
+
 const require = createRequire(import.meta.url)
+
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 const MAX_U64 = (1n << 64n) - 1n
 const MAX_JSON_PARAM_DEPTH = 128
+
 const SESSION_SCOPED_KEYWORDS = new Set([
   'BEGIN',
   'START',
@@ -21,7 +25,9 @@ const SESSION_SCOPED_KEYWORDS = new Set([
   'USE',
   'RESET',
 ])
+
 const READ_ONLY_KEYWORDS = new Set(['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'VALUES'])
+
 export function toRedDBError(err) {
   if (err instanceof RedDBError) return err
   const message = typeof err?.message === 'string' ? err.message : String(err)
@@ -33,6 +39,7 @@ export function toRedDBError(err) {
   }
   return new RedDBError('QUERY_ERROR', message)
 }
+
 export function classifySql(sql) {
   const len = sql.length
   let i = 0
@@ -55,6 +62,7 @@ export function classifySql(sql) {
     }
     break
   }
+
   const kwStart = i
   while (i < len) {
     const c = sql.charCodeAt(i)
@@ -65,6 +73,7 @@ export function classifySql(sql) {
     }
   }
   const keyword = sql.slice(kwStart, i).toUpperCase()
+
   let seenSemicolon = false
   let hasMultiStatement = false
   while (i < len) {
@@ -123,14 +132,17 @@ export function classifySql(sql) {
     }
     i++
   }
+
   const isAsk = !hasMultiStatement && keyword === 'ASK'
   const isSessionScoped = hasMultiStatement || SESSION_SCOPED_KEYWORDS.has(keyword)
   const isReadOnly =
     !hasMultiStatement &&
     (READ_ONLY_KEYWORDS.has(keyword) ||
       (keyword === 'EXPLAIN' && !/\bANALYZE\b/i.test(sql)))
+
   return { keyword, isAsk, isSessionScoped, isReadOnly }
 }
+
 function validateDirectParams(params) {
   if (params == null) return
   if (!Array.isArray(params)) {
@@ -140,6 +152,7 @@ function validateDirectParams(params) {
     validateSingleDirectParam(params[i])
   }
 }
+
 function validateSingleDirectParam(value) {
   if (value == null) return
   const t = typeof value
@@ -176,6 +189,7 @@ function validateSingleDirectParam(value) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode query parameter of type ${t}`)
 }
+
 function validateJsonTree(value, depth) {
   if (depth >= MAX_JSON_PARAM_DEPTH) {
     throw new RedDBError(
@@ -208,10 +222,11 @@ function validateJsonTree(value, depth) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode JSON parameter property of type ${t}`)
 }
+
 export function resolveNativeAddon({
   resolve = (id) => require.resolve(id),
   env = process.env,
-  names = platformPackageNames(),
+  names = [...addonPackageNames(), ...platformPackageNames()],
 } = {}) {
   const override = env.REDDB_NATIVE_ADDON
   if (typeof override === 'string' && override !== '') return override
@@ -227,10 +242,12 @@ export function resolveNativeAddon({
   }
   return null
 }
+
 export function openNativeEngine(path, addonPath) {
   const { Engine } = require(addonPath)
   return Engine.open(path)
 }
+
 export class NativeRpcClient {
   constructor(engine) {
     this.engine = engine
@@ -252,6 +269,7 @@ export class NativeRpcClient {
       typeof engine.releasePrepared === 'function'
     this.preparedMeta = new Map()
   }
+
   queryDirect(sql, params, opts = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
@@ -259,18 +277,21 @@ export class NativeRpcClient {
     const info = classifySql(sql)
     const inTx = Boolean(opts.inTransaction) || this.sqlTxActive || this.rpcTxActive
     const canRunConcurrently = info.isReadOnly && !info.isSessionScoped && !inTx
+
     if (canRunConcurrently) {
       return this.#dispatchConcurrentRead(
         params,
         () => this.engine.queryDirect(sql, params),
       )
     }
+
     return this.#dispatchBarrierQuery(
       info,
       params,
       () => this.engine.queryDirect(sql, params),
     )
   }
+
   queryDirectSync(sql, params) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -304,6 +325,7 @@ export class NativeRpcClient {
       throw toRedDBError(err)
     }
   }
+
   prepare(sql) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -323,6 +345,7 @@ export class NativeRpcClient {
       throw toRedDBError(err)
     }
   }
+
   executePrepared(stmtId, params, opts = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
@@ -335,18 +358,21 @@ export class NativeRpcClient {
     }
     const inTx = Boolean(opts.inTransaction) || this.sqlTxActive || this.rpcTxActive
     const canRunConcurrently = info.isReadOnly && !info.isSessionScoped && !inTx
+
     if (canRunConcurrently) {
       return this.#dispatchConcurrentRead(
         params,
         () => this.engine.executePrepared(stmtId, params),
       )
     }
+
     return this.#dispatchBarrierQuery(
       info,
       params,
       () => this.engine.executePrepared(stmtId, params),
     )
   }
+
   executePreparedSync(stmtId, params) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -367,6 +393,7 @@ export class NativeRpcClient {
       throw toRedDBError(err)
     }
   }
+
   releasePrepared(stmtId) {
     this.preparedMeta.delete(stmtId)
     if (this.closed || !this.supportsPrepared) return false
@@ -376,6 +403,7 @@ export class NativeRpcClient {
       throw toRedDBError(err)
     }
   }
+
   call(method, params = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
@@ -388,6 +416,7 @@ export class NativeRpcClient {
     if (method === 'close') {
       this.closing = true
     }
+
     const run = this.#enqueueBarrier(() => this.engine.call(request))
     return run.then(
       (line) => {
@@ -415,6 +444,7 @@ export class NativeRpcClient {
       },
     )
   }
+
   close() {
     if (this.closed) return Promise.resolve()
     if (this.closePromise) return this.closePromise
@@ -429,6 +459,7 @@ export class NativeRpcClient {
     })()
     return this.closePromise
   }
+
   #dispatchConcurrentRead(params, invokeNative) {
     if (this.writeTail === null) {
       let promise
@@ -442,6 +473,7 @@ export class NativeRpcClient {
       })
       return this.#trackRead(wrapped)
     }
+
     validateDirectParams(params)
     const waitFor = this.writeTail
     const wrapped = waitFor
@@ -454,6 +486,7 @@ export class NativeRpcClient {
       })
     return this.#trackRead(wrapped)
   }
+
   #dispatchBarrierQuery(info, params, invokeNative) {
     validateDirectParams(params)
     const opensTx =
@@ -461,6 +494,7 @@ export class NativeRpcClient {
     if (opensTx) {
       this.sqlTxActive = true
     }
+
     const run = this.#enqueueBarrier(() => {
       if (this.closed) {
         return Promise.reject(this.#closedError())
@@ -473,6 +507,7 @@ export class NativeRpcClient {
       }
       return promise
     })
+
     return run.then(
       (result) => {
         if (info.isSessionScoped) this.#syncTxState()
@@ -484,9 +519,11 @@ export class NativeRpcClient {
       },
     )
   }
+
   #enqueueBarrier(startFn) {
     const prevWrite = this.writeTail
     const pendingReads = this.activeReads.size > 0 ? Array.from(this.activeReads) : null
+
     let run
     if (prevWrite === null && pendingReads === null) {
       run = Promise.resolve().then(startFn)
@@ -497,6 +534,7 @@ export class NativeRpcClient {
     } else {
       run = Promise.all([prevWrite, ...pendingReads]).then(startFn)
     }
+
     let tail
     tail = run.then(
       () => {
@@ -509,6 +547,7 @@ export class NativeRpcClient {
     this.writeTail = tail
     return run
   }
+
   #trackRead(promise) {
     let tracked
     tracked = promise.then(
@@ -522,6 +561,7 @@ export class NativeRpcClient {
     this.activeReads.add(tracked)
     return promise
   }
+
   #syncTxState() {
     if (typeof this.engine.inTransaction === 'function') {
       try {
@@ -531,9 +571,11 @@ export class NativeRpcClient {
       }
     }
   }
+
   #closedError() {
     return new RedDBError('CLIENT_CLOSED', `client is closed: ${this.closeReason ?? 'unknown'}`)
   }
+
   #shutdown(reason) {
     if (this.closed) return
     this.closed = true

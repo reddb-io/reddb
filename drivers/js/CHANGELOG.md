@@ -1,5 +1,13 @@
 # @reddb-io/sdk
 
+## 1.64.3
+
+### Patch Changes
+
+- [#4491](https://github.com/reddb-io/reddb/pull/4491) [`1416a87`](https://github.com/reddb-io/reddb/commit/1416a879cc6d56f6fb3981409b7cdbbfcc29532a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix N-API `queryDirect` eagerly parsing 36-character UUID-shaped JavaScript strings as `Value::Uuid` (which broke `TEXT` column inserts/updates and missed `TEXT` indexes while `UUID` columns already coerce strings to 16-byte binary UUIDs), add SQLite-compatible variadic `JSON_REMOVE(json, path1, ...)`, stop optimizer-attached `index_hint` from disabling `projected_decode`, `covering_scan`, and indexed fast paths, project narrow columns and honor bounded `LIMIT` early stops inside `execute_fast_point_lookup_core` / `paged_hash_index`, and extend `OrderedEnd` to composite B-tree prefix equality + trailing `ORDER BY ... LIMIT`.
+
+- [#4493](https://github.com/reddb-io/reddb/pull/4493) [`b3dfdfb`](https://github.com/reddb-io/reddb/commit/b3dfdfb141f55bb47048f8225f409ba4412114ba) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Split the embedded Node addon (`reddb.node`) into dedicated per-platform optional npm packages (`@reddb-io/red-addon-<platform>`) separate from the CLI binary packages (`@reddb-io/red-<platform>`). This keeps every npm platform package well below the 95 MiB unpacked budget and avoids downloading `reddb.node` when installing `@reddb-io/cli`.
+
 ## 1.64.2
 
 ## 1.64.1
