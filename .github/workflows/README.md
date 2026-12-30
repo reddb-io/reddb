@@ -28,8 +28,8 @@ issue "The nightly run is red", and the next green night closes it.
 Mixed changes combine the checks. A rename counts both the old and new path.
 The `Compile all tests` and `Tests` jobs still report their required results when
 no Rust work is needed. Unrecognized files keep the workspace compilation.
-`Tests` includes the existing kill and power cut tests. It takes about 35 minutes
-and starts when the PR is no draft. To run it on a branch before:
+`Tests` includes the existing kill and power cut tests. It starts when the PR
+is ready for review. To run it on a branch before then:
 
 ```sh
 gh workflow run quick-checks.yml --ref <branch> -f tests=true
@@ -224,6 +224,11 @@ only its share of the enabled integration targets. Cargo selects matching
 names across workspace packages, so targets with the same name stay on
 the same runner. Sharing one archive for these tests cost 11.47 GB per
 download in [the trial](https://github.com/reddb-io/reddb/actions/runs/52661492579).
+
+On the same Rust source, [the prior workflow](https://github.com/reddb-io/reddb/actions/runs/52656696575)
+took 33m 00s and [the split build](https://github.com/reddb-io/reddb/actions/runs/52668661672)
+took 22m 19s from the start of Quick checks to the end of Tests. Both
+reported the same 17,017 unique test IDs. Runner load and cache hits vary.
 
 The unit build and integration shards restore the same Rust dependencies.
 Only the first integration shard saves that cache outside pull requests.

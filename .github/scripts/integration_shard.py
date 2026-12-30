@@ -1,4 +1,3 @@
-"""Assign integration targets before Cargo links their test executables."""
 import json
 import subprocess
 import sys
