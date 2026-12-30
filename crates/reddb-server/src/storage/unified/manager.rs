@@ -231,9 +231,9 @@ mod tests {
             (
                 "runtime/graph_dsl.rs",
                 include_str!("../../runtime/graph_dsl.rs"),
-                1,
-                "remaining legacy debt: unused edge-property helper; search expansion \
-                 now uses snapshot visitors and RLS-gated hydration",
+                0,
+                "unused edge-property helper removed; search expansion \
+                 uses snapshot visitors and RLS-gated hydration",
             ),
             (
                 "runtime/graph_tvf.rs",
@@ -266,7 +266,7 @@ mod tests {
             (
                 "runtime/impl_queue.rs",
                 include_str!("../../runtime/impl_queue.rs"),
-                7,
+                6,
                 "maintenance: red.queue.meta bookkeeping (config, groups, acks, \
                  pending, gauge counts, also on disk since #3628, and the old \
                  entries that a replica replaces) — queue message bodies are \
