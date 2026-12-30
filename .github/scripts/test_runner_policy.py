@@ -267,6 +267,34 @@ for (const trial of ['true', 'false']) {
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64',
+                         'Exercise GNU ELF packaging on Linux x64')
+    def test_strip_preserves_linux_loader_metadata(self):
+        jobs = RELEASE['jobs']
+        native = next(s['run'] for s in jobs['build']['steps'] if s.get('name') == 'Strip (Linux native)')
+        addon = next(s['run'] for s in jobs['build-addon']['steps'] if s.get('name', '').startswith('Build Node addon'))
+        addon_strip, = (line for line in addon.splitlines() if line.strip().startswith('strip '))
+        target = 'x86_64-unknown-linux-gnu'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / 'target' / target / 'release'
+            release.mkdir(parents=True)
+            module = root / 'fixture.node'
+            for path in (release / 'red', release / 'red_client', module):
+                flags = ['-shared', '-fPIC'] if path == module else []
+                subprocess.run(['cc', *flags, '-Wl,-z,ibt,-z,relro,--build-id', '-x', 'c', '-', '-o', path],
+                               input='int main(void) { return 0; }', text=True, check=True)
+            subprocess.run(['bash', '-ec', native.replace('${{ matrix.target }}', target)], cwd=root, check=True)
+            subprocess.run(['bash', '-ec', addon_strip], cwd=root, env={**os.environ, 'OUT': str(module)}, check=True)
+            for path in (release / 'red', release / 'red_client', module):
+                with self.subTest(binary=path.name):
+                    headers = subprocess.check_output(['readelf', '-WlnS', path], text=True)
+                    self.assertIn('NT_GNU_PROPERTY_TYPE_0', headers)
+                    self.assertIn('GNU_RELRO', headers)
+                    self.assertNotIn('.symtab', headers)
+                    if path != module:
+                        subprocess.run([path], check=True)
+
     def test_trial_checks_both_server_copies_around_stripping(self):
         steps = RELEASE['jobs']['build']['steps']
         names = [step.get('name') for step in steps]
