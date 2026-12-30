@@ -2819,6 +2819,9 @@ mod tests {
         let snapshots = format!("{}/", remote.join("snapshots").display());
         let wal = format!("{}/", remote.join("wal").display());
         let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+            // Exercise the window that would otherwise queue this update and
+            // commit it without reaching LoggedBeforeCommit.
+            .with_group_commit_window_ms(1)
             .with_remote_backend(
                 Arc::new(LocalBackend),
                 remote.join("head.rdb").to_string_lossy(),
