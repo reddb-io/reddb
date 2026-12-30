@@ -5212,11 +5212,27 @@ fn normalize_document_index_filter(
 /// True when a literal in a schemaless `DOCUMENT` hash equality / `IN` lookup
 /// has a single unambiguous hash representation (cannot cross-match integers,
 /// floats, or numeric strings like `10`, `10.0`, `"10"`).
-fn document_hash_value_is_exact(value: &Value) -> bool {
+pub(in crate::runtime) fn document_hash_value_is_exact(value: &Value) -> bool {
     match value {
         Value::Boolean(_) | Value::Uuid(_) => true,
         Value::Text(s) => !matches!(s.trim().parse::<f64>(), Ok(v) if v.is_finite()),
         _ => false,
+    }
+}
+
+fn extract_sorted_eq_key(filter: &Filter) -> Option<(&str, reddb_types::CanonicalKey)> {
+    match filter {
+        Filter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value,
+        } => {
+            super::super::index_store::value_to_sorted_key(value).map(|key| (column.as_str(), key))
+        }
+        Filter::And(left, right) => {
+            extract_sorted_eq_key(left).or_else(|| extract_sorted_eq_key(right))
+        }
+        _ => None,
     }
 }
 
@@ -5319,6 +5335,12 @@ fn try_execute_indexed_document_projection(
         Some(ids) => Some(ids),
         None => try_sorted_index_lookup(lookup_filter, &query.table, idx_store, None)?,
     };
+    if sorted_res.is_none() {
+        if let Some((col, key)) = extract_sorted_eq_key(lookup_filter) {
+            sorted_res =
+                idx_store.sorted_in_candidates(&query.table, col, vec![key], usize::MAX, None)?;
+        }
+    }
     let equality_index = std::cell::OnceCell::new();
     let has_equality_index = || match filter {
         Filter::In {
@@ -7790,7 +7812,7 @@ mod tests {
         let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
             panic!("table query");
         };
-        let collect_names = |rows: &[UnifiedRecord]| {
+        let collect_names = |rows: &[super::UnifiedRecord]| {
             let mut names: Vec<String> = rows
                 .iter()
                 .map(|r| match r.get("name") {
