@@ -499,6 +499,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         ops_cluster_voters,
     ),
     RouteEntry::with_aliases(
+        "ops.cluster.placement.advice",
+        RouteMethod::Get,
+        "/cluster/placement/advice",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/placement/advice"),
+        ops_cluster_placement_advice,
+    ),
+    RouteEntry::with_aliases(
         "ops.deployment.profiles",
         RouteMethod::Get,
         "/deployment/profiles",
@@ -1893,6 +1900,40 @@ fn ops_cluster_voters(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<H
     ))
 }
 
+fn ops_cluster_placement_advice(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let collection_filter = req
+        .query
+        .get("collection")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let payload = coord.build_placement_advice_json(collection_filter, now_ms);
+    match serde_json::to_vec(&payload) {
+        Ok(bytes) => Some(HttpResponse {
+            status: 200,
+            body: bytes.into(),
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+        }),
+        Err(err) => Some(json_error(
+            500,
+            format!("failed to serialize placement advice JSON: {err}"),
+        )),
+    }
+}
+
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let profile = req
         .query
@@ -2041,6 +2082,244 @@ fn ops_ready_serverless_repair(
 
 fn ops_capabilities(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_capabilities())
+}
+
+#[cfg(test)]
+mod placement_advice_route_tests {
+    use super::{RouteAudience, RouteAuth, RouteMethod, RouteMiddleware, RouteStability};
+    use crate::auth::enforcement_mode::PolicyEnforcementMode;
+    use crate::auth::policies::Policy;
+    use crate::auth::store::PrincipalRef;
+    use crate::auth::{AuthConfig, AuthStore, Role, UserId};
+    use crate::server::transport::HttpRequest;
+    use crate::server::RedDBServer;
+    use crate::RedDBRuntime;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn send(
+        server: &RedDBServer,
+        method: &str,
+        path: &str,
+        query: BTreeMap<String, String>,
+        token: Option<&str>,
+    ) -> (u16, &'static str, Vec<u8>) {
+        let mut headers = BTreeMap::new();
+        if let Some(token) = token {
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        }
+        let response = server.route(HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query,
+            headers,
+            body: Vec::new(),
+        });
+        (
+            response.status,
+            response.content_type,
+            response.body.to_vec(),
+        )
+    }
+
+    fn parse_json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).expect("response body must be valid JSON")
+    }
+
+    #[test]
+    fn placement_advice_route_registered_with_canonical_alias_and_ops_read_cluster_auth() {
+        let catalog = crate::server::routes::discovered_route_catalog();
+        let spec = catalog
+            .command("ops.cluster.placement.advice")
+            .expect("ops.cluster.placement.advice must be registered in route catalog");
+        assert_eq!(spec.method, RouteMethod::Get);
+        assert_eq!(spec.pattern, "/cluster/placement/advice");
+        assert_eq!(spec.family, "ops");
+        assert_eq!(spec.audience, RouteAudience::Operator);
+        assert_eq!(spec.auth, RouteAuth::OpsCapability("ops:read:cluster"));
+        assert_eq!(spec.stability, RouteStability::Stable);
+        assert!(
+            spec.middlewares
+                .contains(&RouteMiddleware::OpsPolicy("ops:read:cluster")),
+            "placement advice route must enforce OpsPolicy(\"ops:read:cluster\")"
+        );
+        assert!(
+            spec.aliases.iter().any(|alias| {
+                alias.method == RouteMethod::Get
+                    && alias.pattern == "/v1/ops/cluster/placement/advice"
+            }),
+            "canonical /v1/ops/cluster/placement/advice GET alias must be registered"
+        );
+        assert_eq!(
+            catalog
+                .resolve_alias(RouteMethod::Get, "/v1/ops/cluster/placement/advice")
+                .as_deref(),
+            Some("/cluster/placement/advice")
+        );
+    }
+
+    #[test]
+    fn placement_advice_standalone_returns_503_and_rejects_post_with_405() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let server = RedDBServer::new(runtime);
+
+        for path in [
+            "/v1/ops/cluster/placement/advice",
+            "/cluster/placement/advice",
+        ] {
+            let (status, content_type, body) = send(&server, "GET", path, BTreeMap::new(), None);
+            assert_eq!(status, 503, "standalone GET {path} must return 503");
+            assert_eq!(content_type, "application/json");
+            let json = parse_json(&body);
+            assert_eq!(json.get("ok"), Some(&serde_json::Value::Bool(false)));
+            assert_eq!(
+                json.get("code").and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let mut query = BTreeMap::new();
+            query.insert("collection".to_string(), "orders".to_string());
+            let (filtered_status, _, filtered_body) = send(&server, "GET", path, query, None);
+            assert_eq!(filtered_status, 503);
+            assert_eq!(
+                parse_json(&filtered_body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+
+            let (post_status, _, _) = send(&server, "POST", path, BTreeMap::new(), None);
+            assert_eq!(post_status, 405, "POST {path} must return 405");
+        }
+    }
+
+    #[test]
+    fn placement_advice_enforces_auth_and_ops_read_cluster_capability() {
+        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
+        let auth = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        auth.create_user("no_cap", "pw", Role::Read)
+            .expect("create no_cap user");
+        auth.create_user("wrong_resource", "pw", Role::Read)
+            .expect("create wrong_resource user");
+        auth.create_user("advice_reader", "pw", Role::Read)
+            .expect("create advice_reader user");
+
+        let wrong_resource_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_status_only","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-status"]}]}"#,
+        )
+        .expect("parse wrong_resource policy");
+        auth.put_policy(wrong_resource_policy)
+            .expect("install wrong_resource policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("wrong_resource")),
+            "p_cluster_status_only",
+        )
+        .expect("attach wrong_resource policy");
+
+        let advice_policy = Policy::from_json_str(
+            r#"{"id":"p_cluster_advice_read","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-advice"]}]}"#,
+        )
+        .expect("parse advice policy");
+        auth.put_policy(advice_policy)
+            .expect("install advice policy");
+        auth.attach_policy(
+            PrincipalRef::User(UserId::platform("advice_reader")),
+            "p_cluster_advice_read",
+        )
+        .expect("attach advice policy");
+
+        auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
+        runtime.set_auth_store(Arc::clone(&auth));
+        let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
+
+        let no_cap_token = auth
+            .authenticate("no_cap", "pw")
+            .expect("login no_cap")
+            .token;
+        let wrong_resource_token = auth
+            .authenticate("wrong_resource", "pw")
+            .expect("login wrong_resource")
+            .token;
+        let advice_reader_token = auth
+            .authenticate("advice_reader", "pw")
+            .expect("login advice_reader")
+            .token;
+
+        for path in [
+            "/v1/ops/cluster/placement/advice",
+            "/cluster/placement/advice",
+        ] {
+            let (anon_status, _, _) = send(&server, "GET", path, BTreeMap::new(), None);
+            assert_eq!(anon_status, 401, "anonymous GET {path} must return 401");
+
+            let (invalid_status, _, _) =
+                send(&server, "GET", path, BTreeMap::new(), Some("invalid-token"));
+            assert_eq!(
+                invalid_status, 401,
+                "invalid bearer GET {path} must return 401"
+            );
+
+            let (no_cap_status, _, no_cap_body) =
+                send(&server, "GET", path, BTreeMap::new(), Some(&no_cap_token));
+            assert_eq!(
+                no_cap_status, 403,
+                "caller without ops:read:cluster on {path} must return 403"
+            );
+            let deny_json = parse_json(&no_cap_body);
+            assert_eq!(
+                deny_json.get("action").and_then(serde_json::Value::as_str),
+                Some("ops:read:cluster")
+            );
+            assert_eq!(
+                deny_json
+                    .get("resource")
+                    .and_then(|r| r.get("kind"))
+                    .and_then(serde_json::Value::as_str),
+                Some("ops")
+            );
+            assert_eq!(
+                deny_json
+                    .get("resource")
+                    .and_then(|r| r.get("name"))
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster-placement-advice")
+            );
+
+            let (wrong_res_status, _, _) = send(
+                &server,
+                "GET",
+                path,
+                BTreeMap::new(),
+                Some(&wrong_resource_token),
+            );
+            assert_eq!(
+                wrong_res_status, 403,
+                "caller with only ops:cluster-status on {path} must return 403"
+            );
+
+            let (allowed_status, _, allowed_body) = send(
+                &server,
+                "GET",
+                path,
+                BTreeMap::new(),
+                Some(&advice_reader_token),
+            );
+            assert_eq!(
+                allowed_status, 503,
+                "caller with ops:read:cluster on ops:cluster-placement-advice must pass auth and hit standalone 503 on {path}"
+            );
+            assert_eq!(
+                parse_json(&allowed_body)
+                    .get("code")
+                    .and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+    }
 }
 
 #[cfg(test)]
