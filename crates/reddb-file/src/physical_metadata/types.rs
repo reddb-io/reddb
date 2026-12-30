@@ -289,6 +289,8 @@ pub struct PhysicalSubscriptionDescriptor {
     pub name: String,
     pub source: String,
     pub target_queue: String,
+    /// Optional destination model (`"queue"` or `"stream"`); omitted on older sidecars -> queue.
+    pub target_kind: Option<String>,
     pub ops_filter: Vec<String>,
     pub where_filter: Option<String>,
     pub redact_fields: Vec<String>,
@@ -417,6 +419,23 @@ pub struct PhysicalCollectionContract {
     /// safety.
     pub graph_contract: Option<PhysicalGraphContract>,
     pub ai_policy: Option<PhysicalAiPolicy>,
+    /// Durable stream configuration (ADR 0090). Omitted on older sidecars —
+    /// decode defaults to `None` (single partition, delete cleanup).
+    pub stream_config: Option<PhysicalStreamConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalStreamConfig {
+    pub partitions: u32,
+    #[serde(default)]
+    pub max_events: Option<u64>,
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub cleanup_policy: String,
+    #[serde(default)]
+    pub dedup_window_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

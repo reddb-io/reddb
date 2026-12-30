@@ -507,6 +507,13 @@ fn finalize_replicated_queue_meta_delete(
             .store()
             .delete("red.queue.meta", EntityId::new(entity_id));
         runtime.queue_hot_index().invalidate_all();
+    } else if operation == ChangeOperation::Delete && collection == "red.stream.meta" {
+        let _ = runtime
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .delete("red.stream.meta", EntityId::new(entity_id));
     }
 }
 

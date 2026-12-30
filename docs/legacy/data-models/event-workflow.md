@@ -52,21 +52,21 @@ across transports — switching wires does not change worker behavior.
 | `QUEUE PUSH ... DELAY` / `AVAILABLE AT`             |  ✅  |   ✅    |  ✅  |      ✅       |
 | `QUEUE NACK ... WITH DELAY` (per-failure override)  |  ✅  |   ✅    |  ✅  |      ✅       |
 | `QUEUE MOVE` / `SELECT ... FROM QUEUE` (inspection) |  ✅  |   ✅    |  ✅  |      ✅       |
-| `CREATE COLLECTION ... KIND stream` (`INSERT`, `SELECT`, `SET RETENTION`) | ✅ | ✅ | ✅ | ✅ |
-| Durable stream primitive (in-process offset `StreamRegistry` API) | — | — | — | — |
-| Dedicated offset verbs (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`) | 🟡 | 🟡 | 🟡 | 🟡 |
+| `CREATE COLLECTION ... KIND stream` / `CREATE STREAM` (`INSERT`, `SELECT`, `SET RETENTION`) | ✅ | ✅ | ✅ | ✅ |
+| Dedicated stream verbs (`STREAM APPEND`, `STREAM READ [WAIT]`, `COMMIT OFFSET`, `SEEK`, `GROUP`, `TRIM`) | ✅ | ✅ | ✅ | ✅ |
+| Express binary streaming (`StreamAppend`, `StreamFetch`, `StreamCommitOffset`, push `StreamSubscribe`) | — | ✅ | — | — |
+| Transactional CDC to durable stream (`WITH EVENTS ... TARGET STREAM <name>`) | ✅ | ✅ | ✅ | ✅ |
 | Ephemeral notification (RedDB-native API)           |  ✅  |   ✅    |  ✅  |      ✅       |
 | Ephemeral notification via `LISTEN` / `NOTIFY`      |  —   |    —    |  —   |      ✅       |
 
 Legend: ✅ shipped · 🟡 deferred behind a later slice of PRD #718 · — not
 applicable on that transport.
 
-`CollectionModel::Stream` (`CREATE COLLECTION <name> KIND stream`, with automatic
-timestamps, `append_only` enforcement, `SET RETENTION`, and `red.collections`
-visibility) ships under ADR 0087 across all SQL-capable transports. The
-per-consumer offset primitive (`StreamRegistry`) landed in-process under issue
-#721; dedicated offset-oriented SQL verbs (`CREATE STREAM`, `STREAM APPEND`,
-`STREAM READ FROM`) remain a planned follow-up slice.
+`CollectionModel::Stream` (`CREATE STREAM` and `CREATE COLLECTION <name> KIND stream`)
+ships as a WAL-persisted, multi-partition durable stream engine under ADR 0087 and
+ADR 0090 across all SQL-capable transports, with parser-bypass binary opcodes and
+credit-based push subscriptions over RedWire. See [Streams](streams.md) for the
+full SQL, CDC, introspection, and RedWire binary reference.
 
 PG-wire `LISTEN` / `NOTIFY` translates onto the ephemeral notification
 primitive — see [PG-like LISTEN / NOTIFY compatibility](notifications.md#pg-like-listen--notify-compatibility)

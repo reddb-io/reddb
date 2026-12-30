@@ -1,21 +1,21 @@
 use crate::ast::{
-    AlterMetricQuery, AlterQueueQuery, AlterTableQuery, AlterUserStmt, ApplyMigrationQuery,
-    AskQuery, BinOp, CompareOp, ConfigCommand, CopyFormat, CopyFromQuery, CreateCollectionQuery,
-    CreateForeignTableQuery, CreateIndexQuery, CreateMetricQuery, CreateMigrationQuery,
-    CreatePolicyQuery, CreateQueueQuery, CreateSchemaQuery, CreateSequenceQuery, CreateServerQuery,
-    CreateSloQuery, CreateTableQuery, CreateTimeSeriesQuery, CreateTreeQuery, CreateUserStmt,
-    CreateVcsRefQuery, CreateVectorQuery, CreateViewQuery, DeleteQuery, DropCollectionQuery,
-    DropDocumentQuery, DropForeignTableQuery, DropForkQuery, DropGraphQuery, DropIndexQuery,
-    DropKvQuery, DropPolicyQuery, DropQueueQuery, DropSchemaQuery, DropSequenceQuery,
-    DropServerQuery, DropTableQuery, DropTimeSeriesQuery, DropTreeQuery, DropVcsRefQuery,
-    DropVectorQuery, DropViewQuery, EventsBackfillQuery, ExplainAlterQuery, ExplainMigrationQuery,
-    ExplainQuery, Expr, FieldRef, Filter, ForeignColumnDef, ForkStoreQuery, GrantStmt,
-    GraphCommand, GraphQuery, HybridQuery, InsertQuery, IsolationLevel, JoinQuery, KvCommand,
-    MaintenanceCommand, PathQuery, PolicyAction, ProbabilisticCommand, PromoteForkQuery, QueryExpr,
-    QueueCommand, QueueSelectQuery, RankOfQuery, RankRangeQuery, RefreshMaterializedViewQuery,
-    RevokeStmt, RollbackMigrationQuery, SearchCommand, Span, TableQuery, TreeCommand,
-    TruncateQuery, TxnControl, UpdateQuery, VcsCommand, VcsConflictResolution, VcsRefKind,
-    VcsResetMode, VectorQuery,
+    AlterMetricQuery, AlterQueueQuery, AlterStreamQuery, AlterTableQuery, AlterUserStmt,
+    ApplyMigrationQuery, AskQuery, BinOp, CompareOp, ConfigCommand, CopyFormat, CopyFromQuery,
+    CreateCollectionQuery, CreateForeignTableQuery, CreateIndexQuery, CreateMetricQuery,
+    CreateMigrationQuery, CreatePolicyQuery, CreateQueueQuery, CreateSchemaQuery,
+    CreateSequenceQuery, CreateServerQuery, CreateSloQuery, CreateStreamQuery, CreateTableQuery,
+    CreateTimeSeriesQuery, CreateTreeQuery, CreateUserStmt, CreateVcsRefQuery, CreateVectorQuery,
+    CreateViewQuery, DeleteQuery, DropCollectionQuery, DropDocumentQuery, DropForeignTableQuery,
+    DropForkQuery, DropGraphQuery, DropIndexQuery, DropKvQuery, DropPolicyQuery, DropQueueQuery,
+    DropSchemaQuery, DropSequenceQuery, DropServerQuery, DropStreamQuery, DropTableQuery,
+    DropTimeSeriesQuery, DropTreeQuery, DropVcsRefQuery, DropVectorQuery, DropViewQuery,
+    EventsBackfillQuery, ExplainAlterQuery, ExplainMigrationQuery, ExplainQuery, Expr, FieldRef,
+    Filter, ForeignColumnDef, ForkStoreQuery, GrantStmt, GraphCommand, GraphQuery, HybridQuery,
+    InsertQuery, IsolationLevel, JoinQuery, KvCommand, MaintenanceCommand, PathQuery, PolicyAction,
+    ProbabilisticCommand, PromoteForkQuery, QueryExpr, QueueCommand, QueueSelectQuery, RankOfQuery,
+    RankRangeQuery, RefreshMaterializedViewQuery, RevokeStmt, RollbackMigrationQuery,
+    SearchCommand, Span, StreamCommand, TableQuery, TreeCommand, TruncateQuery, TxnControl,
+    UpdateQuery, VcsCommand, VcsConflictResolution, VcsRefKind, VcsResetMode, VectorQuery,
 };
 use crate::lexer::Token;
 use crate::parser::{ParseError, Parser, SafeTokenDisplay};
@@ -49,6 +49,7 @@ pub enum FrontendStatement {
     Ask(AskQuery),
     QueueSelect(QueueSelectQuery),
     QueueCommand(QueueCommand),
+    StreamCommand(StreamCommand),
     EventsBackfill(EventsBackfillQuery),
     EventsBackfillStatus { collection: String },
     TreeCommand(TreeCommand),
@@ -90,6 +91,9 @@ pub enum SqlCommand {
     CreateQueue(CreateQueueQuery),
     AlterQueue(AlterQueueQuery),
     DropQueue(DropQueueQuery),
+    CreateStream(CreateStreamQuery),
+    AlterStream(AlterStreamQuery),
+    DropStream(DropStreamQuery),
     CreateTree(CreateTreeQuery),
     DropTree(DropTreeQuery),
     Probabilistic(ProbabilisticCommand),
@@ -1510,6 +1514,9 @@ pub enum SqlSchemaCommand {
     CreateQueue(CreateQueueQuery),
     AlterQueue(AlterQueueQuery),
     DropQueue(DropQueueQuery),
+    CreateStream(CreateStreamQuery),
+    AlterStream(AlterStreamQuery),
+    DropStream(DropStreamQuery),
     CreateTree(CreateTreeQuery),
     DropTree(DropTreeQuery),
     Probabilistic(ProbabilisticCommand),
@@ -1656,6 +1663,15 @@ impl SqlStatement {
             SqlStatement::Schema(SqlSchemaCommand::DropQueue(query)) => {
                 SqlCommand::DropQueue(query)
             }
+            SqlStatement::Schema(SqlSchemaCommand::CreateStream(query)) => {
+                SqlCommand::CreateStream(query)
+            }
+            SqlStatement::Schema(SqlSchemaCommand::AlterStream(query)) => {
+                SqlCommand::AlterStream(query)
+            }
+            SqlStatement::Schema(SqlSchemaCommand::DropStream(query)) => {
+                SqlCommand::DropStream(query)
+            }
             SqlStatement::Schema(SqlSchemaCommand::CreateTree(query)) => {
                 SqlCommand::CreateTree(query)
             }
@@ -1755,6 +1771,7 @@ impl FrontendStatement {
             FrontendStatement::Ask(query) => QueryExpr::Ask(query),
             FrontendStatement::QueueSelect(query) => QueryExpr::QueueSelect(query),
             FrontendStatement::QueueCommand(command) => QueryExpr::QueueCommand(command),
+            FrontendStatement::StreamCommand(command) => QueryExpr::StreamCommand(command),
             FrontendStatement::EventsBackfill(query) => QueryExpr::EventsBackfill(query),
             FrontendStatement::EventsBackfillStatus { collection } => {
                 QueryExpr::EventsBackfillStatus { collection }
@@ -1834,6 +1851,9 @@ impl SqlCommand {
             SqlCommand::CreateQueue(query) => QueryExpr::CreateQueue(query),
             SqlCommand::AlterQueue(query) => QueryExpr::AlterQueue(query),
             SqlCommand::DropQueue(query) => QueryExpr::DropQueue(query),
+            SqlCommand::CreateStream(query) => QueryExpr::CreateStream(query),
+            SqlCommand::AlterStream(query) => QueryExpr::AlterStream(query),
+            SqlCommand::DropStream(query) => QueryExpr::DropStream(query),
             SqlCommand::CreateTree(query) => QueryExpr::CreateTree(query),
             SqlCommand::DropTree(query) => QueryExpr::DropTree(query),
             SqlCommand::Probabilistic(command) => QueryExpr::ProbabilisticCommand(command),
@@ -1953,6 +1973,15 @@ impl SqlCommand {
             }
             SqlCommand::DropQueue(query) => {
                 SqlStatement::Schema(SqlSchemaCommand::DropQueue(query))
+            }
+            SqlCommand::CreateStream(query) => {
+                SqlStatement::Schema(SqlSchemaCommand::CreateStream(query))
+            }
+            SqlCommand::AlterStream(query) => {
+                SqlStatement::Schema(SqlSchemaCommand::AlterStream(query))
+            }
+            SqlCommand::DropStream(query) => {
+                SqlStatement::Schema(SqlSchemaCommand::DropStream(query))
             }
             SqlCommand::CreateTree(query) => {
                 SqlStatement::Schema(SqlSchemaCommand::CreateTree(query))
@@ -2520,6 +2549,17 @@ impl<'a> Parser<'a> {
                     self.position(),
                 )),
             },
+            Token::Ident(name) if name.eq_ignore_ascii_case("STREAM") => {
+                match self.parse_stream_command()? {
+                    QueryExpr::StreamCommand(command) => {
+                        Ok(FrontendStatement::StreamCommand(command))
+                    }
+                    other => Err(ParseError::new(
+                        format!("internal: STREAM produced unexpected query kind {other:?}"),
+                        self.position(),
+                    )),
+                }
+            }
             Token::Ident(name) if name.eq_ignore_ascii_case("EVENTS") => {
                 match self.parse_events_command()? {
                     QueryExpr::Table(query) => Ok(FrontendStatement::Sql(SqlStatement::Query(
@@ -3299,6 +3339,14 @@ impl<'a> Parser<'a> {
                     self.position(),
                 )),
             }
+        } else if self.consume_ident_ci("STREAM")? {
+            match self.parse_create_stream_body()? {
+                QueryExpr::CreateStream(query) => Ok(SqlCommand::CreateStream(query)),
+                other => Err(ParseError::new(
+                    format!("internal: CREATE STREAM produced unexpected kind {other:?}"),
+                    self.position(),
+                )),
+            }
         } else if self.check(&Token::Tree) {
             self.advance()?;
             match self.parse_create_tree_body()? {
@@ -3712,6 +3760,8 @@ impl<'a> Parser<'a> {
                     Some(CollectionModel::KV)
                 } else if self.consume(&Token::Queue)? {
                     Some(CollectionModel::Queue)
+                } else if self.consume_ident_ci("STREAM")? {
+                    Some(CollectionModel::Stream)
                 } else if self.consume(&Token::Collection)? {
                     None
                 } else {
@@ -3725,6 +3775,7 @@ impl<'a> Parser<'a> {
                             "METRICS",
                             "KV",
                             "QUEUE",
+                            "STREAM",
                             "COLLECTION",
                         ],
                         self.peek(),
@@ -3914,6 +3965,14 @@ impl<'a> Parser<'a> {
                             self.position(),
                         )),
                     }
+                } else if self.consume_ident_ci("STREAM")? {
+                    match self.parse_drop_stream_body()? {
+                        QueryExpr::DropStream(query) => Ok(SqlCommand::DropStream(query)),
+                        other => Err(ParseError::new(
+                            format!("internal: DROP STREAM produced unexpected kind {other:?}"),
+                            self.position(),
+                        )),
+                    }
                 } else if self.check(&Token::Tree) {
                     self.advance()?;
                     match self.parse_drop_tree_body()? {
@@ -4040,6 +4099,16 @@ impl<'a> Parser<'a> {
                         QueryExpr::AlterQueue(query) => Ok(SqlCommand::AlterQueue(query)),
                         other => Err(ParseError::new(
                             format!("internal: ALTER QUEUE produced unexpected kind {other:?}"),
+                            self.position(),
+                        )),
+                    }
+                } else if matches!(next, Token::Ident(ref s) if s.eq_ignore_ascii_case("STREAM")) {
+                    self.advance()?; // consume ALTER
+                    self.advance()?; // consume STREAM
+                    match self.parse_alter_stream_body()? {
+                        QueryExpr::AlterStream(query) => Ok(SqlCommand::AlterStream(query)),
+                        other => Err(ParseError::new(
+                            format!("internal: ALTER STREAM produced unexpected kind {other:?}"),
                             self.position(),
                         )),
                     }
@@ -4384,6 +4453,30 @@ impl<'a> Parser<'a> {
                     // targets and other auto-created queues are
                     // hidden via the `internal = false` filter.
                     let mut query = TableQuery::new("red.queues");
+                    let include_internal = if self.consume_ident_ci("INCLUDING")? {
+                        if !self.consume_ident_ci("INTERNAL")? {
+                            return Err(ParseError::expected(
+                                vec!["INTERNAL"],
+                                self.peek(),
+                                self.position(),
+                            ));
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    self.parse_table_clauses(&mut query)?;
+                    if !include_internal {
+                        let hide_internal = Filter::Compare {
+                            field: FieldRef::column("", "internal"),
+                            op: CompareOp::Eq,
+                            value: Value::Boolean(false),
+                        };
+                        add_table_filter(&mut query, hide_internal);
+                    }
+                    Ok(SqlCommand::Select(query))
+                } else if self.consume_ident_ci("STREAMS")? {
+                    let mut query = TableQuery::new("red.streams");
                     let include_internal = if self.consume_ident_ci("INCLUDING")? {
                         if !self.consume_ident_ci("INTERNAL")? {
                             return Err(ParseError::expected(

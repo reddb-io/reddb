@@ -242,6 +242,7 @@ pub(super) fn ensure_graph_insert_contract(
         analytical_storage: None,
 
         ai_policy: None,
+        stream_config: None,
     })
     .map(|_| ())
     .map_err(|err| RedDBError::Internal(err.to_string()))

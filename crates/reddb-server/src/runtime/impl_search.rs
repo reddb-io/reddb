@@ -5224,6 +5224,7 @@ fn ask_audit_collection_contract() -> crate::physical::CollectionContract {
         analytical_storage: None,
 
         ai_policy: None,
+        stream_config: None,
     }
 }
 

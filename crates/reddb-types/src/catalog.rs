@@ -282,12 +282,107 @@ impl SubscriptionOperation {
     }
 }
 
+/// Default partition count for a new durable stream (ADR 0090).
+pub const STREAM_PARTITIONS_DEFAULT: u32 = 1;
+
+/// Maximum partition count allowed on a single durable stream (ADR 0090).
+pub const STREAM_PARTITIONS_MAX: u32 = 1024;
+
+/// Retention / compaction cleanup strategy for a durable stream (ADR 0090).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StreamCleanupPolicy {
+    /// Drop oldest records once time, event-count, or byte-size retention limits are exceeded.
+    #[default]
+    Delete,
+    /// Retain the latest record per non-null key while discarding superseded records.
+    Compact,
+    /// Apply both retention trimming and key compaction.
+    CompactDelete,
+}
+
+impl StreamCleanupPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Compact => "compact",
+            Self::CompactDelete => "compact_delete",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "delete" => Some(Self::Delete),
+            "compact" => Some(Self::Compact),
+            "compact_delete" | "compact,delete" | "delete,compact" | "compact+delete" => {
+                Some(Self::CompactDelete)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Durable configuration for a `CollectionModel::Stream` collection (ADR 0090).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConfig {
+    /// Number of ordered partitions (`1..=STREAM_PARTITIONS_MAX`).
+    pub partitions: u32,
+    /// Optional per-partition maximum retained event count.
+    pub max_events: Option<u64>,
+    /// Optional per-partition maximum retained byte budget.
+    pub max_bytes: Option<u64>,
+    /// Retention / log-compaction policy.
+    pub cleanup_policy: StreamCleanupPolicy,
+    /// Optional producer idempotency deduplication window in milliseconds.
+    pub dedup_window_ms: Option<u64>,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            partitions: STREAM_PARTITIONS_DEFAULT,
+            max_events: None,
+            max_bytes: None,
+            cleanup_policy: StreamCleanupPolicy::Delete,
+            dedup_window_ms: None,
+        }
+    }
+}
+
+/// Destination collection model for a `WITH EVENTS` CDC subscription (ADR 0015 / ADR 0090).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SubscriptionTargetKind {
+    #[default]
+    Queue,
+    Stream,
+}
+
+impl SubscriptionTargetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Stream => "stream",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "queue" => Some(Self::Queue),
+            "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionDescriptor {
     /// Logical name for this subscription. Empty string for legacy unnamed subscriptions.
     pub name: String,
     pub source: String,
     pub target_queue: String,
+    /// Whether `target_queue` names a queue (default) or a durable stream (ADR 0090).
+    pub target_kind: SubscriptionTargetKind,
     pub ops_filter: Vec<SubscriptionOperation>,
     pub where_filter: Option<String>,
     pub redact_fields: Vec<String>,
@@ -1022,6 +1117,7 @@ mod tests {
             name: "audit".to_string(),
             source: "orders".to_string(),
             target_queue: "events".to_string(),
+            target_kind: SubscriptionTargetKind::Queue,
             ops_filter: vec![SubscriptionOperation::Insert, SubscriptionOperation::Delete],
             where_filter: Some("amount > 0".to_string()),
             redact_fields: vec!["secret".to_string()],
