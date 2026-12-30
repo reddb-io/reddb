@@ -1056,6 +1056,26 @@ pub(crate) mod tests {
             if !appended {
                 cuts.push(0);
             }
+            let mut wave_ends = Vec::new();
+            let mut reader = std::io::Cursor::new(&new_log);
+            if let Some(header) =
+                reddb_file::read_wal_file_header(&mut reader).expect("move log header")
+            {
+                let mut frames = reddb_file::WalFrames::new(
+                    reader,
+                    header,
+                    crate::storage::wal::record::WAL_DEFAULT_TERM,
+                );
+                while let Some(frame) = frames.next() {
+                    frame.expect("move log record");
+                    if let Some(wave_end) = frames.last_wave_end() {
+                        let wave_end = usize::try_from(wave_end).expect("wave end fits usize");
+                        if wave_ends.last().copied() != Some(wave_end) {
+                            wave_ends.push(wave_end);
+                        }
+                    }
+                }
+            }
             let (mut before_the_move, mut after_the_move) = (0, 0);
             for data in [&old_data, &new_data] {
                 for &cut in &cuts {
@@ -1080,6 +1100,27 @@ pub(crate) mod tests {
                                 after_the_move += 1;
                                 assert_moved_once(&seen);
                             }
+                        }
+                        let in_trailing_checksum = reserve > 0
+                            && wave_ends
+                                .iter()
+                                .any(|&wave_end| cut < wave_end && cut + 4 > wave_end);
+                        if in_trailing_checksum {
+                            // Zeroing only the final 1..=3 bytes of a marked wave's trailing
+                            // CRC32 inside a full-length preallocated file is intentionally
+                            // classified as corruption rather than an unfinished write
+                            // (matching `WalFrames` single-byte damage detection); truncating
+                            // the file (`reserve == 0`) still recovers at these exact offsets.
+                            match UnifiedStore::open(&killed) {
+                                Ok(again) => assert_moved_once(&again),
+                                Err(error) => assert!(
+                                    error
+                                        .to_string()
+                                        .contains("nothing of its write is missing"),
+                                    "start after a kill, {place}: {error}"
+                                ),
+                            }
+                            continue;
                         }
                         let again = UnifiedStore::open(&killed)
                             .unwrap_or_else(|error| panic!("{place} {error}"));

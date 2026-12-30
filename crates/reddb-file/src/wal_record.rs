@@ -3,6 +3,17 @@ use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
+/// Minimum logical sector granularity for `O_DIRECT | O_DSYNC` fresh-sector V4 WAL waves.
+pub const WAL_DIRECT_MIN_SECTOR_BYTES: usize = 512;
+/// Page/4Kn sector granularity and buffer alignment for `O_DIRECT | O_DSYNC` V4 WAL waves.
+pub const WAL_DIRECT_SECTOR_BYTES: usize = 4096;
+/// Encoded byte overhead of a [`MainWalRecordType::Padding`] frame:
+/// 1 (tag) + 8 (term) + 8 (ownership_epoch) + 4 (pad_len) + 4 (crc32).
+pub const WAL_PADDING_FRAME_OVERHEAD_BYTES: usize = 25;
+/// Non-zero fill pattern inside [`MainWalRecordType::Padding`] frames so
+/// `wal_waves::zero_blocks_in` continues to distinguish written padding from
+/// unwritten pre-zeroed disk blocks on a power cut.
+pub const WAL_PADDING_FILL_BYTE: u8 = 0xAA;
 const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
     1024 * 1024
 } else {
@@ -24,6 +35,8 @@ pub enum MainWalRecordType {
     VectorInsert = 9,
     ProbabilisticDelta = 10,
     PageOwnership = 11,
+    /// Non-zero CRC-protected sector alignment padding inside V4 WAL waves.
+    Padding = 12,
 }
 
 impl MainWalRecordType {
@@ -40,6 +53,7 @@ impl MainWalRecordType {
             9 => Some(Self::VectorInsert),
             10 => Some(Self::ProbabilisticDelta),
             11 => Some(Self::PageOwnership),
+            12 => Some(Self::Padding),
             _ => None,
         }
     }
@@ -105,6 +119,9 @@ pub enum MainWalRecordFrame {
     Checkpoint {
         lsn: u64,
     },
+    Padding {
+        len: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -149,6 +166,9 @@ pub enum MainWalRecordFrameRef<'a> {
     },
     Checkpoint {
         lsn: u64,
+    },
+    Padding {
+        len: u32,
     },
 }
 
@@ -212,6 +232,7 @@ impl<'a> From<&'a MainWalRecordFrame> for MainWalRecordFrameRef<'a> {
             MainWalRecordFrame::Checkpoint { lsn } => {
                 MainWalRecordFrameRef::Checkpoint { lsn: *lsn }
             }
+            MainWalRecordFrame::Padding { len } => MainWalRecordFrameRef::Padding { len: *len },
         }
     }
 }
@@ -493,8 +514,70 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
             write_type_and_authority(out, MainWalRecordType::Checkpoint, authority);
             out.extend_from_slice(&lsn.to_le_bytes());
         }
+        MainWalRecordFrameRef::Padding { len } => {
+            write_type_and_authority(out, MainWalRecordType::Padding, authority);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.resize(out.len() + len as usize, WAL_PADDING_FILL_BYTE);
+        }
     }
     append_crc(out, start);
+    Ok(())
+}
+
+/// Compute the exact number of bytes to append after `end_offset` so the
+/// resulting WAL offset lands on a `sector_bytes` boundary using either zero
+/// bytes (already aligned) or a valid [`MainWalRecordType::Padding`] frame
+/// (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
+#[inline]
+pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> usize {
+    if sector_bytes <= WAL_PADDING_FRAME_OVERHEAD_BYTES {
+        return 0;
+    }
+    let sector = sector_bytes as u64;
+    let rem = (end_offset % sector) as usize;
+    if rem == 0 {
+        return 0;
+    }
+    let gap = sector_bytes - rem;
+    if gap >= WAL_PADDING_FRAME_OVERHEAD_BYTES {
+        gap
+    } else {
+        gap + sector_bytes
+    }
+}
+
+/// Compute the exact number of bytes to append after `end_offset` so the
+/// resulting WAL offset lands on a [`WAL_DIRECT_SECTOR_BYTES`] (4 KiB)
+/// boundary using either zero bytes (already aligned) or a valid
+/// [`MainWalRecordType::Padding`] frame (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
+#[inline]
+pub fn wal_padding_total_for_sector_alignment(end_offset: u64) -> usize {
+    wal_padding_total_for_alignment(end_offset, WAL_DIRECT_SECTOR_BYTES)
+}
+
+/// Append a CRC-protected non-zero [`MainWalRecordType::Padding`] frame whose
+/// encoded size equals `total_pad_bytes` (or no-op when `total_pad_bytes == 0`).
+pub fn append_wal_sector_padding_into(
+    total_pad_bytes: usize,
+    term: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    if total_pad_bytes == 0 {
+        return Ok(());
+    }
+    let payload_len = total_pad_bytes
+        .checked_sub(WAL_PADDING_FRAME_OVERHEAD_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WAL sector padding smaller than minimum frame overhead",
+            )
+        })?;
+    let len = u32::try_from(payload_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL sector padding overflow"))?;
+    let before = out.len();
+    encode_main_wal_record_frame_into(MainWalRecordFrameRef::Padding { len }, term, out)?;
+    debug_assert_eq!(out.len() - before, total_pad_bytes);
     Ok(())
 }
 
@@ -695,6 +778,18 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         MainWalRecordType::Checkpoint => MainWalRecordFrame::Checkpoint {
             lsn: read_u64_tracked(reader, &mut checksum)?,
         },
+        MainWalRecordType::Padding => {
+            let len = read_u32_tracked(reader, &mut checksum)?;
+            let mut remaining = len as usize;
+            let mut scratch = [0u8; 1024];
+            while remaining > 0 {
+                let take = remaining.min(scratch.len());
+                reader.read_exact(&mut scratch[..take])?;
+                checksum.update(&scratch[..take]);
+                remaining -= take;
+            }
+            MainWalRecordFrame::Padding { len }
+        }
     };
     let stored_crc = read_u32_untracked(reader)?;
     crate::bail_if!(
@@ -914,7 +1009,11 @@ mod tests {
             MainWalRecordType::from_u8(11),
             Some(MainWalRecordType::PageOwnership)
         );
-        assert_eq!(MainWalRecordType::from_u8(12), None);
+        assert_eq!(
+            MainWalRecordType::from_u8(12),
+            Some(MainWalRecordType::Padding)
+        );
+        assert_eq!(MainWalRecordType::from_u8(13), None);
     }
     #[test]
     fn main_wal_records_round_trip_current_format() {
@@ -1293,5 +1392,148 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wal_padding_sector_alignment_round_trips_and_covers_edge_gaps() {
+        let sector = WAL_DIRECT_SECTOR_BYTES as u64;
+        // Already sector-aligned -> zero padding required.
+        assert_eq!(wal_padding_total_for_sector_alignment(0), 0);
+        assert_eq!(wal_padding_total_for_sector_alignment(sector), 0);
+        assert_eq!(wal_padding_total_for_sector_alignment(sector * 5), 0);
+
+        // Edge gaps: header offset (8), exact minimum padding frame (4096 - 25 = 4071),
+        // and sub-header gap (4096 - 16 = 4080, which must spill cleanly into the next sector).
+        for end_offset in [
+            8u64,
+            100,
+            sector - (WAL_PADDING_FRAME_OVERHEAD_BYTES as u64),
+            sector - (WAL_PADDING_FRAME_OVERHEAD_BYTES as u64) + 1,
+            sector - 16,
+            sector - 1,
+            sector + 1,
+            sector * 3 + 4090,
+        ] {
+            let pad_total = wal_padding_total_for_sector_alignment(end_offset);
+            assert!(
+                pad_total >= WAL_PADDING_FRAME_OVERHEAD_BYTES,
+                "end_offset={end_offset} pad_total={pad_total}"
+            );
+            assert_eq!(
+                (end_offset + pad_total as u64) % sector,
+                0,
+                "end_offset={end_offset} + pad_total={pad_total} must land on 4 KiB boundary"
+            );
+
+            let mut buf = Vec::new();
+            append_wal_sector_padding_into(pad_total, 7, &mut buf).unwrap();
+            assert_eq!(buf.len(), pad_total);
+            // Every payload byte must be non-zero (`0xAA`) so zero-block torn-write
+            // detection never mistakes valid padding for an unwritten sector.
+            let payload_len = pad_total - WAL_PADDING_FRAME_OVERHEAD_BYTES;
+            let payload_start = 1 + 8 + 8 + 4;
+            assert!(
+                buf[payload_start..payload_start + payload_len]
+                    .iter()
+                    .all(|&b| b == WAL_PADDING_FILL_BYTE),
+                "padding payload must be filled with WAL_PADDING_FILL_BYTE"
+            );
+
+            let mut cursor = Cursor::new(&buf);
+            let (term, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(term, 7);
+            assert_eq!(
+                decoded,
+                MainWalRecordFrame::Padding {
+                    len: payload_len as u32
+                }
+            );
+            assert_eq!(cursor.position() as usize, pad_total);
+
+            // Corrupting a single padding payload byte must fail CRC verification.
+            if payload_len > 0 {
+                let mut corrupted = buf.clone();
+                corrupted[payload_start + payload_len / 2] ^= 0x01;
+                let err =
+                    decode_main_wal_record_frame(&mut Cursor::new(&corrupted), WAL_FILE_VERSION, 0)
+                        .expect_err("corrupted padding byte must fail CRC");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+
+        // WalFrames must transparently skip Padding inside V4 marked waves while
+        // preserving exact real-record replay and wave-mark integrity.
+        let mut wal = crate::encode_marked_wal_file_header().to_vec();
+        let wave0_start = wal.len() as u64;
+        wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
+        let rec1 = MainWalRecordFrame::Begin { tx_id: 11 };
+        let rec2 = MainWalRecordFrame::Commit { tx_id: 11 };
+        wal.extend_from_slice(&encode_main_wal_record_frame(&rec1, 1).unwrap());
+        wal.extend_from_slice(&encode_main_wal_record_frame(&rec2, 1).unwrap());
+        let pad0 = wal_padding_total_for_sector_alignment(wal.len() as u64);
+        append_wal_sector_padding_into(pad0, 1, &mut wal).unwrap();
+        crate::complete_wal_wave_mark(&mut wal[wave0_start as usize..], wave0_start).unwrap();
+        assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
+
+        let wave1_start = wal.len() as u64;
+        wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
+        let rec3 = MainWalRecordFrame::Begin { tx_id: 12 };
+        wal.extend_from_slice(&encode_main_wal_record_frame(&rec3, 2).unwrap());
+        let pad1 = wal_padding_total_for_sector_alignment(wal.len() as u64);
+        append_wal_sector_padding_into(pad1, 2, &mut wal).unwrap();
+        crate::complete_wal_wave_mark(&mut wal[wave1_start as usize..], wave1_start).unwrap();
+        assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
+        let logical_end = wal.len() as u64;
+        // Trailing pre-allocated zero tail as in a V4 WAL file.
+        wal.resize(wal.len() + 16_384, 0);
+
+        let header_bytes: [u8; crate::WAL_FILE_HEADER_BYTES] = wal[..crate::WAL_FILE_HEADER_BYTES]
+            .try_into()
+            .expect("header slice length");
+        let header =
+            crate::decode_wal_file_header(&header_bytes).expect("decode marked WAL header");
+        let mut cursor = Cursor::new(wal);
+        cursor.set_position(crate::WAL_FILE_HEADER_BYTES as u64);
+        let mut frames = crate::WalFrames::new(cursor, header, 0);
+        let mut decoded = Vec::new();
+        for item in frames.by_ref() {
+            let (_lsn, frame) = item.expect("read frame");
+            decoded.push(frame);
+        }
+        assert_eq!(decoded, vec![rec1.clone(), rec2.clone(), rec3]);
+        assert_eq!(frames.position(), logical_end);
+        assert_eq!(frames.records_end(), logical_end);
+
+        // A torn wave appended at `records_end()` after a sector-padded wave must
+        // report `UnexpectedEof` (recoverable torn tail) and preserve the padded
+        // wave's end as `records_end()` so truncation cuts before Wave 2's mark.
+        let mut torn = crate::encode_marked_wal_file_header().to_vec();
+        let w0 = torn.len() as u64;
+        torn.resize(torn.len() + crate::WAL_WAVE_MARK_BYTES, 0);
+        torn.extend_from_slice(&encode_main_wal_record_frame(&rec1, 1).unwrap());
+        let p0 = wal_padding_total_for_alignment(torn.len() as u64, WAL_DIRECT_MIN_SECTOR_BYTES);
+        append_wal_sector_padding_into(p0, 1, &mut torn).unwrap();
+        crate::complete_wal_wave_mark(&mut torn[w0 as usize..], w0).unwrap();
+        let w1 = torn.len() as u64;
+        assert_eq!(w1 % WAL_DIRECT_MIN_SECTOR_BYTES as u64, 0);
+        let mut partial_wave = vec![0u8; crate::WAL_WAVE_MARK_BYTES];
+        partial_wave.extend_from_slice(&encode_main_wal_record_frame(&rec2, 1).unwrap());
+        crate::complete_wal_wave_mark(&mut partial_wave, w1).unwrap();
+        torn.extend_from_slice(&partial_wave[..crate::WAL_WAVE_MARK_BYTES + 8]);
+        torn.resize(torn.len() + 4096, 0);
+
+        let mut cursor = Cursor::new(torn);
+        cursor.set_position(crate::WAL_FILE_HEADER_BYTES as u64);
+        let mut torn_frames = crate::WalFrames::new(cursor, header, 0);
+        let first = torn_frames.next().expect("wave 0 record").expect("ok");
+        assert_eq!(first.1, rec1);
+        let err = torn_frames
+            .next()
+            .expect("torn wave 1 error")
+            .expect_err("must report torn tail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(torn_frames.records_end(), w1);
     }
 }

@@ -1823,12 +1823,16 @@ async fn cross_range_write_transaction_rejected_explicitly() {
     let (k1, k2) = (c.key("ledger", "node-1", 1), c.key("ledger", "node-2", 1));
     c.on(0, move |rt| {
         must_sql(rt, "BEGIN");
-        let m = sql_err(
+        must_sql(
             rt,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10)"),
+        );
+        let second = sql_err(
+            rt,
+            &format!("INSERT INTO ledger (id, delta) VALUES ({k2}, -10)"),
         )
         .to_ascii_lowercase();
-        assert!(m.contains("unsupported") && m.contains("transaction"));
+        assert!(second.contains("cross-range") || second.contains("rejected"));
         assert!(sql_err(rt, "COMMIT")
             .to_ascii_lowercase()
             .contains("aborted"));
@@ -1837,8 +1841,9 @@ async fn cross_range_write_transaction_rejected_explicitly() {
         let m = sql_err(
             rt,
             &format!("INSERT INTO ledger (id, delta) VALUES ({k1}, 10), ({k2}, -10)"),
-        );
-        assert!(m.contains("cross-range write transaction spans") && m.contains("unsupported"));
+        )
+        .to_ascii_lowercase();
+        assert!(m.contains("cross-range") && m.contains("spans 2 ranges"));
         must_sql(rt, "ROLLBACK");
         assert_eq!(read_count_star(rt, "ledger"), 0);
     })
@@ -3758,6 +3763,10 @@ async fn every_write_reaches_all_rows_or_is_refused() {
         )
         .await;
         let (port, name, kept) = (c.nodes[index].http_port, table.clone(), rids[4]);
+        let (cross_k1, cross_k2) = (
+            keys_owned_by(&c.nodes[index].coordinator, &table, "node-1", 906, 1)[0],
+            keys_owned_by(&c.nodes[index].coordinator, &table, "node-2", 906, 1)[0],
+        );
         c.on(index, move |rt| {
             for (method, path, body) in direct_http_writes(&name, kept) {
                 let (s, _, txt) = http_request(port, method, &path, Some(body));
@@ -3767,11 +3776,11 @@ async fn every_write_reaches_all_rows_or_is_refused() {
             let r = pg.copy(&format!("COPY {name} (id, v) FROM STDIN"), "905\tx\n");
             assert!(r.is_err_and(|e| e.contains("POST /query")));
             pg.ok("BEGIN");
-            for id in 906..=909 {
-                assert!(pg
-                    .run(&format!("INSERT INTO {name} (id, v) VALUES ({id}, 'x')"))
-                    .is_err());
-            }
+            assert!(pg
+                .run(&format!(
+                    "INSERT INTO {name} (id, v) VALUES ({cross_k1}, 'x'), ({cross_k2}, 'x')"
+                ))
+                .is_err());
             pg.ok("ROLLBACK");
             pg.ok(&format!("INSERT INTO {name} (id, v) VALUES (30, 'd')"));
             let rows = ids_and_values(rt, &name);

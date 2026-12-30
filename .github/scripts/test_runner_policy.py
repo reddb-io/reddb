@@ -29,6 +29,16 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertEqual(cache['with'].get('save-if'), "${{ github.ref == 'refs/heads/main' }}")
                 self.assertNotIn('github.ref', cache.get('if', ''))
 
+    def test_pr_compilers_read_shared_cache_without_writing_private_copies(self):
+        suite = yaml.safe_load((ROOT / '.github/workflows/tests.yml').read_text())
+        mode = suite['env'].get('SCCACHE_GHA_RW_MODE')
+        self.assertEqual(mode, "${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}")
+        for key in ('build-unit', 'shards', 'extra'):
+            env = suite['jobs'][key]['env']
+            self.assertEqual(env['SCCACHE_GHA_ENABLED'], 'true')
+            self.assertEqual(env['RUSTC_WRAPPER'], 'sccache')
+            self.assertNotIn('SCCACHE_GHA_RW_MODE', env)
+
     def test_nightly_clippy_precedes_native_and_feature_tests(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         steps = ci['jobs']['quality']['steps']
@@ -61,6 +71,34 @@ class RunnerPolicy(unittest.TestCase):
         self.assertNotEqual(self.check_workflow(workflow, 'release.yml').returncode, 0)
         workflow['on']['push']['branches'] = ['**']
         self.assertNotEqual(self.check_workflow(workflow, 'changesets.yml').returncode, 0)
+
+    def test_manual_release_recovers_when_only_empty_changesets_remain(self):
+        job = yaml.safe_load((ROOT / '.github/workflows/changesets.yml').read_text())['jobs']['changesets']
+        steps = job['steps']
+        action = next(i for i, step in enumerate(steps) if step.get('id') == 'changesets')
+        publisher = steps[action]['with']['publish']
+        self.assertEqual(publisher, 'bash scripts/changesets-tag-release.sh')
+        recovery, = (step for step in steps[action + 1:] if step.get('run') == publisher)
+        self.assertEqual(recovery['env']['GH_TOKEN'], "${{ github.token }}")
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const [job, step] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+function recover(hasChangesets, pullRequestNumber, mode = 'pause', event = 'workflow_dispatch', ref = 'refs/heads/main') {
+  const ctx = {github: {event_name: event, ref}, vars: {AUTOMATIC_RELEASES: mode},
+               steps: {changesets: {outputs: {hasChangesets, pullRequestNumber}}}};
+  return vm.runInNewContext(job, ctx) && vm.runInNewContext(step, ctx);
+}
+assert.equal(recover('true', ''), true);
+assert.equal(recover('true', '', ''), true);
+assert.equal(recover('true', '4470'), false);
+assert.equal(recover('false', ''), false);
+assert.equal(recover('', ''), false);
+assert.equal(recover('true', '', 'on'), false);
+assert.equal(recover('true', '', 'pause', 'push'), false);
+assert.equal(recover('true', '', 'pause', 'workflow_dispatch', 'refs/heads/topic'), false);
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job['if'], recovery['if']]), text=True, check=True)
 
     def test_release_behaviour_is_an_isolated_ci_component(self):
         workflows = ROOT / '.github/workflows'
@@ -229,6 +267,34 @@ for (const trial of ['true', 'false']) {
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
 
+    @unittest.skipUnless(sys.platform == 'linux' and os.uname().machine == 'x86_64',
+                         'Exercise GNU ELF packaging on Linux x64')
+    def test_strip_preserves_linux_loader_metadata(self):
+        jobs = RELEASE['jobs']
+        native = next(s['run'] for s in jobs['build']['steps'] if s.get('name') == 'Strip (Linux native)')
+        addon = next(s['run'] for s in jobs['build-addon']['steps'] if s.get('name', '').startswith('Build Node addon'))
+        addon_strip, = (line for line in addon.splitlines() if line.strip().startswith('strip '))
+        target = 'x86_64-unknown-linux-gnu'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            release = root / 'target' / target / 'release'
+            release.mkdir(parents=True)
+            module = root / 'fixture.node'
+            for path in (release / 'red', release / 'red_client', module):
+                flags = ['-shared', '-fPIC'] if path == module else []
+                subprocess.run(['cc', *flags, '-Wl,-z,ibt,-z,relro,--build-id', '-x', 'c', '-', '-o', path],
+                               input='int main(void) { return 0; }', text=True, check=True)
+            subprocess.run(['bash', '-ec', native.replace('${{ matrix.target }}', target)], cwd=root, check=True)
+            subprocess.run(['bash', '-ec', addon_strip], cwd=root, env={**os.environ, 'OUT': str(module)}, check=True)
+            for path in (release / 'red', release / 'red_client', module):
+                with self.subTest(binary=path.name):
+                    headers = subprocess.check_output(['readelf', '-WlnS', path], text=True)
+                    self.assertIn('NT_GNU_PROPERTY_TYPE_0', headers)
+                    self.assertIn('GNU_RELRO', headers)
+                    self.assertNotIn('.symtab', headers)
+                    if path != module:
+                        subprocess.run([path], check=True)
+
     def test_trial_checks_both_server_copies_around_stripping(self):
         steps = RELEASE['jobs']['build']['steps']
         names = [step.get('name') for step in steps]
@@ -243,6 +309,114 @@ for (const trial of ['true', 'false']) {
             self.assertIn('cmp ', step['run'])
             self.assertIn('readelf ', step['run'])
             self.assertIn(' version', step['run'])
+
+    def test_native_dependency_cache_is_scoped_to_gnu_trial_servers(self):
+        job = RELEASE['jobs']['build']
+        cache, = (s for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
+        self.assertNotIn('cache-workspace-crates', cache['with'])
+        self.assertEqual(cache['with']['workspaces'].strip(), '. -> target')
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const [job, cache] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+for (const trial of ['true', 'false', '']) {
+  for (const part of ['server', 'ffi', '']) {
+    for (const target of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-pc-windows-msvc', 'aarch64-apple-darwin']) {
+      const ctx = {matrix:{target, part}, runner:{os:'Linux'}, needs:{plan:{outputs:{native_trial:trial}}}};
+      const render = text => text.replace(/\$\{\{([\s\S]*?)\}\}/g, (_, expr) => vm.runInNewContext(expr, ctx));
+      ctx.env = {CACHE_PGO_DEPS:render(job.env.CACHE_PGO_DEPS)};
+      const enabled = trial === 'true' && part === 'server' && target.endsWith('-linux-gnu');
+      assert.equal(ctx.env.CACHE_PGO_DEPS, String(enabled));
+      const normal = 'release-Linux-' + target + (part ? '-trial-' + part : '');
+      assert.equal(render(cache['shared-key']), enabled ? 'release-Linux-' + target + '-trial-pgo' : normal);
+      assert.equal(render(cache['cache-on-failure']), String(!enabled));
+    }
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job, cache['with']]), text=True, check=True)
+
+    def test_native_build_reuses_dependencies_but_retrains_and_rebuilds(self):
+        steps = RELEASE['jobs']['build']['steps']
+        build = next(s['run'] for s in steps if s.get('name') == 'Build')
+        cleanup = next(s for s in steps if 'discard profile-dependent' in s.get('name', ''))
+        self.assertEqual(cleanup['if'], "env.CACHE_PGO_DEPS == 'true' && needs.plan.outputs.archives == ''")
+        target = 'x86_64-unknown-linux-gnu'
+        fixture = r"""
+set -euo pipefail
+export RUNNER_TEMP="$PWD/temp" GITHUB_STEP_SUMMARY="$PWD/summary" NATIVE_CACHE_HIT=false
+mkdir -p temp sysroot/lib/rustlib
+printf '%s\n' '#!/bin/bash' 'cp "$4" "$3"' > sysroot/lib/rustlib/llvm-profdata
+chmod +x sysroot/lib/rustlib/llvm-profdata
+rustup() { :; }
+rustc() { echo "$PWD/sysroot"; }
+cargo() {
+  case "$*" in
+    *--bin\ red_client*|*reddb-io-ffi*) return 0 ;;
+  esac
+  bash fake-cargo "$@"
+}
+python3() {
+  if [[ "$1" == scripts/ci/pgo-train.py ]]; then
+    test -f "$2"
+    test "$5" == --require-profraw
+    test -z "$(ls -A "$4")"
+    echo "$RUN" > "$4/new.profraw"
+  else
+    test "$1" == .github/scripts/measure_pgo.py
+    test "$2" == cargo
+    shift 2
+    python "$METER" bash fake-cargo "$@"
+  fi
+}
+"""
+        fake_cargo = r"""
+set -euo pipefail
+if [[ "$1 $2 $3" == "build --locked --release" ]]; then
+  out="$CARGO_TARGET_DIR/$TARGET/release"
+  mkdir -p "$out"
+  fresh=false
+  if [[ -e "$out/dependency" ]]; then fresh=true; fi
+  touch "$out/dependency" "$out/red"
+else
+  test "$1 $2 $3 $4" == 'build --locked --profile release-pgo'
+  out="target/$TARGET/release-pgo"
+  test ! -f "$out/red"
+  mkdir -p "$out"
+  cp "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS##*-Cprofile-use=}" "$out/red"
+  fresh=false
+fi
+echo "{\"reason\":\"compiler-artifact\",\"fresh\":$fresh}"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'fake-cargo').write_text(fake_cargo, newline='\n')
+            for run, trial in [('cold', True), ('warm', True), ('ordinary', False)]:
+                script = build.replace('${{ matrix.part }}', 'server' if trial else '')
+                if trial:
+                    script += '\n' + cleanup['run']
+                script = script.replace('${{ matrix.target }}', target).replace('${{ matrix.asset_name }}', 'linux-x86_64')
+                subprocess.run(['bash', '-ec', fixture + script], cwd=root, check=True,
+                               env={**os.environ, 'TARGET': target, 'RUN': run, 'CACHE_PGO_DEPS': str(trial).lower(),
+                                    'METER': str(ROOT / '.github/scripts/measure_pgo.py')})
+                self.assertEqual((root / 'target' / target / 'release/red').read_text().strip(), run)
+                self.assertFalse((root / 'temp/pgo-data-linux-x86_64').exists())
+                self.assertFalse((root / 'temp/pgo-gen-target-linux-x86_64').exists())
+            summary = (root / 'summary').read_text()
+            self.assertEqual(summary.count('Instrumented build'), 2)
+            self.assertEqual(summary.count('Optimized build'), 2)
+            self.assertEqual(summary.count('reused 1, built 0'), 1)
+
+    def test_native_build_measurement_preserves_cargo_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'summary'
+            proc = subprocess.run([sys.executable, ROOT / '.github/scripts/measure_pgo.py',
+                                   sys.executable, '-c', 'raise SystemExit(101)'],
+                                  env={**os.environ, 'GITHUB_STEP_SUMMARY': str(summary)},
+                                  cwd=directory, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(proc.returncode, 101)
+            self.assertGreaterEqual(proc.stdout.count('disk sample'), 2)
+            self.assertFalse(summary.exists())
 
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):
         job = RELEASE['jobs']['build-static']
@@ -406,6 +580,24 @@ for (const native_trial of ['true', 'false', '']) {
         self.assertEqual(output['release_channel'], 'stable')
         self.assertEqual(output['should_skip'], 'false')
         self.assertEqual(output['publish_cargo'], 'false')
+
+    def test_only_native_trial_package_verification_uses_a_unique_patch(self):
+        for job in ('verify-cargo-packages', 'build', 'build-static', 'build-addon'):
+            sync, = (s for s in RELEASE['jobs'][job]['steps'] if s.get('name') == 'Sync release version')
+            for trial in ('true', 'false', ''):
+                with self.subTest(job=job, trial=trial), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / 'package.json').write_text('{"version":"1.64.1"}')
+                    (root / 'scripts').mkdir()
+                    for name in ('sync-version.js', 'check-versions.sh'):
+                        (root / 'scripts' / name).touch()
+                    script = sync['run'].replace('${{ needs.plan.outputs.package_version }}', '1.64.1')
+                    script = script.replace('${{ needs.plan.outputs.native_trial }}', trial)
+                    subprocess.run(['bash', '-ec', script], cwd=root, check=True,
+                                   env={**os.environ, 'GITHUB_JOB': job, 'GITHUB_RUN_ID': '52704433321'})
+                    isolated = job == 'verify-cargo-packages' and trial == 'true'
+                    self.assertEqual(json.loads((root / 'package.json').read_text())['version'],
+                                     '1.64.52704433321' if isolated else '1.64.1')
 
     def test_normal_manual_release_still_requires_a_version(self):
         self.assertNotEqual(self.plan(False)[0].returncode, 0)
@@ -647,31 +839,50 @@ npm() {
             digest = hashlib.sha256((root / archive).read_bytes()).hexdigest()
             (root / 'SHA256SUMS').write_bytes(f'{digest}  {archive}\n'.encode())
 
-            def prepare(tag, sha='release'):
-                mock = 'gh() { if [[ "$2" == */commits/* ]]; then echo release; else echo v1.2.3; fi; }\n'
+            def git(*args):
+                return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                                *args], cwd=root, text=True).strip()
+
+            git('init', '--quiet')
+            git('add', 'index.html')
+            tree = git('write-tree')
+            release = git('commit-tree', tree, '-m', 'Version packages')
+            merged = git('commit-tree', tree, '-p', release, '-m', 'Merge version PR')
+            (root / 'index.html').write_text('newer site')
+            git('add', 'index.html')
+            newer = git('commit-tree', git('write-tree'), '-p', merged, '-m', 'Update docs')
+
+            def prepare(tag, sha=release):
+                mock = """gh() {
+  if [[ "$2" != */commits/* ]]; then echo v1.2.3
+  elif [[ "$4" == .commit.tree.sha ]]; then git rev-parse "$TAG_SHA^{tree}"
+  else echo "$TAG_SHA"; fi
+}
+"""
                 return subprocess.run(['bash', '-ec', mock + step['run']],
                                       cwd=root, text=True, capture_output=True,
                                       env={**os.environ, 'GITHUB_REPOSITORY': 'test/repo', 'RELEASE_TAG': tag,
-                                           'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
+                                           'TAG_SHA': release, 'GITHUB_SHA': sha, 'GITHUB_ENV': 'env', 'GITHUB_OUTPUT': 'outputs'})
 
             result = prepare('')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             (root / 'outputs').unlink()
             (root / 'env').unlink()
-            result = prepare('v1.2.3')
-            self.assertEqual(result.returncode, 0, result.stderr)
             page = root / 'dist/docs/index.html'
-            self.assertEqual(page.read_text(), 'release site')
-            page.unlink()
-            result = prepare('v1.2.3', sha='newer-main')
+            for commit in (release, merged):
+                result = prepare('v1.2.3', sha=commit)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(page.read_text(), 'release site')
+                page.unlink()
+            result = prepare('v1.2.3', sha=newer)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
             self.assertIn('rebuild=true', (root / 'outputs').read_text())
             self.assertIn('REDDB_SERVER_VERSION=1.2.3', (root / 'env').read_text())
-            self.assertNotEqual(prepare('v1.2.2', sha='newer-main').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.2', sha=newer).returncode, 0)
             (root / 'SHA256SUMS').write_text('0' * 64 + '  ' + archive + '\n')
-            self.assertNotEqual(prepare('v1.2.3').returncode, 0)
+            self.assertNotEqual(prepare('v1.2.3', sha=merged).returncode, 0)
             self.assertFalse(page.exists())
 
     def test_nano_pages_only_stages_a_matching_verified_image(self):

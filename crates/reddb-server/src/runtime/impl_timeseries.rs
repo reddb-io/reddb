@@ -505,8 +505,11 @@ impl RedDBRuntime {
                 continue;
             }
             let chunks = reg.show_chunks(name);
+            let has_sealed_columnar = chunks.iter().any(is_sealed_col);
+            let reopen_history =
+                matches!(phase, ProjectionRefresh::Reopen) && backing.is_some() && chunks.len() > 1;
             if chunks.is_empty()
-                || !chunks.iter().any(is_sealed_col)
+                || (!has_sealed_columnar && !reopen_history)
                 || chunks.iter().any(|c| c.ttl_override_ns.is_some())
                 || !chunks_disjoint(&chunks)
                 || self.vcs_is_versioned(name).unwrap_or(true)
@@ -1764,8 +1767,23 @@ fn verified_projection(
     ph: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let brev = mgr.has_backing().then(|| mgr.backing_revision());
-    let pin = if brev.is_some() {
-        Some(mgr.clean_backing_cut()?)
+    let pin = if let Some(revision) = brev {
+        let Some(cut) = mgr.clean_backing_cut() else {
+            if matches!(ph, ProjectionRefresh::Reopen) && mgr.backing_removed_count() == 0 {
+                let (rows, image) = mgr
+                    .try_with_pinned_backing(|view| {
+                        Ok((view.total_entities(), view.source().sealed_primary_image()))
+                    })
+                    .ok()??;
+                if rows < mgr.count() as u64 {
+                    hypertable_block_cache::recover_time_bounds(
+                        rt, spec, mgr, rows, revision, image?,
+                    );
+                }
+            }
+            return None;
+        };
+        Some(cut)
     } else {
         None
     };
@@ -1778,6 +1796,20 @@ fn verified_projection(
         }
     }
     if sealed.is_empty() {
+        if let (ProjectionRefresh::Reopen, Some(revision), Some(image)) = (
+            ph,
+            brev,
+            pin.as_ref().and_then(|cut| cut.sealed_primary_image()),
+        ) {
+            hypertable_block_cache::recover_time_bounds(
+                rt,
+                spec,
+                mgr,
+                mgr.count() as u64,
+                revision,
+                image,
+            );
+        }
         return None;
     }
     let mut proof = base_projection(mgr, brev, spec.time_column.clone(), sealed.len());
@@ -1814,7 +1846,7 @@ fn verified_projection(
     }
     let Some(_scratch) = rt.try_reserve_query_buffer(mgr.count().saturating_mul(128)) else {
         if let (ProjectionRefresh::Reopen, Some(img)) = (ph, image) {
-            hypertable_block_cache::recover_time_bounds(rt, spec, mgr, &proof, img);
+            hypertable_block_cache::recover_time_bounds(rt, spec, mgr, proof.rows, brev?, img);
         }
         return None;
     };
@@ -2480,10 +2512,11 @@ pub(crate) mod hypertable_block_cache {
         runtime: &crate::RedDBRuntime,
         spec: &HypertableSpec,
         manager: &crate::storage::unified::SegmentManager,
-        proof: &super::SqlProjection,
+        expected_rows: u64,
+        revision: u64,
         image: (u32, [u8; 32]),
     ) {
-        let Ok(rows) = usize::try_from(proof.rows) else {
+        let Ok(rows) = usize::try_from(expected_rows) else {
             return;
         };
         let blocks = rows.div_ceil(TS_BLOCK_ROWS);
@@ -2493,8 +2526,8 @@ pub(crate) mod hypertable_block_cache {
             return;
         };
         let _ = manager.try_with_pinned_backing(|view| {
-            if Some(view.backing_revision()) != proof.backing_revision
-                || view.total_entities() != proof.rows
+            if view.backing_revision() != revision
+                || view.total_entities() != expected_rows
                 || view.source().sealed_primary_image() != Some(image)
                 || lookup_cached_fence(&spec.name, &spec.time_column, view).is_some()
             {
@@ -3531,6 +3564,99 @@ mod hydration_tests {
         );
         assert!(Arc::ptr_eq(&fence, &cached_fence(&rt, name, "ts").unwrap()));
     }
+    #[test]
+    fn reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible() {
+        use hypertable_block_cache::lookup_cached_fence;
+
+        let options = |directory: &std::path::Path| {
+            RedDBOptions::persistent(directory.join("history.rdb"))
+                .with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0)
+        };
+        let name = "replayed_history";
+        let write = |path: &std::path::Path, case: &str| {
+            let rt = RedDBRuntime::with_options(options(path)).unwrap();
+            rt.execute_query(
+                "CREATE HYPERTABLE replayed_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
+            )
+            .unwrap();
+            for start in (0..1024).step_by(256) {
+                let values = (start..start + 256)
+                    .map(|id| format!("({id}, {}, {id})", id % 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO replayed_history (ts, park, value) VALUES {values}"
+                ))
+                .unwrap();
+            }
+            if case == "sealed" {
+                rt.seal_hypertable_chunks(name).unwrap();
+                rt.checkpoint().unwrap();
+            } else if case == "replayed" {
+                rt.checkpoint_local_with_options(Default::default(), None, true, || {})
+                    .unwrap();
+            }
+            rt.execute_query(
+                "INSERT INTO replayed_history (ts, park, value) VALUES (3600000000010, 1, 1024), (3600000000020, 0, 1025)",
+            )
+            .unwrap();
+            if case == "clean" {
+                rt.checkpoint_local_with_options(Default::default(), None, true, || {})
+                    .unwrap();
+            }
+            rt
+        };
+        for case in ["sealed", "replayed", "clean"] {
+            let dir = crate::runtime::chunk_list::run_hypertable_writer(
+                "runtime::impl_timeseries::hydration_tests::reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible",
+                case, write,
+            );
+            let rt = RedDBRuntime::with_options(options(dir.path())).unwrap();
+            let db = rt.db();
+            let manager = db.store().get_collection(name).unwrap();
+            assert_eq!(manager.count(), 1026);
+            assert_eq!(
+                rt.columnar_chunk_count(name),
+                usize::from(case == "sealed"),
+                "{case}"
+            );
+            assert_eq!(
+                manager.clean_backing_cut().is_some(),
+                case == "clean",
+                "{case}"
+            );
+            assert!(db.hypertables().sql_projection(name).is_none());
+            let cached = || {
+                manager
+                    .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
+                    .unwrap()
+                    .unwrap()
+                    .expect("base bounds cached before the first query")
+            };
+            let fence = cached();
+            assert_eq!(
+                fence.total_rows,
+                if case == "clean" { 1026 } else { 1024 },
+                "{case}"
+            );
+            assert_eq!(
+                fence.blocks.len(),
+                if case == "clean" { 5 } else { 4 },
+                "{case}"
+            );
+            let sql = "SELECT * FROM replayed_history WHERE ts >= 1020 AND park = 1 \
+                       AND ts < 3600000000030 ORDER BY ts DESC LIMIT 2";
+            let rows = rt.execute_query(sql).unwrap().result.records;
+            let ids = rows
+                .iter()
+                .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1024, 1023]);
+            assert!(Arc::ptr_eq(&fence, &cached()));
+        }
+    }
+
     #[test]
     fn revalidation_rejects_a_backing_with_an_unreported_tail() {
         let (_d, opts) = bounded_disk_opts("short.rdb", None);

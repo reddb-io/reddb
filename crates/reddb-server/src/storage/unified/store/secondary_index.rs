@@ -239,6 +239,13 @@ impl UnifiedStore {
         Ok((actual != expected)
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
+    pub(crate) fn has_secondary_index_spec(&self, collection: &str, name: &str) -> bool {
+        let collection = Self::canonical_collection(collection);
+        self.secondary_index_specs
+            .read()
+            .get(collection)
+            .is_some_and(|indices| indices.contains_key(name))
+    }
     pub fn register_secondary_index(
         &self,
         collection: &str,

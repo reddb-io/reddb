@@ -880,6 +880,9 @@ impl GrowingSegment {
             self.forget_checkpoint_mutations();
         }
     }
+    pub fn disable_key_lookup(&mut self) {
+        self.key_lookup = None;
+    }
     pub fn checkpoint_revision(&self) -> u64 {
         self.checkpoint_revision
     }
@@ -1947,7 +1950,19 @@ impl GrowingSegment {
         newest: bool,
         visible: &mut impl FnMut(&UnifiedEntity) -> bool,
     ) -> Option<&UnifiedEntity> {
-        self.find_key_candidate(self.key_index(), key, newest, visible)
+        let Some(index) = self.key_lookup.as_ref() else {
+            self.note_full_walk();
+            return self.select_key_entity(
+                self.flat_entities
+                    .iter()
+                    .chain(self.entities.values())
+                    .filter(|entity| !self.deleted.contains_key(&entity.id)),
+                key,
+                newest,
+                visible,
+            );
+        };
+        self.find_key_candidate(index, key, newest, visible)
     }
     pub(crate) fn for_each_key_entity(
         &self,
@@ -1955,7 +1970,25 @@ impl GrowingSegment {
         position: Option<usize>,
         visit: &mut impl FnMut(&UnifiedEntity),
     ) {
-        let index = self.key_index();
+        let Some(index) = self.key_lookup.as_ref() else {
+            self.for_each_fast(|entity| {
+                let matched = SegmentKeyLookup::key(entity) == Some(key)
+                    || position.is_some_and(|pos| {
+                        entity
+                            .data
+                            .as_row()
+                            .filter(|row| row.is_positional())
+                            .is_some_and(|row| {
+                                matches!(row.columns.get(pos), Some(Value::Text(stored)) if stored.as_ref() == key)
+                            })
+                    });
+                if matched {
+                    visit(entity);
+                }
+                true
+            });
+            return;
+        };
         if let Some(pos) = position.filter(|_| index.may_miss_positional_rows()) {
             self.for_each_fast(|entity| {
                 if let Some(row) = entity.data.as_row().filter(|r| r.is_positional()) {
@@ -2007,7 +2040,23 @@ impl GrowingSegment {
         now: u64,
         visit: &mut impl FnMut(&UnifiedEntity) -> bool,
     ) -> bool {
-        let index = self.key_index();
+        let Some(index) = self.key_lookup.as_ref() else {
+            return self.for_each_fast(|entity| {
+                let Some((candidate_queue, candidate_key, expires)) =
+                    SegmentKeyLookup::queue_dedup(entity)
+                else {
+                    return true;
+                };
+                if candidate_queue == queue
+                    && key.map_or(expires <= now, |key| {
+                        candidate_key == Some(key) && expires > now
+                    })
+                {
+                    return visit(entity);
+                }
+                true
+            });
+        };
         let mut inspect = |id| {
             let Some(entity) = self.get(id) else {
                 return true;

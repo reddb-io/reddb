@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,14 @@ use crate::edge_sync::receiver::{
     EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore, IngestOutcome,
 };
 
+/// Maximum number of mesh peer relay hops permitted before an incoming
+/// [`RelayEnvelope`] is rejected to prevent forwarding loops.
+pub const EDGE_RELAY_MAX_HOPS: u8 = 8;
+
+const _: () = {
+    assert!(EDGE_RELAY_MAX_HOPS >= 1);
+};
+
 #[derive(Debug)]
 pub enum EdgeUploadError {
     Journal(EdgeJournalError),
@@ -30,6 +37,10 @@ pub enum EdgeUploadError {
     GatewayQuorumUnavailable {
         acked_replicas: usize,
         required_replicas: usize,
+    },
+    RelayHopLimitExceeded {
+        hop_count: u8,
+        max_hops: u8,
     },
     InvalidConfig {
         reason: &'static str,
@@ -51,6 +62,13 @@ impl fmt::Display for EdgeUploadError {
                 f,
                 "redundant gateway quorum unavailable: {acked_replicas}/{required_replicas} \
                  durable replicas confirmed"
+            ),
+            Self::RelayHopLimitExceeded {
+                hop_count,
+                max_hops,
+            } => write!(
+                f,
+                "mesh peer relay hop limit exceeded: hop_count {hop_count} >= max {max_hops}"
             ),
             Self::InvalidConfig { reason } => {
                 write!(f, "invalid edge sync configuration: {reason}")
@@ -87,6 +105,7 @@ impl From<EdgeReceiverError> for EdgeUploadError {
 
 pub trait EdgeSyncTransport {
     fn fetch_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeUploadError>;
+
     fn upload_batch(&self, batch: SyncBatch) -> Result<CustodyReceipt, EdgeUploadError>;
 }
 
@@ -109,6 +128,7 @@ impl<S: EdgeStreamStore> DirectReceiverTransport<S> {
             clock_ms: Arc::new(AtomicU64::new(initial_time_ms)),
         }
     }
+
     fn tick_ms(&self) -> u64 {
         self.clock_ms.fetch_add(1, Ordering::Relaxed)
     }
@@ -118,6 +138,7 @@ impl<S: EdgeStreamStore> EdgeSyncTransport for DirectReceiverTransport<S> {
     fn fetch_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeUploadError> {
         Ok(self.receiver.stream_status(&self.caller_tenant, stream)?)
     }
+
     fn upload_batch(&self, batch: SyncBatch) -> Result<CustodyReceipt, EdgeUploadError> {
         let outcome = self
             .receiver
@@ -191,24 +212,31 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
             batch_bytes_max,
         })
     }
+
     pub const fn journal(&self) -> &EdgeJournal<F> {
         &self.journal
     }
+
     pub fn journal_mut(&mut self) -> &mut EdgeJournal<F> {
         &mut self.journal
     }
+
     pub const fn stream(&self) -> &StreamIdentity {
         &self.stream
     }
+
     pub const fn trust(&self) -> &CustodyTrustPolicy {
         &self.trust
     }
+
     pub const fn transport(&self) -> &T {
         &self.transport
     }
+
     pub fn into_journal(self) -> EdgeJournal<F> {
         self.journal
     }
+
     pub fn sync_once(&mut self) -> Result<SyncRoundOutcome, EdgeUploadError> {
         let status = self.transport.fetch_status(&self.stream)?;
         status.validate()?;
@@ -218,6 +246,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
                 received: status.stream,
             }));
         }
+
         let stats = self.journal.stats();
         let Some((resume_after_seq, read_limit)) =
             choose_resume_plan(stats, status.last_contiguous_seq, self.batch_records_max)
@@ -229,6 +258,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
                 caught_up: true,
             });
         };
+
         let journal_samples =
             self.journal
                 .read_batch(resume_after_seq, read_limit, self.batch_bytes_max)?;
@@ -241,6 +271,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
                 caught_up,
             });
         }
+
         let mut records = Vec::with_capacity(journal_samples.len());
         for sample in journal_samples {
             if sample.generation != self.stream.generation {
@@ -259,8 +290,10 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
         }
         let uploaded_records = records.len();
         let batch = SyncBatch::new(self.stream.clone(), records)?;
+
         let receipt = self.transport.upload_batch(batch)?;
         self.trust.verify_for_eviction(&receipt, &self.stream)?;
+
         let custody_is_gateway = receipt.payload.custody_tier == CustodyTier::RedundantGateway;
         let reclaim = self.journal.apply_custody_receipt_with_tier(
             receipt.payload.stream.generation,
@@ -268,6 +301,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
             custody_is_gateway,
             true,
         )?;
+
         let stats_after = self.journal.stats();
         let caught_up = stats_after.unacked_sample_count == 0 && stats_after.active_segments == 0;
         Ok(SyncRoundOutcome {
@@ -277,6 +311,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
             caught_up,
         })
     }
+
     pub fn sync_until_caught_up(
         &mut self,
         rounds_max: usize,
@@ -287,6 +322,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
         let mut reclaimed_bytes_total = 0u64;
         let mut last_receipt = None;
         let mut caught_up = false;
+
         for _ in 0..rounds_max {
             let round = self.sync_once()?;
             rounds_executed += 1;
@@ -305,6 +341,7 @@ impl<F: VfsFile, T: EdgeSyncTransport> EdgeUploader<F, T> {
                 break;
             }
         }
+
         Ok(SyncCatchupOutcome {
             rounds_executed,
             uploaded_records_total,
@@ -376,15 +413,19 @@ impl RedundantGatewayCluster {
             cloud_acked_seq: Mutex::new(BTreeMap::new()),
         })
     }
+
     pub const fn authority(&self) -> &CustodyAuthority {
         &self.gateway_authority
     }
+
     pub fn replica_count(&self) -> usize {
         self.replicas.len()
     }
+
     pub fn replica(&self, index: usize) -> Option<&InMemoryEdgeStore> {
         self.replicas.get(index)
     }
+
     pub fn set_replica_offline(&self, index: usize, offline: bool) -> Result<(), EdgeUploadError> {
         let replica = self
             .replicas
@@ -395,6 +436,7 @@ impl RedundantGatewayCluster {
         replica.set_offline(offline);
         Ok(())
     }
+
     pub fn cloud_acked_seq(&self, stream: &StreamIdentity) -> u64 {
         let guard = self
             .cloud_acked_seq
@@ -402,6 +444,7 @@ impl RedundantGatewayCluster {
             .expect("invariant: gateway cloud_acked_seq mutex not poisoned");
         guard.get(stream).copied().unwrap_or(0)
     }
+
     pub fn stream_status(
         &self,
         caller_tenant: &str,
@@ -416,6 +459,7 @@ impl RedundantGatewayCluster {
                 },
             ));
         }
+
         let mut statuses = Vec::new();
         for replica in &self.replicas {
             match replica.stream_status(stream) {
@@ -430,7 +474,8 @@ impl RedundantGatewayCluster {
                 required_replicas: self.min_quorum_replicas,
             });
         }
-        statuses.sort_by_key(|status| Reverse(status.last_contiguous_seq));
+
+        statuses.sort_by(|a, b| b.last_contiguous_seq.cmp(&a.last_contiguous_seq));
         let quorum_status = &statuses[self.min_quorum_replicas - 1];
         let last_contact_ms = statuses
             .iter()
@@ -445,6 +490,7 @@ impl RedundantGatewayCluster {
             read_only: true,
         })
     }
+
     pub fn ingest_batch(
         &self,
         caller_tenant: &str,
@@ -460,6 +506,7 @@ impl RedundantGatewayCluster {
                 },
             ));
         }
+
         let online_replicas = self.replicas.iter().filter(|r| !r.is_offline()).count();
         if online_replicas < self.min_quorum_replicas {
             return Err(EdgeUploadError::GatewayQuorumUnavailable {
@@ -467,6 +514,7 @@ impl RedundantGatewayCluster {
                 required_replicas: self.min_quorum_replicas,
             });
         }
+
         let mut acked = Vec::with_capacity(self.replicas.len());
         for replica in &self.replicas {
             match replica.commit_batch(&batch.stream, &batch.records, now_ms) {
@@ -481,7 +529,8 @@ impl RedundantGatewayCluster {
                 required_replicas: self.min_quorum_replicas,
             });
         }
-        acked.sort_by_key(|outcome| Reverse(outcome.contiguous_seq));
+
+        acked.sort_by(|a, b| b.contiguous_seq.cmp(&a.contiguous_seq));
         let quorum_outcome = &acked[self.min_quorum_replicas - 1];
         let quorum_contiguous_seq = quorum_outcome.contiguous_seq;
         let known_gaps = quorum_outcome.known_gaps.clone();
@@ -497,6 +546,7 @@ impl RedundantGatewayCluster {
             u16::try_from(durable_count).map_err(|_| EdgeUploadError::InvalidConfig {
                 reason: "durable_replica_count exceeded u16::MAX",
             })?;
+
         let receipt = self.gateway_authority.sign_receipt(
             batch.stream.clone(),
             quorum_contiguous_seq,
@@ -511,6 +561,7 @@ impl RedundantGatewayCluster {
             receipt,
         })
     }
+
     pub fn drain_to_cloud<S: EdgeStreamStore>(
         &self,
         caller_tenant: &str,
@@ -533,6 +584,7 @@ impl RedundantGatewayCluster {
                 reason: "batch_records_max must be in 1..=EDGE_BATCH_RECORDS_MAX",
             });
         }
+
         let already_acked = self.cloud_acked_seq(stream);
         let pending = self.collect_surviving_samples(stream, already_acked)?;
         if pending.is_empty() {
@@ -542,9 +594,11 @@ impl RedundantGatewayCluster {
                 reclaimed_replica_records: 0,
             });
         }
+
         let mut forwarded_records = 0usize;
         let mut reclaimed_replica_records = 0usize;
         let mut last_cloud_receipt = None;
+
         for (chunk_idx, chunk) in pending.chunks(batch_records_max).enumerate() {
             let chunk_time = now_ms.saturating_add(u64::try_from(chunk_idx).unwrap_or(u64::MAX));
             let batch = SyncBatch::new(stream.clone(), chunk.to_vec())?;
@@ -556,6 +610,7 @@ impl RedundantGatewayCluster {
                 CustodyTier::Cloud,
                 "invariant: gateway backlog reclamation requires CustodyTier::Cloud"
             );
+
             forwarded_records += chunk.len();
             let acked_seq = ingest.receipt.payload.contiguous_seq;
             self.record_cloud_ack(stream, acked_seq);
@@ -564,12 +619,14 @@ impl RedundantGatewayCluster {
             }
             last_cloud_receipt = Some(ingest.receipt);
         }
+
         Ok(GatewayDrainOutcome {
             forwarded_records,
             cloud_receipt: last_cloud_receipt,
             reclaimed_replica_records,
         })
     }
+
     fn collect_surviving_samples(
         &self,
         stream: &StreamIdentity,
@@ -601,6 +658,7 @@ impl RedundantGatewayCluster {
         }
         Ok(merged.into_values().collect())
     }
+
     fn record_cloud_ack(&self, stream: &StreamIdentity, contiguous_seq: u64) {
         let mut guard = self
             .cloud_acked_seq
@@ -632,6 +690,7 @@ impl RedundantGatewayTransport {
             clock_ms: Arc::new(AtomicU64::new(initial_time_ms)),
         }
     }
+
     fn tick_ms(&self) -> u64 {
         self.clock_ms.fetch_add(1, Ordering::Relaxed)
     }
@@ -641,6 +700,7 @@ impl EdgeSyncTransport for RedundantGatewayTransport {
     fn fetch_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeUploadError> {
         self.gateway.stream_status(&self.caller_tenant, stream)
     }
+
     fn upload_batch(&self, batch: SyncBatch) -> Result<CustodyReceipt, EdgeUploadError> {
         let outcome = self
             .gateway
@@ -690,17 +750,63 @@ impl MeshPeerRelay {
             buffered: Mutex::new(VecDeque::new()),
         })
     }
+
     pub fn relay_peer_id(&self) -> &str {
         &self.relay_peer_id
     }
+
     pub fn buffered_count(&self) -> usize {
         self.buffered
             .lock()
             .expect("invariant: mesh peer relay mutex not poisoned")
             .len()
     }
+
     pub fn accept_batch(&self, batch: SyncBatch) -> Result<RelayAcceptOutcome, EdgeUploadError> {
         let envelope = RelayEnvelope::new(self.relay_peer_id.clone(), self.hop_count, batch)?;
+        self.buffer_envelope(envelope)
+    }
+
+    /// Accept and buffer a peer-forwarded [`RelayEnvelope`], rejecting any
+    /// eviction-authorizing status or hop count at or above
+    /// [`EDGE_RELAY_MAX_HOPS`], and re-wrapping it with `self.relay_peer_id`
+    /// and `hop_count = envelope.hop_count + 1`.
+    pub fn accept_relayed_envelope(
+        &self,
+        envelope: &RelayEnvelope,
+    ) -> Result<RelayAcceptOutcome, EdgeUploadError> {
+        envelope.validate()?;
+        if envelope.authorizes_eviction() {
+            return Err(EdgeUploadError::Wire(EdgeSyncError::InvalidRelayStatus {
+                raw: envelope.status.as_wire_str().to_string(),
+            }));
+        }
+        if envelope.hop_count >= EDGE_RELAY_MAX_HOPS {
+            return Err(EdgeUploadError::RelayHopLimitExceeded {
+                hop_count: envelope.hop_count,
+                max_hops: EDGE_RELAY_MAX_HOPS,
+            });
+        }
+        let next_hop_count =
+            envelope
+                .hop_count
+                .checked_add(1)
+                .ok_or(EdgeUploadError::RelayHopLimitExceeded {
+                    hop_count: envelope.hop_count,
+                    max_hops: EDGE_RELAY_MAX_HOPS,
+                })?;
+        let rewrapped = RelayEnvelope::new(
+            self.relay_peer_id.clone(),
+            next_hop_count,
+            envelope.batch.clone(),
+        )?;
+        self.buffer_envelope(rewrapped)
+    }
+
+    fn buffer_envelope(
+        &self,
+        envelope: RelayEnvelope,
+    ) -> Result<RelayAcceptOutcome, EdgeUploadError> {
         assert!(
             !envelope.authorizes_eviction(),
             "invariant: mesh peer relay envelopes never authorize eviction"
@@ -722,6 +828,57 @@ impl MeshPeerRelay {
             buffered_batches: guard.len(),
         })
     }
+
+    /// Forward buffered [`RelayEnvelope`]s matching `stream_filter` (or all
+    /// buffered envelopes when `None`) by invoking `forward_fn`, popping each
+    /// matching envelope ONLY after `forward_fn(&envelope)` succeeds.
+    pub fn forward_matching_with<F>(
+        &self,
+        stream_filter: Option<&StreamIdentity>,
+        mut forward_fn: F,
+    ) -> Result<usize, EdgeUploadError>
+    where
+        F: FnMut(&RelayEnvelope) -> Result<(), EdgeUploadError>,
+    {
+        if let Some(target) = stream_filter {
+            target.validate()?;
+        }
+        let mut forwarded = 0usize;
+        loop {
+            let next_envelope = {
+                let guard = self
+                    .buffered
+                    .lock()
+                    .expect("invariant: mesh peer relay mutex not poisoned");
+                guard
+                    .iter()
+                    .find(|env| stream_filter.is_none_or(|target| &env.batch.stream == target))
+                    .cloned()
+            };
+            let Some(envelope) = next_envelope else {
+                return Ok(forwarded);
+            };
+            envelope.validate()?;
+            assert!(
+                !envelope.authorizes_eviction(),
+                "invariant: relay envelope never authorizes eviction"
+            );
+            forward_fn(&envelope)?;
+            let mut guard = self
+                .buffered
+                .lock()
+                .expect("invariant: mesh peer relay mutex not poisoned");
+            if let Some(pos) = guard.iter().position(|item| item == &envelope) {
+                let removed = guard.remove(pos);
+                assert!(
+                    removed.is_some(),
+                    "invariant: matched buffered envelope still present after delivery"
+                );
+            }
+            forwarded = forwarded.saturating_add(1);
+        }
+    }
+
     pub fn forward_to_cloud<S: EdgeStreamStore>(
         &self,
         caller_tenant: &str,
@@ -739,6 +896,7 @@ impl MeshPeerRelay {
         }
         Ok(outcomes)
     }
+
     pub fn forward_to_gateway(
         &self,
         caller_tenant: &str,
@@ -761,6 +919,7 @@ impl MeshPeerRelay {
         }
         Ok(outcomes)
     }
+
     fn peek_front(&self) -> Option<RelayEnvelope> {
         self.buffered
             .lock()
@@ -768,6 +927,7 @@ impl MeshPeerRelay {
             .front()
             .cloned()
     }
+
     fn pop_front_after_delivery(&self) {
         let popped = self
             .buffered
@@ -792,6 +952,7 @@ fn choose_resume_plan(
     );
     let local_receipt_seq = stats.durable_receipt_seq;
     let local_max_seq = stats.next_seq - 1;
+
     if remote_contiguous_seq > local_receipt_seq && remote_contiguous_seq < local_max_seq {
         Some((remote_contiguous_seq, batch_records_max))
     } else if local_receipt_seq < local_max_seq {

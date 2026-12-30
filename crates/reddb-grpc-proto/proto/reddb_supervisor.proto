@@ -1,26 +1,55 @@
 syntax = "proto3";
+
 package reddb.supervisor.v1;
+
 service RedDbSupervisor {
   rpc RequestVote(SupervisorVoteRequest) returns (SupervisorVoteReply);
+
   rpc Heartbeat(SupervisorHeartbeatRequest) returns (SupervisorHeartbeatReply);
+
   rpc ExchangeSignals(SupervisorSignalFrame) returns (SupervisorSignalReply);
+
   rpc ProposeControlPlaneEntry(SupervisorControlPlaneProposal) returns (SupervisorControlPlaneReply);
+
   rpc CoordinatedSwitchover(SupervisorSwitchoverRequest) returns (SupervisorSwitchoverReply);
+
   rpc SupervisorStatus(SupervisorStatusRequest) returns (SupervisorStatusReply);
+
   rpc GetClusterTopology(ClusterTopologyRequest) returns (ClusterTopologyReply);
+
   rpc ForwardQuery(ClusterForwardRequest) returns (ClusterForwardReply);
+
   rpc ReplicateRangeBatch(ClusterRangeBatchRequest) returns (ClusterRangeBatchReply);
+
   rpc ReplicateRangeStream(stream ClusterRangeStreamFrame) returns (stream ClusterRangeStreamAck);
+
   rpc RecoverRangeWal(ClusterRangeWalRequest) returns (ClusterRangeWalReply);
+
+  // Probe a range replica's durable cursor, tail digest, gap-free state, and
+  // durability class for strict manual recovery and opt-in regional failover (ADR 0089).
+  rpc ProbeRangeCursor(ClusterRangeCursorProbeRequest) returns (ClusterRangeCursorProbeReply);
+
+  // Fetch a contiguous WAL delta `(after_lsn..=through_lsn]` retained by a
+  // surviving sibling replica before regional failover promotion (ADR 0089).
+  rpc FetchRangeWalTail(ClusterFetchRangeWalTailRequest) returns (ClusterFetchRangeWalTailReply);
+
   rpc ReplicateRangeDdl(ClusterDdlSyncRequest) returns (ClusterDdlSyncReply);
+
   rpc ForwardBulkInsert(ClusterBulkForwardRequest) returns (ClusterBulkForwardReply);
+
   rpc BackfillRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
+
   rpc TransferRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
+
   rpc StoreArchiveShard(ClusterArchiveShardStoreRequest) returns (ClusterArchiveShardStoreReply);
+
   rpc FetchArchiveShard(ClusterArchiveShardFetchRequest) returns (ClusterArchiveShardFetchReply);
+
   rpc DeleteArchiveShard(ClusterArchiveShardDeleteRequest) returns (ClusterArchiveShardDeleteReply);
+
   rpc ExportRangeArchive(ClusterExportRangeArchiveRequest) returns (ClusterExportRangeArchiveReply);
 }
+
 message SupervisorVoteRequest {
   string candidate_id = 1;
   uint64 term = 2;
@@ -28,6 +57,7 @@ message SupervisorVoteRequest {
   bool dry_run = 4;
   string candidate_addr = 5;
 }
+
 message SupervisorVoteReply {
   bool granted = 1;
   string refusal_reason = 2;
@@ -36,12 +66,14 @@ message SupervisorVoteReply {
   string voted_for = 5;
   string voter_id = 6;
 }
+
 message SupervisorControlPlaneEntry {
   uint64 index = 1;
   uint64 term = 2;
   uint32 kind = 3;
   bytes payload = 4;
 }
+
 message SupervisorHeartbeatRequest {
   string leader_id = 1;
   string leader_addr = 2;
@@ -53,6 +85,7 @@ message SupervisorHeartbeatRequest {
   uint64 leader_head_lsn = 8;
   optional uint64 lease_clock_ms = 9;
 }
+
 message RangeWatermark {
   string collection = 1;
   uint64 range_id = 2;
@@ -60,7 +93,9 @@ message RangeWatermark {
   uint64 applied_lsn = 4;
   uint64 applied_epoch = 5;
   bool pending_write = 6;
+  uint64 indexed_lsn = 7;
 }
+
 message SupervisorHeartbeatReply {
   bool accepted = 1;
   uint64 peer_term = 2;
@@ -73,6 +108,7 @@ message SupervisorHeartbeatReply {
   repeated RangeWatermark peer_range_watermarks = 9;
   uint64 lease_clock_ms = 10;
 }
+
 message SupervisorSignalMessage {
   uint32 kind = 1;
   string subject_member = 2;
@@ -88,20 +124,24 @@ message SupervisorSignalMessage {
   string str_b = 12;
   string str_c = 13;
 }
+
 message SupervisorSignalFrame {
   string from_member = 1;
   string to_member = 2;
   repeated SupervisorSignalMessage messages = 3;
 }
+
 message SupervisorSignalReply {
   bool accepted = 1;
   uint64 received_count = 2;
   string reject_reason = 3;
 }
+
 message SupervisorControlPlaneProposal {
   uint32 kind = 1;
   bytes payload = 2;
 }
+
 message SupervisorControlPlaneReply {
   bool committed = 1;
   uint64 index = 2;
@@ -110,11 +150,13 @@ message SupervisorControlPlaneReply {
   string leader_id = 5;
   string leader_addr = 6;
 }
+
 message SupervisorSwitchoverRequest {
   string target_node_id = 1;
   string target_addr = 2;
   uint64 timeout_ms = 3;
 }
+
 message SupervisorSwitchoverReply {
   bool ok = 1;
   uint64 new_term = 2;
@@ -122,7 +164,9 @@ message SupervisorSwitchoverReply {
   string new_leader_addr = 4;
   string error = 5;
 }
+
 message SupervisorStatusRequest {}
+
 message SupervisorStatusReply {
   string node_id = 1;
   string profile = 2;
@@ -140,13 +184,16 @@ message SupervisorStatusReply {
   optional uint64 volume_total_bytes = 14;
   optional uint64 volume_available_bytes = 15;
 }
+
 message ClusterPeerEndpoint {
   string node_id = 1;
   string grpc_addr = 2;
   string http_addr = 3;
   string redwire_addr = 4;
   bool is_witness = 5;
+  string region_id = 6;
 }
+
 message ClusterTopologyMirror {
   string node_id = 1;
   string grpc_addr = 2;
@@ -156,6 +203,7 @@ message ClusterTopologyMirror {
   uint64 lag_ms = 6;
   bool healthy = 7;
 }
+
 message ClusterTopologyRange {
   string collection = 1;
   uint64 range_id = 2;
@@ -172,10 +220,17 @@ message ClusterTopologyRange {
   string shard_column = 13;
   repeated ClusterTopologyMirror hot_mirror_states = 14;
   uint64 owner_applied_lsn = 15;
+  bytes lower_bound = 16;
+  bytes upper_bound = 17;
+  string logical_partition_id = 18;
+  bool has_lower_bound = 19;
+  bool has_upper_bound = 20;
 }
+
 message ClusterTopologyRequest {
   string collection = 1;
 }
+
 message ClusterTopologyReply {
   string cluster_id = 1;
   uint64 supervisor_term = 2;
@@ -185,6 +240,7 @@ message ClusterTopologyReply {
   repeated ClusterPeerEndpoint peers = 6;
   repeated ClusterTopologyRange ranges = 7;
 }
+
 message ClusterForwardRequest {
   string sql = 1;
   bytes params_json = 2;
@@ -203,7 +259,15 @@ message ClusterForwardRequest {
   string read_preference = 15;
   uint64 max_lag_ms = 16;
   string client_ip = 17;
+  bool allow_partial_regions = 18;
+  string min_bookmark = 19;
+  uint64 bookmark_wait_timeout_ms = 20;
+  string causal_fallback = 21;
+  string operation_id = 22;
+  uint64 operation_created_at_ms = 23;
+  string origin_region = 24;
 }
+
 message ClusterForwardReply {
   bool ok = 1;
   string statement_type = 2;
@@ -214,6 +278,7 @@ message ClusterForwardReply {
   bytes moved_json = 7;
   repeated uint64 served_ranges = 8;
 }
+
 message ClusterRangeBatchRequest {
   string collection = 1;
   uint64 range_id = 2;
@@ -228,13 +293,19 @@ message ClusterRangeBatchRequest {
   uint64 snapshot_watermark_lsn = 11;
   uint64 epoch_first_lsn = 12;
   uint64 previous_epoch = 13;
+  uint64 known_committed_lsn = 20;
+  bytes op_dedup_snapshot = 21;
 }
+
 message ClusterRangeBatchReply {
   bool accepted = 1;
   uint64 range_applied_lsn = 2;
   bool fenced = 3;
   string error = 4;
+  uint32 durability_class = 20;
+  bool gap_free = 21;
 }
+
 message ClusterRangeStreamFrame {
   uint64 seq = 1;
   string collection = 2;
@@ -245,14 +316,19 @@ message ClusterRangeStreamFrame {
   bytes change_records_binary = 7;
   uint64 epoch_first_lsn = 8;
   uint64 previous_epoch = 9;
+  uint64 known_committed_lsn = 20;
 }
+
 message ClusterRangeStreamAck {
   uint64 seq = 1;
   bool accepted = 2;
   uint64 range_applied_lsn = 3;
   bool fenced = 4;
   string error = 5;
+  uint32 durability_class = 20;
+  bool gap_free = 21;
 }
+
 message ClusterRangeWalRequest {
   string collection = 1;
   uint64 range_id = 2;
@@ -268,6 +344,7 @@ message ClusterRangeWalRequest {
   bytes wal = 12;
   bool by_position = 13;
 }
+
 message ClusterRangeWalReply {
   uint64 rows = 1;
   bytes digest = 2;
@@ -275,16 +352,59 @@ message ClusterRangeWalReply {
   uint64 position_lsn = 4;
   bytes position_hash = 5;
 }
+
+message ClusterRangeCursorProbeRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 expected_epoch = 3;
+}
+
+message ClusterRangeCursorProbeReply {
+  bool ok = 1;
+  string node_id = 2;
+  string region = 3;
+  string durability_class = 4;
+  uint64 epoch = 5;
+  uint64 term = 6;
+  uint64 durable_lsn = 7;
+  uint64 applied_lsn = 8;
+  uint64 known_committed_lsn = 9;
+  bytes tail_hash_blake3 = 10;
+  bool gap_free = 11;
+  string error = 12;
+}
+
+message ClusterFetchRangeWalTailRequest {
+  string collection = 1;
+  uint64 range_id = 2;
+  uint64 ownership_epoch = 3;
+  uint64 after_lsn = 4;
+  uint64 through_lsn = 5;
+  bytes expected_tail_hash = 6;
+}
+
+message ClusterFetchRangeWalTailReply {
+  bool ok = 1;
+  uint64 first_lsn = 2;
+  uint64 last_lsn = 3;
+  bytes tail_hash_blake3 = 4;
+  bytes wal = 5;
+  bool needs_snapshot = 6;
+  string error = 7;
+}
+
 message ClusterDdlSyncRequest {
   string collection = 1;
   string sql = 2;
   string shard_column = 3;
   string origin_node_id = 4;
 }
+
 message ClusterDdlSyncReply {
   bool ok = 1;
   string error = 2;
 }
+
 message ClusterBulkForwardRequest {
   string collection = 1;
   bytes bulk_binary_payload = 2;
@@ -293,11 +413,13 @@ message ClusterBulkForwardRequest {
   uint32 hop = 5;
   ClusterMetricsWrite metrics = 6;
 }
+
 message ClusterMetricsWrite {
   string tenant = 1;
   string namespace = 2;
   bytes snappy_write_request = 3;
 }
+
 message ClusterBulkForwardReply {
   bool ok = 1;
   uint64 inserted = 2;
@@ -305,6 +427,7 @@ message ClusterBulkForwardReply {
   bytes moved_json = 4;
   bool invalid_request = 5;
 }
+
 message ClusterBackfillRangeRequest {
   string collection = 1;
   uint64 range_id = 2;
@@ -313,6 +436,7 @@ message ClusterBackfillRangeRequest {
   string replace_mirror_id = 5;
   uint64 expected_catalog_version = 6;
 }
+
 message ClusterBackfillRangeReply {
   bool ok = 1;
   uint64 records_sent = 2;
@@ -320,6 +444,7 @@ message ClusterBackfillRangeReply {
   string error = 4;
   bool mirror_replaced = 5;
 }
+
 message ClusterArchiveShardStoreRequest {
   string collection = 1;
   uint64 range_id = 2;
@@ -327,39 +452,46 @@ message ClusterArchiveShardStoreRequest {
   uint32 shard_index = 4;
   bytes shard_file_bytes = 5;
 }
+
 message ClusterArchiveShardStoreReply {
   bool ok = 1;
   uint64 bytes_written = 2;
   string local_path = 3;
   string error = 4;
 }
+
 message ClusterArchiveShardFetchRequest {
   string collection = 1;
   uint64 range_id = 2;
   string archive_id = 3;
   uint32 shard_index = 4;
 }
+
 message ClusterArchiveShardFetchReply {
   bool ok = 1;
   bool found = 2;
   bytes shard_file_bytes = 3;
   string error = 4;
 }
+
 message ClusterArchiveShardDeleteRequest {
   string collection = 1;
   uint64 range_id = 2;
   string archive_id = 3;
   uint32 shard_index = 4;
 }
+
 message ClusterArchiveShardDeleteReply {
   bool ok = 1;
   bool deleted = 2;
   string error = 4;
 }
+
 message ClusterExportRangeArchiveRequest {
   string collection = 1;
   uint64 range_id = 2;
 }
+
 message ClusterExportRangeArchiveReply {
   bool ok = 1;
   uint64 records_count = 2;

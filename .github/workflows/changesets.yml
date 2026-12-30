@@ -103,6 +103,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ github.token }}
 
+      - name: Release the merged version when only empty changesets remain
+        if: >-
+          github.event_name == 'workflow_dispatch' && vars.AUTOMATIC_RELEASES != 'on'
+          && steps.changesets.outputs.hasChangesets == 'true' && steps.changesets.outputs.pullRequestNumber == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/changesets-tag-release.sh
+
       - name: Merge the version when its checks are green and release it
         if: vars.AUTOMATIC_RELEASES == 'on' && steps.changesets.outputs.pullRequestNumber != ''
         env:

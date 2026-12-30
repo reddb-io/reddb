@@ -1,18 +1,14 @@
-use crate::auth::middleware::AuthResult;
-use crate::cluster::failure_domain::FailureDomainMap;
-use crate::cluster::ClusterPeerInfo;
 use crate::server::route_catalog::{
-    RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults, RouteMiddleware, RouteRegistry,
-    RouteRequest, RouteStability,
+    ListenerSurface, RouteAlias, RouteAudience, RouteAuth, RouteEntry, RouteGroupDefaults,
+    RouteMethod, RouteMiddleware, RouteRegistry, RouteRequest, RouteStability,
 };
 use crate::server::routes::common::{
-    route_entry, routes, ADMIN_TOKEN_MIDDLEWARE, ALL_SURFACES, PUBLIC_ADMIN_SURFACES,
-    PUBLIC_MIDDLEWARE, PUBLIC_NO_QUOTA_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
+    ADMIN_TOKEN_MIDDLEWARE, ALL_SURFACES, PUBLIC_ADMIN_SURFACES, PUBLIC_MIDDLEWARE,
+    PUBLIC_NO_QUOTA_MIDDLEWARE, PUBLIC_SURFACES, STANDARD_MIDDLEWARE,
 };
 use crate::server::*;
-use reddb_rql::ast::PolicyAction;
-use std::collections::BTreeMap;
 
+const ADMIN_SURFACES: &[ListenerSurface] = &[ListenerSurface::Public, ListenerSurface::Admin];
 const OPS_READ_CLUSTER_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::CorsPreflight,
     RouteMiddleware::ListenerSurfaceGate,
@@ -32,12 +28,19 @@ const ADMIN_MUTATION: RouteGroupDefaults = RouteGroupDefaults {
     family: "admin",
     audience: RouteAudience::Operator,
     auth: RouteAuth::PlatformAdmin,
-    surfaces: PUBLIC_ADMIN_SURFACES,
+    surfaces: ADMIN_SURFACES,
     stability: RouteStability::Stable,
     middlewares: ADMIN_TOKEN_MIDDLEWARE,
 };
 
-const ADMIN_POLICY: RouteGroupDefaults = ADMIN_MUTATION;
+const ADMIN_POLICY: RouteGroupDefaults = RouteGroupDefaults {
+    family: "admin",
+    audience: RouteAudience::Operator,
+    auth: RouteAuth::PlatformAdmin,
+    surfaces: ADMIN_SURFACES,
+    stability: RouteStability::Stable,
+    middlewares: ADMIN_TOKEN_MIDDLEWARE,
+};
 
 const OPS_READ: RouteGroupDefaults = RouteGroupDefaults {
     family: "ops",
@@ -58,9 +61,12 @@ const OPS_PUBLIC: RouteGroupDefaults = RouteGroupDefaults {
 };
 
 const OPS_PUBLIC_PROBE: RouteGroupDefaults = RouteGroupDefaults {
+    family: "ops",
+    audience: RouteAudience::Infra,
+    auth: RouteAuth::Public,
     surfaces: ALL_SURFACES,
+    stability: RouteStability::Stable,
     middlewares: PUBLIC_NO_QUOTA_MIDDLEWARE,
-    ..OPS_PUBLIC
 };
 
 const OPS_EC_FIELD: RouteGroupDefaults = RouteGroupDefaults {
@@ -72,104 +78,559 @@ const OPS_EC_FIELD: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: STANDARD_MIDDLEWARE,
 };
 
-const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
-    route_entry!("admin.shutdown", Post, "/admin/shutdown", "/v1/admin/shutdown" : "canonical v1 admin path", |s, _| Some(s.handle_admin_shutdown())),
-    route_entry!("admin.drain", Post, "/admin/drain", "/v1/admin/drain" : "canonical v1 admin path", |s, _| Some(s.handle_admin_drain())),
-    route_entry!("admin.restore", Post, "/admin/restore", "/v1/admin/restore" : "canonical v1 admin path", |s, r| Some(s.handle_admin_restore(r.body.to_vec()))),
-    route_entry!("admin.backup", Post, "/admin/backup", "/v1/admin/backup" : "canonical v1 admin path", |s, r| Some(s.handle_admin_backup(r.query))),
-    route_entry!("admin.auth.login_guard", Get, "/admin/auth/login-guard", "/v1/admin/auth/login-guard" : "canonical v1 admin path", |s, _| Some(s.handle_admin_login_guard())),
-    route_entry!("admin.auth.login_guard.release", Post, "/admin/auth/login-guard/release", "/v1/admin/auth/login-guard/release" : "canonical v1 admin path", |s, r| Some(s.handle_admin_login_guard_release(r.headers, r.body.to_vec()))),
-    route_entry!("admin.readonly", Post, "/admin/readonly", "/v1/admin/readonly" : "canonical v1 admin path", |s, r| Some(s.handle_admin_readonly(r.body.to_vec()))),
-    route_entry!("admin.blob_cache.sweep", Post, "/admin/blob_cache/sweep", "/v1/admin/blob-cache/sweep" : "canonical v1 admin path", |s, r| Some(s.handle_admin_blob_cache_sweep(r.body.to_vec()))),
-    route_entry!("admin.cluster.join", Post, "/cluster/join", "/v1/admin/cluster/join" : "canonical v1 admin path", admin_cluster_join),
-    route_entry!("admin.cluster.drain", Post, "/cluster/drain", "/v1/admin/cluster/drain" : "canonical v1 admin path", admin_cluster_drain),
-    route_entry!("admin.cluster.remove", Post, "/cluster/remove", "/v1/admin/cluster/remove" : "canonical v1 admin path", admin_cluster_remove),
-    route_entry!("admin.cluster.split", Post, "/cluster/split", "/v1/admin/cluster/split" : "canonical v1 admin path", admin_cluster_split),
-    route_entry!("admin.cluster.rebalance", Post, "/cluster/rebalance", "/v1/admin/cluster/rebalance" : "canonical v1 admin path", admin_cluster_rebalance),
-    route_entry!("admin.cluster.range.backup", Post, "/cluster/range/backup", "/v1/admin/cluster/range/backup" : "canonical v1 admin path", admin_cluster_range_backup),
-    route_entry!("admin.cluster.range.restore", Post, "/cluster/range/restore", "/v1/admin/cluster/range/restore" : "canonical v1 admin path", admin_cluster_range_restore),
-    route_entry!("admin.cluster.tiering.policy", Post, "/cluster/tiering/policy", "/v1/admin/cluster/tiering/policy" : "canonical v1 admin path", admin_cluster_tiering_policy),
-    route_entry!("admin.blob_cache.flush_namespace", Post, "/admin/blob_cache/flush_namespace", "/v1/admin/blob-cache/flush-namespace" : "canonical v1 admin path", |s, r| Some(s.handle_admin_blob_cache_flush_namespace(r.body.to_vec()))),
-    route_entry!("admin.cache.compare_and_set", Post, "/admin/cache/compare-and-set", "/v1/admin/cache/compare-and-set" : "canonical v1 admin path", |s, r| Some(s.handle_admin_blob_cache_compare_and_set(r.body.to_vec()))),
-    route_entry!("admin.failover.promote", Post, "/admin/failover/promote", "/v1/admin/failover/promote" : "canonical v1 admin path", |s, r| Some(s.handle_admin_failover_promote(r.body.to_vec()))),
-    route_entry!("admin.replication.confirm_rewind", Post, "/admin/replication/rejoin/confirm-rewind", "/v1/admin/replication/rejoin/confirm-rewind" : "canonical v1 admin path", |s, r| Some(s.handle_admin_replication_confirm_rewind(r.body.to_vec()))),
-    route_entry!("ops.replication.snapshot", Post, "/replication/snapshot", "/v1/ops/replication/snapshot" : "canonical v1 ops path", |s, _| Some(s.handle_replication_snapshot())),
-];
-
-const ADMIN_POLICY_AUDIT_ROUTES: &[RouteEntry] = routes! {
-    "canonical v1 admin path";
-    Get "/admin/audit" => "/v1/admin/audit" | "admin.audit" => |s, r| Some(s.handle_admin_audit_query(r.query)),
-};
-
-const ADMIN_POLICY_ROUTES: &[RouteEntry] = routes! {
-    "canonical v1 admin path";
-    Get "/admin/policies" => "/v1/admin/policies" | "admin.policies.list" => |s, _| Some(s.handle_iam_policy_list()),
-    Post "/admin/policies/simulate" => "/v1/admin/policies/simulate" | "admin.policies.simulate" => |s, r| Some(s.handle_iam_simulate(r.headers, r.body.to_vec())),
-    Post "/admin/policies/lint" => "/v1/admin/policies/lint" | "admin.policies.lint" => |s, r| Some(s.handle_iam_policy_lint(r.body.to_vec())),
-    Post "/admin/policies/migrate-mode" => "/v1/admin/policies/migrate-mode" | "admin.policies.migrate_mode" => |s, r| Some(s.handle_iam_policy_migrate_mode(r.headers, r.body.to_vec())),
-    Get "/admin/policies/actions" => "/v1/admin/policies/actions" | "admin.policies.actions" => |s, _| Some(s.handle_iam_policy_actions()),
-    Put "/admin/policies/:id" => "/v1/admin/policies/:id" | "admin.policies.put" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_policy_put(r.headers, r.matched.params.get("id")?, r.body.to_vec()))),
-    Get "/admin/policies/:id" => "/v1/admin/policies/:id" | "admin.policies.get" => |s, r| Some(s.handle_iam_policy_get(r.matched.params.get("id")?)),
-    Delete "/admin/policies/:id" => "/v1/admin/policies/:id" | "admin.policies.delete" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_policy_delete(r.headers, r.matched.params.get("id")?))),
-    Get "/admin/users/:user/effective-permissions" => "/v1/admin/users/:user/effective-permissions" | "admin.users.effective_permissions" => |s, r| Some(s.handle_iam_effective_permissions(r.matched.params.get("user")?, r.query)),
-    Put "/admin/users/:user/groups/:group" => "/v1/admin/users/:user/groups/:group" | "admin.users.groups.add" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_add_user_group(r.headers, r.matched.params.get("user")?, r.matched.params.get("group")?))),
-    Delete "/admin/users/:user/groups/:group" => "/v1/admin/users/:user/groups/:group" | "admin.users.groups.remove" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_remove_user_group(r.headers, r.matched.params.get("user")?, r.matched.params.get("group")?))),
-    Put "/admin/users/:user/policies/:policy" => "/v1/admin/users/:user/policies/:policy" | "admin.users.policies.attach" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_attach_user(r.headers, r.matched.params.get("user")?, r.matched.params.get("policy")?))),
-    Delete "/admin/users/:user/policies/:policy" => "/v1/admin/users/:user/policies/:policy" | "admin.users.policies.detach" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_detach_user(r.headers, r.matched.params.get("user")?, r.matched.params.get("policy")?))),
-    Put "/admin/groups/:group/policies/:policy" => "/v1/admin/groups/:group/policies/:policy" | "admin.groups.policies.attach" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_attach_group(r.headers, r.matched.params.get("group")?, r.matched.params.get("policy")?))),
-    Delete "/admin/groups/:group/policies/:policy" => "/v1/admin/groups/:group/policies/:policy" | "admin.groups.policies.detach" => |s, r| Some(s.warn_unsaved_accounts(s.handle_iam_detach_group(r.headers, r.matched.params.get("group")?, r.matched.params.get("policy")?))),
-};
-
-const OPS_READ_ROUTES: &[RouteEntry] = &[
-    route_entry!("admin.status", Get, "/admin/status", "/v1/admin/status" : "canonical v1 admin status path", |s, _| Some(s.handle_admin_status())),
-    route_entry!("admin.blob_cache.stats", Get, "/admin/blob_cache/stats", "/v1/ops/blob-cache/stats" : "canonical v1 ops path", |s, r| Some(s.handle_admin_blob_cache_stats(r.query))),
-    route_entry!("ops.ec.status", Get, "/ec/status", "/v1/ops/ec/status" : "canonical v1 ops path", |s, _| Some(handlers_ec::handle_ec_global_status(&s.runtime))),
-    route_entry!("ops.backup.status", Get, "/backup/status", "/v1/ops/backup/status" : "canonical v1 ops path", |s, _| Some(s.handle_backup_status())),
-    route_entry!("ops.backup.trigger", Post, "/backup/trigger", "/v1/ops/backup/trigger" : "canonical v1 ops path", |s, _| Some(s.handle_backup_trigger())),
-    route_entry!("ops.recovery.restore_points", Get, "/recovery/restore-points", "/v1/ops/recovery/restore-points" : "canonical v1 ops path", |s, _| Some(s.handle_restore_points())),
-    route_entry!("ops.replication.status", Get, "/replication/status", "/v1/ops/replication/status" : "canonical v1 ops path", |s, _| Some(s.handle_replication_status())),
-    route_entry!("ops.topology.graph", Get, "/v1/topology/graph", "/v1/ops/topology/graph" : "canonical v1 ops path", |s, _| Some(s.handle_topology_graph())),
-    route_entry!("ops.cluster.status", Get, "/cluster/status", "/v1/ops/cluster/status" : "canonical v1 ops cluster path", |s, r| Some(s.handle_cluster_status(r.query.get("members").is_some_and(|m| m == "1")))),
-    route_entry!("ops.cluster.drain.status", Get, "/cluster/drain/status", "/v1/ops/cluster/drain/status" : "canonical v1 ops path", ops_cluster_drain_status),
-    route_entry!("ops.deployment.profiles", Get, "/deployment/profiles", "/v1/ops/deployment/profiles" : "canonical v1 ops path", ops_deployment_profiles),
-    route_entry!("ops.grpc.discovery", Get, "/grpc", |s, _| Some(
-        s.handle_grpc_discovery()
-    )),
-    route_entry!("ops.cdc.changes", Get, "/changes", "/v1/ops/cdc/changes" : "canonical v1 ops path", |s, r| Some(s.handle_cdc_poll(r.query))),
-];
-
-fn ready_probe(kind: &str, ready: bool) -> Option<HttpResponse> {
-    Some(json_response(
-        if ready { 200 } else { 503 },
-        crate::presentation::catalog_json::readiness_json(kind, ready),
-    ))
-}
-
-const OPS_PUBLIC_PROBE_ROUTES: &[RouteEntry] = routes! {
-    Get "/health" | "ops.health.aggregate" => |s, _| { let r = s.runtime.probe_status().health; Some(json_response(if r.allows_serving_traffic() { 200 } else { 503 }, s.health_json_with_transport(&r))) },
-    Get "/ready" | "ops.ready.aggregate" => |s, _| { let st = s.runtime.probe_status(); Some(json_response(if st.is_ready() { 200 } else { 503 }, s.health_json_with_transport(&st.health))) },
-    Get "/ready/query" | "ops.ready.query" => |s, _| ready_probe("query", s.runtime.probe_status().readiness.query),
-    Get "/ready/write" | "ops.ready.write" => |s, _| ready_probe("write", s.runtime.probe_status().readiness.write),
-    Get "/ready/repair" | "ops.ready.repair" => |s, _| ready_probe("repair", s.runtime.probe_status().readiness.repair),
-    Get "/ready/serverless" | "ops.ready.serverless" => ops_ready_serverless,
-    Get "/ready/serverless/query" | "ops.ready.serverless.query" => |s, _| ready_probe("query", s.runtime.probe_status().readiness.query_serverless),
-    Get "/ready/serverless/write" | "ops.ready.serverless.write" => |s, _| ready_probe("write", s.runtime.probe_status().readiness.write_serverless),
-    Get "/ready/serverless/repair" | "ops.ready.serverless.repair" => |s, _| ready_probe("repair", s.runtime.probe_status().readiness.repair_serverless),
-};
-
-const OPS_PUBLIC_ROUTES: &[RouteEntry] = &[route_entry!(
-    "ops.capabilities", Get, "/capabilities", "/v1/capabilities" : "canonical v1 capabilities path",
-    |s, _| Some(s.handle_capabilities())
+const ADMIN_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/admin/status",
+    "canonical v1 admin status path",
+)];
+const CLUSTER_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/ops/cluster/status",
+    "canonical v1 ops cluster path",
+)];
+const CAPABILITIES_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/capabilities",
+    "canonical v1 capabilities path",
 )];
 
-const OPS_EC_FIELD_ROUTES: &[RouteEntry] = routes! {
-    "canonical v1 ops path";
-    Post "/ec/:collection/:field/add" => "/v1/ops/ec/:collection/:field/add" | "ops.ec.add" => ops_ec_add,
-    Post "/ec/:collection/:field/sub" => "/v1/ops/ec/:collection/:field/sub" | "ops.ec.sub" => ops_ec_add,
-    Post "/ec/:collection/:field/set" => "/v1/ops/ec/:collection/:field/set" | "ops.ec.set" => ops_ec_add,
-    Post "/ec/:collection/:field/consolidate" => "/v1/ops/ec/:collection/:field/consolidate" | "ops.ec.consolidate" => ops_ec_consolidate,
-    Get "/ec/:collection/:field/status" => "/v1/ops/ec/:collection/:field/status" | "ops.ec.field_status" => ops_ec_field_status,
-};
+macro_rules! admin_aliases {
+    ($method:expr, $pattern:expr) => {
+        &[RouteAlias::canonical(
+            $method,
+            $pattern,
+            "canonical v1 admin path",
+        )]
+    };
+}
+
+macro_rules! ops_aliases {
+    ($method:expr, $pattern:expr) => {
+        &[RouteAlias::canonical(
+            $method,
+            $pattern,
+            "canonical v1 ops path",
+        )]
+    };
+}
+
+const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "admin.shutdown",
+        RouteMethod::Post,
+        "/admin/shutdown",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/shutdown"),
+        admin_shutdown,
+    ),
+    RouteEntry::with_aliases(
+        "admin.drain",
+        RouteMethod::Post,
+        "/admin/drain",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/drain"),
+        admin_drain,
+    ),
+    RouteEntry::with_aliases(
+        "admin.restore",
+        RouteMethod::Post,
+        "/admin/restore",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/restore"),
+        admin_restore,
+    ),
+    RouteEntry::with_aliases(
+        "admin.backup",
+        RouteMethod::Post,
+        "/admin/backup",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/backup"),
+        admin_backup,
+    ),
+    RouteEntry::with_aliases(
+        "admin.auth.login_guard",
+        RouteMethod::Get,
+        "/admin/auth/login-guard",
+        admin_aliases!(RouteMethod::Get, "/v1/admin/auth/login-guard"),
+        admin_login_guard,
+    ),
+    RouteEntry::with_aliases(
+        "admin.auth.login_guard.release",
+        RouteMethod::Post,
+        "/admin/auth/login-guard/release",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/auth/login-guard/release"),
+        admin_login_guard_release,
+    ),
+    RouteEntry::with_aliases(
+        "admin.readonly",
+        RouteMethod::Post,
+        "/admin/readonly",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/readonly"),
+        admin_readonly,
+    ),
+    RouteEntry::with_aliases(
+        "admin.blob_cache.sweep",
+        RouteMethod::Post,
+        "/admin/blob_cache/sweep",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/blob-cache/sweep"),
+        admin_blob_cache_sweep,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.join",
+        RouteMethod::Post,
+        "/cluster/join",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/join"),
+        admin_cluster_join,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.drain",
+        RouteMethod::Post,
+        "/cluster/drain",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/drain"),
+        admin_cluster_drain,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.remove",
+        RouteMethod::Post,
+        "/cluster/remove",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/remove"),
+        admin_cluster_remove,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.voters.add",
+        RouteMethod::Post,
+        "/cluster/voters/add",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/add"),
+        admin_cluster_voters_add,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.voters.remove",
+        RouteMethod::Post,
+        "/cluster/voters/remove",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/remove"),
+        admin_cluster_voters_remove,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.voters.replace",
+        RouteMethod::Post,
+        "/cluster/voters/replace",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/voters/replace"),
+        admin_cluster_voters_replace,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.split",
+        RouteMethod::Post,
+        "/cluster/split",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/split"),
+        admin_cluster_split,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.rebalance",
+        RouteMethod::Post,
+        "/cluster/rebalance",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/rebalance"),
+        admin_cluster_rebalance,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.range.backup",
+        RouteMethod::Post,
+        "/cluster/range/backup",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/backup"),
+        admin_cluster_range_backup,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.range.restore",
+        RouteMethod::Post,
+        "/cluster/range/restore",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/range/restore"),
+        admin_cluster_range_restore,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.recovery.strict",
+        RouteMethod::Post,
+        "/cluster/recovery/strict",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/recovery/strict"),
+        admin_cluster_recovery_strict,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.tiering.policy",
+        RouteMethod::Post,
+        "/cluster/tiering/policy",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/tiering/policy"),
+        admin_cluster_tiering_policy,
+    ),
+    RouteEntry::with_aliases(
+        "admin.blob_cache.flush_namespace",
+        RouteMethod::Post,
+        "/admin/blob_cache/flush_namespace",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/blob-cache/flush-namespace"),
+        admin_blob_cache_flush_namespace,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cache.compare_and_set",
+        RouteMethod::Post,
+        "/admin/cache/compare-and-set",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cache/compare-and-set"),
+        admin_cache_compare_and_set,
+    ),
+    RouteEntry::with_aliases(
+        "admin.failover.promote",
+        RouteMethod::Post,
+        "/admin/failover/promote",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/failover/promote"),
+        admin_failover_promote,
+    ),
+    RouteEntry::with_aliases(
+        "admin.replication.confirm_rewind",
+        RouteMethod::Post,
+        "/admin/replication/rejoin/confirm-rewind",
+        admin_aliases!(
+            RouteMethod::Post,
+            "/v1/admin/replication/rejoin/confirm-rewind"
+        ),
+        admin_replication_confirm_rewind,
+    ),
+    RouteEntry::with_aliases(
+        "ops.replication.snapshot",
+        RouteMethod::Post,
+        "/replication/snapshot",
+        ops_aliases!(RouteMethod::Post, "/v1/ops/replication/snapshot"),
+        ops_replication_snapshot,
+    ),
+];
+
+const ADMIN_POLICY_AUDIT_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
+    "admin.audit",
+    RouteMethod::Get,
+    "/admin/audit",
+    admin_aliases!(RouteMethod::Get, "/v1/admin/audit"),
+    admin_audit,
+)];
+
+const ADMIN_POLICY_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "admin.policies.list",
+        RouteMethod::Get,
+        "/admin/policies",
+        admin_aliases!(RouteMethod::Get, "/v1/admin/policies"),
+        admin_policies_list,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.simulate",
+        RouteMethod::Post,
+        "/admin/policies/simulate",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/simulate"),
+        admin_policies_simulate,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.lint",
+        RouteMethod::Post,
+        "/admin/policies/lint",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/lint"),
+        admin_policies_lint,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.migrate_mode",
+        RouteMethod::Post,
+        "/admin/policies/migrate-mode",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/policies/migrate-mode"),
+        admin_policies_migrate_mode,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.actions",
+        RouteMethod::Get,
+        "/admin/policies/actions",
+        admin_aliases!(RouteMethod::Get, "/v1/admin/policies/actions"),
+        admin_policies_actions,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.put",
+        RouteMethod::Put,
+        "/admin/policies/:id",
+        admin_aliases!(RouteMethod::Put, "/v1/admin/policies/:id"),
+        admin_policies_put,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.get",
+        RouteMethod::Get,
+        "/admin/policies/:id",
+        admin_aliases!(RouteMethod::Get, "/v1/admin/policies/:id"),
+        admin_policies_get,
+    ),
+    RouteEntry::with_aliases(
+        "admin.policies.delete",
+        RouteMethod::Delete,
+        "/admin/policies/:id",
+        admin_aliases!(RouteMethod::Delete, "/v1/admin/policies/:id"),
+        admin_policies_delete,
+    ),
+    RouteEntry::with_aliases(
+        "admin.users.effective_permissions",
+        RouteMethod::Get,
+        "/admin/users/:user/effective-permissions",
+        admin_aliases!(
+            RouteMethod::Get,
+            "/v1/admin/users/:user/effective-permissions"
+        ),
+        admin_users_effective_permissions,
+    ),
+    RouteEntry::with_aliases(
+        "admin.users.groups.add",
+        RouteMethod::Put,
+        "/admin/users/:user/groups/:group",
+        admin_aliases!(RouteMethod::Put, "/v1/admin/users/:user/groups/:group"),
+        admin_users_groups_add,
+    ),
+    RouteEntry::with_aliases(
+        "admin.users.groups.remove",
+        RouteMethod::Delete,
+        "/admin/users/:user/groups/:group",
+        admin_aliases!(RouteMethod::Delete, "/v1/admin/users/:user/groups/:group"),
+        admin_users_groups_remove,
+    ),
+    RouteEntry::with_aliases(
+        "admin.users.policies.attach",
+        RouteMethod::Put,
+        "/admin/users/:user/policies/:policy",
+        admin_aliases!(RouteMethod::Put, "/v1/admin/users/:user/policies/:policy"),
+        admin_users_policies_attach,
+    ),
+    RouteEntry::with_aliases(
+        "admin.users.policies.detach",
+        RouteMethod::Delete,
+        "/admin/users/:user/policies/:policy",
+        admin_aliases!(
+            RouteMethod::Delete,
+            "/v1/admin/users/:user/policies/:policy"
+        ),
+        admin_users_policies_detach,
+    ),
+    RouteEntry::with_aliases(
+        "admin.groups.policies.attach",
+        RouteMethod::Put,
+        "/admin/groups/:group/policies/:policy",
+        admin_aliases!(RouteMethod::Put, "/v1/admin/groups/:group/policies/:policy"),
+        admin_groups_policies_attach,
+    ),
+    RouteEntry::with_aliases(
+        "admin.groups.policies.detach",
+        RouteMethod::Delete,
+        "/admin/groups/:group/policies/:policy",
+        admin_aliases!(
+            RouteMethod::Delete,
+            "/v1/admin/groups/:group/policies/:policy"
+        ),
+        admin_groups_policies_detach,
+    ),
+];
+
+const OPS_READ_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "admin.status",
+        RouteMethod::Get,
+        "/admin/status",
+        ADMIN_STATUS_ALIASES,
+        admin_status,
+    ),
+    RouteEntry::with_aliases(
+        "admin.blob_cache.stats",
+        RouteMethod::Get,
+        "/admin/blob_cache/stats",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/blob-cache/stats"),
+        admin_blob_cache_stats,
+    ),
+    RouteEntry::with_aliases(
+        "ops.ec.status",
+        RouteMethod::Get,
+        "/ec/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/ec/status"),
+        ops_ec_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.backup.status",
+        RouteMethod::Get,
+        "/backup/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/backup/status"),
+        ops_backup_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.backup.trigger",
+        RouteMethod::Post,
+        "/backup/trigger",
+        ops_aliases!(RouteMethod::Post, "/v1/ops/backup/trigger"),
+        ops_backup_trigger,
+    ),
+    RouteEntry::with_aliases(
+        "ops.recovery.restore_points",
+        RouteMethod::Get,
+        "/recovery/restore-points",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/recovery/restore-points"),
+        ops_recovery_restore_points,
+    ),
+    RouteEntry::with_aliases(
+        "ops.replication.status",
+        RouteMethod::Get,
+        "/replication/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/replication/status"),
+        ops_replication_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.topology.graph",
+        RouteMethod::Get,
+        "/v1/topology/graph",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/topology/graph"),
+        ops_topology_graph,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.status",
+        RouteMethod::Get,
+        "/cluster/status",
+        CLUSTER_STATUS_ALIASES,
+        ops_cluster_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.drain.status",
+        RouteMethod::Get,
+        "/cluster/drain/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/drain/status"),
+        ops_cluster_drain_status,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cluster.voters",
+        RouteMethod::Get,
+        "/cluster/voters",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/voters"),
+        ops_cluster_voters,
+    ),
+    RouteEntry::with_aliases(
+        "ops.deployment.profiles",
+        RouteMethod::Get,
+        "/deployment/profiles",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/deployment/profiles"),
+        ops_deployment_profiles,
+    ),
+    RouteEntry::new(
+        "ops.grpc.discovery",
+        RouteMethod::Get,
+        "/grpc",
+        ops_grpc_discovery,
+    ),
+    RouteEntry::with_aliases(
+        "ops.cdc.changes",
+        RouteMethod::Get,
+        "/changes",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cdc/changes"),
+        ops_cdc_changes,
+    ),
+];
+
+const OPS_PUBLIC_PROBE_ROUTES: &[RouteEntry] = &[
+    RouteEntry::new(
+        "ops.health.aggregate",
+        RouteMethod::Get,
+        "/health",
+        ops_health_aggregate,
+    ),
+    RouteEntry::new(
+        "ops.ready.aggregate",
+        RouteMethod::Get,
+        "/ready",
+        ops_ready_aggregate,
+    ),
+    RouteEntry::new(
+        "ops.ready.query",
+        RouteMethod::Get,
+        "/ready/query",
+        ops_ready_query,
+    ),
+    RouteEntry::new(
+        "ops.ready.write",
+        RouteMethod::Get,
+        "/ready/write",
+        ops_ready_write,
+    ),
+    RouteEntry::new(
+        "ops.ready.repair",
+        RouteMethod::Get,
+        "/ready/repair",
+        ops_ready_repair,
+    ),
+    RouteEntry::new(
+        "ops.ready.serverless",
+        RouteMethod::Get,
+        "/ready/serverless",
+        ops_ready_serverless,
+    ),
+    RouteEntry::new(
+        "ops.ready.serverless.query",
+        RouteMethod::Get,
+        "/ready/serverless/query",
+        ops_ready_serverless_query,
+    ),
+    RouteEntry::new(
+        "ops.ready.serverless.write",
+        RouteMethod::Get,
+        "/ready/serverless/write",
+        ops_ready_serverless_write,
+    ),
+    RouteEntry::new(
+        "ops.ready.serverless.repair",
+        RouteMethod::Get,
+        "/ready/serverless/repair",
+        ops_ready_serverless_repair,
+    ),
+];
+
+const OPS_PUBLIC_ROUTES: &[RouteEntry] = &[RouteEntry::with_aliases(
+    "ops.capabilities",
+    RouteMethod::Get,
+    "/capabilities",
+    CAPABILITIES_ALIASES,
+    ops_capabilities,
+)];
+
+const OPS_EC_FIELD_ROUTES: &[RouteEntry] = &[
+    RouteEntry::with_aliases(
+        "ops.ec.add",
+        RouteMethod::Post,
+        "/ec/:collection/:field/add",
+        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/add"),
+        ops_ec_add,
+    ),
+    RouteEntry::with_aliases(
+        "ops.ec.sub",
+        RouteMethod::Post,
+        "/ec/:collection/:field/sub",
+        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/sub"),
+        ops_ec_add,
+    ),
+    RouteEntry::with_aliases(
+        "ops.ec.set",
+        RouteMethod::Post,
+        "/ec/:collection/:field/set",
+        ops_aliases!(RouteMethod::Post, "/v1/ops/ec/:collection/:field/set"),
+        ops_ec_add,
+    ),
+    RouteEntry::with_aliases(
+        "ops.ec.consolidate",
+        RouteMethod::Post,
+        "/ec/:collection/:field/consolidate",
+        ops_aliases!(
+            RouteMethod::Post,
+            "/v1/ops/ec/:collection/:field/consolidate"
+        ),
+        ops_ec_consolidate,
+    ),
+    RouteEntry::with_aliases(
+        "ops.ec.field_status",
+        RouteMethod::Get,
+        "/ec/:collection/:field/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/ec/:collection/:field/status"),
+        ops_ec_field_status,
+    ),
+];
+
+const CLUSTER_TOPOLOGY_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/cluster/topology",
+    "canonical v1 cluster path",
+)];
 
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(
@@ -182,8 +643,19 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
             middlewares: STANDARD_MIDDLEWARE,
         },
         &[
-            route_entry!("client.topology", Get, "/v1/topology", client_topology),
-            route_entry!("client.cluster.topology", Get, "/cluster/topology", "/v1/cluster/topology" : "canonical v1 cluster path", client_cluster_topology),
+            RouteEntry::new(
+                "client.topology",
+                RouteMethod::Get,
+                "/v1/topology",
+                client_topology,
+            ),
+            RouteEntry::with_aliases(
+                "client.cluster.topology",
+                RouteMethod::Get,
+                "/cluster/topology",
+                CLUSTER_TOPOLOGY_ALIASES,
+                client_cluster_topology,
+            ),
         ],
     );
     registry.routes(ADMIN_MUTATION, ADMIN_MUTATION_ROUTES);
@@ -202,6 +674,10 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(OPS_EC_FIELD, OPS_EC_FIELD_ROUTES);
 }
 
+fn admin_shutdown(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_shutdown())
+}
+
 fn client_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let protocol = req
         .query
@@ -212,8 +688,10 @@ fn client_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpR
         return Some(json_error(400, "unsupported topology transport"));
     }
     let auth = match crate::server::handlers_auth::resolve_auth_caller(server, req.headers) {
-        Some(caller) => AuthResult::password_principal(caller.id, caller.role),
-        None => AuthResult::Anonymous,
+        Some(caller) => {
+            crate::auth::middleware::AuthResult::password_principal(caller.id, caller.role)
+        }
+        None => crate::auth::middleware::AuthResult::Anonymous,
     };
     let topology = server.runtime.client_topology(protocol, &auth);
     let value = reddb_wire::routing::topology_json(&topology);
@@ -233,18 +711,28 @@ fn client_cluster_topology(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     if let Some(coord) = server.runtime.cluster_coordinator() {
         return Some(json_response(200, coord.topology_json(collection)));
     }
-    Some(json_response(
-        200,
-        crate::json!({
-            "cluster_id": "standalone",
-            "node_id": server.runtime.node_id(),
-            "slot_count": crate::json::Value::Integer(i64::from(crate::cluster::PRODUCTION_HASH_SLOT_COUNT)),
-            "supervisor_term": crate::json::Value::Integer(1),
-            "catalog_version": crate::json::Value::Integer(0),
-            "peers": crate::json::Value::Array(Vec::new()),
-            "ranges": crate::json::Value::Array(Vec::new()),
-        }),
-    ))
+    let mut root = crate::json::Map::new();
+    root.insert(
+        "cluster_id".into(),
+        crate::json::Value::String("standalone".to_string()),
+    );
+    root.insert(
+        "node_id".into(),
+        crate::json::Value::String(server.runtime.node_id()),
+    );
+    root.insert(
+        "slot_count".into(),
+        crate::json::Value::Integer(i64::from(crate::cluster::PRODUCTION_HASH_SLOT_COUNT)),
+    );
+    root.insert("supervisor_term".into(), crate::json::Value::Integer(1));
+    root.insert("catalog_version".into(), crate::json::Value::Integer(0));
+    root.insert("peers".into(), crate::json::Value::Array(Vec::new()));
+    root.insert("ranges".into(), crate::json::Value::Array(Vec::new()));
+    Some(json_response(200, crate::json::Value::Object(root)))
+}
+
+fn admin_drain(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_drain())
 }
 
 fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -293,9 +781,9 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         ));
     }
     let failure_domains = match body.get("failure_domains") {
-        None | Some(serde_json::Value::Null) => BTreeMap::new(),
+        None | Some(serde_json::Value::Null) => std::collections::BTreeMap::new(),
         Some(serde_json::Value::Object(map)) => {
-            let mut raw = BTreeMap::new();
+            let mut raw = std::collections::BTreeMap::new();
             for (key, value) in map {
                 let Some(val_str) = value.as_str() else {
                     return Some(json_error(
@@ -305,7 +793,7 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
                 };
                 raw.insert(key.clone(), val_str.to_string());
             }
-            match FailureDomainMap::from_map(raw) {
+            match crate::cluster::failure_domain::FailureDomainMap::from_map(raw) {
                 Ok(valid) => valid.into_map(),
                 Err(err) => {
                     return Some(json_error(400, format!("invalid failure_domains: {err}")));
@@ -320,9 +808,10 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
         }
     };
     let peer = if is_witness {
-        ClusterPeerInfo::witness(node_id, grpc_addr).with_failure_domains(failure_domains)
+        crate::cluster::ClusterPeerInfo::witness(node_id, grpc_addr)
+            .with_failure_domains(failure_domains)
     } else {
-        ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
+        crate::cluster::ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
             .with_failure_domains(failure_domains)
     };
     match coord.join_member_for_http(peer, auto_rebalance) {
@@ -362,6 +851,7 @@ fn admin_cluster_drain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         .get("remove_on_complete")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+
     match coord.drain_member_blocking(node_id) {
         Ok(report) => {
             let mut removed = false;
@@ -426,6 +916,7 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
         .get("reason")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
+
     if force {
         if reason.trim().is_empty() {
             return Some(json_error(
@@ -455,6 +946,7 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
             Err(err) => Some(json_error(500, err.to_string())),
         };
     }
+
     match coord.remove_drained_member_blocking(node_id) {
         Ok(()) => {
             let payload = serde_json::json!({
@@ -473,6 +965,165 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
         ) => Some(json_error(409, msg)),
         Err(err) => Some(json_error(500, err.to_string())),
     }
+}
+
+fn parse_optional_voter_policy(
+    body: &serde_json::Value,
+) -> Option<crate::cluster::voter_reconfig::VoterReconfigPolicy> {
+    let require_odd = body
+        .get("require_odd_voters")
+        .and_then(serde_json::Value::as_bool);
+    let require_regional = body
+        .get("require_single_region_survival")
+        .and_then(serde_json::Value::as_bool);
+    if require_odd.is_none() && require_regional.is_none() {
+        return None;
+    }
+    Some(crate::cluster::voter_reconfig::VoterReconfigPolicy {
+        require_odd_voters: require_odd.unwrap_or(false),
+        require_single_region_survival: require_regional.unwrap_or(false),
+    })
+}
+
+fn voter_mutation_response(
+    coord: &crate::cluster::LiveClusterCoordinator,
+    result: crate::api::RedDBResult<crate::cluster::live_coordinator::VoterStatusReport>,
+) -> HttpResponse {
+    match result {
+        Ok(report) => {
+            let mut payload = coord.voter_status_json();
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+                obj.insert(
+                    "warnings".to_string(),
+                    serde_json::Value::Array(
+                        report
+                            .warnings
+                            .iter()
+                            .map(|w| serde_json::Value::String(w.to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            )
+        }
+        Err(
+            crate::api::RedDBError::InvalidOperation(msg)
+            | crate::api::RedDBError::InvalidConfig(msg),
+        ) => json_error(409, msg),
+        Err(err) => json_error(500, err.to_string()),
+    }
+}
+
+fn admin_cluster_voters_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters add requires a non-empty `node_id`",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.add_voter_with_policy_blocking(node_id, policy),
+        None => coord.add_voter_blocking(node_id),
+    };
+    Some(voter_mutation_response(&coord, result))
+}
+
+fn admin_cluster_voters_remove(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters remove requires a non-empty `node_id`",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.remove_voter_with_policy_blocking(node_id, policy),
+        None => coord.remove_voter_blocking(node_id),
+    };
+    Some(voter_mutation_response(&coord, result))
+}
+
+fn admin_cluster_voters_replace(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let Some(raw_voters) = body
+        .get("new_voter_ids")
+        .or_else(|| body.get("voters"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Some(json_error(
+            400,
+            "cluster voters replace requires a `new_voter_ids` JSON array of node IDs",
+        ));
+    };
+    let mut new_voter_ids = std::collections::BTreeSet::new();
+    for item in raw_voters {
+        let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(json_error(
+                400,
+                "cluster voters replace `new_voter_ids` entries must be non-empty strings",
+            ));
+        };
+        new_voter_ids.insert(id.to_owned());
+    }
+    if new_voter_ids.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster voters replace requires at least one voter ID",
+        ));
+    }
+    let result = match parse_optional_voter_policy(&body) {
+        Some(policy) => coord.replace_voters_joint_with_policy_blocking(new_voter_ids, policy),
+        None => coord.replace_voters_joint_blocking(new_voter_ids),
+    };
+    Some(voter_mutation_response(&coord, result))
 }
 
 fn admin_cluster_split(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -538,6 +1189,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
     let range_id = body.get("range_id").and_then(serde_json::Value::as_u64);
     let new_owner_id = body.get("new_owner_id").and_then(serde_json::Value::as_str);
+
     if let (Some(coll), Some(rid), Some(owner)) = (collection, range_id, new_owner_id) {
         return match coord.rebalance_range_online_blocking(coll, rid, owner) {
             Ok(moved) => {
@@ -553,6 +1205,7 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
+
     match coord.rebalance_cluster_online_blocking(collection) {
         Ok(moved_ranges) => {
             let payload = serde_json::json!({
@@ -611,6 +1264,7 @@ fn admin_cluster_range_backup(
         } else {
             "erasure"
         });
+
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
             return Some(json_error(
@@ -638,6 +1292,7 @@ fn admin_cluster_range_backup(
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
+
     let data_shards = body
         .get("data_shards")
         .and_then(serde_json::Value::as_u64)
@@ -708,6 +1363,7 @@ fn admin_cluster_range_restore(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let reason = body.get("reason").and_then(serde_json::Value::as_str);
+
     let outcome = if let Some(path) = body
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -740,6 +1396,7 @@ fn admin_cluster_range_restore(
             "cluster range restore requires either `archive_id` (erasure archive) or `path` (physical range backup file)",
         ));
     };
+
     match outcome {
         Ok(restored) => {
             let payload = serde_json::json!({
@@ -753,6 +1410,107 @@ fn admin_cluster_range_restore(
         }
         Err(err) => Some(json_error(400, err.to_string())),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct StrictRecoveryHttpBody {
+    collection: String,
+    range_id: u64,
+    #[serde(default)]
+    allow_data_loss_override: bool,
+    #[serde(default)]
+    target_node_id: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+fn strict_recovery_json_response(
+    status: u16,
+    response: &crate::cluster::live_coordinator::strict_recovery::StrictRecoveryResponse,
+) -> HttpResponse {
+    match serde_json::to_vec(response) {
+        Ok(body) => HttpResponse {
+            status,
+            body: body.into(),
+            content_type: "application/json",
+            extra_headers: Vec::new(),
+        },
+        Err(err) => json_error_code(
+            500,
+            "strict_recovery_failed",
+            format!("failed to serialize strict recovery response: {err}"),
+        ),
+    }
+}
+
+fn admin_cluster_recovery_strict(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    use crate::cluster::live_coordinator::strict_recovery::{
+        StrictRecoveryError, StrictRecoveryRequest,
+    };
+
+    let parsed: StrictRecoveryHttpBody = match serde_json::from_slice(req.body) {
+        Ok(body) => body,
+        Err(err) => {
+            return Some(json_error_code(
+                400,
+                "invalid_strict_recovery_request",
+                format!("invalid JSON body: {err}"),
+            ));
+        }
+    };
+
+    let collection = parsed.collection.trim().to_owned();
+    if collection.is_empty() || parsed.range_id == 0 {
+        return Some(json_error_code(
+            400,
+            "invalid_strict_recovery_request",
+            "strict recovery requires a non-empty `collection` and `range_id` > 0",
+        ));
+    }
+
+    let target_node_id = parsed
+        .target_node_id
+        .map(|node_id| node_id.trim().to_owned())
+        .filter(|node_id| !node_id.is_empty());
+    let reason = parsed.reason.trim().to_owned();
+
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error_code(
+            503,
+            "cluster_unavailable",
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+
+    let recovery_request = StrictRecoveryRequest {
+        collection,
+        range_id: parsed.range_id,
+        allow_data_loss_override: parsed.allow_data_loss_override,
+        target_node_id,
+        reason,
+    };
+
+    Some(
+        match coord.execute_manual_strict_recovery(recovery_request) {
+            Ok(response) => strict_recovery_json_response(200, &response),
+            Err(StrictRecoveryError::InvalidInput(msg)) => {
+                json_error_code(400, "invalid_strict_recovery_request", msg)
+            }
+            Err(StrictRecoveryError::NotFound(msg)) => json_error_code(404, "range_not_found", msg),
+            Err(StrictRecoveryError::RequiresOverride(response)) => {
+                strict_recovery_json_response(409, &response)
+            }
+            Err(StrictRecoveryError::Unavailable(msg)) => {
+                json_error_code(503, "cluster_unavailable", msg)
+            }
+            Err(StrictRecoveryError::Internal(msg)) => {
+                json_error_code(500, "strict_recovery_failed", msg)
+            }
+        },
+    )
 }
 
 fn admin_cluster_tiering_policy(
@@ -789,6 +1547,171 @@ fn admin_cluster_tiering_policy(
     }
 }
 
+fn admin_restore(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_restore(req.body.to_vec()))
+}
+
+fn admin_backup(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_backup(req.query))
+}
+
+fn admin_login_guard(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_login_guard())
+}
+
+fn admin_login_guard_release(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_login_guard_release(req.headers, req.body.to_vec()))
+}
+
+fn admin_readonly(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_readonly(req.body.to_vec()))
+}
+
+fn admin_blob_cache_sweep(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_blob_cache_sweep(req.body.to_vec()))
+}
+
+fn admin_blob_cache_flush_namespace(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    Some(server.handle_admin_blob_cache_flush_namespace(req.body.to_vec()))
+}
+
+fn admin_cache_compare_and_set(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    Some(server.handle_admin_blob_cache_compare_and_set(req.body.to_vec()))
+}
+
+fn admin_failover_promote(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_failover_promote(req.body.to_vec()))
+}
+
+fn admin_replication_confirm_rewind(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    Some(server.handle_admin_replication_confirm_rewind(req.body.to_vec()))
+}
+
+fn admin_audit(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_audit_query(req.query))
+}
+
+fn admin_policies_list(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_iam_policy_list())
+}
+
+fn admin_policies_put(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let id = req.matched.params.get("id")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_policy_put(
+        req.headers,
+        id,
+        req.body.to_vec(),
+    )))
+}
+
+fn admin_policies_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let id = req.matched.params.get("id")?;
+    Some(server.handle_iam_policy_get(id))
+}
+
+fn admin_policies_delete(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let id = req.matched.params.get("id")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_policy_delete(req.headers, id)))
+}
+
+fn admin_policies_simulate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_iam_simulate(req.headers, req.body.to_vec()))
+}
+
+fn admin_policies_lint(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_iam_policy_lint(req.body.to_vec()))
+}
+
+fn admin_policies_migrate_mode(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    Some(server.handle_iam_policy_migrate_mode(req.headers, req.body.to_vec()))
+}
+
+fn admin_policies_actions(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_iam_policy_actions())
+}
+
+fn admin_users_effective_permissions(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let user = req.matched.params.get("user")?;
+    Some(server.handle_iam_effective_permissions(user, req.query))
+}
+
+fn admin_users_groups_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let user = req.matched.params.get("user")?;
+    let group = req.matched.params.get("group")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_add_user_group(req.headers, user, group)))
+}
+
+fn admin_users_groups_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let user = req.matched.params.get("user")?;
+    let group = req.matched.params.get("group")?;
+    Some(
+        server.warn_unsaved_accounts(server.handle_iam_remove_user_group(req.headers, user, group)),
+    )
+}
+
+fn admin_users_policies_attach(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let user = req.matched.params.get("user")?;
+    let policy = req.matched.params.get("policy")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_attach_user(req.headers, user, policy)))
+}
+
+fn admin_users_policies_detach(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let user = req.matched.params.get("user")?;
+    let policy = req.matched.params.get("policy")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_detach_user(req.headers, user, policy)))
+}
+
+fn admin_groups_policies_attach(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let group = req.matched.params.get("group")?;
+    let policy = req.matched.params.get("policy")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_attach_group(req.headers, group, policy)))
+}
+
+fn admin_groups_policies_detach(
+    server: &RedDBServer,
+    req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let group = req.matched.params.get("group")?;
+    let policy = req.matched.params.get("policy")?;
+    Some(server.warn_unsaved_accounts(server.handle_iam_detach_group(req.headers, group, policy)))
+}
+
+fn admin_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_status())
+}
+
+fn admin_blob_cache_stats(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_admin_blob_cache_stats(req.query))
+}
+
+fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(handlers_ec::handle_ec_global_status(&server.runtime))
+}
+
 fn ec_collection_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -796,7 +1719,7 @@ fn ec_collection_deny(
     action: reddb_rql::ast::PolicyAction,
 ) -> Option<HttpResponse> {
     let action_name = match action {
-        PolicyAction::Select => "select",
+        reddb_rql::ast::PolicyAction::Select => "select",
         _ => "update",
     };
     if let Some(deny) = server.check_collection_http_policy(req.headers, action_name, collection) {
@@ -808,6 +1731,7 @@ fn ec_collection_deny(
     {
         return Some(json_error(403, error.to_string()));
     }
+
     if crate::server::routes::common::collection_restricts_rows(server, collection) {
         return Some(json_error(
             403,
@@ -820,7 +1744,12 @@ fn ec_collection_deny(
 fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Update) {
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Update,
+    ) {
         return Some(deny);
     }
     let operation = match req.matched.spec.id {
@@ -840,7 +1769,12 @@ fn ops_ec_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespon
 fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Update) {
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Update,
+    ) {
         return Some(deny);
     }
     Some(handlers_ec::handle_ec_consolidate(
@@ -853,7 +1787,12 @@ fn ops_ec_consolidate(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
 fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
     let field = req.matched.params.get("field")?;
-    if let Some(deny) = ec_collection_deny(server, req, collection, PolicyAction::Select) {
+    if let Some(deny) = ec_collection_deny(
+        server,
+        req,
+        collection,
+        reddb_rql::ast::PolicyAction::Select,
+    ) {
         return Some(deny);
     }
     Some(handlers_ec::handle_ec_status(
@@ -862,6 +1801,37 @@ fn ops_ec_field_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         field,
         req.query,
     ))
+}
+
+fn ops_backup_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_backup_status())
+}
+
+fn ops_backup_trigger(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_backup_trigger())
+}
+
+fn ops_recovery_restore_points(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    Some(server.handle_restore_points())
+}
+
+fn ops_replication_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_replication_status())
+}
+
+fn ops_replication_snapshot(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_replication_snapshot())
+}
+
+fn ops_topology_graph(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_topology_graph())
+}
+
+fn ops_cluster_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_cluster_status(req.query.get("members").is_some_and(|s| s == "1")))
 }
 
 fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -887,6 +1857,7 @@ fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
             crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
         ));
     }
+
     let draining: Vec<String> = coord.draining_peer_ids().into_iter().collect();
     let statuses: Vec<serde_json::Value> = draining
         .iter()
@@ -899,6 +1870,23 @@ fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
         "draining_peers": draining,
         "statuses": statuses,
     });
+    Some(json_response(
+        200,
+        crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+    ))
+}
+
+fn ops_cluster_voters(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let mut payload = coord.voter_status_json();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+    }
     Some(json_response(
         200,
         crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
@@ -938,6 +1926,59 @@ fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     ))
 }
 
+fn ops_grpc_discovery(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_grpc_discovery())
+}
+
+fn ops_cdc_changes(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_cdc_poll(req.query))
+}
+
+fn ops_health_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let report = server.runtime.probe_status().health;
+    let status = if report.allows_serving_traffic() {
+        200
+    } else {
+        503
+    };
+    Some(json_response(
+        status,
+        server.health_json_with_transport(&report),
+    ))
+}
+
+fn ops_ready_aggregate(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let status = server.runtime.probe_status();
+    Some(json_response(
+        if status.is_ready() { 200 } else { 503 },
+        server.health_json_with_transport(&status.health),
+    ))
+}
+
+fn ops_ready_query(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.query;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("query", ready),
+    ))
+}
+
+fn ops_ready_write(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.write;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("write", ready),
+    ))
+}
+
+fn ops_ready_repair(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.repair;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("repair", ready),
+    ))
+}
+
 fn ops_ready_serverless(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let status = server.runtime.probe_status();
     let (readiness, health) = (status.readiness, status.health);
@@ -963,4 +2004,264 @@ fn ops_ready_serverless(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option
             &authority,
         ),
     ))
+}
+
+fn ops_ready_serverless_query(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.query_serverless;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("query", ready),
+    ))
+}
+
+fn ops_ready_serverless_write(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.write_serverless;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("write", ready),
+    ))
+}
+
+fn ops_ready_serverless_repair(
+    server: &RedDBServer,
+    _req: &RouteRequest<'_>,
+) -> Option<HttpResponse> {
+    let ready = server.runtime.probe_status().readiness.repair_serverless;
+    Some(json_response(
+        if ready { 200 } else { 503 },
+        crate::presentation::catalog_json::readiness_json("repair", ready),
+    ))
+}
+
+fn ops_capabilities(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    Some(server.handle_capabilities())
+}
+
+#[cfg(test)]
+mod admin_cluster_recovery_strict_tests {
+    use super::{ADMIN_SURFACES, ADMIN_TOKEN_MIDDLEWARE};
+    use crate::api::RedDBOptions;
+    use crate::auth::{AuthConfig, AuthStore, Role};
+    use crate::runtime::RedDBRuntime;
+    use crate::server::route_catalog::{RouteAuth, RouteMethod};
+    use crate::server::transport::HttpRequest;
+    use crate::server::RedDBServer;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct AdminTokenEnvGuard {
+        name: &'static str,
+        previous: Option<String>,
+    }
+
+    impl AdminTokenEnvGuard {
+        fn unset(name: &'static str) -> Self {
+            let previous = std::env::var(name).ok();
+            std::env::remove_var(name);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for AdminTokenEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn standalone_server() -> RedDBServer {
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        RedDBServer::new(runtime)
+    }
+
+    fn request(method: &str, path: &str, body: &[u8], bearer: Option<&str>) -> HttpRequest {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        if let Some(token) = bearer {
+            headers.insert("authorization".to_string(), format!("Bearer {token}"));
+        }
+        HttpRequest {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: BTreeMap::new(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    fn parse_json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).expect("valid JSON response body")
+    }
+
+    #[test]
+    fn strict_recovery_route_is_registered_with_v1_alias_and_admin_metadata() {
+        let catalog = crate::server::discovered_route_catalog();
+        let matched = catalog
+            .find(RouteMethod::Post, "/cluster/recovery/strict")
+            .expect("admin.cluster.recovery.strict route must be registered");
+
+        assert_eq!(matched.spec.id, "admin.cluster.recovery.strict");
+        assert_eq!(matched.spec.auth, RouteAuth::PlatformAdmin);
+        assert_eq!(matched.spec.surfaces, ADMIN_SURFACES);
+        assert_eq!(matched.spec.middlewares, ADMIN_TOKEN_MIDDLEWARE);
+        assert!(matched.spec.handler.is_some());
+        assert_eq!(
+            catalog.resolve_alias(RouteMethod::Post, "/v1/admin/cluster/recovery/strict"),
+            Some("/cluster/recovery/strict".to_string())
+        );
+    }
+
+    #[test]
+    fn strict_recovery_rejects_invalid_json_and_invalid_fields_with_400() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let server = standalone_server();
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            for payload in [
+                b"".as_slice(),
+                b"{not json".as_slice(),
+                br#"{"collection":"","range_id":1}"#.as_slice(),
+                br#"{"collection":"   ","range_id":1}"#.as_slice(),
+                br#"{"collection":"orders","range_id":0}"#.as_slice(),
+            ] {
+                let response = server.route(request("POST", path, payload, None));
+                assert_eq!(response.status, 400, "path={path} payload={payload:?}");
+                let json = parse_json(&response.body);
+                assert_eq!(
+                    json.get("ok").and_then(serde_json::Value::as_bool),
+                    Some(false)
+                );
+                assert_eq!(
+                    json.get("code").and_then(serde_json::Value::as_str),
+                    Some("invalid_strict_recovery_request")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_recovery_returns_503_when_cluster_coordinator_is_inactive() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let server = standalone_server();
+        let body = br#"{"collection":"orders","range_id":7,"allow_data_loss_override":false,"target_node_id":"node-b","reason":"region-a outage"}"#;
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            let response = server.route(request("POST", path, body, None));
+            assert_eq!(response.status, 503, "path={path}");
+            let json = parse_json(&response.body);
+            assert_eq!(
+                json.get("ok").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert_eq!(
+                json.get("code").and_then(serde_json::Value::as_str),
+                Some("cluster_unavailable")
+            );
+        }
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            let response = server.route(request("GET", path, b"", None));
+            assert_eq!(response.status, 405, "GET {path} must return 405");
+        }
+    }
+
+    #[test]
+    fn strict_recovery_requires_platform_admin_when_auth_is_enabled() {
+        let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
+        let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
+
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
+        let store = Arc::new(AuthStore::new(AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..AuthConfig::default()
+        }));
+        store
+            .create_user("boss", "pw", Role::Admin)
+            .expect("platform admin");
+        store
+            .create_user("reader", "pw", Role::Read)
+            .expect("reader");
+        store
+            .create_user_in_tenant(Some("acme"), "tenant_admin", "pw", Role::Admin)
+            .expect("tenant admin");
+        let boss = store
+            .create_api_key("boss", "k", Role::Admin)
+            .expect("platform admin key")
+            .key;
+        let reader = store
+            .create_api_key("reader", "k", Role::Read)
+            .expect("reader key")
+            .key;
+        let tenant_admin = store
+            .create_api_key_in_tenant(Some("acme"), "tenant_admin", "k", Role::Admin)
+            .expect("tenant admin key")
+            .key;
+
+        let server = RedDBServer::new(runtime).with_auth(store);
+        let body = br#"{"collection":"orders","range_id":1,"reason":"dr drill"}"#;
+
+        for path in [
+            "/v1/admin/cluster/recovery/strict",
+            "/cluster/recovery/strict",
+        ] {
+            assert_eq!(
+                server.route(request("POST", path, body, None)).status,
+                401,
+                "anonymous caller must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&reader)))
+                    .status,
+                401,
+                "reader must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&tenant_admin)))
+                    .status,
+                403,
+                "tenant admin must be rejected on {path}"
+            );
+            assert_eq!(
+                server
+                    .route(request("POST", path, body, Some(&boss)))
+                    .status,
+                503,
+                "platform admin must pass auth and reach standalone 503 on {path}"
+            );
+        }
+    }
 }

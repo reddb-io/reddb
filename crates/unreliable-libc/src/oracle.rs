@@ -193,7 +193,8 @@ fn validate_frame(
         | MainWalRecordFrame::TxCommitBatch { .. }
         | MainWalRecordFrame::FullPageImage { .. }
         | MainWalRecordFrame::VectorInsert { .. }
-        | MainWalRecordFrame::ProbabilisticDelta { .. } => {}
+        | MainWalRecordFrame::ProbabilisticDelta { .. }
+        | MainWalRecordFrame::Padding { .. } => {}
     }
     Ok(())
 }

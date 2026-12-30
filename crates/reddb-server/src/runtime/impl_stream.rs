@@ -673,7 +673,12 @@ impl RedDBRuntime {
                     }
                     None => (0..cfg.partitions).collect(),
                 };
-                stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
+                if !self.inner.stream_coordinator.is_known_group(stream, group) {
+                    stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
+                    self.inner
+                        .stream_coordinator
+                        .mark_known_group(stream, group);
+                }
                 let mut rows = Vec::with_capacity(target_partitions.len());
                 for p in target_partitions {
                     let lso =
@@ -745,6 +750,9 @@ impl RedDBRuntime {
                 let now = now_unix_ms();
                 let created =
                     stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
+                self.inner
+                    .stream_coordinator
+                    .mark_known_group(stream, group);
                 if created {
                     for p in 0..cfg.partitions {
                         let lso = self.inner.stream_coordinator.last_stable_offset(
@@ -985,6 +993,31 @@ impl RedDBRuntime {
                 .map(|r| r.expect("invariant: all entries deduplicated"))
                 .collect());
         }
+
+        // Admit stream growth against `SegmentArena` BEFORE reserving LSO
+        // fences (`autocommit_guards`) so a memory-pressure checkpoint never
+        // stalls live consumers behind an uncommitted LSO fence.
+        let per_row_fixed = std::mem::size_of::<UnifiedEntity>() as u64 + 7 * 64;
+        let growth_bytes: u64 = by_partition
+            .values()
+            .flat_map(|indices| indices.iter())
+            .map(|&idx| {
+                let entry = &entries[idx];
+                per_row_fixed
+                    .saturating_add(entry.key.as_ref().map_or(0, |k| k.len() as u64))
+                    .saturating_add(entry.headers.as_ref().map_or(0, |h| {
+                        crate::storage::unified::memory_size::value_heap_bytes(h) as u64
+                    }))
+                    .saturating_add(crate::storage::unified::memory_size::value_heap_bytes(
+                        &entry.payload,
+                    ) as u64)
+            })
+            .sum();
+        let _admission = self.admit_non_evictable_growth(
+            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            "stream append",
+            growth_bytes,
+        )?;
         let mut autocommit_guards = Vec::new();
         let mut entities_to_insert = Vec::with_capacity(entries.len());
         let mut entity_coords: Vec<(u32, u64)> = Vec::with_capacity(entries.len());
@@ -1284,7 +1317,16 @@ impl RedDBRuntime {
         let rls_gate = self.stream_select_rls_gate(stream)?;
         let now = now_unix_ms();
         if let Some(group_name) = group {
-            stream_storage_index::meta_ensure_group(store.as_ref(), stream, group_name, now)?;
+            if !self
+                .inner
+                .stream_coordinator
+                .is_known_group(stream, group_name)
+            {
+                stream_storage_index::meta_ensure_group(store.as_ref(), stream, group_name, now)?;
+                self.inner
+                    .stream_coordinator
+                    .mark_known_group(stream, group_name);
+            }
         }
         let target_partitions: Vec<u32> = match (explicit_partition, group, consumer) {
             (Some(p), _, _) => vec![p],
@@ -1442,7 +1484,12 @@ impl RedDBRuntime {
         validate_partition(stream, partition, cfg.partitions)?;
         let store = self.inner.db.snapshot().store();
         let now = now_unix_ms();
-        stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
+        if !self.inner.stream_coordinator.is_known_group(stream, group) {
+            stream_storage_index::meta_ensure_group(store.as_ref(), stream, group, now)?;
+            self.inner
+                .stream_coordinator
+                .mark_known_group(stream, group);
+        }
         let existing =
             stream_storage_index::meta_get_offset(store.as_ref(), stream, group, partition)
                 .map(|e| e.committed_offset)

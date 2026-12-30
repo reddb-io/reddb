@@ -8,8 +8,10 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardFetchReply, ClusterArchiveShardFetchRequest, ClusterArchiveShardStoreReply,
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
-    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeStreamAck,
+    ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest,
+    ClusterFetchRangeWalTailReply, ClusterFetchRangeWalTailRequest, ClusterForwardReply,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest,
+    ClusterRangeCursorProbeReply, ClusterRangeCursorProbeRequest, ClusterRangeStreamAck,
     ClusterRangeStreamFrame, ClusterRangeWalReply, ClusterRangeWalRequest, ClusterTopologyReply,
     ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
     SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
@@ -32,6 +34,7 @@ impl GrpcSupervisorService {
     pub fn new(node: Arc<SupervisorNode>) -> Self {
         Self { node }
     }
+
     pub fn into_server(self) -> RedDbSupervisorServer<Self> {
         let max_message = crate::transport::grpc_max_message_bytes();
         RedDbSupervisorServer::new(self)
@@ -62,6 +65,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("request_vote task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn heartbeat(
         &self,
         request: Request<SupervisorHeartbeatRequest>,
@@ -77,6 +81,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("heartbeat task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn exchange_signals(
         &self,
         request: Request<SupervisorSignalFrame>,
@@ -87,6 +92,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = self.node.handle_exchange_signals(request.into_inner());
         Ok(Response::new(reply))
     }
+
     async fn propose_control_plane_entry(
         &self,
         request: Request<SupervisorControlPlaneProposal>,
@@ -101,6 +107,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .await;
         Ok(Response::new(reply))
     }
+
     async fn coordinated_switchover(
         &self,
         request: Request<SupervisorSwitchoverRequest>,
@@ -114,6 +121,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .await;
         Ok(Response::new(reply))
     }
+
     async fn supervisor_status(
         &self,
         request: Request<SupervisorStatusRequest>,
@@ -163,6 +171,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         }
         Ok(response)
     }
+
     async fn get_cluster_topology(
         &self,
         request: Request<ClusterTopologyRequest>,
@@ -178,6 +187,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let req = request.into_inner();
         Ok(Response::new(coord.build_topology_reply(&req.collection)))
     }
+
     async fn forward_query(
         &self,
         request: Request<ClusterForwardRequest>,
@@ -208,6 +218,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         .map_err(|err| Status::internal(format!("forward_query task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn forward_bulk_insert(
         &self,
         request: Request<ClusterBulkForwardRequest>,
@@ -227,7 +238,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("forward_bulk_insert task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     type ReplicateRangeStreamStream = ReceiverStream<Result<ClusterRangeStreamAck, Status>>;
+
     async fn replicate_range_batch(
         &self,
         request: Request<ClusterRangeBatchRequest>,
@@ -252,6 +265,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("replicate_range_batch task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn replicate_range_stream(
         &self,
         request: Request<tonic::Streaming<ClusterRangeStreamFrame>>,
@@ -268,6 +282,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let node = Arc::clone(&self.node);
         let mut inbound = request.into_inner();
         let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(256);
+
         tokio::spawn(async move {
             const MAX_DRAIN_FRAMES: usize = 64;
             loop {
@@ -341,8 +356,10 @@ impl RedDbSupervisor for GrpcSupervisorService {
                 }
             }
         });
+
         Ok(Response::new(ReceiverStream::new(ack_rx)))
     }
+
     async fn recover_range_wal(
         &self,
         request: Request<ClusterRangeWalRequest>,
@@ -365,6 +382,62 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("recover_range_wal task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
+    async fn probe_range_cursor(
+        &self,
+        request: Request<ClusterRangeCursorProbeRequest>,
+    ) -> Result<Response<ClusterRangeCursorProbeReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            if !self.node.boots_data_plane() {
+                return Ok(Response::new(ClusterRangeCursorProbeReply {
+                    ok: true,
+                    node_id: self.node.node_id().to_string(),
+                    region: self
+                        .node
+                        .config()
+                        .failure_domains
+                        .get("region")
+                        .cloned()
+                        .unwrap_or_default(),
+                    durability_class: "witness".to_string(),
+                    ..Default::default()
+                }));
+            }
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_probe_range_cursor(req))
+            .await
+            .map_err(|err| Status::internal(format!("probe_range_cursor task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
+    async fn fetch_range_wal_tail(
+        &self,
+        request: Request<ClusterFetchRangeWalTailRequest>,
+    ) -> Result<Response<ClusterFetchRangeWalTailReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let req = request.into_inner();
+        let reply = tokio::task::spawn_blocking(move || coord.handle_fetch_range_wal_tail(req))
+            .await
+            .map_err(|err| Status::internal(format!("fetch_range_wal_tail task failed: {err}")))?;
+        Ok(Response::new(reply))
+    }
+
     async fn replicate_range_ddl(
         &self,
         request: Request<ClusterDdlSyncRequest>,
@@ -383,6 +456,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("replicate_range_ddl task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn backfill_range(
         &self,
         request: Request<ClusterBackfillRangeRequest>,
@@ -400,6 +474,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
         let reply = coord.handle_backfill_range(req).await;
         Ok(Response::new(reply))
     }
+
     async fn transfer_range(
         &self,
         request: Request<ClusterBackfillRangeRequest>,
@@ -428,6 +503,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             ..Default::default()
         }))
     }
+
     async fn store_archive_shard(
         &self,
         request: Request<ClusterArchiveShardStoreRequest>,
@@ -447,6 +523,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("store_archive_shard task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn fetch_archive_shard(
         &self,
         request: Request<ClusterArchiveShardFetchRequest>,
@@ -466,6 +543,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("fetch_archive_shard task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn delete_archive_shard(
         &self,
         request: Request<ClusterArchiveShardDeleteRequest>,
@@ -485,6 +563,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .map_err(|err| Status::internal(format!("delete_archive_shard task failed: {err}")))?;
         Ok(Response::new(reply))
     }
+
     async fn export_range_archive(
         &self,
         request: Request<ClusterExportRangeArchiveRequest>,
@@ -523,14 +602,17 @@ impl WitnessGrpcServer {
             options,
         }
     }
+
     pub fn supervisor(&self) -> &Arc<SupervisorNode> {
         &self.supervisor
     }
+
     pub async fn serve(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let addr = self.options.bind_addr.parse()?;
         let incoming = tonic::transport::server::TcpIncoming::bind(addr)?.with_nodelay(Some(true));
         self.serve_incoming(incoming).await
     }
+
     pub async fn serve_on(
         &self,
         listener: std::net::TcpListener,
@@ -539,6 +621,7 @@ impl WitnessGrpcServer {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         self.serve_incoming(TcpListenerStream::new(listener)).await
     }
+
     async fn serve_incoming<IO, IE>(
         &self,
         incoming: impl tokio_stream::Stream<Item = Result<IO, IE>> + Send,

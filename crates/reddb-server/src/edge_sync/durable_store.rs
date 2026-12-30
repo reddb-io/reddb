@@ -15,8 +15,8 @@ use crate::catalog::{CollectionModel, SchemaMode, VectorIndexStrategy};
 use crate::crypto::os_random;
 use crate::edge_sync::custody::{validate_edge_identifier, CustodyAuthority};
 use crate::edge_sync::receiver::{
-    compute_known_gaps, validate_commit_inputs, CommitBatchOutcome, EdgeReceiverError,
-    EdgeStreamStore, StreamStoreSnapshot, EDGE_OUT_OF_ORDER_WINDOW_MAX, EDGE_PENDING_GAPS_MAX,
+    CommitBatchOutcome, EdgeReceiverError, EdgeStreamStore, StreamStoreSnapshot,
+    EDGE_OUT_OF_ORDER_WINDOW_MAX, EDGE_PENDING_GAPS_MAX,
 };
 use crate::physical::{CollectionContract, ContractOrigin};
 use crate::runtime::batch_insert::BatchTransaction;
@@ -36,19 +36,36 @@ pub const EDGE_SAMPLES_COLLECTION: &str = "red.edge.samples";
 pub const EDGE_AUTHORITY_COLLECTION: &str = "red.edge.authority";
 
 const EDGE_AUTHORITY_KEY: &str = "cloud.v1";
+const EDGE_GATEWAY_AUTHORITY_KEY: &str = "gateway.v1";
 const DEFAULT_CLOUD_AUTHORITY_ID: &str = "cloud-reddb";
+const CLOUD_KEY_ID_PREFIX: &str = "cloud-k-";
+const GATEWAY_KEY_ID_PREFIX: &str = "gw-k-";
 
 const STREAM_META_MAGIC: [u8; 4] = *b"RDEM";
 const STREAM_META_VERSION: u16 = 1;
 const SAMPLE_RECORD_MAGIC: [u8; 4] = *b"RDES";
 const SAMPLE_RECORD_VERSION: u16 = 1;
+const SAMPLE_TOMBSTONE_MAGIC: [u8; 4] = *b"RDED";
+const SAMPLE_TOMBSTONE_VERSION: u16 = 1;
+const SAMPLE_TOMBSTONE_BYTES: usize = 4 + 2 + 8 + 32;
+const CLOUD_ACK_MAGIC: [u8; 4] = *b"RDEC";
+const CLOUD_ACK_VERSION: u16 = 1;
+const CLOUD_ACK_BYTES: usize = 4 + 2 + 8;
 const AUTHORITY_MAGIC: [u8; 4] = *b"RDEA";
-const AUTHORITY_VERSION: u16 = 1;
+const AUTHORITY_VERSION_V1: u16 = 1;
+const AUTHORITY_VERSION_V2: u16 = 2;
+const AUTHORITY_TIER_CLOUD: u8 = 1;
+const AUTHORITY_TIER_REDUNDANT_GATEWAY: u8 = 2;
 
 const _: () = {
     assert!(STREAM_META_VERSION == 1);
     assert!(SAMPLE_RECORD_VERSION == 1);
-    assert!(AUTHORITY_VERSION == 1);
+    assert!(SAMPLE_TOMBSTONE_VERSION == 1);
+    assert!(SAMPLE_TOMBSTONE_BYTES == 46);
+    assert!(CLOUD_ACK_VERSION == 1);
+    assert!(CLOUD_ACK_BYTES == 14);
+    assert!(AUTHORITY_VERSION_V1 == 1);
+    assert!(AUTHORITY_VERSION_V2 == 2);
     assert!(EDGE_OUT_OF_ORDER_WINDOW_MAX <= 4096);
 };
 
@@ -67,59 +84,149 @@ impl RedDbEdgeStore {
     pub fn new(runtime: Arc<RedDBRuntime>) -> Self {
         Self { runtime }
     }
+
     pub fn runtime(&self) -> &Arc<RedDBRuntime> {
         &self.runtime
     }
+
     pub fn load_or_init_cloud_authority(
         runtime: &RedDBRuntime,
     ) -> Result<CustodyAuthority, EdgeReceiverError> {
-        static AUTHORITY_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _lock = AUTHORITY_INIT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _scope = InternalEdgeScope::enter();
-        if let Some(authority) = load_persisted_authority(runtime)? {
-            return Ok(authority);
-        }
-        ensure_edge_kv_collection(
+        load_or_init_authority(
             runtime,
-            EDGE_AUTHORITY_COLLECTION,
-            "Internal Ed25519 cloud custody authority state (ADR 0089)",
+            CustodyTier::Cloud,
+            EDGE_AUTHORITY_KEY,
+            CLOUD_KEY_ID_PREFIX,
+            DEFAULT_CLOUD_AUTHORITY_ID,
         )
-        .map_err(store_unavailable)?;
-        if let Some(authority) = load_persisted_authority(runtime)? {
-            return Ok(authority);
+    }
+
+    /// Load the server's durable redundant-gateway [`CustodyAuthority`] from
+    /// [`EDGE_AUTHORITY_COLLECTION`] under `"gateway.v1"`, or generate and
+    /// persist a fresh Ed25519 keypair with `key_id = "gw-k-<hex8>"`.
+    pub fn load_or_init_gateway_authority(
+        runtime: &RedDBRuntime,
+        authority_id: &str,
+    ) -> Result<CustodyAuthority, EdgeReceiverError> {
+        load_or_init_authority(
+            runtime,
+            CustodyTier::RedundantGateway,
+            EDGE_GATEWAY_AUTHORITY_KEY,
+            GATEWAY_KEY_ID_PREFIX,
+            authority_id,
+        )
+    }
+
+    /// Return the highest cloud-verified `contiguous_seq` durably recorded for
+    /// `stream` (`0` if no upstream cloud receipt has been recorded yet).
+    pub fn cloud_acked_seq(&self, stream: &StreamIdentity) -> Result<u64, EdgeReceiverError> {
+        stream.validate()?;
+        let _scope = InternalEdgeScope::enter();
+        load_cloud_acked_seq(&self.runtime, stream)
+    }
+
+    /// Read-only validation of `records` against persisted stream metadata and
+    /// `RDES`/`RDED` sample digests without mutating storage.
+    pub fn validate_batch_against_store(
+        &self,
+        stream: &StreamIdentity,
+        records: &[SampleRecord],
+        now_ms: u64,
+    ) -> Result<(), EdgeReceiverError> {
+        validate_commit_inputs(stream, records)?;
+        let _scope = InternalEdgeScope::enter();
+        let persisted_meta = load_stream_meta(&self.runtime, stream)?.unwrap_or_default();
+        let _ = plan_durable_commit(&self.runtime, stream, &persisted_meta, records, now_ms)?;
+        Ok(())
+    }
+
+    /// Atomically record an upstream cloud-verified `through_seq` watermark
+    /// under `cloud_ack:<canonical_stream_key>` and rewrite covered `RDES`
+    /// sample records in `(prev_acked + 1)..=through_seq.min(contiguous_seq)`
+    /// into 46-byte `RDED` digest-only tombstones inside ONE
+    /// [`BatchTransaction`].
+    ///
+    /// Returns the number of `RDES` sample payloads reclaimed to `RDED`.
+    pub fn record_cloud_ack_and_reclaim(
+        &self,
+        stream: &StreamIdentity,
+        through_seq: u64,
+    ) -> Result<usize, EdgeReceiverError> {
+        stream.validate()?;
+        if through_seq == 0 {
+            return Ok(0);
         }
-        let mut seed = [0u8; 32];
-        os_random::fill_bytes(&mut seed).map_err(|reason| EdgeReceiverError::StoreUnavailable {
-            reason: format!("failed to generate Ed25519 custody seed: {reason}"),
-        })?;
-        let signing_key = SigningKey::from_bytes(&seed);
-        let verifying_bytes = signing_key.verifying_key().to_bytes();
-        let key_id = format!("cloud-k-{}", hex::encode(&verifying_bytes[..8]));
-        let authority_id = DEFAULT_CLOUD_AUTHORITY_ID.to_string();
-        let encoded = encode_persisted_authority(&authority_id, &key_id, seed)?;
-        let decoded_check = decode_persisted_authority(&encoded)?;
-        assert_eq!(
-            decoded_check.verifying_key().to_bytes(),
-            verifying_bytes,
-            "invariant: encoded cloud custody authority round-trips identically"
-        );
-        let transaction = BatchTransaction::begin(runtime).map_err(store_unavailable)?;
-        KvAtomicOps::new(runtime)
-            .set(
+
+        let meta_key = canonical_stream_key(stream);
+        let _stream_guard = lock_stream_commit(&meta_key);
+        let _scope = InternalEdgeScope::enter();
+
+        let Some(meta) = load_stream_meta(&self.runtime, stream)? else {
+            return Ok(0);
+        };
+        let prev_acked = load_cloud_acked_seq(&self.runtime, stream)?;
+        let effective_through = through_seq.min(meta.contiguous_seq);
+        if effective_through <= prev_acked {
+            return Ok(0);
+        }
+
+        let start_seq = prev_acked
+            .checked_add(1)
+            .ok_or(EdgeReceiverError::SequenceOverflow)?;
+        let mut tombstones = Vec::new();
+        for seq in start_seq..=effective_through {
+            let entry =
+                load_persisted_sample_entry(&self.runtime, stream, seq)?.ok_or_else(|| {
+                    EdgeReceiverError::StoreUnavailable {
+                        reason: format!(
+                            "missing persisted edge sample for sequence {seq} during cloud reclaim"
+                        ),
+                    }
+                })?;
+            assert_eq!(
+                entry.sequence(),
+                seq,
+                "invariant: loaded edge sample entry sequence matches requested key"
+            );
+            if let PersistedSampleEntry::Sample(sample) = entry {
+                tombstones.push((
+                    canonical_sample_key(stream, seq),
+                    encode_persisted_tombstone(sample.sequence, sample.payload_blake3)?,
+                ));
+            }
+        }
+
+        let encoded_ack = encode_cloud_ack(effective_through);
+        let ack_key = canonical_cloud_ack_key(stream);
+        let reclaimed_count = tombstones.len();
+
+        let transaction = BatchTransaction::begin(&self.runtime).map_err(store_unavailable)?;
+        let ops = KvAtomicOps::new(&self.runtime);
+        for (sample_key, tombstone_bytes) in tombstones {
+            ops.set(
                 CollectionModel::KV,
-                EDGE_AUTHORITY_COLLECTION,
-                EDGE_AUTHORITY_KEY,
-                Value::Blob(encoded),
+                EDGE_SAMPLES_COLLECTION,
+                &sample_key,
+                Value::Blob(tombstone_bytes),
                 None,
                 false,
             )
             .map_err(store_unavailable)?;
+        }
+        ops.set(
+            CollectionModel::KV,
+            EDGE_STREAM_META_COLLECTION,
+            &ack_key,
+            Value::Blob(encoded_ack),
+            None,
+            false,
+        )
+        .map_err(store_unavailable)?;
         transaction.commit().map_err(store_unavailable)?;
-        Ok(decoded_check)
+
+        Ok(reclaimed_count)
     }
+
     pub fn committed_samples_checked(
         &self,
         stream: &StreamIdentity,
@@ -130,45 +237,34 @@ impl RedDbEdgeStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
+
         let _scope = InternalEdgeScope::enter();
         let Some(meta) = load_stream_meta(&self.runtime, stream)? else {
             return Ok(Vec::new());
         };
-        let mut sequences = Vec::new();
+
+        let mut samples = Vec::new();
         if after_seq < meta.contiguous_seq {
             let start = after_seq
                 .checked_add(1)
                 .ok_or(EdgeReceiverError::SequenceOverflow)?;
             for seq in start..=meta.contiguous_seq {
-                sequences.push(seq);
-                if sequences.len() >= limit {
+                if samples.len() >= limit {
                     break;
                 }
+                push_if_unreclaimed_sample(&self.runtime, stream, seq, &mut samples)?;
             }
         }
-        if sequences.len() < limit {
+        if samples.len() < limit {
             for &seq in meta
                 .out_of_order
                 .range((Bound::Excluded(after_seq), Bound::Unbounded))
             {
-                sequences.push(seq);
-                if sequences.len() >= limit {
+                if samples.len() >= limit {
                     break;
                 }
+                push_if_unreclaimed_sample(&self.runtime, stream, seq, &mut samples)?;
             }
-        }
-        let mut samples = Vec::with_capacity(sequences.len());
-        for seq in sequences {
-            let sample = load_persisted_sample(&self.runtime, stream, seq)?.ok_or_else(|| {
-                EdgeReceiverError::StoreUnavailable {
-                    reason: format!("missing persisted edge sample for sequence {seq}"),
-                }
-            })?;
-            assert_eq!(
-                sample.sequence, seq,
-                "invariant: loaded edge sample sequence matches requested key"
-            );
-            samples.push(sample);
         }
         Ok(samples)
     }
@@ -182,9 +278,11 @@ impl EdgeStreamStore for RedDbEdgeStore {
         now_ms: u64,
     ) -> Result<CommitBatchOutcome, EdgeReceiverError> {
         validate_commit_inputs(stream, records)?;
+
         let meta_key = canonical_stream_key(stream);
         let _stream_guard = lock_stream_commit(&meta_key);
         let _scope = InternalEdgeScope::enter();
+
         ensure_edge_kv_collection(
             &self.runtime,
             EDGE_STREAM_META_COLLECTION,
@@ -197,9 +295,11 @@ impl EdgeStreamStore for RedDbEdgeStore {
             "Internal immutable edge stream sample payloads (ADR 0089)",
         )
         .map_err(store_unavailable)?;
+
         let persisted_meta = load_stream_meta(&self.runtime, stream)?.unwrap_or_default();
         let (candidate, to_write, accepted_records, deduplicated_records, known_gaps) =
             plan_durable_commit(&self.runtime, stream, &persisted_meta, records, now_ms)?;
+
         let encoded_meta = encode_stream_meta(&candidate)?;
         let transaction = BatchTransaction::begin(&self.runtime).map_err(store_unavailable)?;
         let ops = KvAtomicOps::new(&self.runtime);
@@ -224,6 +324,7 @@ impl EdgeStreamStore for RedDbEdgeStore {
         )
         .map_err(store_unavailable)?;
         transaction.commit().map_err(store_unavailable)?;
+
         Ok(CommitBatchOutcome {
             accepted_records,
             deduplicated_records,
@@ -232,9 +333,11 @@ impl EdgeStreamStore for RedDbEdgeStore {
             known_gaps,
         })
     }
+
     fn stream_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeReceiverError> {
         Ok(self.stream_snapshot(stream)?.into_stream_status())
     }
+
     fn stream_snapshot(
         &self,
         stream: &StreamIdentity,
@@ -260,6 +363,7 @@ impl EdgeStreamStore for RedDbEdgeStore {
             committed_sample_count: contiguous_count.saturating_add(meta.out_of_order.len()),
         })
     }
+
     fn committed_samples(&self, stream: &StreamIdentity) -> Vec<SampleRecord> {
         self.committed_samples_checked(stream, 0, usize::MAX)
             .unwrap_or_default()
@@ -298,27 +402,33 @@ fn plan_durable_commit(
     let mut to_write = Vec::new();
     let mut accepted_records = 0usize;
     let mut deduplicated_records = 0usize;
+
     for record in records {
         if persisted_meta.contains_sequence(record.sequence) {
-            let existing =
-                load_persisted_sample(runtime, stream, record.sequence)?.ok_or_else(|| {
-                    EdgeReceiverError::StoreUnavailable {
-                        reason: format!(
-                            "persisted edge stream metadata references missing sequence {}",
-                            record.sequence
-                        ),
-                    }
+            let existing = load_persisted_sample_entry(runtime, stream, record.sequence)?
+                .ok_or_else(|| EdgeReceiverError::StoreUnavailable {
+                    reason: format!(
+                        "persisted edge stream metadata references missing sequence {}",
+                        record.sequence
+                    ),
                 })?;
-            if existing.payload_blake3 == record.payload_blake3 {
+            assert_eq!(
+                existing.sequence(),
+                record.sequence,
+                "invariant: persisted edge sample entry sequence matches requested key"
+            );
+            let expected_blake3 = existing.payload_blake3();
+            if expected_blake3 == record.payload_blake3 {
                 deduplicated_records += 1;
                 continue;
             }
             return Err(EdgeReceiverError::ConflictingPayload {
                 sequence: record.sequence,
-                expected_blake3: existing.payload_blake3,
+                expected_blake3,
                 received_blake3: record.payload_blake3,
             });
         }
+
         assert!(
             record.sequence > candidate.contiguous_seq,
             "invariant: uncommitted sequence strictly exceeds candidate contiguous_seq"
@@ -345,12 +455,14 @@ fn plan_durable_commit(
                 "invariant: uncommitted sequence cannot already exist in out_of_order"
             );
         }
+
         to_write.push((
             canonical_sample_key(stream, record.sequence),
             encode_persisted_sample(record)?,
         ));
         accepted_records += 1;
     }
+
     let known_gaps = compute_known_gaps(candidate.contiguous_seq, &candidate.out_of_order)?;
     candidate.last_contact_ms = now_ms;
     assert!(
@@ -360,6 +472,7 @@ fn plan_durable_commit(
             .is_none_or(|&seq| seq > candidate.contiguous_seq),
         "invariant: every out_of_order sequence strictly exceeds contiguous_seq"
     );
+
     Ok((
         candidate,
         to_write,
@@ -433,6 +546,98 @@ fn canonical_stream_key(stream: &StreamIdentity) -> String {
 
 fn canonical_sample_key(stream: &StreamIdentity, sequence: u64) -> String {
     format!("{}:{sequence:020}", canonical_stream_key(stream))
+}
+
+fn canonical_cloud_ack_key(stream: &StreamIdentity) -> String {
+    format!("cloud_ack:{}", canonical_stream_key(stream))
+}
+
+fn load_or_init_authority(
+    runtime: &RedDBRuntime,
+    tier: CustodyTier,
+    storage_key: &str,
+    key_id_prefix: &str,
+    authority_id: &str,
+) -> Result<CustodyAuthority, EdgeReceiverError> {
+    validate_edge_identifier("authority_id", authority_id)?;
+    static AUTHORITY_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _lock = AUTHORITY_INIT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _scope = InternalEdgeScope::enter();
+
+    if let Some(authority) = load_persisted_authority(runtime, storage_key, tier)? {
+        return Ok(authority);
+    }
+
+    ensure_edge_kv_collection(
+        runtime,
+        EDGE_AUTHORITY_COLLECTION,
+        "Internal Ed25519 custody authority state (ADR 0089)",
+    )
+    .map_err(store_unavailable)?;
+
+    if let Some(authority) = load_persisted_authority(runtime, storage_key, tier)? {
+        return Ok(authority);
+    }
+
+    let mut seed = [0u8; 32];
+    os_random::fill_bytes(&mut seed).map_err(|reason| EdgeReceiverError::StoreUnavailable {
+        reason: format!("failed to generate Ed25519 custody seed: {reason}"),
+    })?;
+    let signing_key = SigningKey::from_bytes(&seed);
+    let verifying_bytes = signing_key.verifying_key().to_bytes();
+    let key_id = format!("{key_id_prefix}{}", hex::encode(&verifying_bytes[..8]));
+    let encoded = encode_persisted_authority(tier, authority_id, &key_id, seed)?;
+    let decoded_check = decode_persisted_authority(&encoded, storage_key)?;
+    assert_eq!(
+        decoded_check.verifying_key().to_bytes(),
+        verifying_bytes,
+        "invariant: encoded custody authority round-trips identically"
+    );
+    assert_eq!(
+        decoded_check.custody_tier(),
+        tier,
+        "invariant: encoded custody authority tier round-trips identically"
+    );
+
+    let transaction = BatchTransaction::begin(runtime).map_err(store_unavailable)?;
+    KvAtomicOps::new(runtime)
+        .set(
+            CollectionModel::KV,
+            EDGE_AUTHORITY_COLLECTION,
+            storage_key,
+            Value::Blob(encoded),
+            None,
+            false,
+        )
+        .map_err(store_unavailable)?;
+    transaction.commit().map_err(store_unavailable)?;
+
+    Ok(decoded_check)
+}
+
+fn push_if_unreclaimed_sample(
+    runtime: &RedDBRuntime,
+    stream: &StreamIdentity,
+    seq: u64,
+    out: &mut Vec<SampleRecord>,
+) -> Result<(), EdgeReceiverError> {
+    let entry = load_persisted_sample_entry(runtime, stream, seq)?.ok_or_else(|| {
+        EdgeReceiverError::StoreUnavailable {
+            reason: format!("missing persisted edge sample for sequence {seq}"),
+        }
+    })?;
+    assert_eq!(
+        entry.sequence(),
+        seq,
+        "invariant: loaded edge sample entry sequence matches requested key"
+    );
+    if let PersistedSampleEntry::Sample(sample) = entry {
+        out.push(sample);
+    }
+    Ok(())
 }
 
 fn store_unavailable(err: RedDBError) -> EdgeReceiverError {
@@ -528,25 +733,102 @@ fn load_stream_meta(
     decode_stream_meta(&bytes).map(Some)
 }
 
-fn load_persisted_sample(
+enum PersistedSampleEntry {
+    Sample(SampleRecord),
+    Tombstone {
+        sequence: u64,
+        payload_blake3: [u8; 32],
+    },
+}
+
+impl PersistedSampleEntry {
+    const fn sequence(&self) -> u64 {
+        match self {
+            Self::Sample(record) => record.sequence,
+            Self::Tombstone { sequence, .. } => *sequence,
+        }
+    }
+
+    const fn payload_blake3(&self) -> [u8; 32] {
+        match self {
+            Self::Sample(record) => record.payload_blake3,
+            Self::Tombstone { payload_blake3, .. } => *payload_blake3,
+        }
+    }
+}
+
+fn load_persisted_sample_entry(
     runtime: &RedDBRuntime,
     stream: &StreamIdentity,
     sequence: u64,
-) -> Result<Option<SampleRecord>, EdgeReceiverError> {
+) -> Result<Option<PersistedSampleEntry>, EdgeReceiverError> {
     let key = canonical_sample_key(stream, sequence);
     let Some(bytes) = load_kv_blob(runtime, EDGE_SAMPLES_COLLECTION, &key)? else {
         return Ok(None);
     };
-    decode_persisted_sample(&bytes).map(Some)
+    decode_persisted_sample_entry(&bytes).map(Some)
+}
+
+fn load_cloud_acked_seq(
+    runtime: &RedDBRuntime,
+    stream: &StreamIdentity,
+) -> Result<u64, EdgeReceiverError> {
+    let key = canonical_cloud_ack_key(stream);
+    let Some(bytes) = load_kv_blob(runtime, EDGE_STREAM_META_COLLECTION, &key)? else {
+        return Ok(0);
+    };
+    decode_cloud_ack(&bytes)
 }
 
 fn load_persisted_authority(
     runtime: &RedDBRuntime,
+    storage_key: &str,
+    expected_tier: CustodyTier,
 ) -> Result<Option<CustodyAuthority>, EdgeReceiverError> {
-    let Some(bytes) = load_kv_blob(runtime, EDGE_AUTHORITY_COLLECTION, EDGE_AUTHORITY_KEY)? else {
+    let Some(bytes) = load_kv_blob(runtime, EDGE_AUTHORITY_COLLECTION, storage_key)? else {
         return Ok(None);
     };
-    decode_persisted_authority(&bytes).map(Some)
+    let authority = decode_persisted_authority(&bytes, storage_key)?;
+    if authority.custody_tier() != expected_tier {
+        return Err(EdgeReceiverError::StoreUnavailable {
+            reason: format!(
+                "persisted edge authority `{storage_key}` has tier {:?}, expected \
+                 {expected_tier:?}",
+                authority.custody_tier()
+            ),
+        });
+    }
+    Ok(Some(authority))
+}
+
+fn validate_commit_inputs(
+    stream: &StreamIdentity,
+    records: &[SampleRecord],
+) -> Result<(), EdgeReceiverError> {
+    stream.validate()?;
+    if records.is_empty() {
+        return Err(EdgeReceiverError::Wire(EdgeSyncError::EmptyBatch));
+    }
+    if records.len() > EDGE_BATCH_RECORDS_MAX {
+        return Err(EdgeReceiverError::Wire(EdgeSyncError::BatchTooLarge {
+            count: records.len(),
+            max_records: EDGE_BATCH_RECORDS_MAX,
+        }));
+    }
+    let mut previous_seq = 0u64;
+    for record in records {
+        record.validate()?;
+        if record.sequence <= previous_seq {
+            return Err(EdgeReceiverError::Wire(
+                EdgeSyncError::NonMonotonicSequence {
+                    previous_seq,
+                    current_seq: record.sequence,
+                },
+            ));
+        }
+        previous_seq = record.sequence;
+    }
+    Ok(())
 }
 
 fn advance_contiguous_from_out_of_order(
@@ -561,6 +843,42 @@ fn advance_contiguous_from_out_of_order(
         }
         meta.contiguous_seq = next_seq;
     }
+}
+
+fn compute_known_gaps(
+    contiguous_seq: u64,
+    out_of_order: &BTreeSet<u64>,
+) -> Result<Vec<GapRange>, EdgeReceiverError> {
+    if out_of_order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut gaps = Vec::new();
+    let mut expected_seq = contiguous_seq
+        .checked_add(1)
+        .ok_or(EdgeReceiverError::SequenceOverflow)?;
+
+    for &present_seq in out_of_order {
+        assert!(
+            present_seq >= expected_seq,
+            "invariant: out_of_order set is strictly ordered above contiguous_seq"
+        );
+        if present_seq > expected_seq {
+            let end_seq_inclusive = present_seq - 1;
+            let gap = GapRange::new(expected_seq, end_seq_inclusive)?;
+            gaps.push(gap);
+            if gaps.len() > EDGE_PENDING_GAPS_MAX {
+                return Err(EdgeReceiverError::TooManyPendingGaps {
+                    count: gaps.len(),
+                    max_gaps: EDGE_PENDING_GAPS_MAX,
+                });
+            }
+        }
+        expected_seq = present_seq
+            .checked_add(1)
+            .ok_or(EdgeReceiverError::SequenceOverflow)?;
+    }
+
+    Ok(gaps)
 }
 
 fn encode_stream_meta(meta: &PersistedStreamMeta) -> Result<Vec<u8>, EdgeReceiverError> {
@@ -671,6 +989,7 @@ fn decode_persisted_sample(bytes: &[u8]) -> Result<SampleRecord, EdgeReceiverErr
     }
     let payload = cursor.read_bytes(payload_len, "sample.payload")?;
     cursor.expect_eof("sample")?;
+
     let record = SampleRecord {
         sequence,
         event_time_ns,
@@ -681,13 +1000,110 @@ fn decode_persisted_sample(bytes: &[u8]) -> Result<SampleRecord, EdgeReceiverErr
     Ok(record)
 }
 
+fn decode_persisted_sample_entry(bytes: &[u8]) -> Result<PersistedSampleEntry, EdgeReceiverError> {
+    if bytes.len() < 4 {
+        return Err(EdgeReceiverError::StoreUnavailable {
+            reason: "truncated persisted edge sample header".to_string(),
+        });
+    }
+    let magic: [u8; 4] = bytes[..4]
+        .try_into()
+        .expect("invariant: checked bytes.len() >= 4 before slicing magic");
+    if magic == SAMPLE_RECORD_MAGIC {
+        decode_persisted_sample(bytes).map(PersistedSampleEntry::Sample)
+    } else if magic == SAMPLE_TOMBSTONE_MAGIC {
+        decode_persisted_tombstone(bytes)
+    } else {
+        Err(EdgeReceiverError::StoreUnavailable {
+            reason: format!("corrupt persisted edge sample magic {magic:?}"),
+        })
+    }
+}
+
+fn encode_persisted_tombstone(
+    sequence: u64,
+    payload_blake3: [u8; 32],
+) -> Result<Vec<u8>, EdgeReceiverError> {
+    if sequence == 0 {
+        return Err(EdgeReceiverError::Wire(EdgeSyncError::InvalidSequence {
+            sequence,
+        }));
+    }
+    let mut out = Vec::with_capacity(SAMPLE_TOMBSTONE_BYTES);
+    out.extend_from_slice(&SAMPLE_TOMBSTONE_MAGIC);
+    out.extend_from_slice(&SAMPLE_TOMBSTONE_VERSION.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&payload_blake3);
+    assert_eq!(
+        out.len(),
+        SAMPLE_TOMBSTONE_BYTES,
+        "invariant: RDED digest-only tombstone is exactly 46 bytes"
+    );
+    Ok(out)
+}
+
+fn decode_persisted_tombstone(bytes: &[u8]) -> Result<PersistedSampleEntry, EdgeReceiverError> {
+    let mut cursor = BlobCursor::new(bytes);
+    cursor.expect_magic(SAMPLE_TOMBSTONE_MAGIC, "sample_tombstone")?;
+    let version = cursor.read_u16("sample_tombstone.version")?;
+    if version != SAMPLE_TOMBSTONE_VERSION {
+        return Err(EdgeReceiverError::StoreUnavailable {
+            reason: format!("unsupported sample_tombstone version {version}"),
+        });
+    }
+    let sequence = cursor.read_u64("sample_tombstone.sequence")?;
+    if sequence == 0 {
+        return Err(EdgeReceiverError::Wire(EdgeSyncError::InvalidSequence {
+            sequence,
+        }));
+    }
+    let payload_blake3 = cursor.read_exact::<32>("sample_tombstone.payload_blake3")?;
+    cursor.expect_eof("sample_tombstone")?;
+    Ok(PersistedSampleEntry::Tombstone {
+        sequence,
+        payload_blake3,
+    })
+}
+
+fn encode_cloud_ack(acked_seq: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CLOUD_ACK_BYTES);
+    out.extend_from_slice(&CLOUD_ACK_MAGIC);
+    out.extend_from_slice(&CLOUD_ACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&acked_seq.to_le_bytes());
+    assert_eq!(
+        out.len(),
+        CLOUD_ACK_BYTES,
+        "invariant: encoded cloud_ack watermark has fixed 14-byte layout"
+    );
+    out
+}
+
+fn decode_cloud_ack(bytes: &[u8]) -> Result<u64, EdgeReceiverError> {
+    let mut cursor = BlobCursor::new(bytes);
+    cursor.expect_magic(CLOUD_ACK_MAGIC, "cloud_ack")?;
+    let version = cursor.read_u16("cloud_ack.version")?;
+    if version != CLOUD_ACK_VERSION {
+        return Err(EdgeReceiverError::StoreUnavailable {
+            reason: format!("unsupported cloud_ack version {version}"),
+        });
+    }
+    let acked_seq = cursor.read_u64("cloud_ack.acked_seq")?;
+    cursor.expect_eof("cloud_ack")?;
+    Ok(acked_seq)
+}
+
 fn encode_persisted_authority(
+    tier: CustodyTier,
     authority_id: &str,
     key_id: &str,
     seed: [u8; 32],
 ) -> Result<Vec<u8>, EdgeReceiverError> {
     validate_edge_identifier("authority_id", authority_id)?;
     validate_edge_identifier("key_id", key_id)?;
+    let tier_byte = match tier {
+        CustodyTier::Cloud => AUTHORITY_TIER_CLOUD,
+        CustodyTier::RedundantGateway => AUTHORITY_TIER_REDUNDANT_GATEWAY,
+    };
     let auth_len =
         u32::try_from(authority_id.len()).map_err(|_| EdgeReceiverError::StoreUnavailable {
             reason: "authority_id length overflowed u32".to_string(),
@@ -695,9 +1111,10 @@ fn encode_persisted_authority(
     let key_len = u32::try_from(key_id.len()).map_err(|_| EdgeReceiverError::StoreUnavailable {
         reason: "key_id length overflowed u32".to_string(),
     })?;
-    let mut out = Vec::with_capacity(4 + 2 + 4 + authority_id.len() + 4 + key_id.len() + 32);
+    let mut out = Vec::with_capacity(4 + 2 + 1 + 4 + authority_id.len() + 4 + key_id.len() + 32);
     out.extend_from_slice(&AUTHORITY_MAGIC);
-    out.extend_from_slice(&AUTHORITY_VERSION.to_le_bytes());
+    out.extend_from_slice(&AUTHORITY_VERSION_V2.to_le_bytes());
+    out.push(tier_byte);
     out.extend_from_slice(&auth_len.to_le_bytes());
     out.extend_from_slice(authority_id.as_bytes());
     out.extend_from_slice(&key_len.to_le_bytes());
@@ -706,15 +1123,40 @@ fn encode_persisted_authority(
     Ok(out)
 }
 
-fn decode_persisted_authority(bytes: &[u8]) -> Result<CustodyAuthority, EdgeReceiverError> {
+fn decode_persisted_authority(
+    bytes: &[u8],
+    storage_key: &str,
+) -> Result<CustodyAuthority, EdgeReceiverError> {
     let mut cursor = BlobCursor::new(bytes);
     cursor.expect_magic(AUTHORITY_MAGIC, "authority")?;
     let version = cursor.read_u16("authority.version")?;
-    if version != AUTHORITY_VERSION {
-        return Err(EdgeReceiverError::StoreUnavailable {
-            reason: format!("unsupported authority version {version}"),
-        });
-    }
+    let tier = match version {
+        AUTHORITY_VERSION_V1 => {
+            if storage_key != EDGE_AUTHORITY_KEY {
+                return Err(EdgeReceiverError::StoreUnavailable {
+                    reason: format!(
+                        "legacy v1 authority format is only valid for `{EDGE_AUTHORITY_KEY}`, \
+                         found under `{storage_key}`"
+                    ),
+                });
+            }
+            CustodyTier::Cloud
+        }
+        AUTHORITY_VERSION_V2 => match cursor.read_u8("authority.tier")? {
+            AUTHORITY_TIER_CLOUD => CustodyTier::Cloud,
+            AUTHORITY_TIER_REDUNDANT_GATEWAY => CustodyTier::RedundantGateway,
+            other => {
+                return Err(EdgeReceiverError::StoreUnavailable {
+                    reason: format!("corrupt persisted authority tier byte 0x{other:02x}"),
+                });
+            }
+        },
+        other => {
+            return Err(EdgeReceiverError::StoreUnavailable {
+                reason: format!("unsupported authority version {other}"),
+            });
+        }
+    };
     let authority_id = cursor.read_bounded_string("authority_id")?;
     let key_id = cursor.read_bounded_string("key_id")?;
     let seed = cursor.read_exact::<32>("authority.seed")?;
@@ -722,7 +1164,7 @@ fn decode_persisted_authority(bytes: &[u8]) -> Result<CustodyAuthority, EdgeRece
     Ok(CustodyAuthority::from_seed(
         authority_id,
         key_id,
-        CustodyTier::Cloud,
+        tier,
         seed,
     )?)
 }
@@ -736,9 +1178,11 @@ impl<'a> BlobCursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
     }
+
     fn remaining(&self) -> usize {
         self.bytes.len() - self.offset
     }
+
     fn expect_eof(&self, label: &'static str) -> Result<(), EdgeReceiverError> {
         if self.remaining() != 0 {
             return Err(EdgeReceiverError::StoreUnavailable {
@@ -750,6 +1194,7 @@ impl<'a> BlobCursor<'a> {
         }
         Ok(())
     }
+
     fn read_exact<const N: usize>(
         &mut self,
         label: &'static str,
@@ -765,6 +1210,7 @@ impl<'a> BlobCursor<'a> {
             .try_into()
             .expect("invariant: verified remaining >= N before slicing"))
     }
+
     fn expect_magic(
         &mut self,
         expected: [u8; 4],
@@ -778,18 +1224,27 @@ impl<'a> BlobCursor<'a> {
         }
         Ok(())
     }
+
+    fn read_u8(&mut self, label: &'static str) -> Result<u8, EdgeReceiverError> {
+        Ok(self.read_exact::<1>(label)?[0])
+    }
+
     fn read_u16(&mut self, label: &'static str) -> Result<u16, EdgeReceiverError> {
         Ok(u16::from_le_bytes(self.read_exact::<2>(label)?))
     }
+
     fn read_u32(&mut self, label: &'static str) -> Result<u32, EdgeReceiverError> {
         Ok(u32::from_le_bytes(self.read_exact::<4>(label)?))
     }
+
     fn read_u64(&mut self, label: &'static str) -> Result<u64, EdgeReceiverError> {
         Ok(u64::from_le_bytes(self.read_exact::<8>(label)?))
     }
+
     fn read_i64(&mut self, label: &'static str) -> Result<i64, EdgeReceiverError> {
         Ok(i64::from_le_bytes(self.read_exact::<8>(label)?))
     }
+
     fn read_bytes(
         &mut self,
         len: usize,
@@ -804,6 +1259,7 @@ impl<'a> BlobCursor<'a> {
         self.offset += len;
         Ok(slice.to_vec())
     }
+
     fn read_bounded_string(&mut self, field: &'static str) -> Result<String, EdgeReceiverError> {
         let len = usize::try_from(self.read_u32(field)?).map_err(|_| {
             EdgeReceiverError::StoreUnavailable {

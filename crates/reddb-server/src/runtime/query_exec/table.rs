@@ -3831,6 +3831,13 @@ fn execute_runtime_canonical_table_query_inner(
                 spec, query, filter,
             )
         });
+        let resolved_order_by = resolve_order_by_projection_aliases(
+            &query.order_by,
+            &effective_projections,
+            table_name,
+            table_alias,
+        );
+        let mut ordered_during_scan = false;
         let mut hypertable_topk_handled = false;
         if let Some(spec) = hypertable.as_ref() {
             if let Some(topk_records) = try_scan_hypertable_filtered_top_k_records(
@@ -4020,6 +4027,29 @@ fn execute_runtime_canonical_table_query_inner(
             }
             if !bitmap_handled && !borrowed_doc_handled {
                 let mut rejected = 0;
+                let mut top_k = explicit_limit
+                    .and_then(|limit| limit.checked_add(query.offset.unwrap_or(0)))
+                    .filter(|&window| {
+                        window <= 4096
+                            && !resolved_order_by.is_empty()
+                            && resolved_order_by.iter().all(|clause| clause.expr.is_none())
+                            && !query.distinct
+                            && query.distinct_on.is_empty()
+                            && query.sessionize.is_none()
+                            && !stored.are_documents()
+                            && !crate::runtime::function_budget::stored_function_active()
+                            && !super::super::join_filter::topk_disabled()
+                    })
+                    .map(|window| {
+                        super::super::join_filter::FilteredTopK::new(
+                            db,
+                            &resolved_order_by,
+                            table_name,
+                            table_alias,
+                            window as usize,
+                        )
+                    })
+                    .transpose()?;
                 let maximum = if residual_filter.is_none()
                     && !db.collection_has_timed_visibility(table_name)
                     && !scatter_scoped
@@ -4107,7 +4137,11 @@ fn execute_runtime_canonical_table_query_inner(
                                 schema_col_indices.as_deref(),
                                 lean_select_star,
                             ) {
-                                records.push(record);
+                                if let Some(top_k) = &mut top_k {
+                                    top_k.push(record)?;
+                                } else {
+                                    records.push(record);
+                                }
                             }
                         } else {
                             rejected += 1;
@@ -4115,18 +4149,24 @@ fn execute_runtime_canonical_table_query_inner(
                         Ok(true)
                     },
                 )?;
+                if let Some(top_k) = top_k {
+                    records = top_k.finish();
+                    ordered_during_scan = true;
+                }
                 record_search::record_document_scan(db, table_name, records.len(), rejected);
                 record_segment_scan_stats(scan_stats);
             }
         }
-        if !query.order_by.is_empty() {
-            sort_table_records(
-                db,
-                query,
-                &effective_projections,
+        if !resolved_order_by.is_empty() && !ordered_during_scan {
+            crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
+            super::super::join_filter::try_sort_or_top_k_records_with_db(
+                Some(db),
                 &mut records,
-                table_name,
-                table_alias,
+                &resolved_order_by,
+                query.offset,
+                query.limit,
+                Some(table_name),
+                Some(table_alias),
             )?;
         }
         apply_offset_limit(&mut records, query.offset, explicit_limit);
@@ -5643,6 +5683,75 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn filtered_top_k_materializes_only_the_requested_window() {
+        let runtime = rt();
+        exec(&runtime, "CREATE TABLE fares (id INT, city TEXT, fare INT)");
+        let rows = (1..=128)
+            .map(|id| {
+                let city = if id % 2 == 0 { "Paris" } else { "Rome" };
+                let fare = if id % 7 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (id % 5).to_string()
+                };
+                format!("({id}, '{city}', {fare})")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        exec(
+            &runtime,
+            &format!("INSERT INTO fares (id, city, fare) VALUES {rows}"),
+        );
+        let queries = [
+            "SELECT id FROM fares WHERE city = $1 ORDER BY id DESC",
+            "SELECT id FROM fares WHERE city = $1 ORDER BY fare DESC NULLS LAST",
+            "SELECT id FROM fares WHERE city = $1 ORDER BY fare ASC NULLS FIRST, id DESC",
+            "SELECT id, fare AS cost FROM fares WHERE city = $1 ORDER BY cost DESC, id",
+        ];
+        let ids = |sql: &str| {
+            runtime
+                .execute_query_with_params(sql, &[Value::text("Paris")])
+                .expect("ordered fares")
+                .result
+                .records
+                .into_iter()
+                .map(|row| row.get("id").cloned().expect("fare id"))
+                .collect::<Vec<_>>()
+        };
+        let sorted = queries.map(ids);
+        exec(
+            &runtime,
+            "SET CONFIG stream.executor.max_materialized_rows = 10",
+        );
+        for (sql, expected) in queries.iter().zip(sorted) {
+            assert_eq!(expected.len(), 64);
+            assert_eq!(ids(&format!("{sql} LIMIT 10")), expected[..10], "{sql}");
+            assert_eq!(
+                ids(&format!("{sql} LIMIT 7 OFFSET 3")),
+                expected[3..10],
+                "{sql}"
+            );
+        }
+        let error = runtime
+            .execute_query_with_params(
+                &format!("{} LIMIT 10 OFFSET 1", queries[0]),
+                &[Value::text("Paris")],
+            )
+            .expect_err("retaining eleven rows must exceed the ten-row guard");
+        assert!(
+            matches!(
+                error,
+                crate::RedDBError::MaterializationLimitExceeded {
+                    executor: "sort",
+                    limit: 10,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
     #[test]
     fn filtered_and_computed_top_k_match_the_full_ordered_result() {
         let runtime = rt();

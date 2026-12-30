@@ -118,7 +118,7 @@ impl WalIterator {
         }
         Ok(matches!(
             Type::from_u8(tag[0]),
-            Some(Type::TxCommitBatch | Type::FullPageImage | Type::PageOwnership)
+            Some(Type::TxCommitBatch | Type::FullPageImage | Type::PageOwnership | Type::Padding)
         ))
     }
 }

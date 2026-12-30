@@ -62,7 +62,9 @@ gh variable set AUTOMATIC_RELEASES --body pause
 The tag names the version commit. What reaches main while its checks run is in
 the next version. A new major version is never merged automatically. During a
 pause a manual run of `changesets.yml` opens the version PR, or tags the version
-that was merged. A pause does not stop a run that has started: cancel it too.
+that was merged. Changesets with no package bumps do not block that manual
+release. The tag still points to the version commit, even if later changes
+landed on main. A pause does not stop a run that has started: cancel it too.
 Do not tag by hand while automatic releases are on.
 
 If a release fails before it is published, its tag stays and its number is lost.
@@ -233,6 +235,9 @@ reported the same 17,017 unique test IDs. Runner load and cache hits vary.
 The unit build and integration shards restore the same Rust dependencies.
 Only the first integration shard saves that cache outside pull requests.
 The separate MCU, doctest and persistence job uses its own cache.
+PR builds also read compiler outputs from the shared sccache. They skip
+writes because only that PR could restore them. A retry may recompile
+more code. Nightly and manual runs still populate the compiler cache.
 
 The report requires all ten partition results and the separate MCU,
 doctest and persistence checks. Windows, ARM, WebAssembly and release
@@ -256,6 +261,24 @@ Set `RELEASE_WORKERS=native-qualify` and repeat on the same main commit with
 no version override. Restore the prior value when finished. Only the GNU
 Linux x64 server and minimal client move to the organization runner. This
 trial cannot produce a `RedDB-Build` receipt.
+
+Only the trial's crates.io verification job substitutes the run ID for the
+patch number in its checkout. This lets Cargo verify changed packages on
+main when the checked-in version already exists on crates.io. The binaries
+keep their checked-in version. Publication always verifies the real version.
+
+The trial also keeps instrumented dependencies in a separate cache for each
+GNU Linux server target. Compare two successful runs on the same commit.
+Read the native job summaries for Cargo artifact counts and seconds per pass.
+An exact cache hit alone does not show how much compilation was avoided.
+Check CPU usage and throttling, peak memory where available, and target size
+against the runner limits. Both passes log target size and filesystem free
+space every 30 seconds, including during failed builds. These samples can
+miss brief peaks and post-job cache compression. Filesystem free space
+alone does not account for pod quotas. Compare queue time and the last
+platform to finish before changing capacity. The trial regenerates the training data on each
+run, discards the optimized output directory after smoke testing and skips
+cache saves on failed jobs. Normal releases keep their previous cache keys.
 
 In the trial, each native platform builds its embedded library on a separate
 hosted runner alongside the server. This keeps Cargo from enabling server
@@ -346,8 +369,10 @@ Node.js, Bun and Deno. A local workerd test checks the precompiled module.
 Stable releases with Linux x64 enabled use the packed engine and three
 native members to verify offline conflict resolution. The stable release builds the playground and
 documentation with that same tarball before publishing. The Pages deployment
-on `main` checks the archive against `SHA256SUMS` when the release matches
-the current commit. Otherwise it rebuilds the site from main. The deployment
+on `main` checks the archive against `SHA256SUMS` when the latest tag and
+the checkout have identical Git trees. This includes a version PR merge
+that preserves every file. Any tree difference or a manual deployment
+without a tag triggers a rebuild from the checkout. The deployment
 reports its own status in Deploy Documentation.
 
 Full CI and stable releases also call the Nano action. To exercise just

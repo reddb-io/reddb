@@ -1388,7 +1388,9 @@ impl UnifiedStore {
                                     image = PublishedImage::WithoutPendingDelete;
                                     let mut normalized = entity.clone();
                                     normalized.xmax = 0;
-                                    after_key = key_posting(&normalized);
+                                    if keys.indexed {
+                                        after_key = key_posting(&normalized);
+                                    }
                                     if let Some(specs) = specs {
                                         for name in keys.secondary.keys() {
                                             match posting(
@@ -1404,7 +1406,9 @@ impl UnifiedStore {
                                         }
                                     }
                                 } else {
-                                    after_key = key_posting(entity);
+                                    if keys.indexed {
+                                        after_key = key_posting(entity);
+                                    }
                                     if let Some(specs) = specs {
                                         for name in keys.secondary.keys() {
                                             match posting(specs[name].projector.as_ref(), entity) {
@@ -1465,7 +1469,11 @@ impl UnifiedStore {
                             if deleting && old.is_some() {
                                 data_deletes.push(*id);
                             }
-                            let before_key = old.as_ref().and_then(key_posting);
+                            let before_key = if keys.indexed {
+                                old.as_ref().and_then(key_posting)
+                            } else {
+                                None
+                            };
                             if image == PublishedImage::Deferred {
                                 if old.is_none() {
                                     let Some(count) = published_count.checked_sub(1) else {

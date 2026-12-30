@@ -1001,7 +1001,8 @@ fn serve_transport(
                 build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let http_server = apply_http_limits(http_server, config, runtime);
             let http_server = apply_websocket_allowed_origins(http_server, config);
-            let http_server = apply_ui_bundle(http_server, config)?;
+            let mut http_server = apply_ui_bundle(http_server, config)?;
+            crate::edge_sync::apply_edge_sync_config_from_env(&mut http_server)?;
             let grpc_server = attach_env_supervisor(
                 RedDBGrpcServer::with_options(
                     runtime.clone(),
@@ -1046,7 +1047,8 @@ fn serve_transport(
             );
             let server = apply_http_limits(server, config, runtime);
             let server = apply_websocket_allowed_origins(server, config);
-            let server = apply_ui_bundle(server, config)?;
+            let mut server = apply_ui_bundle(server, config)?;
+            crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
             Ok(Box::pin(async move {
                 tracing::info!(transport = "http", bind = %bind_addr, "listener online");
                 serve_kept_connections(server.clone(), kept).await;
@@ -1063,7 +1065,8 @@ fn serve_transport(
         ) => {
             let server = build_http_server(runtime.clone(), auth_store.clone(), bind_addr.clone());
             let server = apply_http_limits(server, config, runtime);
-            let server = apply_websocket_allowed_origins(server, config);
+            let mut server = apply_websocket_allowed_origins(server, config);
+            crate::edge_sync::apply_edge_sync_config_from_env(&mut server)?;
             Ok(Box::pin(async move {
                 tracing::info!(
                     transport = "https",

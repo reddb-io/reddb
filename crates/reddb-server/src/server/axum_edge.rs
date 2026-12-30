@@ -111,6 +111,7 @@ impl BufferedExecutionCancellation {
             armed: true,
         }
     }
+
     fn cancel_if_running(&mut self) {
         if !self.armed {
             return;
@@ -128,9 +129,11 @@ impl BufferedExecutionCancellation {
             self.cancellation.cancel();
         }
     }
+
     fn cancel_queued(&mut self) -> bool {
         self.queued.take().is_some_and(|mut queued| queued.cancel())
     }
+
     fn disarm(&mut self) {
         if let Some(queued) = &mut self.queued {
             queued.disarm();
@@ -174,9 +177,11 @@ impl RedDBServer {
             transport,
         })
     }
+
     fn configure_edge_tcp_stream(stream: &tokio::net::TcpStream) {
         let _ = stream.set_nodelay(true);
     }
+
     pub(crate) async fn serve_edge(
         self,
         listener: tokio::net::TcpListener,
@@ -206,6 +211,7 @@ impl RedDBServer {
             });
         }
     }
+
     pub(crate) async fn serve_edge_tls(
         self,
         listener: tokio::net::TcpListener,
@@ -289,6 +295,7 @@ impl RedDBServer {
             });
         }
     }
+
     pub(crate) async fn serve_edge_on_std(
         self,
         listener: std::net::TcpListener,
@@ -298,6 +305,47 @@ impl RedDBServer {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         self.serve_edge(listener, transport).await
     }
+
+    /// Serve the clear-text HTTP edge on a std listener until `shutdown`
+    /// fires, then drop the listener immediately so tests can restart a new
+    /// server on the exact same port and database file.
+    pub(crate) async fn serve_edge_until_shutdown_on_std(
+        self,
+        listener: std::net::TcpListener,
+        transport: HttpTransport,
+        mut shutdown: oneshot::Receiver<()>,
+    ) -> io::Result<()> {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let router = self.build_edge_router(transport);
+        let telemetry = self.runtime.node_load_telemetry();
+        telemetry.listen(ConnectionTransport::Http);
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                result = listener.accept() => result,
+            };
+            let (stream, peer) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(target: "reddb::http", error = %err, "accept failed");
+                    continue;
+                }
+            };
+            Self::configure_edge_tcp_stream(&stream);
+            let service =
+                TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
+            let connection = telemetry.accept(ConnectionTransport::Http);
+            tokio::spawn(async move {
+                let _connection = connection;
+                let io = TokioIo::new(stream);
+                if let Err(err) = connection_builder().serve_connection(io, service).await {
+                    tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
+                }
+            });
+        }
+    }
+
     pub(crate) async fn serve_edge_tls_on_std(
         self,
         listener: std::net::TcpListener,
@@ -308,6 +356,7 @@ impl RedDBServer {
         let listener = tokio::net::TcpListener::from_std(listener)?;
         self.serve_edge_tls(listener, acceptor, transport).await
     }
+
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
         Self::configure_edge_tcp_stream(&stream);
         let _connection = self
@@ -325,6 +374,7 @@ impl RedDBServer {
             tracing::debug!(target: "reddb::http", error = %err, "connection closed with error");
         }
     }
+
     async fn handle_edge_request(
         self: &Arc<Self>,
         req: axum::extract::Request,
@@ -336,6 +386,7 @@ impl RedDBServer {
             Ok(request) => request,
             Err(response) => return response,
         };
+
         let is_health_request = uses_health_capacity(&request);
         let limiter = if is_health_request {
             &self.health_limiter
@@ -355,6 +406,7 @@ impl RedDBServer {
                 return self.reject_capacity_response(reason, limiter.cap(), limiter.current());
             }
         };
+
         let principal_permit = if is_health_request {
             None
         } else {
@@ -369,6 +421,7 @@ impl RedDBServer {
                 }
             }
         };
+
         let response = if self.is_streaming_request(&request) {
             self.serve_streaming_request(
                 request,
@@ -397,6 +450,7 @@ impl RedDBServer {
         }
         response
     }
+
     async fn serve_buffered_request(
         self: &Arc<Self>,
         request: HttpRequest,
@@ -450,6 +504,7 @@ impl RedDBServer {
                 }
             }
         }
+
         let latency_sensitive = self.request_uses_latency_reserve(&request);
         let pool = if is_health_request {
             None
@@ -636,6 +691,7 @@ impl RedDBServer {
             }
         }
     }
+
     fn reject_transaction_gate(&self, transport: HttpTransport, timed_out: bool) -> Response {
         let metric = if timed_out {
             HttpRejectReason::ExecutionQueueTimeout
@@ -649,6 +705,7 @@ impl RedDBServer {
         );
         self.overload_503_response(body, true)
     }
+
     fn reject_pre_auth_storm(&self, transport: HttpTransport) -> Response {
         self.http_metrics
             .record_reject(transport, HttpRejectReason::ExecutionQueueFull);
@@ -658,6 +715,7 @@ impl RedDBServer {
         );
         self.overload_503_response(body, true)
     }
+
     fn overload_503_response(&self, body: String, include_retry_after: bool) -> Response {
         let mut builder = Response::builder()
             .status(503)
@@ -672,6 +730,7 @@ impl RedDBServer {
             .body(Body::from(body))
             .unwrap_or_else(|_| internal_error_response())
     }
+
     fn reject_buffered_queue(&self, transport: HttpTransport, timed_out: bool) -> Response {
         let (metric, reason) = if timed_out {
             (
@@ -692,6 +751,7 @@ impl RedDBServer {
             gate.active().saturating_add(gate.queued()),
         )
     }
+
     async fn serve_streaming_request(
         &self,
         request: HttpRequest,
@@ -791,11 +851,13 @@ impl RedDBServer {
             Err(_) => internal_error_response(),
         }
     }
+
     fn reject_principal_response(&self, err: &PrincipalCapExceeded) -> Response {
         let response =
             super::routing::principal_inflight_refusal_response(err, self.retry_after_secs);
         buffered_response_to_axum(response)
     }
+
     fn reject_capacity_response(
         &self,
         reason: OverloadReason,
@@ -849,6 +911,7 @@ async fn read_edge_request(
         .query()
         .map(|raw| query_for_path(&path, raw))
         .unwrap_or_default();
+
     let mut headers = std::collections::BTreeMap::<String, String>::new();
     for (name, value) in parts.headers.iter() {
         let value = String::from_utf8_lossy(value.as_bytes());
@@ -880,6 +943,7 @@ async fn read_edge_request(
             );
         }
     }
+
     let max_body_bytes =
         if super::rest::is_collection_path(&path) || super::rest::is_publication_path(&path) {
             max_body_bytes.min(super::rest::MAX_BODY_BYTES)
@@ -895,6 +959,7 @@ async fn read_edge_request(
             )))
         }
     };
+
     Ok(HttpRequest {
         method,
         path,
@@ -920,6 +985,7 @@ fn ask_event_stream(
     };
     use std::convert::Infallible;
     use tokio_stream::{self as stream, StreamExt};
+
     let progress = stream::iter([first])
         .chain(ReceiverStream::new(events))
         .map(|item| {
@@ -1070,6 +1136,7 @@ impl StreamSink {
             state: SinkState::Head(Vec::with_capacity(512)),
         }
     }
+
     fn consume(&mut self, data: &[u8]) -> io::Result<()> {
         let (head_bytes, leftover) = match &mut self.state {
             SinkState::Head(buffer) => {
@@ -1084,6 +1151,7 @@ impl StreamSink {
         self.begin_body(&head_bytes)?;
         self.consume_body(&leftover)
     }
+
     fn begin_body(&mut self, head_bytes: &[u8]) -> io::Result<()> {
         let (status, headers, framing) = parse_response_head(head_bytes)?;
         match framing {
@@ -1136,6 +1204,7 @@ impl StreamSink {
         }
         Ok(())
     }
+
     fn consume_body(&mut self, data: &[u8]) -> io::Result<()> {
         match std::mem::replace(&mut self.state, SinkState::Done) {
             SinkState::Buffering {
@@ -1182,6 +1251,7 @@ impl StreamSink {
             SinkState::Done => Ok(()),
         }
     }
+
     fn finish(mut self) {
         if let SinkState::Buffering {
             status,
@@ -1206,6 +1276,7 @@ impl Write for StreamSink {
         self.consume(data)?;
         Ok(data.len())
     }
+
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -1257,6 +1328,7 @@ fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>, H
         .nth(1)
         .and_then(|token| token.parse().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing status code"))?;
+
     let mut headers = Vec::new();
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
@@ -1280,6 +1352,7 @@ fn parse_response_head(head: &[u8]) -> io::Result<(u16, Vec<(String, String)>, H
             _ => headers.push((name.to_string(), value.to_string())),
         }
     }
+
     let framing = if chunked {
         HeadFraming::Chunked
     } else if let Some(length) = content_length {
@@ -1313,6 +1386,7 @@ impl ChunkDecoder {
             payload: Vec::new(),
         }
     }
+
     fn feed(&mut self, mut data: &[u8], frames: &mut Vec<Bytes>) {
         while !data.is_empty() {
             match self.state {
@@ -1387,6 +1461,7 @@ pub(crate) fn tls_acceptor(config: Arc<rustls::ServerConfig>) -> tokio_rustls::T
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn logged_paths_hide_the_api_key_being_revoked() {
         for prefix in ["/auth/api-keys", "/v1/auth/api-keys"] {
@@ -1398,10 +1473,12 @@ mod tests {
         }
         assert_eq!(loggable_path("/query"), "/query");
     }
+
     #[test]
     fn buffered_reply_is_polled_before_the_local_backlog_drains() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
+
         let runtime = build_background_edge_runtime().unwrap();
         let (started, occupied) = mpsc::channel();
         let (release, hold) = mpsc::channel::<()>();
@@ -1410,6 +1487,7 @@ mod tests {
             let _ = hold.recv();
         });
         occupied.recv().unwrap();
+
         let completed = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&completed);
         let (ready, listening) = mpsc::channel();
@@ -1437,8 +1515,9 @@ mod tests {
         resume.send(()).unwrap();
         let ahead = runtime.block_on(receiver).unwrap();
         release.send(()).unwrap();
-        assert!(ahead < 16);
+        assert!(ahead < 16, "{ahead} local tasks ran before the reply");
     }
+
     #[test]
     fn query_trace_correlates_waits_with_engine_time_without_sql_text() {
         #[derive(Clone, Default)]
@@ -1447,11 +1526,13 @@ mod tests {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 self.0.lock().unwrap().write(bytes)
             }
+
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let server = RedDBServer::new(crate::runtime::RedDBRuntime::mem());
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap());
         let output = Output::default();
         let sink = output.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -1471,12 +1552,14 @@ mod tests {
         assert!(log.contains(r#""engine_us":"#));
         assert!(!log.contains("timing_marker"));
     }
+
     #[tokio::test]
     async fn blocked_http_head_cannot_be_overtaken_by_a_runtime_peer() {
         use std::future::Future;
         use std::task::{Context, Waker};
-        let server =
-            RedDBServer::new(crate::runtime::RedDBRuntime::mem()).with_http_execution_workers(1);
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            .with_http_execution_workers(1);
         let server = Arc::new(server);
         let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
         let (ready, started) = oneshot::channel();
@@ -1505,12 +1588,14 @@ mod tests {
         drop(second.await.unwrap());
         assert_eq!((peer.active(), peer.queued()), (0, 0));
     }
+
     #[tokio::test]
     async fn dropping_queued_http_unblocks_the_next_protocol_without_degrading_health() {
         use std::future::Future;
         use std::task::{Context, Waker};
-        let server =
-            RedDBServer::new(crate::runtime::RedDBRuntime::mem()).with_http_execution_workers(1);
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
+            .with_http_execution_workers(1);
         let server = Arc::new(server);
         let peer = server.runtime.execution_admission();
         let busy = peer.acquire().await.unwrap();
@@ -1531,10 +1616,11 @@ mod tests {
         drop(next.await.unwrap());
         assert_eq!((peer.active(), peer.queued()), (0, 0));
     }
+
     #[tokio::test]
     async fn buffered_pool_reuses_the_two_occupied_workers_for_a_burst() {
         let pool = BufferedPool::default();
-        let runtime = pool.runtime(2).as_ref().expect("");
+        let runtime = pool.runtime(2).as_ref().expect("blocking pool");
         let mut ids = Vec::new();
         let mut releases = Vec::new();
         for _ in 0..2 {
@@ -1542,26 +1628,29 @@ mod tests {
             let (release, wait) = oneshot::channel();
             releases.push(release);
             runtime.spawn_blocking(move || {
-                ready.send(std::thread::current().id()).expect("");
+                ready
+                    .send(std::thread::current().id())
+                    .expect("report worker");
                 let _ = wait.blocking_recv();
             });
-            ids.push(started.await.expect(""));
+            ids.push(started.await.expect("occupied worker"));
         }
         assert_ne!(ids[0], ids[1]);
         let burst: Vec<_> = (0..16)
             .map(|_| runtime.spawn_blocking(|| std::thread::current().id()))
             .collect();
         for release in releases {
-            release.send(()).expect("");
+            release.send(()).expect("release worker");
         }
         for task in burst {
-            assert!(ids.contains(&task.await.expect("")));
+            assert!(ids.contains(&task.await.expect("burst reply")));
         }
         drop(pool);
     }
+
     #[tokio::test]
     async fn buffered_pool_is_shared_by_clones_and_separate_from_health() {
-        let runtime = crate::runtime::RedDBRuntime::mem();
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime).with_http_execution_workers(1);
         let server = Arc::new(server);
         let peer = Arc::clone(&server);
@@ -1569,7 +1658,7 @@ mod tests {
             axum::http::Request::builder()
                 .uri(path)
                 .body(Body::empty())
-                .expect("")
+                .expect("request")
         };
         let health = server
             .handle_edge_request(request("/health/live"), HttpTransport::Http)
@@ -1583,35 +1672,39 @@ mod tests {
         assert!(server.buffered_pool.0.get().is_some());
         assert!(Arc::ptr_eq(&server.buffered_pool, &peer.buffered_pool));
         assert_eq!(server.http_execution_active(), 0);
+
         let resized = peer.as_ref().clone().with_http_execution_workers(2);
         assert!(resized.buffered_pool.0.get().is_none());
         assert_eq!(server.http_execution_workers(), 1);
         assert_eq!(resized.http_execution_workers(), 2);
     }
+
     fn drain(rx: &mut mpsc::Receiver<Result<Bytes, io::Error>>) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         while let Ok(item) = rx.try_recv() {
-            out.push(item.expect("").to_vec());
+            out.push(item.expect("frame ok").to_vec());
         }
         out
     }
+
     async fn edge_request_from(path: &str, peer: std::net::IpAddr) -> HttpRequest {
         let mut request = axum::http::Request::builder()
             .method("POST")
             .uri(path)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::from("{}"))
-            .expect("");
+            .expect("request");
         request.extensions_mut().insert(peer);
         match read_edge_request(request, 1024).await {
             Ok(request) => request,
-            Err(_) => panic!(),
+            Err(_) => panic!("edge request rejected"),
         }
     }
+
     #[tokio::test]
     async fn password_logins_carry_the_tcp_peer_for_the_source_bucket() {
         use super::super::handlers_auth::{login_peer, LOGIN_PEER_HEADER};
-        let peer: std::net::IpAddr = "10.1.2.3".parse().expect("");
+        let peer: std::net::IpAddr = "10.1.2.3".parse().expect("ip");
         for path in [
             "/auth/login",
             "/v1/auth/login",
@@ -1619,11 +1712,12 @@ mod tests {
             "/v1/auth/browser/login",
         ] {
             let request = edge_request_from(path, peer).await;
-            assert_eq!(login_peer(&request.headers), Some(peer));
+            assert_eq!(login_peer(&request.headers), Some(peer), "{path}");
         }
         let request = edge_request_from("/query", peer).await;
         assert!(!request.headers.contains_key(LOGIN_PEER_HEADER));
     }
+
     #[tokio::test]
     async fn b140_tokenless_http_bootstrap_needs_a_direct_loopback_peer() {
         if std::env::var_os("REDDB_BOOTSTRAP_TOKEN").is_some()
@@ -1642,10 +1736,12 @@ mod tests {
                 (Some("::1"), false, 200),
                 (Some("::ffff:127.0.0.1"), false, 200),
             ] {
-                let auth = Arc::new(crate::auth::AuthStore::new(
-                    crate::auth::AuthConfig::strict(),
-                ));
-                let runtime = crate::runtime::RedDBRuntime::mem();
+                let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+                    enabled: true,
+                    require_auth: true,
+                    ..crate::auth::AuthConfig::default()
+                }));
+                let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
                 let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
                 let mut request = axum::http::Request::builder()
                     .method("POST")
@@ -1659,32 +1755,35 @@ mod tests {
                     .body(axum::body::Body::from(
                         r#"{"username":"admin","password":"test-password"}"#,
                     ))
-                    .expect("");
+                    .expect("request");
                 if let Some(peer) = peer {
-                    let peer: std::net::IpAddr = peer.parse().expect("");
+                    let peer: std::net::IpAddr = peer.parse().expect("ip");
                     request.extensions_mut().insert(peer);
                 }
                 let request = match read_edge_request(request, 1024).await {
                     Ok(request) => request,
-                    Err(_) => panic!(),
+                    Err(_) => panic!("edge request rejected"),
                 };
                 let status = server.route(request).status;
-                assert_eq!(status, expected);
-                assert_eq!(auth.needs_bootstrap(), expected != 200);
+                assert_eq!(status, expected, "{path} {peer:?} forwarded={forwarded}");
+                assert_eq!(auth.needs_bootstrap(), expected != 200, "{path} {peer:?}");
             }
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn b172_http_policies_use_the_socket_address() {
         use crate::server::header_escape_guard::HeaderEscapeGuard;
-        let auth = Arc::new(crate::auth::AuthStore::new(
-            crate::auth::AuthConfig::strict(),
-        ));
-        let runtime = crate::runtime::RedDBRuntime::mem();
+        let auth = Arc::new(crate::auth::AuthStore::new(crate::auth::AuthConfig {
+            enabled: true,
+            require_auth: true,
+            ..crate::auth::AuthConfig::default()
+        }));
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         runtime.exec("CREATE TABLE b172 (id INT, note TEXT)");
         runtime.exec("INSERT INTO b172 (id, note) VALUES (1, 'canary')");
         auth.create_user("alice", "secret", crate::auth::Role::Write)
-            .expect("");
+            .expect("user");
         auth.put_policy(
             crate::auth::policies::Policy::from_json_str(
                 r#"{"id":"net","version":1,"statements":[
@@ -1692,16 +1791,16 @@ mod tests {
                 {"effect":"deny","actions":["select"],"resources":["table:b172"],
                  "condition":{"source_ip":["127.0.0.2"]}}]}"#,
             )
-            .expect(""),
+            .expect("policy"),
         )
-        .expect("");
+        .expect("install policy");
         auth.attach_policy(
             crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("alice")),
             "net",
         )
-        .expect("");
+        .expect("attach policy");
         runtime.set_auth_store(Arc::clone(&auth));
-        let token = auth.authenticate("alice", "secret").expect("").token;
+        let token = auth.authenticate("alice", "secret").expect("login").token;
         let server = Arc::new(RedDBServer::new(runtime).with_auth(auth));
         for accept in ["application/json", "application/x-ndjson"] {
             for (peer, forged, allowed) in [
@@ -1718,13 +1817,13 @@ mod tests {
                     .uri("/query")
                     .header(http::header::CONTENT_TYPE, "application/json")
                     .header(http::header::ACCEPT, accept)
-                    .header(http::header::AUTHORIZATION, bearer.expect(""))
+                    .header(http::header::AUTHORIZATION, bearer.expect("bearer"))
                     .header("x-forwarded-for", forged)
-                    .header("forwarded", forwarded.expect(""))
+                    .header("forwarded", forwarded.expect("forwarded"))
                     .body(Body::from(r#"{"query":"SELECT note FROM b172"}"#))
-                    .expect("");
+                    .expect("request");
                 if let Some(peer) = peer {
-                    let peer: std::net::IpAddr = peer.parse().expect("");
+                    let peer: std::net::IpAddr = peer.parse().expect("ip");
                     request.extensions_mut().insert(peer);
                 }
                 let response = server
@@ -1732,16 +1831,21 @@ mod tests {
                     .await;
                 let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
                     .await
-                    .expect("");
+                    .expect("body");
                 let body = String::from_utf8_lossy(&body);
-                assert_eq!(body.contains("canary"), allowed);
+                assert_eq!(
+                    body.contains("canary"),
+                    allowed,
+                    "{accept} {peer:?}: {body}"
+                );
             }
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_queued_past_deadline_releases_its_slot() {
         let server = Arc::new(
-            RedDBServer::new(crate::runtime::RedDBRuntime::mem())
+            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
                 .with_http_execution_workers(1)
                 .with_handler_timeout(Duration::from_millis(50)),
         );
@@ -1765,6 +1869,7 @@ mod tests {
         drop(busy);
         assert!(server.runtime.execution_watchdog().is_ready());
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_dropped_stream_cancels_provider_dispatch() {
         use crate::runtime::ai::transport::{AiHttpRequest, AiTransport, AiTransportConfig};
@@ -1793,13 +1898,14 @@ mod tests {
             ))
             .await
             .unwrap_err();
-        assert!(error.message.contains("query_cancelled"));
+        assert!(error.message.contains("query_cancelled"), "{error}");
         assert_eq!(error.attempt_count, 1);
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_deadline_only_applies_to_admission() {
         let server = Arc::new(
-            RedDBServer::new(crate::runtime::RedDBRuntime::mem())
+            RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
                 .with_http_execution_workers(1)
                 .with_handler_timeout(Duration::from_millis(100)),
         );
@@ -1816,7 +1922,7 @@ mod tests {
             let response = server
                 .handle_edge_request(request(path), HttpTransport::Http)
                 .await;
-            assert_eq!(response.status(), 400);
+            assert_eq!(response.status(), 400, "{path}");
         }
         let other = server
             .handle_edge_request(request("/ai/prompt"), HttpTransport::Http)
@@ -1825,9 +1931,12 @@ mod tests {
         let body = axum::body::to_bytes(other.into_body(), 8192).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("handler_deadline_exceeded"));
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_controls_are_validated_before_streaming() {
-        let server = Arc::new(RedDBServer::new(crate::runtime::RedDBRuntime::mem()));
+        let server = Arc::new(RedDBServer::new(
+            crate::runtime::RedDBRuntime::in_memory().unwrap(),
+        ));
         for controls in [
             r#""thread":"expired""#,
             r#""effort":"auto""#,
@@ -1847,7 +1956,7 @@ mod tests {
                 .handle_edge_request(request, HttpTransport::Http)
                 .await;
             if controls.contains("thread") {
-                assert!(response.status().is_client_error());
+                assert!(response.status().is_client_error(), "{response:?}");
                 continue;
             }
             assert_eq!(response.status(), 400);
@@ -1855,41 +1964,56 @@ mod tests {
                 .await
                 .unwrap();
             let text = String::from_utf8_lossy(&body);
-            assert!(text.contains("budget_usd") || text.contains("effort"));
+            assert!(
+                text.contains("budget_usd") || text.contains("effort"),
+                "{text}"
+            );
         }
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn aborted_http_future_cancels_worker_and_marks_readiness_unready() {
-        let runtime = crate::runtime::RedDBRuntime::mem();
+        let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime)
             .with_http_execution_workers(1)
             .with_handler_timeout(Duration::from_secs(30));
         server.set_test_slow_inject_ms(u64::MAX);
+
         let request = axum::http::Request::builder()
             .method("POST")
             .uri("/query")
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"query":"SELECT 1"}"#))
-            .expect("");
+            .expect("request");
         let request_server = Arc::new(server.clone());
         let request_task = tokio::spawn(async move {
             request_server
                 .handle_edge_request(request, HttpTransport::Http)
                 .await
         });
+
         for _ in 0..100 {
             if server.http_execution_active() == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(server.http_execution_active(), 1);
+        assert_eq!(
+            server.http_execution_active(),
+            1,
+            "query worker did not start"
+        );
+
         request_task.abort();
-        assert!(request_task
-            .await
-            .expect_err("request future must abort")
-            .is_cancelled());
+        assert!(
+            request_task
+                .await
+                .expect_err("request future must abort")
+                .is_cancelled(),
+            "request task must be cancelled"
+        );
         let ready_while_worker_is_stuck = server.runtime.execution_watchdog().is_ready();
+
         server.set_test_slow_inject_ms(0);
         for _ in 0..100 {
             if server.http_execution_active() == 0 {
@@ -1897,24 +2021,44 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(server.http_execution_active(), 0);
-        assert!(!ready_while_worker_is_stuck);
-        assert!(server.runtime.execution_watchdog().is_ready());
+        assert_eq!(
+            server.http_execution_active(),
+            0,
+            "query worker did not exit"
+        );
+        assert!(
+            !ready_while_worker_is_stuck,
+            "dropping the HTTP future must cancel and mark its blocking worker unready"
+        );
+        assert!(
+            server.runtime.execution_watchdog().is_ready(),
+            "readiness must recover after the worker exits"
+        );
     }
+
     #[test]
     fn completed_worker_is_not_cancelled_when_request_future_drops_late() {
         let watchdog = crate::runtime::execution_watchdog::ExecutionWatchdog::default();
         let ticket = watchdog.start();
         drop(ticket.completion());
+
         let cancellation = crate::runtime::query_budget::RequestCancellation::new();
         let _cancellation_scope = cancellation.install();
         drop(BufferedExecutionCancellation::new(
             cancellation.clone(),
             Some(ticket.clone()),
         ));
-        assert!(crate::runtime::query_budget::charge(0).is_ok());
-        assert!(watchdog.is_ready());
+
+        assert!(
+            crate::runtime::query_budget::charge(0).is_ok(),
+            "a completed worker must not be cancelled by a late future drop"
+        );
+        assert!(
+            watchdog.is_ready(),
+            "a completed worker must not degrade readiness"
+        );
     }
+
     #[test]
     fn chunk_decoder_emits_one_frame_per_chunk() {
         let mut decoder = ChunkDecoder::new();
@@ -1930,6 +2074,7 @@ mod tests {
             vec!["{\"row\":1}\n".to_string(), "end".to_string()]
         );
     }
+
     #[test]
     fn chunk_decoder_tolerates_split_writes() {
         let mut decoder = ChunkDecoder::new();
@@ -1947,10 +2092,11 @@ mod tests {
             vec!["{\"row\":1}\n".to_string(), "end".to_string()]
         );
     }
+
     #[test]
     fn parse_head_strips_hop_by_hop_and_detects_chunked() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nAccess-Control-Allow-Origin: *";
-        let (status, headers, framing) = parse_response_head(head).expect("");
+        let (status, headers, framing) = parse_response_head(head).expect("parse");
         assert_eq!(status, 200);
         assert!(matches!(framing, HeadFraming::Chunked));
         assert!(headers
@@ -1966,6 +2112,7 @@ mod tests {
             .iter()
             .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")));
     }
+
     #[tokio::test]
     async fn sink_routes_content_length_refusal_as_buffered() {
         let (tx, rx) = oneshot::channel();
@@ -1978,7 +2125,7 @@ mod tests {
         sink.write_all(head.as_bytes()).unwrap();
         sink.write_all(body).unwrap();
         sink.finish();
-        match rx.await.expect("") {
+        match rx.await.expect("head") {
             EdgeStreamResponse::Buffered {
                 status,
                 body: collected,
@@ -1988,10 +2135,11 @@ mod tests {
                 assert_eq!(collected, body);
             }
             EdgeStreamResponse::Streaming { .. } => {
-                panic!()
+                panic!("refusal must be buffered, not streamed")
             }
         }
     }
+
     #[tokio::test]
     async fn sink_streams_chunked_body_frames() {
         let (tx, rx) = oneshot::channel();
@@ -2004,7 +2152,7 @@ mod tests {
             sink.write_all(b"0\r\n\r\n").unwrap();
             sink.finish();
         });
-        let response = rx.await.expect("");
+        let response = rx.await.expect("head");
         writer.join().unwrap();
         match response {
             EdgeStreamResponse::Streaming {
@@ -2014,9 +2162,10 @@ mod tests {
                 let frames = drain(&mut body);
                 assert_eq!(frames, vec![b"hello".to_vec(), b"world".to_vec()]);
             }
-            EdgeStreamResponse::Buffered { .. } => panic!(),
+            EdgeStreamResponse::Buffered { .. } => panic!("chunked body must stream"),
         }
     }
+
     #[tokio::test]
     async fn sink_streams_close_delimited_sse_body() {
         let (tx, rx) = oneshot::channel();
@@ -2029,7 +2178,7 @@ mod tests {
             sink.write_all(b"data: two\n\n").unwrap();
             sink.finish();
         });
-        let response = rx.await.expect("");
+        let response = rx.await.expect("head");
         writer.join().unwrap();
         match response {
             EdgeStreamResponse::Streaming { mut body, .. } => {
@@ -2037,37 +2186,48 @@ mod tests {
                 let joined: Vec<u8> = frames.concat();
                 assert_eq!(joined, b"data: one\n\ndata: two\n\n");
             }
-            EdgeStreamResponse::Buffered { .. } => panic!(),
+            EdgeStreamResponse::Buffered { .. } => panic!("SSE must stream"),
         }
     }
+
     #[tokio::test]
     async fn edge_tcp_stream_enables_nodelay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("");
-        let addr = listener.local_addr().expect("");
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
         let connect =
-            tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.expect("") });
-        let (server_stream, _) = listener.accept().await.expect("");
+            tokio::spawn(
+                async move { tokio::net::TcpStream::connect(addr).await.expect("connect") },
+            );
+        let (server_stream, _) = listener.accept().await.expect("accept");
         RedDBServer::configure_edge_tcp_stream(&server_stream);
-        assert!(server_stream.nodelay().expect(""));
-        let _client_stream = connect.await.expect("");
+        assert!(
+            server_stream.nodelay().expect("nodelay query"),
+            "HTTP/HTTPS edge sockets must enable TCP_NODELAY"
+        );
+        let _client_stream = connect.await.expect("join client");
     }
+
     fn parse_prom_u64(metrics: &str, name: &str) -> u64 {
         let prefix = format!("{name} ");
         let line = metrics
             .lines()
             .find(|line| line.starts_with(&prefix))
-            .unwrap_or_else(|| panic!("{name} {metrics}"));
+            .unwrap_or_else(|| panic!("missing metric `{name}` in /metrics:\n{metrics}"));
         line[prefix.len()..]
             .trim()
             .parse::<u64>()
-            .unwrap_or_else(|err| panic!("{name} {line} {err}"))
+            .unwrap_or_else(|err| panic!("invalid u64 for `{name}` in `{line}`: {err}"))
     }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_query_wires_execution_admission_gate_admin_bypass_metrics_and_rollback() {
-        let server = Arc::new(RedDBServer::new(crate::runtime::RedDBRuntime::mem()));
+        let server = Arc::new(RedDBServer::new(
+            crate::runtime::RedDBRuntime::in_memory().unwrap(),
+        ));
         server.runtime.set_execution_admission_gate_disabled(false);
+
         let query_req = || {
             axum::http::Request::builder()
                 .method("POST")
@@ -2087,6 +2247,7 @@ mod tests {
             .handle_edge_request(query_req(), HttpTransport::Http)
             .await;
         assert_eq!(resp.status(), 200);
+
         let metrics_resp = server
             .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
             .await;
@@ -2099,8 +2260,14 @@ mod tests {
             parse_prom_u64(&metrics_text, "reddb_execution_admission_gate_enabled"),
             1
         );
-        assert!(parse_prom_u64(&metrics_text, "reddb_execution_admission_admitted_total") >= 1);
-        assert!(parse_prom_u64(&metrics_text, "reddb_admission_txn_admitted_total") >= 1);
+        assert!(
+            parse_prom_u64(&metrics_text, "reddb_execution_admission_admitted_total") >= 1,
+            "live HTTP /query must increment reddb_execution_admission_admitted_total"
+        );
+        assert!(
+            parse_prom_u64(&metrics_text, "reddb_admission_txn_admitted_total") >= 1,
+            "live HTTP /query must increment reddb_admission_txn_admitted_total"
+        );
         assert_eq!(
             server
                 .execution_admission
@@ -2115,7 +2282,7 @@ mod tests {
             .transaction_gate()
             .acquire()
             .await
-            .expect("");
+            .expect("hold single tenant slot");
         assert_eq!(
             server
                 .execution_admission
@@ -2124,6 +2291,7 @@ mod tests {
                 .active,
             1
         );
+
         let rejected = server
             .handle_edge_request(query_req(), HttpTransport::Http)
             .await;
@@ -2132,11 +2300,20 @@ mod tests {
             .await
             .unwrap();
         let rej_text = String::from_utf8(rej_bytes.to_vec()).unwrap();
-        assert!(rej_text.contains("transaction_queue_full"));
+        assert!(
+            rej_text.contains("transaction_queue_full"),
+            "503 body must carry transaction_queue_full: {rej_text}"
+        );
+
         let health_ok = server
             .handle_edge_request(get_req("/health"), HttpTransport::Http)
             .await;
-        assert_eq!(health_ok.status(), 200);
+        assert_eq!(
+            health_ok.status(),
+            200,
+            "/health must bypass saturated tenant transaction gate via admin reserve"
+        );
+
         let sat_metrics_resp = server
             .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
             .await;
@@ -2145,14 +2322,21 @@ mod tests {
             .await
             .unwrap();
         let sat_metrics_text = String::from_utf8(sat_metrics_bytes.to_vec()).unwrap();
-        assert!(parse_prom_u64(&sat_metrics_text, "reddb_execution_admission_inflight") >= 1);
+        assert!(
+            parse_prom_u64(&sat_metrics_text, "reddb_execution_admission_inflight") >= 1,
+            "inflight must reflect held tenant permit"
+        );
         assert!(
             parse_prom_u64(
                 &sat_metrics_text,
                 "reddb_execution_admission_rejected_total"
-            ) >= 1
+            ) >= 1,
+            "saturated POST /query must increment reddb_execution_admission_rejected_total"
         );
-        assert!(parse_prom_u64(&sat_metrics_text, "reddb_admission_txn_rejected_total") >= 1);
+        assert!(
+            parse_prom_u64(&sat_metrics_text, "reddb_admission_txn_rejected_total") >= 1,
+            "saturated POST /query must increment reddb_admission_txn_rejected_total"
+        );
         let before_admitted = server
             .execution_admission
             .transaction_gate()
@@ -2164,13 +2348,19 @@ mod tests {
             .snapshot()
             .rejected_total;
         server.runtime.set_execution_admission_gate_disabled(true);
+
         let bypassed = server
             .handle_edge_request(query_req(), HttpTransport::Http)
             .await;
-        assert_eq!(bypassed.status(), 200);
+        assert_eq!(
+            bypassed.status(),
+            200,
+            "rollback switch must cleanly bypass saturated transaction gate"
+        );
         let after_snap = server.execution_admission.transaction_gate().snapshot();
         assert_eq!(after_snap.admitted_total, before_admitted);
         assert_eq!(after_snap.rejected_total, before_rejected);
+
         let bypass_metrics_resp = server
             .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
             .await;
@@ -2186,6 +2376,7 @@ mod tests {
             ),
             0
         );
+
         drop(held_tenant);
         assert_eq!(
             server

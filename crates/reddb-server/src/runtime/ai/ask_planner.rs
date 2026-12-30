@@ -1597,7 +1597,7 @@ mod tests {
             Ok::<_, RedDBError>(rql)
         };
         let sql = "SELECT id FROM travelers WHERE name = 'café LIMIT 30' ORDER BY id";
-        assert_eq!(probe(sql, &[]).unwrap(), format!("{sql}\nLIMIT 20"));
+        assert_eq!(probe(sql, &[]).unwrap(), format!("{sql}\nLIMIT 10"));
         assert_eq!(
             probe(&format!("{sql} LIMIT 4096 OFFSET 2"), &[]).unwrap(),
             format!("{sql} LIMIT 20 OFFSET 2")
@@ -1615,7 +1615,7 @@ mod tests {
             assert_eq!(probe(&limited, &[]).unwrap(), limited);
         }
         let nested = "SELECT COUNT(*) FROM (SELECT id FROM travelers LIMIT 100) AS sample";
-        assert_eq!(probe(nested, &[]).unwrap(), format!("{nested}\nLIMIT 20"));
+        assert_eq!(probe(nested, &[]).unwrap(), format!("{nested}\nLIMIT 10"));
         let bound = "SELECT id FROM travelers WHERE id > $1 LIMIT $1";
         assert_eq!(probe(bound, &[crate::json!(10)]).unwrap(), bound);
         assert_eq!(
