@@ -1068,6 +1068,12 @@ impl RedDBRuntime {
         self.capture_publication(&mut record);
         (cdc_lsn, record)
     }
+    fn can_pipeline_strict_insert(&self, collection: &str) -> bool {
+        use crate::application::collection_contract_enforcer::row_constraint_lock;
+        self.db().store().effective_durability_mode() == crate::api::DurabilityMode::Strict
+            && row_constraint_lock(self, collection).is_none()
+            && !self.needs_constraint_publication(collection)
+    }
     pub(crate) fn enqueue_autocommit_primary_outbox_with_actions(
         &self,
         collection: &str,
@@ -1082,7 +1088,7 @@ impl RedDBRuntime {
             cdc_lsn,
             record,
             row_action.into_iter().collect(),
-            entity_kind == "row",
+            entity_kind == "row" && self.can_pipeline_strict_insert(collection),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -1328,7 +1334,7 @@ impl RedDBRuntime {
             last_cdc,
             recs,
             row_action.into_iter().collect(),
-            kind == "row",
+            kind == "row" && self.can_pipeline_strict_insert(col),
         )?;
         Ok((cdc_lsns, staged))
     }
@@ -1601,11 +1607,14 @@ impl RedDBRuntime {
             Self::append_wal(&store, actions)?;
             return Ok(LoggedRecords::default());
         }
-        let _publication = self.inner.logical_publication.lock();
         let pipeline_strict_insert = autocommit_rows
             && records.iter().all(|record| {
-                record.operation == ChangeOperation::Insert && record.entity_kind == "row"
-            });
+                record.operation == ChangeOperation::Insert
+                    && record.entity_kind == "row"
+                    && record.collection == records[0].collection
+            })
+            && self.can_pipeline_strict_insert(&records[0].collection);
+        let _publication = self.inner.logical_publication.lock();
         let (last_lsn, recs) = self.prepare_durable_outbox_records(records, outbox_xid, true)?;
         let outboxes: Vec<_> = split_outbox(recs)
             .into_iter()
@@ -3133,6 +3142,32 @@ mod receipt_tests {
         store.insert("items", row).unwrap();
         rt.log_changed_rows(capture.finish(), vec![record], 0, true)
             .unwrap()
+    }
+    #[test]
+    fn strict_unique_inserts_are_durable_before_releasing_the_key() {
+        let (_dir, rt) = strict_primary();
+        rt.run(&[
+            "CREATE TABLE keyed (id INT PRIMARY KEY)",
+            "CREATE TABLE indexed (id INT)",
+            "CREATE UNIQUE INDEX indexed_id ON indexed (id)",
+        ]);
+        let store = rt.db().store();
+        for collection in ["keyed", "indexed"] {
+            let row = UnifiedEntity::table_row(EntityId::new(0), collection, 0, vec![vi(1)]);
+            let (id, action, bytes) = store.insert_auto_staged(collection, row).unwrap();
+            let before = rt.fsyncs();
+            let staged = rt
+                .enqueue_autocommit_primary_outbox_with_actions(
+                    collection, id, "row", bytes, action,
+                )
+                .unwrap();
+            assert!(matches!(staged, StagedPrimaryOutbox::AlreadyDurable { .. }));
+            assert!(rt.fsyncs() > before);
+            rt.complete_staged_primary_outbox_with_rollback(staged, || {
+                panic!("unexpected rollback")
+            })
+            .unwrap();
+        }
     }
     #[test]
     fn strict_primary_later_failure_does_not_reject_a_durable_insert() {
