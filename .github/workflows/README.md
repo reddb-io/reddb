@@ -254,11 +254,16 @@ For a native build comparison, first confirm the release runner group admits
 current `RELEASE_WORKERS` value and run the hosted baseline below on main.
 Set `RELEASE_WORKERS=native-qualify` and repeat on the same main commit with
 no version override. Restore the prior value when finished. Only the GNU
-Linux x64 native build moves to the organization runner. This trial cannot
-produce a `RedDB-Build` receipt. On the hosted Windows runner the trial builds
-the server and embedded library in one Cargo invocation. The minimal client
-stays separate. Compare queue time, build steps, cache status, memory and disk
-usage, and confirm the ABI, CLI and SDK checks pass.
+Linux x64 server and minimal client move to the organization runner. This
+trial cannot produce a `RedDB-Build` receipt.
+
+In the trial, each native platform builds its embedded library on a separate
+hosted runner alongside the server. This keeps Cargo from enabling server
+features in library dependencies. Check both the `ffi-<platform>` and
+`<platform>` artifacts and confirm the ABI, CLI and SDK checks pass. Compare
+the time until both jobs finish, including queues, and record total runner
+minutes, cache transfers and disk usage. A normal release still packages
+the library and binaries together.
 
 In this trial the static ARM64 build stays on GitHub and uses a separate
 cache for dependencies built with profile instrumentation. Run the trial
