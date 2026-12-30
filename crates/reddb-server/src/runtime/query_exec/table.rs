@@ -5164,38 +5164,142 @@ fn execute_table_plan_with_candidates(
     execute_runtime_canonical_table_node(db, &plan.root, &context)
 }
 
+fn normalize_document_index_field(
+    field: &mut FieldRef,
+    table_name: &str,
+    table_alias: Option<&str>,
+    indexed_dotted_columns: &std::collections::HashSet<String>,
+) {
+    if let FieldRef::TableColumn { table, column } = field {
+        if !table.is_empty() && table != table_name && table_alias != Some(table.as_str()) {
+            let qualified = format!("{table}.{column}");
+            if indexed_dotted_columns.contains(&qualified) {
+                table.clear();
+                *column = qualified;
+            }
+        }
+    }
+}
+
+fn normalize_document_index_filter(
+    filter: &mut Filter,
+    table_name: &str,
+    table_alias: Option<&str>,
+    indexed_dotted_columns: &std::collections::HashSet<String>,
+) {
+    // Only descend into top-level/AND conjuncts: `hide_nested_fields` wraps
+    // non-body nested predicates in `Not(Not(...))` intentionally.
+    match filter {
+        Filter::Compare { field, .. }
+        | Filter::In { field, .. }
+        | Filter::Between { field, .. }
+        | Filter::Like { field, .. }
+        | Filter::StartsWith { field, .. }
+        | Filter::EndsWith { field, .. }
+        | Filter::Contains { field, .. }
+        | Filter::IsNull(field)
+        | Filter::IsNotNull(field) => {
+            normalize_document_index_field(field, table_name, table_alias, indexed_dotted_columns);
+        }
+        Filter::And(left, right) => {
+            normalize_document_index_filter(left, table_name, table_alias, indexed_dotted_columns);
+            normalize_document_index_filter(right, table_name, table_alias, indexed_dotted_columns);
+        }
+        _ => {}
+    }
+}
+
+/// True when a literal in a schemaless `DOCUMENT` hash equality / `IN` lookup
+/// has a single unambiguous hash representation (cannot cross-match integers,
+/// floats, or numeric strings like `10`, `10.0`, `"10"`).
+fn document_hash_value_is_exact(value: &Value) -> bool {
+    match value {
+        Value::Boolean(_) | Value::Uuid(_) => true,
+        Value::Text(s) => !matches!(s.trim().parse::<f64>(), Ok(v) if v.is_finite()),
+        _ => false,
+    }
+}
+
+fn document_hash_eq_is_exact_for_column(filter: &Filter, target_column: &str) -> bool {
+    match filter {
+        Filter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value,
+        } if column == target_column => document_hash_value_is_exact(value),
+        Filter::In {
+            field: FieldRef::TableColumn { column, .. },
+            values,
+        } if column == target_column && values.len() == 1 => {
+            document_hash_value_is_exact(&values[0])
+        }
+        Filter::And(left, right) => {
+            document_hash_eq_is_exact_for_column(left, target_column)
+                || document_hash_eq_is_exact_for_column(right, target_column)
+        }
+        _ => false,
+    }
+}
+
 fn try_execute_indexed_document_projection(
     db: &RedDB,
     query: &TableQuery,
     filter: &Filter,
     idx_store: &super::index_store::IndexStore,
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    let is_document_collection = db
+        .collection_contract_arc(&query.table)
+        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+    let indexed_dotted_columns: std::collections::HashSet<String> = idx_store
+        .list_indices(&query.table)
+        .into_iter()
+        .flat_map(|idx| idx.columns)
+        .filter(|col| col.contains('.'))
+        .collect();
+    let normalized_filter;
+    let filter = if indexed_dotted_columns.is_empty() {
+        filter
+    } else {
+        let mut owned = filter.clone();
+        normalize_document_index_filter(
+            &mut owned,
+            &query.table,
+            query.alias.as_deref(),
+            &indexed_dotted_columns,
+        );
+        normalized_filter = owned;
+        &normalized_filter
+    };
+
     if idx_store.has_unique_index(&query.table) {
         if let Some((col, value_bytes, value, idx)) =
             super::helpers::find_unique_hash_only_equality_index(filter, &query.table, idx_store)
         {
-            cluster_scatter_read_record_hash_probe(&query.table);
-            let generation = idx_store.indexed_mutation_generation_for(&query.table);
-            let entity_ids = idx_store
-                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
-                .map_err(|err| {
-                    RedDBError::Internal(format!("unique hash index lookup failed: {err}"))
-                })?;
-            if entity_ids.is_empty()
-                && super::helpers::hash_column_literal_matches_declared_type(
-                    db,
-                    &query.table,
-                    col,
-                    value,
-                )
-                && !idx_store.indexed_mutation_active_for(&query.table)
-                && generation == idx_store.indexed_mutation_generation_for(&query.table)
-            {
-                cluster_scatter_read_mark_enforced(&query.table);
-                return Ok(Some(Vec::new()));
-            }
-            if !entity_ids.is_empty() {
-                return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+            if !is_document_collection || document_hash_value_is_exact(value) {
+                cluster_scatter_read_record_hash_probe(&query.table);
+                let generation = idx_store.indexed_mutation_generation_for(&query.table);
+                let entity_ids = idx_store
+                    .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), &value_bytes)
+                    .map_err(|err| {
+                        RedDBError::Internal(format!("unique hash index lookup failed: {err}"))
+                    })?;
+                if entity_ids.is_empty()
+                    && super::helpers::hash_column_literal_matches_declared_type(
+                        db,
+                        &query.table,
+                        col,
+                        value,
+                    )
+                    && !idx_store.indexed_mutation_active_for(&query.table)
+                    && generation == idx_store.indexed_mutation_generation_for(&query.table)
+                {
+                    cluster_scatter_read_mark_enforced(&query.table);
+                    return Ok(Some(Vec::new()));
+                }
+                if !entity_ids.is_empty() {
+                    return execute_table_plan_with_candidates(db, query, Some(&entity_ids))
+                        .map(Some);
+                }
             }
         }
     }
@@ -5249,33 +5353,42 @@ fn try_execute_indexed_document_projection(
     if let Some((value_bytes, idx)) =
         equality_index.get_or_init(|| find_equality_index(filter, &query.table, idx_store))
     {
-        cluster_scatter_read_record_hash_probe(&query.table);
-        let generation = idx_store.indexed_mutation_generation_for(&query.table);
-        let entity_ids = idx_store
-            .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
-            .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
-        if entity_ids.is_empty()
-            && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
-            && !idx_store.indexed_mutation_active_for(&query.table)
-            && generation == idx_store.indexed_mutation_generation_for(&query.table)
-        {
-            cluster_scatter_read_mark_enforced(&query.table);
-            return Ok(Some(Vec::new()));
-        }
-        if !entity_ids.is_empty() {
-            return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+        let exact_doc_key = !is_document_collection
+            || idx
+                .columns
+                .first()
+                .is_some_and(|col| document_hash_eq_is_exact_for_column(filter, col));
+        if exact_doc_key {
+            cluster_scatter_read_record_hash_probe(&query.table);
+            let generation = idx_store.indexed_mutation_generation_for(&query.table);
+            let entity_ids = idx_store
+                .hash_lookup(&query.table, idx.hash_lookup_name().as_ref(), value_bytes)
+                .map_err(|err| RedDBError::Internal(format!("hash index lookup failed: {err}")))?;
+            if entity_ids.is_empty()
+                && super::helpers::hash_miss_answers_filter(db, &query.table, filter)
+                && !idx_store.indexed_mutation_active_for(&query.table)
+                && generation == idx_store.indexed_mutation_generation_for(&query.table)
+            {
+                cluster_scatter_read_mark_enforced(&query.table);
+                return Ok(Some(Vec::new()));
+            }
+            if !entity_ids.is_empty() {
+                return execute_table_plan_with_candidates(db, query, Some(&entity_ids)).map(Some);
+            }
         }
     }
 
     if let Some((column, values, idx)) =
         super::helpers::find_hash_in_conjunct(filter, &query.table, idx_store)
     {
+        let exact_doc_keys =
+            !is_document_collection || values.iter().all(document_hash_value_is_exact);
         let keys_max = db
             .store()
             .get_collection(&query.table)
             .map_or(0, |manager| manager.count() / 32)
             .max(128);
-        if !values.is_empty() && values.len() <= keys_max.max(1024) {
+        if exact_doc_keys && !values.is_empty() && values.len() <= keys_max.max(1024) {
             let generation = idx_store.indexed_mutation_generation_for(&query.table);
             let lookup_name = idx.hash_lookup_name();
             let resident_ids = idx_store
@@ -7659,6 +7772,92 @@ mod tests {
         .expect("index candidates");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("severity"), Some(&Value::text("error")));
+    }
+
+    #[test]
+    fn document_candidate_lookup_preserves_mixed_numeric_types_and_body_alias() {
+        let runtime = rt();
+        exec(&runtime, "CREATE DOCUMENT mixed_numbers");
+        exec(
+            &runtime,
+            r#"INSERT INTO mixed_numbers DOCUMENT VALUES
+            ({"name":"int","n":10}),
+            ({"name":"flt","n":10.0}),
+            ({"name":"txt","n":"10"}),
+            ({"name":"other","n":11})"#,
+        );
+        let sql = "SELECT body.name AS name FROM mixed_numbers WHERE body.n = 10";
+        let QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
+            panic!("table query");
+        };
+        let collect_names = |rows: &[UnifiedRecord]| {
+            let mut names: Vec<String> = rows
+                .iter()
+                .map(|r| match r.get("name") {
+                    Some(Value::Text(s)) => s.to_string(),
+                    other => panic!("expected text name, got {other:?}"),
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let before = super::execute_runtime_canonical_table_query_indexed(
+            &runtime.db(),
+            &query,
+            Some(runtime.index_store_ref()),
+        )
+        .expect("unindexed canonical query");
+        assert_eq!(collect_names(&before), vec!["flt", "int", "txt"]);
+
+        exec(
+            &runtime,
+            "CREATE INDEX mixed_numbers_n ON mixed_numbers (body.n)",
+        );
+        let filter = super::super::bound_table_filter(&runtime.db(), &query).expect("filter");
+        assert!(
+            super::try_execute_indexed_document_projection(
+                &runtime.db(),
+                &query,
+                &filter,
+                runtime.index_store_ref(),
+            )
+            .expect("document numeric hash lookup")
+            .is_none(),
+            "schemaless document numeric hash lookup must fail closed for heterogeneous types"
+        );
+        let after = super::execute_runtime_canonical_table_query_indexed(
+            &runtime.db(),
+            &query,
+            Some(runtime.index_store_ref()),
+        )
+        .expect("indexed canonical query");
+        assert_eq!(
+            collect_names(&after),
+            vec!["flt", "int", "txt"],
+            "indexed document lookup must keep heterogeneous numeric/text matches"
+        );
+
+        exec(&runtime, "CREATE DOCUMENT aliased_events");
+        exec(
+            &runtime,
+            r#"INSERT INTO aliased_events DOCUMENT VALUES
+            ({"level":"error","service":{"tier":"edge"}}),
+            ({"level":"ok","service":{"tier":"core"}})"#,
+        );
+        exec(
+            &runtime,
+            "CREATE INDEX aliased_events_tier ON aliased_events (body.service.tier)",
+        );
+        let aliased = runtime
+            .execute_query(
+                "SELECT body.level AS severity FROM aliased_events AS body WHERE body.service.tier = 'edge'",
+            )
+            .expect("body alias query");
+        assert_eq!(aliased.result.records.len(), 1);
+        assert_eq!(
+            aliased.result.records[0].get("severity"),
+            Some(&Value::text("error"))
+        );
     }
 
     #[test]
