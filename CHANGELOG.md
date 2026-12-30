@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.64.4
+
+### Patch Changes
+
+- [#4498](https://github.com/reddb-io/reddb/pull/4498) [`5b24d56`](https://github.com/reddb-io/reddb/commit/5b24d56662839cb9b172e82aed0191854c073558) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up replica catch-up by batching fresh inserts and index updates for the same table. If recording replica progress fails during an update-only batch, restore the previous row version so the batch can be retried.
+
+- [#4495](https://github.com/reddb-io/reddb/pull/4495) [`1642da5`](https://github.com/reddb-io/reddb/commit/1642da5efa7c28ec69d8c7274fd95b3fead0539b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Activate the 2-stage WAL-first replica replication fast path under default primary-replica `RangeAuthority`, upgrade `ReplicaStageWal` (`wal_stage.bin`) to probed sector-aligned `O_DIRECT | O_DSYNC` with CRC-protected `RRW0` padding frames and 4 MiB chunked preallocation, and remove the unconditional 3 ms Stage-2 coalesce delay in `PipelinedReplicaApplier` so synchronous (`ack_n=1`) throughput scales 1.4x-2.5x while preserving sub-millisecond replica visibility lag.
+
 ## 1.64.3
 
 ### Patch Changes
