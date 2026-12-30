@@ -115,6 +115,14 @@ retries = 0
 # rest of the red tests behind it and made each CI cycle report one at a time.
 fail-fast = false
 
+[[profile.ci.overrides]]
+filter = '''binary(=cluster_sharded_multi_writer_e2e) & (
+    test(=b98_authenticated_cluster_binary_bulk_preserves_role_tenant_and_rls)
+    | test(=b103_authenticated_cluster_sql_enforces_roles_and_remote_row_policies)
+    | test(=plain_postgres_statements_keep_the_rights_of_the_connection)
+)'''
+threads-required = "num-cpus"
+
 # These storage correctness regressions must fail on their first execution.
 # Keep their ordinary timeouts; retries must not turn a race into a green run.
 [[profile.ci.overrides]]

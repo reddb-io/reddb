@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import yaml
 import stage_nano
+from integration_shard import shard_targets
 from stage_nano import stage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -96,7 +97,7 @@ for (const flags of [{}, {full_ci: true}, {nano_only: true}])
                            if 'reddb-public-linux-x64' in job.get('runs-on', '')})
         self.assertEqual(set(routes), {
             'platforms', 'gate', 'serialization-lint', 'version-integrity', 'contract-matrix',
-            'docs-matrix', 'helm-chart', 'afk-validation-sidecar', 'tests', 'shards', 'report',
+            'docs-matrix', 'helm-chart', 'afk-validation-sidecar', 'tests', 'build-unit', 'units', 'report',
         })
         self.assertNotIn('reddb-public-linux-x64', json.dumps(RELEASE))
         script = r"""
@@ -108,11 +109,9 @@ for (const [job, route] of Object.entries(JSON.parse(require('node:fs').readFile
   const run = (event_name, setting, options = {}) => vm.runInNewContext(route.slice(3, -2), {
     github: {repository: repo, ref: main, workflow_ref: ci, event_name, ...options.github},
     vars: {REDDB_NIGHTLY_RUNNERS: setting, REDDB_USE_PUBLIC_RUNNERS: options.contracts},
-    matrix: {shard: options.shard ?? 'unit-1'},
-    startsWith: (value, prefix) => String(value).startsWith(prefix),
   });
   const company = 'reddb-public-linux-x64';
-  const hosted = ['platforms', 'shards'].includes(job) ? 'ubuntu-24.04' : 'ubuntu-latest';
+  const hosted = ['platforms', 'build-unit', 'units'].includes(job) ? 'ubuntu-24.04' : 'ubuntu-latest';
   assert.equal(run('schedule', 'true'), company, job);
   assert.equal(run('workflow_dispatch', 'trial'), company, job);
   assert.equal(run('schedule', 'trial'), hosted, job);
@@ -122,17 +121,67 @@ for (const [job, route] of Object.entries(JSON.parse(require('node:fs').readFile
     assert.equal(run(event, 'true'), hosted, job);
   for (const github of [{repository:'other/reddb'}, {ref:'refs/pull/1/merge'}, {ref:'refs/tags/v1.2.3'}])
     assert.equal(run('schedule', 'true', {github, contracts:'true'}), hosted, job);
-  if (job === 'shards' || job === 'report')
+  if (['build-unit', 'units', 'report'].includes(job))
     assert.equal(run('workflow_dispatch', 'trial', {github:{workflow_ref:ci.replace('ci.yml','quick-checks.yml')}}), hosted);
-  if (job === 'shards') {
-    for (const shard of [1,2,3,4]) assert.equal(run('schedule', 'true', {shard}), hosted);
-    for (const shard of ['unit-1','unit-2','unit-3']) assert.equal(run('schedule', 'true', {shard}), company);
-  }
   assert.equal(run('workflow_dispatch', '', {contracts:'true'}),
     ['contract-matrix', 'docs-matrix'].includes(job) ? company : hosted, job);
 }
 """
         subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
+
+    def test_one_build_supplies_all_unit_partitions(self):
+        workflow = yaml.safe_load((ROOT / '.github/workflows/tests.yml').read_text())
+        self.assertEqual(workflow['permissions'], {'contents': 'read'})
+        jobs = workflow['jobs']
+        for name in ('shards', 'extra'):
+            self.assertEqual(jobs[name]['runs-on'], 'ubuntu-24.04')
+            self.assertNotIn('needs', jobs[name])
+        self.assertEqual(jobs['shards']['strategy']['matrix'], {'part': [1, 2, 3, 4]})
+        build, run = jobs['build-unit'], jobs['units']
+        self.assertNotIn('needs', build)
+        self.assertNotIn('strategy', build)
+        self.assertEqual(build['runs-on'], run['runs-on'])
+        self.assertEqual(run['needs'], 'build-unit')
+        self.assertEqual(run['strategy']['matrix'], {'part': [1, 2, 3, 4, 5, 6]})
+        self.assertEqual(run['env']['PARTITION'], 'count:${{ matrix.part }}/6')
+        self.assertEqual(build['outputs']['archive'], '${{ steps.bundle.outputs.artifact-id }}')
+        self.assertEqual(run['env']['ARCHIVE_ID'], '${{ needs.build-unit.outputs.archive }}')
+        download = next(s for s in run['steps'] if 'actions/download-artifact@' in s.get('uses', ''))
+        self.assertEqual(download['with']['artifact-ids'], '${{ env.ARCHIVE_ID }}')
+        self.assertNotIn('run-id', download['with'])
+        commands = '\n'.join(step.get('run', '') for step in run['steps'])
+        self.assertNotRegex(commands, r'cargo (build|test|nextest archive)\b')
+        self.assertIn('cargo nextest run --archive-file', commands)
+        self.assertIn('--profile ci --partition "$PARTITION"', commands)
+        self.assertLess(commands.index('sha256sum --check'), commands.index('cargo nextest run'))
+        self.assertEqual(run['env']['RUST_MIN_STACK'], '8388608')
+        self.assertEqual(set(jobs['report']['needs']), {'units', 'shards', 'extra'})
+        self.assertEqual(jobs['report']['if'], 'always()')
+
+    def test_shards_cover_enabled_workspace_test_names_exactly_once(self):
+        def target(name, features=(), kind='test', test=True):
+            return {'name': name, 'kind': [kind], 'test': test, 'required-features': features}
+
+        metadata = {
+            'workspace_members': ['pkg', 'other'],
+            'packages': [
+                {'id': 'pkg', 'features': {'on': [], 'off': []}, 'targets': [
+                    target('shared'), target('enabled', ['on']), target('disabled', ['off']),
+                    target('library', kind='lib'), target('manual', test=False), target('plain'),
+                ]},
+                {'id': 'other', 'features': {}, 'targets': [target('shared'), target('last')]},
+                {'id': 'external', 'targets': [target('outside')]},
+            ],
+            'resolve': {'nodes': [{'id': 'pkg', 'features': ['on']}, {'id': 'other', 'features': []}]},
+        }
+        names = [name for part in range(1, 5) for name in shard_targets(metadata, part, 4)]
+        self.assertCountEqual(names, ['shared', 'enabled', 'plain', 'last'])
+        for part, total in [(0, 4), (5, 4), (5, 5)]:
+            with self.assertRaises(ValueError):
+                shard_targets(metadata, part, total)
+        metadata['packages'][0]['targets'].append(target('special', ['dep/feature']))
+        with self.assertRaises(ValueError):
+            shard_targets(metadata, 1, 4)
 
     def test_native_runner_only_measures_unpublished_main_builds(self):
         jobs = RELEASE['jobs']

@@ -32,6 +32,7 @@ class PrRules(unittest.TestCase):
             ("crates/reddb-server/src/lib.rs", {"compile", "primitives", "tests"}),
             (".cargo/config.toml", {"compile", "primitives", "tests"}),
             (".github/workflows/tests.yml", {"compile", "primitives", "tests"}),
+            (".github/scripts/integration_shard.py", {"compile", "primitives", "tests"}),
         ]:
             with self.subTest(path=path):
                 self.assertEqual(routes(changed(path)), expected)

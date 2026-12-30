@@ -21,7 +21,7 @@ NOT_PROGRAM = re.compile(
 )
 TESTED = re.compile(
     r"^(crates|src|tests|testdata|vendor)/(?!.*\.md$)|^Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^\.(config|cargo)/"
-    r"|^scripts/nextest-e2e-shard\.sh$|^\.github/workflows/tests\.yml$"
+    r"|^scripts/nextest-e2e-shard\.sh$|^\.github/workflows/tests\.yml$|^\.github/scripts/integration_shard\.py$"
 )
 KILL = re.compile(
     r"^crates/reddb-file/src/"
