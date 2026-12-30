@@ -402,7 +402,7 @@ impl AskField for &str {
 }
 impl AskField for Option<String> {
     fn into_field(self) -> Option<Value> {
-        Some(self.map_or(Value::Null, |s| Value::text(s)))
+        Some(self.map_or(Value::Null, Value::text))
     }
 }
 impl AskField for bool {
@@ -652,8 +652,8 @@ impl RedDBRuntime {
                     let routed = self.apply_table_index_route(
                         table,
                         node,
-                        lookup_filter.as_ref(),
-                        bound_filter.as_ref(),
+                        lookup_filter.as_deref(),
+                        bound_filter.as_deref(),
                     );
                     if !routed
                         && !has_expression_residual

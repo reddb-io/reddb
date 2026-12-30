@@ -365,7 +365,7 @@ fn record_fields(r: &UnifiedRecord) -> Vec<(String, Value)> {
 enum RowConflictOutcome {
     Insert,
     Skip,
-    Return(RuntimeQueryResult),
+    Return(Box<RuntimeQueryResult>),
 }
 
 struct InsertCtx<'a> {
@@ -1373,9 +1373,9 @@ impl RedDBRuntime {
         let cid = WriteEnforcer::new(self, &self.db(), t)
             .row_uniqueness_conflict_id(fields, clause.target.as_deref())?;
         if let (Some(cid), Some(ret)) = (cid, ctx.select_returning) {
-            return Ok(RowConflictOutcome::Return(
+            return Ok(RowConflictOutcome::Return(Box::new(
                 self.return_insert_conflict(ctx.raw, ctx.query, cid, ret)?,
-            ));
+            )));
         }
         if let Some(hit) = cid
             .and_then(|id| ctx.store.get(t, id))
@@ -1550,7 +1550,7 @@ impl RedDBRuntime {
                 )? {
                     RowConflictOutcome::Insert => {}
                     RowConflictOutcome::Skip => continue,
-                    RowConflictOutcome::Return(result) => return Ok(Some(result)),
+                    RowConflictOutcome::Return(result) => return Ok(Some(*result)),
                 }
             }
             if chain_mode {

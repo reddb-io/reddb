@@ -2432,12 +2432,9 @@ impl RuntimeBtreeIndex {
                 continue;
             }
             let mut cursor = seg_lower.clone();
-            loop {
-                let Some(next_key) =
-                    first_merged_key(index, overlay, as_slices(&cursor), as_slices(seg_upper))?
-                else {
-                    break;
-                };
+            while let Some(next_key) =
+                first_merged_key(index, overlay, as_slices(&cursor), as_slices(seg_upper))?
+            {
                 let Some(prefix_len) = encoded_prefix_len(&next_key, skip.seek_col) else {
                     return Ok(false);
                 };
@@ -3687,7 +3684,7 @@ fn decode_ordered_group_key(raw: &[u8]) -> Option<Value> {
     match *raw.first()? {
         0 => (raw.len() == 1).then_some(Value::Null),
         1 => (raw.len() == 2).then_some(Value::Boolean(raw[1] != 0)),
-        tag @ (2 | 3 | 4) if raw.len() == 9 => {
+        tag @ 2..=4 if raw.len() == 9 => {
             let u = decode_be_u64(&raw[1..9])?;
             Some(match tag {
                 2 => Value::Integer(unflip_i64(u)),

@@ -1898,7 +1898,7 @@ fn route_registered_collection_write<'a>(
                     !r.is_null_partition
                         && r.slot_span.is_some_and(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: None,
                     window_start_ns: None,
                 })
@@ -1927,7 +1927,7 @@ fn route_registered_collection_write<'a>(
             reg.ranges
                 .iter()
                 .find(|r| !r.is_null_partition && range_mapping_contains_value(r, value))
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: None,
                     window_start_ns: match value {
                         PartitionKeyValue::TimestampNs(ts) => Some(*ts),
@@ -1964,7 +1964,7 @@ fn route_registered_collection_write<'a>(
                         && r.list_group.as_deref() == Some(group.as_str())
                         && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: Some(group),
                     window_start_ns: None,
                 })
@@ -1999,7 +1999,7 @@ fn route_registered_collection_write<'a>(
                         })
                         && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: coords.list_group,
                     window_start_ns: coords.window_start_ns,
                 })
@@ -2044,7 +2044,7 @@ fn route_null_range<'a>(
     reg.ranges
         .iter()
         .find(|r| r.is_null_partition)
-        .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+        .ok_or(PartitionRouteError::PartitionNotFound {
             list_group: None,
             window_start_ns: None,
         })

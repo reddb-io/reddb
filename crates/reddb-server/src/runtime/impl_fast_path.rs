@@ -3579,7 +3579,7 @@ impl RedDBRuntime {
                 if fallback {
                     return None;
                 }
-                let cmp = cmp_winners(*descending, plan.tie_break.map_or(true, |(_, asc)| asc));
+                let cmp = cmp_winners(*descending, plan.tie_break.is_none_or(|(_, asc)| asc));
                 if matched.len() > need {
                     matched.select_nth_unstable_by(need, &cmp);
                     matched.truncate(need);

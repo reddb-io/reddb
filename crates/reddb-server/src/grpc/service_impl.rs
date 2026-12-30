@@ -171,9 +171,8 @@ fn materialize_projection(
     name: &str,
 ) -> RedDBResult<crate::PhysicalGraphProjection> {
     a.mark_graph_projection_materializing(name)?;
-    a.materialize_graph_projection(name).map_err(|err| {
+    a.materialize_graph_projection(name).inspect_err(|_| {
         let _ = a.fail_graph_projection(name);
-        err
     })
 }
 

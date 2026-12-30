@@ -1473,7 +1473,7 @@ fn extract_expression_equi_join_plan(
 
 enum JoinLeftQuery<'a> {
     Borrowed(&'a TableQuery),
-    Owned(TableQuery),
+    Owned(Box<TableQuery>),
 }
 
 impl JoinLeftQuery<'_> {
@@ -1488,11 +1488,11 @@ impl JoinLeftQuery<'_> {
 fn join_left_table_query(expr: &QueryExpr) -> Option<JoinLeftQuery<'_>> {
     match expr {
         QueryExpr::Table(table) => Some(JoinLeftQuery::Borrowed(table)),
-        QueryExpr::Vector(vector) => Some(JoinLeftQuery::Owned(TableQuery {
+        QueryExpr::Vector(vector) => Some(JoinLeftQuery::Owned(Box::new(TableQuery {
             alias: vector.alias.clone(),
             ..TableQuery::new("vector")
-        })),
-        QueryExpr::Join(_) => Some(JoinLeftQuery::Owned(TableQuery::new(""))),
+        }))),
+        QueryExpr::Join(_) => Some(JoinLeftQuery::Owned(Box::new(TableQuery::new("")))),
         _ => None,
     }
 }

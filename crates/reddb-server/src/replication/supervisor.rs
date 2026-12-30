@@ -662,8 +662,8 @@ impl SupervisorNode {
         let lv_path = reddb_file::election_last_vote_path(&path);
         let lvs = FileLastVoteStore::new(&lv_path);
         let voter = Voter::new(c.node_id.clone(), FileLastVoteStore::new(&lv_path));
-        let wm = FileWatermarkStore::new(&reddb_file::witness_watermark_path(&lv_path));
-        let cl = FileControlPlaneLog::new(&reddb_file::control_plane_log_path(&path));
+        let wm = FileWatermarkStore::new(reddb_file::witness_watermark_path(&lv_path));
+        let cl = FileControlPlaneLog::new(reddb_file::control_plane_log_path(&path));
         if let Ok(v) = lvs.load() {
             if v.term > runtime.current_replication_term() {
                 let _ = runtime.adopt_replication_term(v.term);
@@ -761,9 +761,9 @@ impl SupervisorNode {
             .map_err(|e| format!("witness cluster identity binding failed at {dir}: {e}"))?;
         let lv = reddb_file::witness_last_vote_path(state_dir);
         let witness = WitnessSupervisor::with_durable_store(id, &lv);
-        let ts = FileTermStore::new(&reddb_file::witness_term_path(state_dir));
-        let wm = FileWatermarkStore::new(&reddb_file::witness_watermark_path(&lv));
-        let cl = FileControlPlaneLog::new(&reddb_file::witness_control_plane_log_path(&lv));
+        let ts = FileTermStore::new(reddb_file::witness_term_path(state_dir));
+        let wm = FileWatermarkStore::new(reddb_file::witness_watermark_path(&lv));
+        let cl = FileControlPlaneLog::new(reddb_file::witness_control_plane_log_path(&lv));
         let vt = witness.current_term().unwrap_or(0);
         if vt > ts.load_file().unwrap_or(1) {
             let _ = ts.persist_file(vt);

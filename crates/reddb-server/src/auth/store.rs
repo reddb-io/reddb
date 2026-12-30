@@ -3268,14 +3268,15 @@ impl AuthStore {
         mutate: impl FnOnce() -> Result<T, AuthError>,
         rollback: impl FnOnce(&T),
     ) -> Result<T, AuthError> {
+        let f = &fields;
         self.run_controlled_mutation(
             control,
             kind,
             action,
             id,
             mutate,
-            |_| (format!("user:{id}"), fields()),
-            || fields(),
+            |_| (format!("user:{id}"), f()),
+            f,
             rollback,
         )
     }

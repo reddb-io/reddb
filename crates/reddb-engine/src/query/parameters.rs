@@ -82,8 +82,8 @@ fn bind_nonneg_u64(
     Ok(())
 }
 
-fn substitute_box(expr: Box<Expr>, params: &[Value]) -> Result<Box<Expr>, UserParamError> {
-    substitute_params_in_expr(*expr, params).map(Box::new)
+fn substitute_box(expr: Expr, params: &[Value]) -> Result<Box<Expr>, UserParamError> {
+    substitute_params_in_expr(expr, params).map(Box::new)
 }
 
 fn substitute_exprs(exprs: Vec<Expr>, params: &[Value]) -> Result<Vec<Expr>, UserParamError> {
@@ -102,13 +102,13 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
         Expr::Literal { .. } | Expr::Column { .. } => Ok(expr),
         Expr::BinaryOp { op, lhs, rhs, span } => Ok(Expr::BinaryOp {
             op,
-            lhs: substitute_box(lhs, params)?,
-            rhs: substitute_box(rhs, params)?,
+            lhs: substitute_box(*lhs, params)?,
+            rhs: substitute_box(*rhs, params)?,
             span,
         }),
         Expr::UnaryOp { op, operand, span } => Ok(Expr::UnaryOp {
             op,
-            operand: substitute_box(operand, params)?,
+            operand: substitute_box(*operand, params)?,
             span,
         }),
         Expr::Cast {
@@ -116,7 +116,7 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             target,
             span,
         } => Ok(Expr::Cast {
-            inner: substitute_box(inner, params)?,
+            inner: substitute_box(*inner, params)?,
             target,
             span,
         }),
@@ -139,7 +139,7 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
                     ))
                 })
                 .collect::<Result<_, UserParamError>>()?,
-            else_: else_.map(|e| substitute_box(e, params)).transpose()?,
+            else_: else_.map(|e| substitute_box(*e, params)).transpose()?,
             span,
         }),
         Expr::IsNull {
@@ -147,7 +147,7 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         } => Ok(Expr::IsNull {
-            operand: substitute_box(operand, params)?,
+            operand: substitute_box(*operand, params)?,
             negated,
             span,
         }),
@@ -157,7 +157,7 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         } => Ok(Expr::InList {
-            target: substitute_box(target, params)?,
+            target: substitute_box(*target, params)?,
             values: substitute_exprs(values, params)?,
             negated,
             span,
@@ -169,9 +169,9 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         } => Ok(Expr::Between {
-            target: substitute_box(target, params)?,
-            low: substitute_box(low, params)?,
-            high: substitute_box(high, params)?,
+            target: substitute_box(*target, params)?,
+            low: substitute_box(*low, params)?,
+            high: substitute_box(*high, params)?,
             negated,
             span,
         }),

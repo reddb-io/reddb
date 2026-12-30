@@ -1165,7 +1165,11 @@ impl PagedHashIndex for RuntimeHashIndex {
                         Some(false) => return Ok(None),
                     }
                 }
-                verified.iter().all(|e| visit(e));
+                for e in &verified {
+                    if !visit(e) {
+                        break;
+                    }
+                }
                 return Ok(Some(()));
             }
             Ok(None)

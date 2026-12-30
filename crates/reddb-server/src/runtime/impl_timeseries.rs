@@ -1992,9 +1992,11 @@ fn timeseries_collection_contract(query: &CreateTimeSeriesQuery) -> CollectionCo
         .map_or("timestamp", |ht| ht.time_column.as_str());
     CollectionContract {
         name: query.name.clone(),
-        declared_model: is_ht
-            .then_some(CollectionModel::TABLE)
-            .unwrap_or(CollectionModel::TIME_SERIES),
+        declared_model: if is_ht {
+            CollectionModel::TABLE
+        } else {
+            CollectionModel::TIME_SERIES
+        },
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,

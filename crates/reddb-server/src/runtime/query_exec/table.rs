@@ -1947,13 +1947,13 @@ pub(crate) fn table_query_requires_runtime_projection(
             let shadows_hypertable = db
                 .hypertables()
                 .get(table_name)
-                .is_some_and(|spec| shadowed.iter().any(|col| *col == spec.time_column.as_str()));
+                .is_some_and(|spec| shadowed.contains(&spec.time_column.as_str()));
             let shadows_indexed = index_store.is_some_and(|store| {
                 store.list_indices(table_name).iter().any(|index| {
                     index
                         .columns
                         .iter()
-                        .any(|col| shadowed.iter().any(|name| *name == col.as_str()))
+                        .any(|col| shadowed.contains(&col.as_str()))
                 })
             });
             if shadows_hypertable || shadows_indexed {
@@ -1967,8 +1967,8 @@ pub(crate) fn table_query_requires_runtime_projection(
 pub(crate) enum TableIndexExplainPolicy {
     Aggregate,
     Allowed {
-        bound_filter: Option<Filter>,
-        lookup_filter: Option<Filter>,
+        bound_filter: Option<Box<Filter>>,
+        lookup_filter: Option<Box<Filter>>,
         has_expression_residual: bool,
         has_cron_window: bool,
         has_ordered_end: bool,
@@ -2056,8 +2056,8 @@ pub(crate) fn explain_table_index_policy(
         .and_then(|filter| like_prefix_candidates(db, &query.table, filter))
         .or_else(|| effective_filter.clone());
     TableIndexExplainPolicy::Allowed {
-        bound_filter: effective_filter,
-        lookup_filter,
+        bound_filter: effective_filter.map(Box::new),
+        lookup_filter: lookup_filter.map(Box::new),
         has_expression_residual,
         has_cron_window,
         has_ordered_end,

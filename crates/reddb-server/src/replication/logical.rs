@@ -1281,7 +1281,7 @@ impl LogicalChangeApplier {
         let owned_rt = solo
             .then(|| db.runtime.get().and_then(WeakRuntime::upgrade))
             .flatten();
-        let (rt, batch_idx, mut ts_int) = match batch_ctx {
+        let (rt, batch_idx, ts_int) = match batch_ctx {
             Some((r, h, t)) => (r, Some(h), Some(t)),
             None => (owned_rt.as_ref(), None, None),
         };
@@ -1316,7 +1316,7 @@ impl LogicalChangeApplier {
                 if pt.series_id.is_some() {
                     return Err(err_op("range replication requires inline time series tags"));
                 }
-                let sid = if let Some(it) = ts_int.as_deref_mut() {
+                let sid = if let Some(it) = ts_int {
                     it.intern(&st, c, &pt.metric, &pt.tags)?
                 } else {
                     crate::runtime::intern_timeseries_series(&st, c, &pt.metric, &pt.tags)?

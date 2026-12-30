@@ -1332,7 +1332,11 @@ impl RedDBRuntime {
                 cmd,
                 Qc::Push { .. } | Qc::PushBatch { .. } | Qc::GroupCreate { .. } | Qc::Move { .. }
             );
-            self.check_write(dml.then_some(WriteKind::Dml).unwrap_or(WriteKind::Delete))?;
+            self.check_write(if dml {
+                WriteKind::Dml
+            } else {
+                WriteKind::Delete
+            })?;
         }
         let pushed = match cmd {
             Qc::Push { value, .. } => std::slice::from_ref(value),
@@ -1551,9 +1555,11 @@ impl RedDBRuntime {
                 RedDBError::query("QUEUE PUSH BATCH requires 1 to 256 messages")
             );
         }
-        let (stmt, op) = batch
-            .then_some(("queue_push_batch", "queue push batch"))
-            .unwrap_or(("queue_push", "queue push"));
+        let (stmt, op) = if batch {
+            ("queue_push_batch", "queue push batch")
+        } else {
+            ("queue_push", "queue push")
+        };
         let (st, this) = self.open_queue(q)?;
         let cfg = self.cached_queue_config(&st, q);
         crate::bail_if!(
@@ -1875,13 +1881,13 @@ impl RedDBRuntime {
         for mid in ids {
             if vol && mid.starts_with('v') {
                 let (v, now) = (self.queue_hot_index().volatile(), now_ns());
-                let lease = fanout
-                    .then(|| v.fanout_resolve_delivery(q, mid, now))
-                    .unwrap_or_else(|| v.resolve_delivery(q, mid, now))
-                    .filter(|l| l.group == g)
-                    .ok_or_else(|| {
-                        RedDBError::not_found("no matching live delivery for batch ACK")
-                    })?;
+                let lease = if fanout {
+                    v.fanout_resolve_delivery(q, mid, now)
+                } else {
+                    v.resolve_delivery(q, mid, now)
+                }
+                .filter(|l| l.group == g)
+                .ok_or_else(|| RedDBError::not_found("no matching live delivery for batch ACK"))?;
                 parsed.push(lease.message_id);
             } else {
                 parsed.push(resolve_ack_nack_handle(&st, q, g, mid, None)?.1.raw());
@@ -2014,15 +2020,19 @@ impl RedDBRuntime {
             ms.or(c.retry_delay_ms).unwrap_or(0),
         );
         let v = self.queue_hot_index().volatile();
-        let lease = fanout
-            .then(|| v.fanout_resolve_delivery(q, d, now))
-            .unwrap_or_else(|| v.resolve_delivery(q, d, now));
+        let lease = if fanout {
+            v.fanout_resolve_delivery(q, d, now)
+        } else {
+            v.resolve_delivery(q, d, now)
+        };
         let Some(lease) = lease else { return Ok(None) };
         let ps = Pqs::new(self.clone());
         let max_att = ps.read_max_attempts(q, lease.message_id);
-        let v_out = fanout
-            .then(|| v.fanout_nack_delivery(q, d, max_att, now, eff.saturating_mul(1_000_000)))
-            .unwrap_or_else(|| v.nack_delivery(q, d, max_att, now, eff > 0));
+        let v_out = if fanout {
+            v.fanout_nack_delivery(q, d, max_att, now, eff.saturating_mul(1_000_000))
+        } else {
+            v.nack_delivery(q, d, max_att, now, eff > 0)
+        };
         let Some(v_out) = v_out else { return Ok(None) };
         let (out, att, grp, mid) = match v_out {
             Vnr::Requeued {

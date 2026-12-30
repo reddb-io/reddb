@@ -618,13 +618,9 @@ fn paged_hash_hint_digests(
             ordered[n..16].fill(0);
             true
         }
-        DataType::Uuid => {
-            if raw_key.len() == 16 {
-                ordered[..16].copy_from_slice(raw_key);
-                true
-            } else {
-                false
-            }
+        DataType::Uuid if raw_key.len() == 16 => {
+            ordered[..16].copy_from_slice(raw_key);
+            true
         }
         _ => false,
     };

@@ -5501,7 +5501,7 @@ fn columnar_range_state(
                                 if idx >= blocks_ref.len() {
                                     break;
                                 }
-                                match eval_ref(&*blocks_ref[idx]) {
+                                match eval_ref(&blocks_ref[idx]) {
                                     Some((c, s, r, f)) => {
                                         lc += c;
                                         ls += s;
@@ -5542,7 +5542,7 @@ fn columnar_range_state(
                 return Ok(None);
             };
             query_budget::charge(0)?;
-            let Some((c, s, r, f)) = eval_block(&*sealed) else {
+            let Some((c, s, r, f)) = eval_block(&sealed) else {
                 return Ok(None);
             };
             state.count += c;

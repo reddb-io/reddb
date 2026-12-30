@@ -307,7 +307,7 @@ fn rows_written_out(insert: &InsertQuery) -> usize {
 enum CommonDispatch {
     Done(RedDBResult<RuntimeQueryResult>),
     EarlyReturn(RedDBResult<RuntimeQueryResult>),
-    Unhandled(QueryExpr),
+    Unhandled(Box<QueryExpr>),
 }
 
 macro_rules! try_early {
@@ -1087,7 +1087,7 @@ impl RedDBRuntime {
                     .and_then(|e| self.explain_as_rows_from_explain(query, e)),
                 )
             }
-            other => CommonDispatch::Unhandled(other),
+            other => CommonDispatch::Unhandled(Box::new(other)),
         }
     }
     fn execute_set_config(&self, query: &str, key: &str, value: &Value) -> CommonDispatch {
@@ -2379,7 +2379,7 @@ impl RedDBRuntime {
         let mut dispatched =
             self.dispatch_common_expr(expr, query, mode, Some((&frame, &cache_scopes)));
         if let CommonDispatch::Unhandled(expr) = dispatched {
-            dispatched = self.dispatch_runtime_only_expr(expr, query, mode);
+            dispatched = self.dispatch_runtime_only_expr(*expr, query, mode);
         }
         let mut query_result = match dispatched {
             CommonDispatch::EarlyReturn(res) => return res,
@@ -3024,11 +3024,11 @@ impl RedDBRuntime {
         };
         match &mut expr {
             E::BinaryOp { lhs, rhs, .. } => {
-                rm(&mut **lhs)?;
-                rm(&mut **rhs)?;
+                rm(lhs)?;
+                rm(rhs)?;
             }
-            E::UnaryOp { operand, .. } | E::IsNull { operand, .. } => rm(&mut **operand)?,
-            E::Cast { inner, .. } => rm(&mut **inner)?,
+            E::UnaryOp { operand, .. } | E::IsNull { operand, .. } => rm(operand)?,
+            E::Cast { inner, .. } => rm(inner)?,
             E::FunctionCall { name, .. } if name.as_str() == reddb_rql::ast::EXISTS_EXPR => {}
             E::FunctionCall { args, .. } => {
                 for a in args {
@@ -3051,11 +3051,11 @@ impl RedDBRuntime {
                     rm(v)?;
                 }
                 if let Some(e) = else_ {
-                    rm(&mut **e)?;
+                    rm(e)?;
                 }
             }
             E::InList { target, values, .. } => {
-                rm(&mut **target)?;
+                rm(target)?;
                 let mut resolved = Vec::new();
                 for v in std::mem::take(values) {
                     if let E::Subquery { query, .. } = v {
@@ -3073,9 +3073,9 @@ impl RedDBRuntime {
             E::Between {
                 target, low, high, ..
             } => {
-                rm(&mut **target)?;
-                rm(&mut **low)?;
-                rm(&mut **high)?;
+                rm(target)?;
+                rm(low)?;
+                rm(high)?;
             }
             _ => {}
         }
