@@ -1,5 +1,3 @@
-//! Two writers store the same key, and a checkpoint moves the rows of the
-//! first one out of memory. The key must still be there only once.
 use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime};
@@ -10,13 +8,10 @@ const SECOND: u64 = 2;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Save {
     Never,
-    /// After the other writer has finished, before this one stores the key.
     Before,
-    /// After this one has stored the key, before its `COMMIT`.
     After,
 }
 
-/// The server, whether the first writer uses a transaction, and the checkpoint.
 fn cases() -> impl Iterator<Item = (&'static str, bool, Save)> {
     SERVERS.into_iter().flat_map(|server| {
         [false, true].into_iter().flat_map(move |transaction| {
@@ -33,7 +28,6 @@ fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<usize, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Where the rows of a server are after a checkpoint.
 const SERVERS: [&str; 4] = ["default", "rows on disk", "rows in memory", "primary"];
 
 fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
@@ -49,8 +43,6 @@ fn open(directory: &tempfile::TempDir, server: &str) -> RedDBRuntime {
     RedDBRuntime::with_options(options).expect("runtime")
 }
 
-/// `write` in a transaction of the second client that began before the first
-/// client did the same. The answers of the second write and of its `COMMIT`.
 fn both(
     runtime: &RedDBRuntime,
     write: impl Fn(&str) -> String,
@@ -94,7 +86,6 @@ fn a_kv_key_is_stored_once() {
         let directory = tempfile::tempdir().expect("directory");
         let runtime = open(&directory, server);
         on(&runtime, FIRST, "CREATE KV cache").expect("KV");
-        // Saved once already, like any collection that is not new.
         on(&runtime, FIRST, "KV PUT cache.other = 'kept'").expect("other key");
         runtime.checkpoint().expect("checkpoint");
         let answers = both(
@@ -114,7 +105,6 @@ fn a_kv_key_is_stored_once() {
              rows: {rows:?}, second write and COMMIT: {answers:?}"
         );
         println!("RESULT {case}");
-        // Both began before the other had finished: one of them must fail.
         if rows != Ok(1) || answers.iter().all(Result::is_ok) {
             wrong.push(case);
         }

@@ -1,4 +1,3 @@
-// Build with -C panic=abort so an invalid warmup reply cannot strand the barrier.
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,

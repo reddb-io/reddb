@@ -113,8 +113,6 @@ function sqlJsonLiteral(value) {
   return sqlString(JSON.stringify(value))
 }
 
-// ADR 0067 (#1709): a document body is written as an inline strict-JSON
-// literal (no surrounding quotes) — the quoted-string coercion is removed.
 function sqlJsonInlineLiteral(value) {
   return JSON.stringify(value)
 }

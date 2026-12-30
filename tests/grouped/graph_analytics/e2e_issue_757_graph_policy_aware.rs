@@ -1,16 +1,5 @@
-//! Issue #757 — graph analytics and traversal are policy-aware.
-//!
-//! Pins the granular action names exposed for Red UI (`graph:read`,
-//! `graph:traverse`, `graph:algorithm:run`, `graph:*`) and the
-//! structured UI-safe denial envelope (`principal=… action=graph:…
-//! resource=graph:* denied by IAM policy`).
-//!
-//! The tests run under `PolicyOnly` enforcement so the IAM evaluator
-//! is exercised directly — `LegacyRbac` would let the role-based
-//! fallback mask a missing grant.
-//!
-//! Refs #757 — child of PRD #735.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, attach_alice_policy};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -18,7 +7,6 @@ mod support;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
@@ -33,60 +21,22 @@ fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     (dir, rt, store)
 }
 
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
-fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
-    let policy = format!(
-        r#"{{
-        "id":"{id}",
-        "version":1,
-        "statements":{statements}
-    }}"#
-    );
-    store
-        .put_policy(reddb::auth::policies::Policy::from_json_str(&policy).unwrap())
-        .unwrap();
-    store
-        .attach_policy(
-            reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
-            id,
-        )
-        .unwrap();
-}
-
 fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> String {
     format!("{:?}", result.unwrap_err())
 }
 
-/// Seed a small graph (`alice -KNOWS-> bob`) so traversal /
-/// neighborhood / properties queries have data to operate on. CREATE
-/// + INSERT run as admin so the test focus stays on the read-side
-/// policy check.
 fn seed_graph(rt: &RedDBRuntime) {
     as_user("admin", Role::Admin, || {
-        rt.execute_query("CREATE GRAPH tales").unwrap();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')")
-            .unwrap();
-        rt.execute_query("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')")
-            .unwrap();
-        rt.execute_query(
-            "INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')",
-        )
-        .unwrap();
+        rt.exec("CREATE GRAPH tales");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('alice', 'Alice')");
+        rt.exec("INSERT INTO tales NODE (label, name) VALUES ('bob', 'Bob')");
+        rt.exec("INSERT INTO tales EDGE (label, from, to) VALUES ('KNOWS', 'alice', 'bob')");
     });
 }
 
 #[test]
 fn catalog_advertises_graph_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
-
-    // The contract Red UI builds against: every verb in the action
-    // class set is in the catalog and validates as a policy action.
     for action in &[
         "graph:read",
         "graph:traverse",
@@ -122,8 +72,6 @@ fn properties_allowed_with_graph_read_grant() {
 fn properties_denied_returns_structured_reason() {
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
-    // Grant traversal but not metadata read — Red UI should see the
-    // properties toolbar action rejected with a structured envelope.
     attach_alice_policy(
         &store,
         "graph-traverse-only",
@@ -160,10 +108,6 @@ fn neighborhood_allowed_with_graph_traverse_grant() {
 
 #[test]
 fn match_pattern_query_uses_graph_traverse() {
-    // The `MATCH … RETURN` surface maps to `QueryExpr::Graph` — it
-    // must gate on `graph:traverse`, not `graph:read`, so the
-    // explorer's pattern-walk toolbar action is independently
-    // grantable from plain metadata reads.
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
     attach_alice_policy(
@@ -204,9 +148,6 @@ fn neighborhood_denied_without_traverse_grant() {
 fn algorithm_run_requires_dedicated_grant() {
     let (_dir, rt, store) = runtime_with_auth();
     seed_graph(&rt);
-    // Grant read + traversal but NOT algorithm — the expensive
-    // analytics toolbar must not be reachable through a plain
-    // traversal grant.
     attach_alice_policy(
         &store,
         "graph-no-algo",
@@ -220,8 +161,6 @@ fn algorithm_run_requires_dedicated_grant() {
     }));
     assert!(err.contains("action=`graph:algorithm:run`"), "got {err}");
     assert!(err.contains("resource=`graph:*`"), "got {err}");
-
-    // Granting graph:algorithm:run unblocks the call.
     attach_alice_policy(
         &store,
         "graph-algo-run",
@@ -246,8 +185,8 @@ fn graph_wildcard_grants_every_operation() {
     );
 
     as_user("alice", Role::Read, || {
-        rt.execute_query("GRAPH PROPERTIES").unwrap();
-        rt.execute_query("GRAPH NEIGHBORHOOD 'alice'").unwrap();
-        rt.execute_query("GRAPH CENTRALITY").unwrap();
+        rt.exec("GRAPH PROPERTIES");
+        rt.exec("GRAPH NEIGHBORHOOD 'alice'");
+        rt.exec("GRAPH CENTRALITY");
     });
 }

@@ -1,11 +1,3 @@
-//! Regression tests for Lane 1 embedded-performance fixes:
-//! 1. Plain column aliases (`SELECT col AS alias`) keep using index seeks
-//!    without losing aliased output names or mis-sorting `ORDER BY` collisions.
-//! 2. `SELECT rid` and `SELECT rid AS <alias>` stay on index and compiled
-//!    fast-path lookups without dropping or duplicating `rid`.
-//! 3. `EXPLAIN` accepts bound `$N` parameters, truthfully reflects runtime
-//!    projection/masking/index guards, and exposes the chosen index name.
-
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::query_request::{
@@ -121,8 +113,6 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
                      FROM turn_items \
                      WHERE thread_ord_key >= $1 AND thread_ord_key <= $2 \
                      ORDER BY thread_ord_key";
-
-    // EXPLAIN with bound parameters must succeed and report index_seek with exact index name.
     let explain = exec_params(
         &rt,
         &format!("EXPLAIN {range_sql}"),
@@ -143,9 +133,6 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
         "EXPLAIN columns should include `index`: {:?}",
         explain.result.columns
     );
-
-    // Execute the aliased + rid range query without LIMIT and verify page reads
-    // stay far below a full table scan on the 5,200-row paged table.
     let (res, indexed_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
         exec_params(&rt, range_sql, &[lo.clone(), hi.clone()])
     });
@@ -182,12 +169,9 @@ fn btree_range_with_aliases_and_rid_uses_index_seek_without_limit() {
             aliased_row.get("ord_key"),
             Some(&Value::text(expected_ord.as_str()))
         );
-        // Unaliased source column names must not leak into aliased output records.
         assert!(aliased_row.get("turn_item_id").is_none());
         assert!(aliased_row.get("thread_ord_key").is_none());
     }
-
-    // Compare page reads against a genuine unindexed full-table scan.
     let (_, full_scan_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
         exec_params(
             &rt,
@@ -208,8 +192,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
     seed_turn_items(&rt, 1_000);
-
-    // Update one target row so its physical EntityId diverges from its logical_id.
     exec(
         &rt,
         "UPDATE turn_items SET payload = 'updated' WHERE turn_item_id = 'item-000500'",
@@ -220,8 +202,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         Value::text("item-000500"),
         Value::text("item-000999"),
     ];
-
-    // 1. Indexed `WHERE turn_item_id IN (...)` with `SELECT rid AS rowid` (no LIMIT).
     let in_sql = "SELECT rid AS rowid, turn_item_id \
                   FROM turn_items \
                   WHERE turn_item_id IN ($1, $2, $3)";
@@ -239,8 +219,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
     let in_res = exec_params(&rt, in_sql, &targets);
     assert_eq!(in_res.result.columns, vec!["rowid", "turn_item_id"]);
     assert_eq!(in_res.result.records.len(), 3);
-
-    // 2. Compiled FastPointLookupPlan with `SELECT rid` AND `SELECT rid AS rowid`.
     for target in &targets {
         let bare = exec_params(
             &rt,
@@ -273,8 +251,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
             expected_rid
         );
         assert_eq!(aliased.result.records[0].get("turn_item_id"), Some(target));
-
-        // Verify the IN lookup row returned the exact same stable logical_id.
         let matching_in = in_res
             .result
             .records
@@ -282,8 +258,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
             .find(|rec| rec.get("turn_item_id") == Some(target))
             .expect("target row must appear in IN result");
         assert_eq!(rid_u64(matching_in.get("rowid"), "rowid"), expected_rid);
-
-        // Aliasing a non-rid column TO `rid` must not be clobbered by envelope rid.
         let shadowed = exec_params(
             &rt,
             "SELECT turn_item_id AS rid FROM turn_items WHERE turn_item_id = $1",
@@ -293,8 +267,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         assert_eq!(shadowed.result.records.len(), 1);
         assert_eq!(shadowed.result.records[0].get("rid"), Some(target));
     }
-
-    // 3. Document collection FastPointLookupPlan with `SELECT rid` and `SELECT rid AS rowid`.
     exec(&rt, "CREATE DOCUMENT docs");
     exec(&rt, "CREATE UNIQUE INDEX idx_docs_slug ON docs (slug)");
     exec(
@@ -324,8 +296,6 @@ fn indexed_in_and_point_lookups_preserve_rid_and_rid_alias() {
         rid_u64(doc_alias.result.records[0].get("rowid"), "rowid"),
         doc_rid
     );
-
-    // 4. FastRangeLimitPlan (`WHERE eq = $1 AND score BETWEEN $2 AND $3 ORDER BY score DESC LIMIT N`).
     exec(
         &rt,
         "CREATE TABLE scores (tenant_key TEXT, score INT, label TEXT)",
@@ -376,7 +346,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         &rt,
         "CREATE INDEX idx_collision_a ON collision (a) USING BTREE",
     );
-    // `a` increases with `id`, while `b` strictly decreases with `id`.
     for id in 1..=40 {
         let a = id;
         let b = 100 - id;
@@ -385,8 +354,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
             &format!("INSERT INTO collision (id, a, b) VALUES ({id}, {a}, {b})"),
         );
     }
-
-    // 1. Unqualified `ORDER BY a` resolves to output alias `b AS a` (descending id).
     let by_alias = exec(
         &rt,
         "SELECT b AS a, id FROM collision WHERE a >= 10 AND a <= 15 ORDER BY a",
@@ -399,8 +366,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
         .collect();
     assert_eq!(alias_ids, vec![15, 14, 13, 12, 11, 10]);
-
-    // 2. Qualified `ORDER BY collision.a` sorts by base column `a` (ascending id).
     let by_base = exec(
         &rt,
         "SELECT b AS a, id FROM collision WHERE a >= 10 AND a <= 15 ORDER BY collision.a",
@@ -417,8 +382,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         by_base.result.records[0].get("a"),
         Some(&Value::Integer(90))
     );
-
-    // 3. Shadowed alias WITH `LIMIT` must sort by alias `b` before applying `LIMIT`.
     let by_alias_limit = exec(
         &rt,
         "SELECT b AS a, id FROM collision WHERE a >= 10 AND a <= 15 ORDER BY a LIMIT 3",
@@ -430,8 +393,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
         .collect();
     assert_eq!(alias_limit_ids, vec![15, 14, 13]);
-
-    // 4. Qualified base column WITH `LIMIT` sorts by `collision.a` before `LIMIT`.
     let by_base_limit = exec(
         &rt,
         "SELECT b AS a, id FROM collision WHERE a >= 10 AND a <= 15 ORDER BY collision.a LIMIT 3",
@@ -443,8 +404,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
         .map(|r| r.get("id").and_then(Value::as_integer).expect("id"))
         .collect();
     assert_eq!(base_limit_ids, vec![10, 11, 12]);
-
-    // 5. Non-colliding output alias (`a AS sort_code`) sorts accurately and uses index_seek.
     let non_colliding_sql =
         "SELECT a AS sort_code, id FROM collision WHERE a >= 10 AND a <= 13 ORDER BY sort_code";
     let explain = exec(&rt, &format!("EXPLAIN {non_colliding_sql}"));
@@ -471,8 +430,6 @@ fn order_by_alias_vs_base_column_collision_semantics() {
 fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
     let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
-
-    // 1. Historical commits cfcff0437c / 4ae5c4f50b: quoted column alias vs literal alias.
     exec(
         &rt,
         "CREATE TABLE labels (first_label TEXT, second_label TEXT)",
@@ -499,8 +456,6 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
         literal_alias.result.records[0].get("value"),
         Some(&Value::text("first_label"))
     );
-
-    // 2. Direct `WHERE rid = N` with ORDER BY / DISTINCT must still apply aliases.
     let label_rid = rid_u64(
         exec(&rt, "SELECT rid FROM labels WHERE first_label = 'left'")
             .result
@@ -520,8 +475,6 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
         rid_ordered.result.records[0].get("renamed"),
         Some(&Value::text("left"))
     );
-
-    // 3. Document-path projection (`body.level AS severity`) keeps working accurately.
     exec(&rt, "CREATE DOCUMENT events");
     exec(
         &rt,
@@ -537,8 +490,6 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
         doc_path.result.records[0].get("severity"),
         Some(&Value::text("warn"))
     );
-
-    // 4. RLS must still filter hidden rows when aliases and rid use an index.
     exec(&rt, "CREATE TABLE scoped (id INT, owner TEXT, note TEXT)");
     exec(&rt, "CREATE INDEX idx_scoped_id ON scoped (id) USING BTREE");
     exec(
@@ -559,8 +510,6 @@ fn alias_guard_preserves_quoted_literals_rid_rls_masking_and_document_paths() {
         rls_rows.result.records[0].get("visible_note"),
         Some(&Value::text("ok"))
     );
-
-    // 5. Masking must remain active on aliased indexed reads and disable raw index EXPLAIN.
     exec(
         &rt,
         "CREATE TABLE secrets_tbl (id INT, email TEXT MASKED WITH EMAIL)",
@@ -607,8 +556,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         &rt,
         "INSERT INTO users (id, email, bio) VALUES (1, 'a@x', 'first'), (2, 'b@x', 'second')",
     );
-
-    // 1. Direct `execute_query_with_params` with `$1` must NOT fail with arity 0 vs 1.
     let explain = exec_params(
         &rt,
         "EXPLAIN SELECT id AS user_id FROM users WHERE email = $1",
@@ -623,8 +570,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         explain_seek_index(&explain).as_deref(),
         Some("idx_users_email")
     );
-
-    // 2. Direct Rust `explain_query_with_params` and PreparedRegistry both work with `$1`.
     let raw_explain = rt
         .explain_query_with_params(
             "SELECT id AS user_id FROM users WHERE email = $1",
@@ -653,8 +598,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         }),
         Some("idx_users_email")
     );
-
-    // 3. Wrong arity on parameterized EXPLAIN must still fail cleanly.
     let bad_arity = rt.execute_query_with_params(
         "EXPLAIN SELECT id FROM users WHERE email = $1",
         &[Value::text("a@x"), Value::text("extra")],
@@ -663,9 +606,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         bad_arity.is_err(),
         "extra parameter on EXPLAIN must return an arity error"
     );
-
-    // 4. Runtime projection (`UPPER(...)`) forces a full table scan -> EXPLAIN must NOT
-    //    report `index_seek` even though `idx_users_email` and `idx_users_id_btree` exist.
     let computed_explain = exec_params(
         &rt,
         "EXPLAIN SELECT UPPER(email) AS upper_email FROM users WHERE email = $1",
@@ -681,9 +621,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         "runtime projection must NOT falsely report index_seek, got {computed_ops:?}"
     );
     assert_eq!(explain_seek_index(&computed_explain), None);
-
-    // 5. Unindexed predicate on a table with a BTREE index on another column must report
-    //    `table_scan`, NOT `index_seek`.
     let unindexed_explain = exec_params(
         &rt,
         "EXPLAIN SELECT id FROM users WHERE bio = $1",
@@ -698,8 +635,6 @@ fn explain_binds_parameters_reports_index_name_and_is_truthful_on_guards() {
         !unindexed_ops.iter().any(|op| op == "index_seek"),
         "unindexed predicate must not report index_seek, got {unindexed_ops:?}"
     );
-
-    // 6. Plain table without any matching index keeps exact 5-column EXPLAIN contract.
     exec(&rt, "CREATE TABLE plain_hosts (id INT, os TEXT)");
     exec(&rt, "INSERT INTO plain_hosts (id, os) VALUES (1, 'Linux')");
     let plain_explain = exec(&rt, "EXPLAIN SELECT * FROM plain_hosts WHERE os = 'Linux'");

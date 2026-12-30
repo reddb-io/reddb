@@ -1,5 +1,3 @@
-//! Local client-to-server Vault flows; no external services or opt-in environment flags.
-
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,7 +58,6 @@ impl Server {
             );
             if !auth.is_bootstrapped() {
                 auth.bootstrap("admin", LOGIN_PASSWORD).expect("bootstrap");
-                // Match the production preset's explicit first-admin grant.
                 let policy = Policy::from_json_str(r#"{"id":"first-admin","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("bootstrap policy");
                 auth.put_policy(policy).expect("bootstrap policy persisted");
                 auth.attach_policy(PrincipalRef::User(UserId::platform("admin")), "first-admin")
@@ -456,7 +453,7 @@ async fn wire_connections_have_independent_vault_transactions_and_disconnect_rol
     );
     query(&mut writer, "BEGIN").await;
     query(&mut writer, "SET SECRET token = 'abandoned'").await;
-    drop(writer); // Drop the socket without sending Bye or ROLLBACK.
+    drop(writer);
     server.wait_for_connections(1).await;
     let mut reused = server.admin().await;
     query(&mut reused, "BEGIN").await;

@@ -1,5 +1,3 @@
-//! DDL SQL Parser: CREATE TABLE, DROP TABLE, ALTER TABLE
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -15,11 +13,9 @@ use reddb_types::catalog::{
 };
 use reddb_types::types::{SqlTypeName, TypeModifier, Value};
 
-/// Maximum partition columns accepted in `CREATE VECTOR ... PARTITION BY (...)`.
 const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
 
 impl<'a> Parser<'a> {
-    /// Parse: CREATE TABLE [IF NOT EXISTS] name (col1 TYPE [modifiers], ...)
     pub fn parse_create_table_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Create)?;
         self.expect(Token::Table)?;
@@ -42,7 +38,6 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CONTEXT_INDEX")? {
                 context_index_enabled = self.parse_bool_assign()?;
             } else if self.consume_ident_ci("CONTEXT")? {
-                // Consume INDEX token (reserved keyword)
                 if !self.consume(&Token::Index)? {
                     return Err(ParseError::expected(
                         vec!["INDEX"],
@@ -68,29 +63,18 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: CollectionModel::TABLE,
             name,
-            description: None,
             columns,
             unique_constraints,
             foreign_keys,
             if_not_exists,
             default_ttl_ms,
-            metrics_rollup_policies: Vec::new(),
             context_index_fields,
             context_index_enabled,
             timestamps,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
             subscriptions,
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }))
     }
 
@@ -184,7 +168,6 @@ impl<'a> Parser<'a> {
         Ok(columns)
     }
 
-    /// Parse: DROP TABLE [IF EXISTS] name
     pub fn parse_drop_table_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Drop)?;
         self.expect(Token::Table)?;
@@ -221,7 +204,6 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::DropVcsRef(DropVcsRefQuery { kind, name }))
     }
 
-    /// Parse the body of CREATE TABLE after CREATE TABLE has been consumed
     pub fn parse_create_table_body(&mut self) -> Result<QueryExpr, ParseError> {
         self.parse_create_table_body_with_persistence(false)
     }
@@ -232,10 +214,6 @@ impl<'a> Parser<'a> {
     ) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
-        // Didactic (#1704): `CREATE TABLE <name> DOCUMENT (…)` is a Postgres-ism
-        // a document-model newcomer predictably tries. Teach the native form
-        // before the generic `expected (` error fires.
         if self.check(&Token::Document) {
             return Err(ParseError::document_create_table(self.position()));
         }
@@ -268,9 +246,6 @@ impl<'a> Parser<'a> {
         let mut description = None;
         let mut durability: Option<String> = None;
         let mut schema_mode: Option<reddb_types::catalog::SchemaMode> = None;
-
-        // Accept `CREATE TABLE t (...) FLEXIBLE [WITH (...)]` and
-        // `CREATE TABLE t (...) STRICT [WITH (...)]` before `WITH`.
         if as_select.is_none() {
             if self.consume_ident_ci("FLEXIBLE")? {
                 self.assign_schema_mode(
@@ -290,12 +265,6 @@ impl<'a> Parser<'a> {
                 subscriptions.push(self.parse_subscription_descriptor(name.clone())?);
                 continue;
             }
-            // Accept both spellings:
-            //   WITH key = value
-            //   WITH (key = value, key = value)
-            // Postgres / ClickHouse use the parenthesised form; the
-            // bare form is our legacy shorthand. The parenthesised
-            // form collects options separated by commas until `)`.
             let has_parens = self.consume(&Token::LParen)?;
 
             loop {
@@ -351,8 +320,6 @@ impl<'a> Parser<'a> {
                 } else if self.consume_ident_ci("APPEND_ONLY")? {
                     append_only = self.parse_bool_assign()?;
                 } else if self.consume_ident_ci("TENANT_BY")? {
-                    // `WITH (tenant_by = 'col')` form — accepts `=` optional
-                    // and expects a string literal column name.
                     let _ = self.consume(&Token::Eq)?;
                     let value = self.parse_literal_value()?;
                     match value {
@@ -399,8 +366,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
-        // Optional `PARTITION BY RANGE|LIST|HASH (col)` clause (Phase 2.2).
         let partition_by = if self.consume(&Token::Partition)? {
             self.expect(Token::By)?;
             let kind = if self.consume(&Token::Range)? {
@@ -423,12 +388,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
-        // Trailing table-level modifiers accepted in any order after column /
-        // WITH / PARTITION BY clauses:
-        // - `APPEND ONLY` (PG / ClickHouse style)
-        // - `FLEXIBLE` / `STRICT` (RedDB / SurrealDB / SQLite style)
-        // - `TENANT BY (col | root.sub.path)`
         loop {
             if !append_only && self.consume_ident_ci("APPEND")? {
                 if !self.consume_ident_ci("ONLY")? {
@@ -452,9 +411,6 @@ impl<'a> Parser<'a> {
             } else if tenant_by.is_none() && self.consume_ident_ci("TENANT")? {
                 self.expect(Token::By)?;
                 self.expect(Token::LParen)?;
-                // Allow keyword-idents (`metadata`, `type`, `data`) as
-                // column names — SQL treats them as bare identifiers in
-                // this context.
                 let mut path = self.expect_ident_or_keyword()?;
                 while self.consume(&Token::Dot)? {
                     let next = self.expect_ident_or_keyword()?;
@@ -478,7 +434,6 @@ impl<'a> Parser<'a> {
             foreign_keys,
             if_not_exists,
             default_ttl_ms,
-            metrics_rollup_policies: Vec::new(),
             context_index_fields,
             context_index_enabled,
             timestamps,
@@ -486,11 +441,10 @@ impl<'a> Parser<'a> {
             tenant_by,
             append_only,
             subscriptions,
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
             ai_policy: (!ai_policy.is_empty()).then_some(ai_policy),
             durability,
             schema_mode,
+            ..Default::default()
         }))
     }
 
@@ -568,7 +522,6 @@ impl<'a> Parser<'a> {
                 },
                 _ => self.expect_ident_or_keyword()?,
             };
-            // Allow optional unit suffix like `250 ms` or `1 s` after integer.
             if matches!(self.peek(), Token::Ident(_)) {
                 let unit = self.expect_ident_or_keyword()?;
                 arg.push_str(&unit);
@@ -580,11 +533,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse: EXPLAIN ALTER FOR CREATE TABLE name (...) [FORMAT JSON|SQL]
-    ///
-    /// Pure read: does not execute DDL. Returns a schema-diff rendering of the
-    /// difference between the table's current contract and the target CREATE
-    /// TABLE body.
     pub fn parse_explain_alter_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Explain)?;
         self.expect(Token::Alter)?;
@@ -626,7 +574,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse the body of DROP TABLE after DROP TABLE has been consumed
     pub fn parse_drop_table_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
@@ -687,9 +634,6 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-        // `CREATE GRAPH <name> WITH ANALYTICS (...)` — the analytics opt-in
-        // is graph-only (issue #800). Other keyed models reject the clause so
-        // a misplaced `WITH ANALYTICS` fails loudly instead of being ignored.
         let analytics_config = if model == CollectionModel::GRAPH && self.consume(&Token::With)? {
             if !self.consume_ident_ci("ANALYTICS")? {
                 return Err(ParseError::expected(
@@ -708,37 +652,16 @@ impl<'a> Parser<'a> {
             None
         };
         Ok(QueryExpr::CreateTable(CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: model,
             name,
             description,
-            columns: Vec::new(),
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
             if_not_exists,
-            default_ttl_ms: None,
-            metrics_rollup_policies: Vec::new(),
-            context_index_fields: Vec::new(),
-            context_index_enabled: false,
-            timestamps: false,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
-            subscriptions: Vec::new(),
             analytics_config,
             vault_own_master_key,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         }))
     }
 
-    /// Parse the `( <output> [ ( <key> = <value> [, ...] ) ] [, ...] )` body of
-    /// a `WITH ANALYTICS` clause (issue #800). Recognised outputs are
-    /// `communities`, `components`, `centrality`; recognised options are
-    /// `using`, `resolution`, `max_iterations`, `tolerance`. Unknown output
-    /// names and option keys are rejected with a clear, structured error.
     fn parse_analytics_clause(
         &mut self,
     ) -> Result<Vec<reddb_types::catalog::AnalyticsViewDescriptor>, ParseError> {
@@ -811,9 +734,6 @@ impl<'a> Parser<'a> {
         Ok(views)
     }
 
-    /// Read one analytics output name, normalising the keyword-lexed outputs
-    /// (`components`, `centrality`) back to their lowercase spelling so they
-    /// compare uniformly with the ident-lexed `communities`.
     fn parse_analytics_output_name(&mut self) -> Result<String, ParseError> {
         match self.peek() {
             Token::Components => {
@@ -828,8 +748,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Read one analytics option key, normalising the keyword-lexed keys
-    /// (`using`, `max_iterations`) back to their lowercase spelling.
     fn parse_analytics_option_key(&mut self) -> Result<String, ParseError> {
         match self.peek() {
             Token::Using => {
@@ -912,9 +830,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse a single `'hex32'` string literal as a 32-byte Ed25519
-    /// pubkey. Used by `ALTER COLLECTION ... ADD|REVOKE SIGNER 'hex'`
-    /// (issue #522).
     fn parse_single_signer_hex(&mut self) -> Result<[u8; 32], ParseError> {
         let hex = match self.peek().clone() {
             Token::String(s) => {
@@ -937,10 +852,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `( 'hex32', 'hex32', ... )` — Ed25519 pubkey list. Each entry
-    /// must decode to exactly 32 bytes. Used by both `CREATE COLLECTION ...
-    /// SIGNED_BY (...)` and (in a later iteration) `ALTER COLLECTION` signer
-    /// mutations. Issue #520.
     fn parse_signed_by_list(&mut self) -> Result<Vec<[u8; 32]>, ParseError> {
         self.expect(Token::LParen)?;
         let mut out = Vec::new();
@@ -1114,12 +1025,6 @@ impl<'a> Parser<'a> {
         self.finish_collection_name(name, true)
     }
 
-    /// Parse: ALTER TABLE name ADD/DROP/RENAME COLUMN ...
-    ///
-    /// Also accepts `ALTER COLLECTION name ADD|REVOKE SIGNER 'hex'`
-    /// (issue #522) — collection-level signer registry mutations share
-    /// the AlterTable AST so the existing executor dispatch path picks
-    /// them up without a new top-level variant.
     pub fn parse_alter_table_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Alter)?;
         if !self.consume(&Token::Table)?
@@ -1146,14 +1051,6 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::AlterTable(AlterTableQuery { name, operations }))
     }
 
-    /// Parse: `ALTER GRAPH <name> ADD ANALYTICS ( <output> [, ...] )`
-    /// and `ALTER GRAPH <name> DROP ANALYTICS <output>` (issue #801).
-    ///
-    /// Lifecycle management of the `WITH ANALYTICS` configuration declared at
-    /// `CREATE GRAPH` time (#800), without recreating the collection. Shares
-    /// the `AlterTable` AST so the existing executor dispatch path picks the
-    /// mutations up; the executor validates the target is a graph and that the
-    /// dropped output is actually enabled.
     pub fn parse_alter_graph_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Alter)?;
         self.expect(Token::Graph)?;
@@ -1170,8 +1067,6 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::AlterTable(AlterTableQuery { name, operations }))
     }
 
-    /// Parse a single `ALTER GRAPH` analytics operation: either
-    /// `ADD ANALYTICS ( ... )` or `DROP ANALYTICS <output>`.
     fn parse_alter_graph_operation(&mut self) -> Result<AlterOperation, ParseError> {
         if self.consume(&Token::Add)? {
             if !self.consume_ident_ci("ANALYTICS")? {
@@ -1181,8 +1076,6 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            // Reuse the `WITH ANALYTICS (...)` body grammar verbatim so the
-            // ADD form accepts the exact same outputs and options as CREATE.
             let views = self.parse_analytics_clause()?;
             Ok(AlterOperation::AddAnalytics(views))
         } else if self.consume(&Token::Drop)? {
@@ -1212,13 +1105,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a single ALTER TABLE operation
     fn parse_alter_operation(&mut self, table_name: &str) -> Result<AlterOperation, ParseError> {
         if self.consume(&Token::Add)? {
             if self.consume_ident_ci("SUBSCRIPTION")? {
-                // ADD SUBSCRIPTION name TO queue [REDACT (...)] [WHERE ...]
-                // #1374 — a subscription name may be a keyword (e.g. `search`);
-                // accept keyword tokens as identifiers here (PG-style).
                 let sub_name = self.expect_ident_or_keyword()?;
                 let descriptor = self.parse_subscription_descriptor(table_name.to_string())?;
                 Ok(AlterOperation::AddSubscription {
@@ -1226,17 +1115,14 @@ impl<'a> Parser<'a> {
                     descriptor,
                 })
             } else if self.consume_ident_ci("SIGNER")? {
-                // ADD SIGNER 'hex_pubkey' — issue #522.
                 let pubkey = self.parse_single_signer_hex()?;
                 Ok(AlterOperation::AddSigner { pubkey })
             } else {
-                // ADD COLUMN definition (COLUMN keyword is optional)
                 let _ = self.consume(&Token::Column)?;
                 let col_def = self.parse_column_def()?;
                 Ok(AlterOperation::AddColumn(col_def))
             }
         } else if self.consume_ident_ci("REVOKE")? {
-            // REVOKE SIGNER 'hex_pubkey' — issue #522.
             if !self.consume_ident_ci("SIGNER")? {
                 return Err(ParseError::expected(
                     vec!["SIGNER"],
@@ -1248,18 +1134,15 @@ impl<'a> Parser<'a> {
             Ok(AlterOperation::RevokeSigner { pubkey })
         } else if self.consume(&Token::Drop)? {
             if self.consume_ident_ci("SUBSCRIPTION")? {
-                // DROP SUBSCRIPTION name (may be a keyword, e.g. `search`)
                 let sub_name = self.expect_ident_or_keyword()?;
                 Ok(AlterOperation::DropSubscription { name: sub_name })
             } else {
-                // DROP COLUMN name (COLUMN keyword is optional)
                 let _ = self.consume(&Token::Column)?;
                 let col_name = self.expect_column_ident()?;
                 Ok(AlterOperation::DropColumn(col_name))
             }
         } else if self.consume(&Token::Rename)? {
-            // RENAME COLUMN from TO to
-            let _ = self.consume(&Token::Column)?; // COLUMN keyword is optional
+            let _ = self.consume(&Token::Column)?;
             let from = self.expect_column_ident()?;
             self.expect(Token::To)?;
             let to = self.expect_column_ident()?;
@@ -1331,13 +1214,9 @@ impl<'a> Parser<'a> {
                 ))
             }
         } else if self.consume(&Token::Attach)? {
-            // ATTACH PARTITION child FOR VALUES ...
             self.expect(Token::Partition)?;
             let child = self.expect_ident()?;
             self.expect(Token::For)?;
-            // Accept `VALUES` as an ident since the grammar doesn't have it
-            // as a reserved keyword everywhere. Collect the remaining tokens
-            // as a raw bound string for round-trip persistence.
             if !self.consume_ident_ci("VALUES")? && !self.consume(&Token::Values)? {
                 return Err(ParseError::expected(
                     vec!["VALUES"],
@@ -1348,12 +1227,10 @@ impl<'a> Parser<'a> {
             let bound = self.collect_remaining_tokens_as_string()?;
             Ok(AlterOperation::AttachPartition { child, bound })
         } else if self.consume(&Token::Detach)? {
-            // DETACH PARTITION child
             self.expect(Token::Partition)?;
             let child = self.expect_ident()?;
             Ok(AlterOperation::DetachPartition { child })
         } else if self.consume(&Token::Enable)? {
-            // ENABLE EVENTS | ENABLE ROW LEVEL SECURITY | ENABLE TENANCY ON (col)
             if self.consume_ident_ci("EVENTS")? {
                 Ok(AlterOperation::EnableEvents(
                     self.parse_subscription_descriptor(table_name.to_string())?,
@@ -1361,7 +1238,6 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("TENANCY")? {
                 self.expect(Token::On)?;
                 self.expect(Token::LParen)?;
-                // Dotted paths allowed (`metadata.tenant`, `payload.org`).
                 let mut path = self.expect_ident_or_keyword()?;
                 while self.consume(&Token::Dot)? {
                     let next = self.expect_ident_or_keyword()?;
@@ -1376,7 +1252,6 @@ impl<'a> Parser<'a> {
                 Ok(AlterOperation::EnableRowLevelSecurity)
             }
         } else if self.consume(&Token::Disable)? {
-            // DISABLE EVENTS | DISABLE ROW LEVEL SECURITY | DISABLE TENANCY
             if self.consume_ident_ci("EVENTS")? {
                 Ok(AlterOperation::DisableEvents)
             } else if self.consume_ident_ci("TENANCY")? {
@@ -1388,8 +1263,6 @@ impl<'a> Parser<'a> {
                 Ok(AlterOperation::DisableRowLevelSecurity)
             }
         } else if self.consume(&Token::Set)? || self.consume_ident_ci("SET")? {
-            // SET APPEND_ONLY = true|false | SET VERSIONED = true|false
-            // SET RETENTION <duration> (issue #580)
             if self.consume_ident_ci("DESCRIPTION")? {
                 Ok(AlterOperation::SetDescription {
                     column: None,
@@ -1421,9 +1294,6 @@ impl<'a> Parser<'a> {
                 let on = self.parse_bool_assign()?;
                 Ok(AlterOperation::SetVersioned(on))
             } else if self.consume(&Token::Retention)? {
-                // `SET RETENTION <duration>` — reuse the same float+unit
-                // grammar the timeseries CREATE clause uses so `7 DAYS`,
-                // `30 m`, `1 h`, `90 d` all parse identically.
                 let value = self.parse_float()?;
                 let unit = self.parse_duration_unit()?;
                 let column = self
@@ -1450,7 +1320,6 @@ impl<'a> Parser<'a> {
                 ))
             }
         } else if self.consume_ident_ci("UNSET")? {
-            // `UNSET RETENTION` — clears the declarative retention policy.
             if self.consume(&Token::Retention)? {
                 Ok(AlterOperation::UnsetRetention)
             } else {
@@ -1499,8 +1368,6 @@ impl<'a> Parser<'a> {
             }
             self.expect(Token::RParen)?;
         }
-
-        // The clauses may come in any order.
         let mut target_queue = None;
         let mut target_kind = SubscriptionTargetKind::Queue;
         let mut redact_fields = Vec::new();
@@ -1542,8 +1409,6 @@ impl<'a> Parser<'a> {
             }
         }
         let target_queue = target_queue.unwrap_or_else(|| format!("{source}_events"));
-
-        // ON ALL TENANTS: opt-in cluster-wide subscription (requires capability check at execution)
         let all_tenants = if self.consume(&Token::On)? {
             self.expect(Token::All)?;
             if !self.consume_ident_ci("TENANTS")? {
@@ -1557,11 +1422,8 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-
-        // REQUIRES CAPABILITY '...' — parsed and discarded; enforcement is at execution time
         if self.consume_ident_ci("REQUIRES")? {
             self.consume_ident_ci("CAPABILITY")?;
-            // consume the capability string literal token
             self.advance()?;
         }
 
@@ -1578,7 +1440,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse a dotted redact path: `field`, `obj.field`, `obj.*.field`, etc.
     fn parse_dotted_redact_path(&mut self) -> Result<String, ParseError> {
         let mut parts = Vec::new();
         if self.consume(&Token::Star)? {
@@ -1596,10 +1457,6 @@ impl<'a> Parser<'a> {
         Ok(parts.join("."))
     }
 
-    /// Capture remaining tokens as a display-joined string.
-    ///
-    /// Used by `ATTACH PARTITION ... FOR VALUES <bound>` to round-trip the
-    /// bound clause into storage without needing a dedicated per-kind AST.
     fn collect_remaining_tokens_as_string(&mut self) -> Result<String, ParseError> {
         let mut parts: Vec<String> = Vec::new();
         while !self.check(&Token::Eof) && !self.check(&Token::Comma) {
@@ -1609,7 +1466,6 @@ impl<'a> Parser<'a> {
         Ok(parts.join(" "))
     }
 
-    /// Parse a single column definition: name TYPE [NOT NULL] [DEFAULT=val] [COMPRESS:N] [UNIQUE] [PRIMARY KEY]
     fn parse_column_def(&mut self) -> Result<CreateColumnDef, ParseError> {
         let name = self.expect_column_ident()?;
         let sql_type = self.parse_column_type()?;
@@ -1617,25 +1473,13 @@ impl<'a> Parser<'a> {
 
         let mut def = CreateColumnDef {
             name,
-            description: None,
             data_type,
             sql_type: sql_type.clone(),
-            not_null: false,
-            default: None,
-            default_current_timestamp: false,
-            identity: None,
-            generated: None,
-            check: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
             enum_variants: sql_type.enum_variants().unwrap_or_default(),
             array_element: sql_type.array_element_type(),
             decimal_precision: sql_type.decimal_precision(),
-            masking: None,
+            ..Default::default()
         };
-
-        // Parse modifiers in any order
         let mut explicit_not_null = false;
         let mut explicit_null = false;
         loop {
@@ -1658,8 +1502,6 @@ impl<'a> Parser<'a> {
                 explicit_null = true;
             } else if self.consume(&Token::Default)? {
                 self.consume(&Token::Eq)?;
-                // BYTEA literal defaults are stored as UTF-8 by the catalog.
-                // Only fold constant convert_to calls with that exact encoding.
                 let (default, default_current_timestamp) =
                     if def.data_type.eq_ignore_ascii_case("BYTEA")
                         && self.consume_ident_ci("CONVERT_TO")?
@@ -1720,10 +1562,8 @@ impl<'a> Parser<'a> {
                 let source = self.parse_schema_expression_source()?;
                 let is_virtual = if self.consume_ident_ci("STORED")? {
                     false
-                } else if self.consume_ident_ci("VIRTUAL")? {
-                    true
                 } else {
-                    // PostgreSQL 18 default: VIRTUAL when storage kind is omitted.
+                    let _ = self.consume_ident_ci("VIRTUAL")?;
                     true
                 };
                 let expr = if is_virtual {
@@ -1753,9 +1593,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
-        // PostgreSQL SERIAL/BIGSERIAL/SMALLSERIAL columns are implicitly NOT NULL
-        // and auto-incrementing (GENERATED BY DEFAULT AS IDENTITY).
         let is_serial = matches!(
             sql_type.base_name().as_str(),
             "SMALLSERIAL" | "SERIAL2" | "SERIAL" | "SERIAL4" | "BIGSERIAL" | "SERIAL8"
@@ -1782,9 +1619,6 @@ impl<'a> Parser<'a> {
         Ok(def)
     }
 
-    /// Parse `WITH (FUNCTION = '...')` or concise RedDB shorthand (`WITH EMAIL`,
-    /// `WITH PARTIAL(0, '***-**-', 4)`, `WITH LAST(4)`, `WITH DEFAULT`, `WITH PHONE`,
-    /// `WITH HASH`, `WITH NULL`, `WITH REDACT`) after consuming `MASKED`.
     fn parse_column_masking_after_keyword(
         &mut self,
     ) -> Result<reddb_types::catalog::ColumnMaskingFunction, ParseError> {
@@ -1965,10 +1799,6 @@ impl<'a> Parser<'a> {
         Ok(self.lexer.source()[start..end].to_string())
     }
 
-    /// Parse a SQL scalar/multi-word type without trailing PostgreSQL `[]`
-    /// array suffix: `TEXT`, `VARCHAR(255)`, `CHARACTER VARYING(255)`,
-    /// `DOUBLE PRECISION`, `TIMESTAMP(0) WITHOUT TIME ZONE`,
-    /// `TIMESTAMP WITH TIME ZONE`, `ENUM('a','b')`, `ARRAY(TEXT)`, `DECIMAL(10,2)`.
     pub(crate) fn parse_sql_base_type_name(&mut self) -> Result<SqlTypeName, ParseError> {
         let mut type_name = self.expect_ident_or_keyword()?;
         if type_name.eq_ignore_ascii_case("DOUBLE") && self.consume_ident_ci("PRECISION")? {
@@ -2021,8 +1851,6 @@ impl<'a> Parser<'a> {
         Ok(sql_type)
     }
 
-    /// Parse column type: TEXT, INTEGER, EMAIL, ENUM('a','b','c'), ARRAY(TEXT),
-    /// DECIMAL(2), VARCHAR(255), TIMESTAMP(0) WITHOUT TIME ZONE, TEXT[].
     pub(crate) fn parse_column_type(&mut self) -> Result<SqlTypeName, ParseError> {
         let mut sql_type = self.parse_sql_base_type_name()?;
         if self.consume(&Token::LBracket)? {
@@ -2033,7 +1861,6 @@ impl<'a> Parser<'a> {
         Ok(sql_type)
     }
 
-    /// Parse type parameters inside parentheses: 'a','b' or TEXT or 2
     fn parse_type_params(&mut self) -> Result<Vec<TypeModifier>, ParseError> {
         let mut parts = Vec::new();
         loop {
@@ -2058,9 +1885,6 @@ impl<'a> Parser<'a> {
         Ok(parts)
     }
 
-    /// Parse a DDL `DEFAULT` value: `CURRENT_TIMESTAMP[(p)]`, `NOW()`, or a
-    /// scalar literal (optionally signed, parenthesized, and/or suffixed with
-    /// PostgreSQL `::type` cast(s)).
     fn parse_column_default_value(&mut self) -> Result<(String, bool), ParseError> {
         if self.consume_ident_ci("CURRENT_TIMESTAMP")? {
             if self.consume(&Token::LParen)? {
@@ -2087,7 +1911,6 @@ impl<'a> Parser<'a> {
         Ok((self.parse_literal_string_for_ddl()?, false))
     }
 
-    /// Parse a literal string value for DDL DEFAULT expressions
     fn parse_literal_string_for_ddl(&mut self) -> Result<String, ParseError> {
         let value = if self.consume(&Token::LParen)? {
             let inner = self.parse_literal_string_for_ddl()?;
@@ -2159,20 +1982,12 @@ impl<'a> Parser<'a> {
                 }
             }
         };
-        // Consume optional PostgreSQL type casts such as `'[]'::jsonb` or
-        // `''::character varying`.
         while self.consume(&Token::DoubleColon)? {
             let _ = self.parse_column_type()?;
         }
         Ok(value)
     }
 
-    fn check_ttl_keyword(&self) -> bool {
-        matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("ttl"))
-    }
-
-    /// Parse `= true` / `= false` after a `WITH <option>` keyword.
-    /// Used for boolean table options like `WITH TIMESTAMPS = true`.
     fn parse_bool_assign(&mut self) -> Result<bool, ParseError> {
         self.expect(Token::Eq)?;
         match self.peek() {
@@ -2192,9 +2007,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a parenthesised list of string literals: `('a', 'b', ...)`.
-    /// Used for the `fields` / `outputs` AI-policy options. Requires at
-    /// least one entry.
     fn parse_ai_string_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::LParen)?;
         let mut out = Vec::new();
@@ -2208,7 +2020,6 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// Parse a bare `true` / `false` token (after the `=` is consumed).
     fn parse_ai_bool(&mut self) -> Result<bool, ParseError> {
         match self.peek() {
             Token::True => {
@@ -2227,8 +2038,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a single enum-ish word — either a quoted string or a bare
-    /// identifier/keyword. Used for `degraded` / `on_reject` values.
     fn parse_ai_word(&mut self) -> Result<String, ParseError> {
         if matches!(self.peek(), Token::String(_)) {
             self.parse_string()
@@ -2237,7 +2046,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `EMBED (fields = (...), provider = '..', model = '..')`.
     fn parse_ai_embed_policy(&mut self) -> Result<reddb_types::catalog::EmbedPolicy, ParseError> {
         self.expect(Token::LParen)?;
         let mut fields: Vec<String> = Vec::new();
@@ -2289,7 +2097,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `MODERATE (fields = (...), provider, model, sync, degraded, on_reject)`.
     fn parse_ai_moderate_policy(
         &mut self,
     ) -> Result<reddb_types::catalog::ModeratePolicy, ParseError> {
@@ -2378,7 +2185,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `VISION (image_field = '..', outputs = (...), provider, model)`.
     fn parse_ai_vision_policy(&mut self) -> Result<reddb_types::catalog::VisionPolicy, ParseError> {
         self.expect(Token::LParen)?;
         let mut image_field: Option<String> = None;
@@ -2439,25 +2245,10 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn expect_ident_ci_ddl(&mut self, expected: &str) -> Result<(), ParseError> {
-        if self.consume_ident_ci(expected)? {
-            Ok(())
-        } else {
-            Err(ParseError::expected(
-                vec![expected],
-                self.peek(),
-                self.position(),
-            ))
-        }
-    }
-
     fn parse_create_table_ttl_clause(&mut self) -> Result<Option<u64>, ParseError> {
         let option_name = self.expect_ident_or_keyword()?;
         if !option_name.eq_ignore_ascii_case("ttl") {
             return Err(ParseError::new(
-                // F-05: `option_name` is caller-controlled identifier text.
-                // Render via `{:?}` so embedded CR/LF/NUL/quotes are escaped
-                // before the message reaches downstream serialization sinks.
                 format!(
                     "unsupported CREATE TABLE option {option_name:?}; supported options: TTL <duration> [ms|s|m|h|d] (e.g. `WITH TTL 30 m`)"
                 ),
@@ -2483,9 +2274,6 @@ impl<'a> Parser<'a> {
             "d" | "day" | "days" => 86_400_000.0,
             other => {
                 return Err(ParseError::new(
-                    // F-05: render `other` via `{:?}` so caller-controlled
-                    // bytes (CR / LF / NUL / quotes) are escaped before
-                    // reaching downstream serialization sinks.
                     format!(
                         "unsupported TTL unit {other:?}; supported units: ms, s, m, h, d (e.g. `WITH TTL 30 m`)"
                     ),
@@ -2518,7 +2306,6 @@ impl<'a> Parser<'a> {
         Ok(Some(ttl_ms as u64))
     }
 
-    /// Try to match IF NOT EXISTS sequence
     pub(crate) fn match_if_not_exists(&mut self) -> Result<bool, ParseError> {
         if self.check(&Token::If) {
             self.advance()?;
@@ -2530,7 +2317,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Try to match IF EXISTS sequence
     pub(crate) fn match_if_exists(&mut self) -> Result<bool, ParseError> {
         if self.check(&Token::If) {
             self.advance()?;
@@ -2541,19 +2327,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Try to match NOT NULL sequence
     fn match_not_null(&mut self) -> Result<bool, ParseError> {
         if self.check(&Token::Not) {
-            // Peek ahead - only consume if followed by NULL
-            // We need to be careful: save state and try
-            self.advance()?; // consume NOT
+            self.advance()?;
             if self.check(&Token::Null) {
-                self.advance()?; // consume NULL
+                self.advance()?;
                 Ok(true)
             } else {
-                // This is tricky - NOT was consumed but next isn't NULL.
-                // In column modifier context, NOT should only appear before NULL.
-                // Return error for clarity.
                 Err(ParseError::expected(
                     vec!["NULL (after NOT)"],
                     self.peek(),
@@ -2565,7 +2345,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Try to match PRIMARY KEY sequence
     fn match_primary_key(&mut self) -> Result<bool, ParseError> {
         if self.check(&Token::Primary) {
             self.advance()?;
@@ -2577,10 +2356,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Decode a 64-char lowercase/uppercase hex string into a 32-byte array.
-/// Returns a human-readable error message on length or character violations.
-/// Used by `SIGNED_BY` clause parsing (issue #520) to surface bad pubkeys
-/// at parse-time rather than downstream in the engine.
 fn decode_hex_32(s: &str) -> Result<[u8; 32], String> {
     if s.len() != 64 {
         return Err(format!("expected 64 hex chars, got {}", s.len()));
@@ -2750,7 +2525,6 @@ mod tests {
     #[test]
     fn parse_moderate_policy_aliases_and_error_branches() {
         use reddb_types::catalog::{ModerateDegradedMode, ModerateRejectAction};
-        // Alias spellings hit the same match arms as the short forms.
         let QueryExpr::CreateTable(table) = parser(
             "t (id INT, body TEXT) WITH ( \
                MODERATE (fields = ('body'), provider = 'openai', model = 'm', \
@@ -2771,8 +2545,6 @@ mod tests {
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Redact);
         assert!(moderate.hard_delete_on_reject);
-
-        // Each invalid MODERATE option surfaces a descriptive parse error.
         for (sql, needle) in [
             (
                 "t (id INT, body TEXT) WITH (MODERATE (fields = ('body'), provider = 'o', model = 'm', bogus = 1))",
@@ -2800,8 +2572,6 @@ mod tests {
 
     #[test]
     fn parse_embed_and_vision_policy_error_branches() {
-        // EMBED + VISION unknown-option and missing-required-field arms each
-        // surface a descriptive parse error.
         for (sql, needle) in [
             (
                 "t (id INT, body TEXT) WITH (EMBED (fields = ('body'), provider = 'o', model = 'm', bogus = 1))",
@@ -2833,8 +2603,6 @@ mod tests {
                 .expect_err("ai policy error");
             assert!(format!("{err}").contains(needle), "got: {err}");
         }
-
-        // The `output_kinds` alias for VISION parses like `outputs`.
         let QueryExpr::CreateTable(table) = parser(
             "t (id INT, photo TEXT) WITH (VISION (image_field = 'photo', \
                output_kinds = ('caption'), provider = 'o', model = 'm'))",
@@ -2854,7 +2622,6 @@ mod tests {
     #[test]
     fn parse_create_table_ai_policy_defaults_and_no_clause() {
         use reddb_types::catalog::{ModerateDegradedMode, ModerateRejectAction};
-        // MODERATE with no sync/degraded/on_reject falls back to defaults.
         let QueryExpr::CreateTable(table) = parser(
             "msgs (id INT, body TEXT) WITH ( \
                MODERATE (fields = ('body'), provider = 'openai', model = 'omni-moderation-latest') \
@@ -2873,8 +2640,6 @@ mod tests {
         assert_eq!(moderate.degraded_mode, ModerateDegradedMode::Open);
         assert_eq!(moderate.reject_action, ModerateRejectAction::Reject);
         assert!(!moderate.hard_delete_on_reject);
-
-        // No AI clause leaves the policy entirely absent.
         let QueryExpr::CreateTable(plain) = parser("plain (id INT)")
             .parse_create_table_body()
             .expect("create table body")
@@ -2886,7 +2651,6 @@ mod tests {
 
     #[test]
     fn parse_create_table_ai_policy_rejects_malformed_clauses() {
-        // Missing provider.
         let err = parser("t (id INT) WITH (EMBED (fields = ('body'), model = 'm'))")
             .parse_create_table_body()
             .unwrap_err();
@@ -2894,8 +2658,6 @@ mod tests {
             err.to_string().contains("EMBED policy requires provider"),
             "{err}"
         );
-
-        // Unknown option key inside a clause.
         let err = parser(
             "t (id INT) WITH (VISION (image_field = 'p', outputs = ('caption'), provider = 'openai', model = 'm', bogus = 1))",
         )
@@ -2905,8 +2667,6 @@ mod tests {
             err.to_string().contains("unsupported VISION policy option"),
             "{err}"
         );
-
-        // Invalid moderation degraded mode.
         let err = parser(
             "t (id INT) WITH (MODERATE (fields = ('body'), provider = 'openai', model = 'm', degraded = maybe))",
         )
@@ -2917,8 +2677,6 @@ mod tests {
                 .contains("unsupported MODERATE degraded mode"),
             "{err}"
         );
-
-        // Duplicate EMBED clause.
         let err = parser(
             "t (id INT) WITH (EMBED (fields = ('a'), provider = 'openai', model = 'm'), EMBED (fields = ('b'), provider = 'openai', model = 'm'))",
         )
@@ -3206,13 +2964,9 @@ mod tests {
         assert_eq!(table.columns[9].data_type, "TIMESTAMP WITH TIME ZONE(6)");
         assert!(table.columns[9].default_current_timestamp);
         assert!(table.columns[10].default_current_timestamp);
-
-        // Conflicting NULL / NOT NULL must fail cleanly.
         assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NOT NULL NULL)").is_err());
         assert!(crate::parser::parse("CREATE TABLE bad (a TEXT NULL NOT NULL)").is_err());
         assert!(crate::parser::parse("CREATE TABLE bad (id BIGSERIAL NULL)").is_err());
-
-        // CREATE INDEX with PostgreSQL USING-before-columns and ASC/DESC.
         let QueryExpr::CreateIndex(idx) = reddb_rql_parse(
             "CREATE INDEX posts_created_idx ON laravel_posts USING btree (created_at DESC NULLS LAST, id ASC)",
         ) else {
@@ -3220,13 +2974,10 @@ mod tests {
         };
         assert_eq!(idx.method, crate::ast::IndexMethod::BTree);
         assert_eq!(idx.columns, vec!["created_at", "id"]);
-        // Duplicate USING is rejected.
         assert!(crate::parser::parse(
             "CREATE INDEX dup ON laravel_posts USING btree (id) USING hash"
         )
         .is_err());
-
-        // ALTER TABLE ALTER [COLUMN] SET/DROP NOT NULL & DEFAULT.
         let QueryExpr::AlterTable(alter) = reddb_rql_parse(
             "ALTER TABLE laravel_posts ALTER COLUMN subtitle SET NOT NULL, ALTER bio DROP NOT NULL, ALTER COLUMN score SET DEFAULT -2.5, ALTER score DROP DEFAULT",
         ) else {
@@ -3249,8 +3000,6 @@ mod tests {
             &alter.operations[3],
             AlterOperation::DropColumnDefault { column } if column == "score"
         ));
-
-        // Cast expressions with PostgreSQL type modifiers & multi-word names.
         assert!(crate::parser::parse(
             "SELECT CAST(title AS VARCHAR(255)), score::double precision, published_at::timestamp(0) without time zone FROM laravel_posts"
         )
@@ -3312,8 +3061,6 @@ mod tests {
         assert_eq!(combined_trailing.schema_mode, Some(SchemaMode::Strict));
         assert!(combined_trailing.append_only);
         assert_eq!(combined_trailing.tenant_by.as_deref(), Some("org"));
-
-        // Conflicting / unknown schema modes fail cleanly.
         assert!(crate::parser::parse(
             "CREATE TABLE t (id INT) WITH (strict = true, flexible = true)"
         )
@@ -3324,8 +3071,6 @@ mod tests {
         assert!(
             crate::parser::parse("CREATE TABLE t (id INT) WITH (schema_mode = 'bogus')").is_err()
         );
-
-        // ALTER TABLE SET FLEXIBLE / STRICT / SCHEMA_MODE.
         let QueryExpr::AlterTable(alter) = crate::parser::parse(
             "ALTER TABLE t SET FLEXIBLE = true, SET STRICT = true, SET FLEXIBLE = false, SET SCHEMA_MODE = 'dynamic', SET SCHEMA_MODE = semi_structured",
         )
@@ -3423,14 +3168,10 @@ mod tests {
                 suffix: 2,
             })
         );
-
-        // Duplicate MASKED WITH on the same column fails cleanly.
         assert!(crate::parser::parse(
             "CREATE TABLE bad (email TEXT MASKED WITH EMAIL MASKED WITH HASH)"
         )
         .is_err());
-
-        // ALTER TABLE ADD/SET/DROP MASKED and ADD COLUMN ... MASKED WITH ...
         let QueryExpr::AlterTable(alter) = crate::parser::parse(
             "ALTER TABLE users \
              ALTER COLUMN email ADD MASKED WITH (FUNCTION = 'email()'), \
@@ -3476,15 +3217,11 @@ mod tests {
                 other => panic!("expected CreateVector for {sql}, got {other:?}"),
             }
         };
-
-        // Backward compatible without PARTITION BY.
         let plain = parse_vector("CREATE VECTOR embeddings DIM 4 METRIC cosine");
         assert_eq!(plain.name, "embeddings");
         assert_eq!(plain.dimension, 4);
         assert_eq!(plain.metric, DistanceMetric::Cosine);
         assert!(plain.partition_by.is_empty());
-
-        // Multi-column PARTITION BY (col1, col2).
         let multi = parse_vector(
             "CREATE VECTOR agent_memories DIM 4 METRIC cosine PARTITION BY (org_id, space_id)",
         );
@@ -3492,18 +3229,12 @@ mod tests {
         assert_eq!(multi.dimension, 4);
         assert_eq!(multi.metric, DistanceMetric::Cosine);
         assert_eq!(multi.partition_by, vec!["org_id", "space_id"]);
-
-        // Single-column parenthesized, case-insensitive, without METRIC.
         let single_paren = parse_vector("CREATE VECTOR mem DIM 8 partition by (org_id)");
         assert_eq!(single_paren.metric, DistanceMetric::Cosine);
         assert_eq!(single_paren.partition_by, vec!["org_id"]);
-
-        // Single-column bare identifier.
         let single_bare = parse_vector("CREATE VECTOR mem DIM 8 METRIC l2 PARTITION BY org_id");
         assert_eq!(single_bare.metric, DistanceMetric::L2);
         assert_eq!(single_bare.partition_by, vec!["org_id"]);
-
-        // Reject empty list, trailing comma, missing BY, and duplicate columns (case-insensitive).
         for invalid in [
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY ()",
             "CREATE VECTOR v DIM 4 METRIC cosine PARTITION BY",

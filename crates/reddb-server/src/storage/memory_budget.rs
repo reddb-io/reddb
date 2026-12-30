@@ -1,91 +1,31 @@
-//! Boot-time memory budget resolver — ADR 0073 §1 made executable.
-//!
-//! Every RedDB process resolves exactly one memory budget at boot. The
-//! precedence chain is first-hit-wins:
-//!
-//! 1. **`config`** — explicit operator configuration: the
-//!    `RedDBOptions::with_memory_budget` startup option, or the
-//!    `REDDB_MEMORY_BUDGET` environment variable when the option is absent.
-//! 2. **`profile-default`** — deployment-profile default. Serverless ships a
-//!    strict default; embedded / primary-replica / cluster fall through to
-//!    host detection.
-//! 3. **`cgroup-v2`** then **`cgroup-v1`** — the container limit.
-//!    A cgroup v2 `memory.max` of `max` (and the v1 "no limit" sentinel)
-//!    means *unlimited*, which falls through rather than resolving.
-//! 4. **`physical-fraction`** — physical RAM times a conservative fraction.
-//!
-//! There is **no unlimited mode**: the absence of configuration means the
-//! detected default, never infinity. Every tier yields a strictly positive
-//! budget, and the resolved budget is immutable for the process lifetime.
-//!
-//! This module deliberately resolves and reports; it neither sizes pools nor
-//! enforces admission. Those are downstream slices that consume the number.
-
 use std::sync::Once;
 
 use super::profile::DeployProfile;
 
-/// Environment variable carrying the explicit operator budget when no
-/// startup option is supplied. Same `REDDB_*` convention as the rest of
-/// the boot-time knobs (see `runtime::config_overlay`).
 pub const MEMORY_BUDGET_ENV: &str = "REDDB_MEMORY_BUDGET";
 
-/// cgroup v2 unified-hierarchy memory ceiling. Holds either a byte count
-/// or the literal `max`.
 pub const CGROUP_V2_MEMORY_MAX_PATH: &str = "/sys/fs/cgroup/memory.max";
 
-/// cgroup v1 memory controller ceiling. Holds a byte count; "no limit" is
-/// expressed as a huge sentinel rather than a keyword.
 pub const CGROUP_V1_MEMORY_LIMIT_PATH: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
 
-/// Percentage of physical RAM claimed when nothing else declares a ceiling.
-///
-/// Conservative on purpose: RedDB is not alone on the box. The remaining 30%
-/// absorbs the kernel page cache backing our own file reads, allocator
-/// fragmentation and arena slack (the budget accounts logical bytes, not RSS),
-/// and whatever else shares the host. Overshooting here re-creates exactly the
-/// OOM-kill class ADR 0073 exists to remove, and the operator cannot observe
-/// the mistake until the kernel makes it for them.
 pub const PHYSICAL_RAM_BUDGET_PERCENT: u64 = 70;
 
-/// Strict default for the serverless profile, where boundedness is a survival
-/// contract rather than a tuning preference (ADR 0038 §1). Sized to fit the
-/// smallest slot classes offered by mainstream function runtimes so the same
-/// binary is safe there without configuration.
 pub const SERVERLESS_PROFILE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Floor applied to the `physical-fraction` tier only.
-///
-/// Physical-RAM detection returns 0 when `/proc/meminfo` is unreadable or the
-/// platform is unsupported; a 0-byte budget would violate the "always > 0"
-/// invariant and make every downstream pool degenerate. Operator-declared and
-/// cgroup-derived budgets are *facts* and are never raised to this floor —
-/// only the guess is.
 pub const MINIMUM_DETECTED_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-/// cgroup v1 writes `PAGE_COUNTER_MAX` (`i64::MAX` rounded down to a page
-/// boundary) into `memory.limit_in_bytes` when the controller is unlimited.
-/// Kernels differ in the exact page size used, so treat anything at or above
-/// this as "no limit" rather than comparing for equality.
 const CGROUP_V1_UNLIMITED_SENTINEL: u64 = 0x7FFF_FFFF_FFFF_F000;
 
-/// Which tier of the precedence chain produced the resolved budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryBudgetSource {
-    /// Explicit operator configuration (startup option or `REDDB_MEMORY_BUDGET`).
     Config,
-    /// Deployment-profile default.
     ProfileDefault,
-    /// cgroup v2 `memory.max`.
     CgroupV2,
-    /// cgroup v1 `memory.limit_in_bytes`.
     CgroupV1,
-    /// Physical RAM times `PHYSICAL_RAM_BUDGET_PERCENT`.
     PhysicalFraction,
 }
 
 impl MemoryBudgetSource {
-    /// Stable label echoed by the boot log and the `red.stats` budget section.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Config => "config",
@@ -97,15 +37,12 @@ impl MemoryBudgetSource {
     }
 }
 
-/// The one budget a process runs under. Immutable for the process lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryBudget {
     pub resolved_bytes: u64,
     pub source: MemoryBudgetSource,
 }
 
-/// A configured budget that is not a positive byte count. Never silently
-/// replaced by a default — boot fails so the operator sees their typo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidMemoryBudget {
     pub raw: String,
@@ -125,27 +62,15 @@ impl std::fmt::Display for InvalidMemoryBudget {
 
 impl std::error::Error for InvalidMemoryBudget {}
 
-/// Everything the resolver reads, captured as plain data so the cgroup and
-/// physical-RAM probes are injectable from tests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryBudgetInputs {
-    /// Raw operator-configured value, exactly as written. `None` when unset.
     pub configured: Option<String>,
-    /// Deployment profile of this process.
     pub profile: Option<DeployProfile>,
-    /// Raw contents of cgroup v2 `memory.max`, if the file exists.
     pub cgroup_v2_memory_max: Option<String>,
-    /// Raw contents of cgroup v1 `memory.limit_in_bytes`, if the file exists.
     pub cgroup_v1_memory_limit: Option<String>,
-    /// Physical RAM in bytes; 0 when undetectable.
     pub physical_ram_bytes: u64,
 }
 
-/// Walk the precedence chain and return the one budget for this process.
-///
-/// The only failure mode is a nonsensical *configured* value. Detection tiers
-/// cannot fail: an unreadable or unlimited cgroup falls through, and physical
-/// detection bottoms out at `MINIMUM_DETECTED_BUDGET_BYTES`.
 pub fn resolve(inputs: &MemoryBudgetInputs) -> Result<MemoryBudget, InvalidMemoryBudget> {
     if let Some(raw) = inputs.configured.as_deref() {
         let resolved_bytes = parse_budget_bytes(raw).ok_or_else(|| InvalidMemoryBudget {
@@ -192,11 +117,7 @@ pub fn resolve(inputs: &MemoryBudgetInputs) -> Result<MemoryBudget, InvalidMemor
     })
 }
 
-/// Probe the live host: the startup option (or `REDDB_MEMORY_BUDGET`), the
-/// deployment profile, both cgroup files, and physical RAM.
 pub fn host_inputs(profile: DeployProfile, configured_bytes: Option<u64>) -> MemoryBudgetInputs {
-    // The startup option and the env var share one validation path, so a
-    // `Some(0)` option is rejected exactly like `REDDB_MEMORY_BUDGET=0`.
     let configured = configured_bytes
         .map(|bytes| bytes.to_string())
         .or_else(|| std::env::var(MEMORY_BUDGET_ENV).ok())
@@ -212,8 +133,6 @@ pub fn host_inputs(profile: DeployProfile, configured_bytes: Option<u64>) -> Mem
     }
 }
 
-/// Resolve the process budget from the live host. Called once per process at
-/// boot; a nonsensical configured value fails the boot didactically.
 pub fn resolve_for_boot(
     profile: DeployProfile,
     configured_bytes: Option<u64>,
@@ -221,8 +140,6 @@ pub fn resolve_for_boot(
     resolve(&host_inputs(profile, configured_bytes))
 }
 
-/// Emit the boot log line stating the resolved budget and its source tier.
-/// Guarded so a process that opens several runtimes still logs exactly once.
 pub fn log_resolved_once(budget: &MemoryBudget) {
     static LOGGED: Once = Once::new();
     LOGGED.call_once(|| {
@@ -234,7 +151,6 @@ pub fn log_resolved_once(budget: &MemoryBudget) {
     });
 }
 
-/// Strict per-profile defaults. `None` means "fall through to host detection".
 fn profile_default_bytes(profile: DeployProfile) -> Option<u64> {
     match profile {
         DeployProfile::Serverless => Some(SERVERLESS_PROFILE_BUDGET_BYTES),
@@ -242,9 +158,6 @@ fn profile_default_bytes(profile: DeployProfile) -> Option<u64> {
     }
 }
 
-/// Parse an operator-supplied budget: a positive integer with an optional
-/// unit suffix. Returns `None` for every other shape — including `0`, a
-/// leading `-`, and words like `unlimited`.
 fn parse_budget_bytes(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     let digits_end = trimmed
@@ -273,7 +186,6 @@ fn parse_budget_bytes(raw: &str) -> Option<u64> {
     (bytes > 0).then_some(bytes)
 }
 
-/// cgroup v2: `max` (or anything unparseable) means no limit — fall through.
 fn parse_cgroup_v2_limit(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("max") {
@@ -282,7 +194,6 @@ fn parse_cgroup_v2_limit(raw: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok().filter(|bytes| *bytes > 0)
 }
 
-/// cgroup v1: the sentinel (or anything unparseable) means no limit.
 fn parse_cgroup_v1_limit(raw: &str) -> Option<u64> {
     raw.trim()
         .parse::<u64>()
@@ -290,10 +201,7 @@ fn parse_cgroup_v1_limit(raw: &str) -> Option<u64> {
         .filter(|bytes| *bytes > 0 && *bytes < CGROUP_V1_UNLIMITED_SENTINEL)
 }
 
-/// The last tier. Never returns 0 — see `MINIMUM_DETECTED_BUDGET_BYTES`.
 fn physical_fraction_bytes(physical_ram_bytes: u64) -> u64 {
-    // Divide before multiplying: `physical * 70` overflows only on absurd
-    // inputs, but the rounding loss here is at most 99 bytes.
     (physical_ram_bytes / 100)
         .saturating_mul(PHYSICAL_RAM_BUDGET_PERCENT)
         .max(MINIMUM_DETECTED_BUDGET_BYTES)
@@ -326,8 +234,6 @@ pub(crate) fn windows_memory_usage() -> Option<(u64, u64)> {
             .expect("Windows memory status size"),
         ..Default::default()
     };
-    // SAFETY: status is initialized, correctly sized, and exclusively borrowed
-    // for the synchronous Windows call. The API does not retain the pointer.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
         return None;
     }
@@ -491,8 +397,6 @@ mod tests {
         let detected = resolve(&inputs()).expect("physical fraction resolves");
         assert_eq!(detected.source, MemoryBudgetSource::PhysicalFraction);
         assert_eq!(detected.resolved_bytes, 16 * GIB / 100 * 70);
-
-        // Undetectable physical RAM bottoms out at the floor rather than 0.
         let undetectable = resolve(&MemoryBudgetInputs {
             physical_ram_bytes: 0,
             ..inputs()

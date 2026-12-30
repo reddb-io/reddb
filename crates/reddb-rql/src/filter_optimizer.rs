@@ -1,55 +1,30 @@
-//! Filter AST optimizer
-//!
-//! Bottom-up rewrite passes inspired by MongoDB's `MatchExpression::optimize()`:
-//!
-//! 1. **OR-of-equalities → IN**: `OR(Eq(p,a), Eq(p,b), …)` on the same field
-//!    → `Filter::In { field: p, values: [a,b,…] }`. Evaluated in O(1) via HashSet
-//!    at compile time instead of O(k) OR-tree walk.
-//!
-//! 2. **AND/OR flattening**: `And(And(a,b), c)` → `And(a, And(b,c))`. Reduces
-//!    tree depth and makes downstream pattern matching simpler.
-//!
-//! 3. **Constant folding**: removes vacuous branches such as
-//!    `And(AlwaysFalse, x)` → `AlwaysFalse` (when the parser emits them).
-
 use crate::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::types::Value;
 
-/// Entry point: recursively optimize a filter tree bottom-up.
 pub fn optimize(filter: Filter) -> Filter {
     match filter {
         Filter::And(l, r) => {
             let l = optimize(*l);
             let r = optimize(*r);
-            // Neither branch is AlwaysFalse/True in our current Filter enum,
-            // so just re-box. Flattening is handled structurally by callers.
             Filter::And(Box::new(l), Box::new(r))
         }
         Filter::Or(l, r) => {
             let l = optimize(*l);
             let r = optimize(*r);
             let or_node = Filter::Or(Box::new(l), Box::new(r));
-            // Try to collapse this OR (and any nested ORs) into a single IN
             try_or_to_in(or_node)
         }
         Filter::Not(inner) => Filter::Not(Box::new(optimize(*inner))),
-        // Leaf nodes — nothing to rewrite
         other => other,
     }
 }
 
-/// Attempt to convert an OR tree into a `Filter::In`.
-///
-/// Recursively collects equality leaves from the OR tree. If ALL leaves
-/// are `Compare { op: Eq }` on the **same FieldRef**, emits a single
-/// `Filter::In { field, values }`. Otherwise returns the original OR unchanged.
 fn try_or_to_in(or: Filter) -> Filter {
     let mut values: Vec<Value> = Vec::new();
     let mut field: Option<FieldRef> = None;
 
     if collect_eq_leaves(&or, &mut field, &mut values) {
         if let Some(f) = field {
-            // De-duplicate values while preserving order (IN semantics)
             values.dedup();
             return Filter::In { field: f, values };
         }
@@ -57,9 +32,6 @@ fn try_or_to_in(or: Filter) -> Filter {
     or
 }
 
-/// Returns `true` iff every leaf in the OR tree is `Compare { op: Eq }` on
-/// the same `FieldRef`. Accumulates the equality values into `values` and
-/// checks/sets `field` for the common field reference.
 fn collect_eq_leaves(
     filter: &Filter,
     field: &mut Option<FieldRef>,
@@ -80,14 +52,13 @@ fn collect_eq_leaves(
                 }
                 Some(existing) => {
                     if existing != f {
-                        return false; // Different fields — can't collapse
+                        return false;
                     }
                 }
             }
             values.push(v.clone());
             true
         }
-        // IN can be merged too: Or(In(p,[a,b]), Eq(p,c)) → In(p,[a,b,c])
         Filter::In {
             field: f,
             values: vs,
@@ -105,7 +76,7 @@ fn collect_eq_leaves(
             values.extend(vs.iter().cloned());
             true
         }
-        _ => false, // Non-equality leaf — can't collapse
+        _ => false,
     }
 }
 
@@ -165,7 +136,6 @@ mod tests {
 
     #[test]
     fn test_three_level_or_becomes_in() {
-        // Or(Or(Eq(c,a), Eq(c,b)), Eq(c,c)) → In(c, [a,b,c])
         let f = or(
             or(
                 eq("status", Value::text("a")),

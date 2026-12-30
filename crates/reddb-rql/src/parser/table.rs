@@ -1,5 +1,3 @@
-//! Table query parsing (SELECT ... FROM ...)
-
 use super::error::ParseError;
 use crate::ast::{
     BinOp, CompareOp, Expr, FieldRef, Filter, OrderByClause, Projection, QueryExpr,
@@ -13,7 +11,6 @@ use reddb_types::types::Value;
 
 pub(super) const JSON_ARRAY_TEXT_TABLE: &str = "__subq_json_array_elements_text";
 
-/// Whether the statement has more than its select list and its source.
 fn has_other_clauses(query: &TableQuery) -> bool {
     query.distinct
         || query.where_expr.is_some()
@@ -32,13 +29,6 @@ fn has_other_clauses(query: &TableQuery) -> bool {
         || query.as_of.is_some()
 }
 
-/// Read `CURRENT_USER`, `SESSION_USER`, `CURRENT_ROLE` and `CURRENT_TENANT` as
-/// functions in a `SELECT` without `FROM`. As fields they made the statement
-/// read every collection, and return one row for each record.
-///
-/// `USER` is a common name for a field, so it counts only in an outermost
-/// `SELECT` that reads no field and has no other clause. A name in double
-/// quotes is always a field.
 fn lower_session_names(query: &mut TableQuery, source: &str, outermost: bool) {
     const NAMES: [&str; 4] = [
         "CURRENT_USER",
@@ -62,7 +52,6 @@ fn lower_session_names(query: &mut TableQuery, source: &str, outermost: bool) {
             Some(name) if name.eq_ignore_ascii_case("USER") => {}
             _ => only_user = false,
         });
-        // The answer keeps the name of the column as it was written.
         if alias.is_none() && matches!(expr, Expr::FunctionCall { .. }) {
             *alias = written;
         }
@@ -98,7 +87,6 @@ fn session_function(name: String, span: Span) -> Expr {
     }
 }
 
-/// The name of a column that has no table and is written without quotes.
 fn unquoted_name(expr: &Expr, source: &str) -> Option<String> {
     let Expr::Column {
         field: FieldRef::TableColumn { table, column },
@@ -111,7 +99,6 @@ fn unquoted_name(expr: &Expr, source: &str) -> Option<String> {
     (table.is_empty() && written.starts_with(column.as_str())).then(|| column.clone())
 }
 
-/// Every column of `expr`, but not those of a subquery or a window function.
 pub fn for_each_column(expr: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
     match expr {
         Expr::Column { .. } => visit(expr),
@@ -314,12 +301,7 @@ fn scalar_token_name(token: &Token) -> Option<&'static str> {
 use super::Parser;
 
 impl<'a> Parser<'a> {
-    /// Parse SELECT ... FROM ... query
     pub fn parse_select_query(&mut self) -> Result<QueryExpr, ParseError> {
-        // Recursion guard: nested subqueries (UNION, derived tables,
-        // EXISTS) re-enter through this point, so depth here bounds
-        // the SELECT-shaped recursion in addition to the expr Pratt
-        // climb guarded in `parse_expr_prec`.
         self.enter_depth()?;
         let result = self.parse_select_set_query();
         self.exit_depth();
@@ -377,21 +359,18 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `above` is the number of chained joins before `first`.
     fn parse_select_set_tail(
         &mut self,
         first: QueryExpr,
         above: usize,
     ) -> Result<QueryExpr, ParseError> {
         use crate::ast::SqlSetOperator;
-        // Each operator adds a layer to the tree that the planner walks.
         const MAX_SET_OPERATORS: usize = 64;
         let mut output = TableQuery::new("__subq_set");
         let mut intersect_term = first;
         self.take_set_output_clauses(&mut intersect_term, &mut output)?;
         let mut lower_precedence: Option<(QueryExpr, SqlSetOperator)> = None;
         let mut operators = 0;
-        // The operands stand next to each other, so only the longest one counts.
         let mut longest = self.chained_joins;
         while let Some(operator) = self.select_set_operator() {
             if !output.order_by.is_empty()
@@ -525,28 +504,11 @@ impl<'a> Parser<'a> {
         output.offset_param = offset_param.take();
         Ok(())
     }
-
-    /// Parse the comma-separated argument list of a table-valued function
-    /// call. The opening `(` has already been consumed; the caller consumes
-    /// the closing `)`. Requires at least one argument and rejects malformed
-    /// forms (issue #795).
-    ///
-    /// Three argument shapes are accepted (issues #796 / #799):
-    /// - positional identifiers, e.g. the graph collection `g`;
-    /// - named numeric arguments `key => <number>`, e.g. `resolution => 0.5`;
-    /// - named subquery arguments `key => (<SELECT …>)`, e.g.
-    ///   `nodes => (SELECT id FROM hosts)` (the inline-graph form).
-    ///
-    /// Positional arguments must precede named arguments; a positional
-    /// argument after any named one is a clear error. Returns the positional
-    /// identifiers, the named numeric `(key, value)` pairs, and the named
-    /// subquery `(key, query)` pairs, each in source order.
     #[allow(clippy::type_complexity)]
     fn parse_table_function_args(
         &mut self,
         name: &str,
     ) -> Result<(Vec<String>, Vec<(String, f64)>, Vec<(String, QueryExpr)>), ParseError> {
-        // Zero-argument form `name()` is rejected with a clear message.
         if matches!(self.peek(), Token::RParen) {
             return Err(ParseError::new(
                 format!("table function '{name}' requires at least one argument"),
@@ -558,11 +520,6 @@ impl<'a> Parser<'a> {
         let mut named_args = Vec::new();
         let mut subquery_args: Vec<(String, QueryExpr)> = Vec::new();
         loop {
-            // Each argument starts with an identifier (the positional value or
-            // the named-argument key). A handful of named-argument keys lex as
-            // reserved keywords (e.g. `max_iterations`); accept those here so
-            // the centrality TVFs (issue #797) can name them, mapping the token
-            // back to its lowercase identifier spelling.
             let ident = match self.advance()? {
                 Token::Ident(arg) | Token::String(arg) => arg,
                 Token::MaxIterations => "max_iterations".to_string(),
@@ -574,14 +531,10 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
-
-            // `ident => (SELECT …)` is a named subquery argument;
-            // `ident => <number>` is a named numeric argument; otherwise it is
-            // a bare positional identifier.
             if matches!(self.peek(), Token::FatArrow) {
-                self.advance()?; // consume '=>'
+                self.advance()?;
                 if matches!(self.peek(), Token::LParen) {
-                    self.advance()?; // consume '('
+                    self.advance()?;
                     if !self.check(&Token::Select) {
                         let found = self.peek().clone();
                         return Err(ParseError::expected(
@@ -607,9 +560,6 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-
-            // A comma continues the list; a `)` ends it (consumed by caller).
-            // Anything else is a clear error (e.g. a missing closing paren).
             match self.peek() {
                 Token::Comma => {
                     self.advance()?;
@@ -629,10 +579,6 @@ impl<'a> Parser<'a> {
         Ok((args, named_args, subquery_args))
     }
 
-    /// Build the `TableSource` for a table-valued function call from its
-    /// parsed argument lists. When `subquery_args` is non-empty the call uses
-    /// the inline-graph form (`nodes => / edges =>`); otherwise it is the
-    /// graph-collection form (issue #799).
     fn build_table_function_source(
         &self,
         name: String,
@@ -649,9 +595,6 @@ impl<'a> Parser<'a> {
                 named_args,
             });
         }
-
-        // Inline-graph form: exactly one `nodes` and one `edges` subquery, no
-        // positional graph-collection argument.
         if !args.is_empty() {
             return Err(ParseError::new(
                 format!(
@@ -713,11 +656,6 @@ impl<'a> Parser<'a> {
 
     fn parse_select_query_inner(&mut self, first: bool) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Select)?;
-
-        // `SELECT DISTINCT <projection>` — the projection-level quantifier
-        // (issue #1126). Detected immediately after SELECT, before the
-        // projection list, so it never collides with the aggregate-argument
-        // form `COUNT(DISTINCT x)`, which is parsed inside the call args.
         let distinct = self.consume(&Token::Distinct)?;
         let mut distinct_on = Vec::new();
         if distinct && self.consume(&Token::On)? {
@@ -733,16 +671,8 @@ impl<'a> Parser<'a> {
         if !distinct {
             self.consume(&Token::All)?;
         }
-
-        // Parse column list
         let (select_items, columns) = self.parse_select_items_and_projections(true)?;
-
-        // Parse optional table source. If omitted, default to `ANY` so the query
-        // can return mixed entities (table, document, graph, and vector) by default.
         let has_from = self.consume(&Token::From)?;
-        // Optional structured FROM source. Currently populated only for
-        // table-valued function calls such as `components(g)` (issue #795);
-        // plain tables leave this `None` and rely on the legacy `table` slot.
         let mut table_source: Option<crate::ast::TableSource> = None;
         let mut from_subquery: Option<QueryExpr> = None;
         let table = if has_from {
@@ -771,7 +701,7 @@ impl<'a> Parser<'a> {
                     limit,
                 }));
             } else if self.check(&Token::LParen) {
-                self.advance()?; // consume '('
+                self.advance()?;
                 if !self.check(&Token::Select) {
                     return Err(ParseError::new(
                         "subquery in FROM must start with SELECT".to_string(),
@@ -786,11 +716,7 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::All)? {
                 "all".to_string()
             } else if matches!(self.peek(), Token::Components) {
-                // `components` lexes as the graph-analytics keyword
-                // `Token::Components`, so it never reaches `expect_ident`.
-                // In FROM position it is the connected-components
-                // table-valued function: `FROM components(g)` (issue #795).
-                self.advance()?; // consume COMPONENTS
+                self.advance()?;
                 let name = "components".to_string();
                 self.expect(Token::LParen)?;
                 let (args, named_args, subquery_args) = self.parse_table_function_args(&name)?;
@@ -803,14 +729,7 @@ impl<'a> Parser<'a> {
                 )?);
                 name
             } else if matches!(self.peek(), Token::ShortestPath) {
-                // `shortest_path` lexes as the graph-analytics keyword
-                // `Token::ShortestPath`, so it never reaches `expect_ident`.
-                // In FROM position it is the shortest-path table-valued
-                // function: `FROM shortest_path(g, src => .., dst => ..)`
-                // (issue #798). The bare `SHORTEST_PATH ... FROM ... TO ...`
-                // graph-command form is dispatched separately at statement
-                // start, so the two grammars never collide.
-                self.advance()?; // consume SHORTEST_PATH
+                self.advance()?;
                 let name = "shortest_path".to_string();
                 self.expect(Token::LParen)?;
                 let (args, named_args, subquery_args) = self.parse_table_function_args(&name)?;
@@ -824,7 +743,6 @@ impl<'a> Parser<'a> {
                 name
             } else {
                 let name = self.parse_collection_name()?;
-                // Table-valued function call: `ident(arg, ...)` (issue #795).
                 if self.consume(&Token::LParen)? {
                     if name.eq_ignore_ascii_case("unnest")
                         || name.eq_ignore_ascii_case("pg_catalog.unnest")
@@ -866,10 +784,6 @@ impl<'a> Parser<'a> {
         } else {
             "any".to_string()
         };
-
-        // Parse optional alias (only when a FROM clause exists).
-        // `AS OF` is a clause — don't gobble the `AS` as an alias
-        // marker when the following token is `OF`.
         let mut alias =
             if !has_from || (self.check(&Token::As) && matches!(self.peek_next()?, Token::Of)) {
                 None
@@ -919,23 +833,9 @@ impl<'a> Parser<'a> {
                 alias,
                 select_items,
                 columns,
-                where_expr: None,
-                filter: None,
-                group_by_exprs: Vec::new(),
-                group_by: Vec::new(),
-                having_expr: None,
-                having: None,
-                order_by: Vec::new(),
-                limit: None,
-                limit_param: None,
-                offset: None,
-                offset_param: None,
-                expand: None,
-                as_of: None,
-                sessionize: None,
                 distinct,
                 distinct_on,
-                grouping_sets: Vec::new(),
+                ..Default::default()
             }
         };
 
@@ -966,22 +866,9 @@ impl<'a> Parser<'a> {
             }
             return self.with_checked_selects(expr);
         }
-
-        // SESSIONIZE BY <ident> GAP <duration> [ORDER BY <ident>]
-        // — issue #585 slice 8. Parsed before WHERE/GROUP BY so the
-        // optional inner ORDER BY (which the user binds to the
-        // operator's timestamp axis) cannot be confused with the
-        // SELECT's top-level ORDER BY further down. Both `BY` and
-        // `GAP` may be omitted when the source collection's
-        // descriptor carries `SESSION_KEY` / `SESSION_GAP` defaults
-        // (slice 1) — the executor resolves them at run time and
-        // raises `MissingSessionKey` if neither side supplies a
-        // value.
         if self.consume(&Token::Sessionize)? {
             query.sessionize = Some(self.parse_sessionize_clause()?);
         }
-
-        // Parse optional clauses
         if !self.check(&Token::Eof) {
             self.parse_table_clauses_inner(&mut query, has_from && first)?;
         }
@@ -992,8 +879,6 @@ impl<'a> Parser<'a> {
             ));
         }
         if !has_from {
-            // One level for the statement and one for its `SELECT`. The parts
-            // of a `UNION` have to agree, so none of them counts.
             let alone = first && self.select_set_operator().is_none();
             let outermost = alone && self.depth.depth <= 2;
             lower_session_names(&mut query, self.lexer.source(), outermost);
@@ -1188,10 +1073,6 @@ impl<'a> Parser<'a> {
             let unit = self.parse_duration_unit()?;
             clause.gap_ms = Some((value * unit) as u64);
         }
-        // Optional `ORDER BY <ident>` immediately after GAP. The
-        // top-level SELECT ORDER BY parsed by `parse_table_clauses`
-        // sees the next ORDER token, so this only consumes the one
-        // immediately attached to SESSIONIZE.
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             clause.order_col = Some(self.expect_ident()?);
@@ -1201,7 +1082,6 @@ impl<'a> Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    /// Check if current identifier is a clause keyword
     pub fn is_clause_keyword(&self) -> bool {
         matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("HAVING"))
             || self.select_set_operator().is_some()
@@ -1220,7 +1100,6 @@ impl<'a> Parser<'a> {
             )
     }
 
-    /// Parse projection list (column selections)
     pub fn parse_projection_list(&mut self) -> Result<Vec<Projection>, ParseError> {
         Ok(self.parse_select_items_and_projections(false)?.1)
     }
@@ -1229,9 +1108,8 @@ impl<'a> Parser<'a> {
         &mut self,
         allow_bare_alias: bool,
     ) -> Result<(Vec<SelectItem>, Vec<Projection>), ParseError> {
-        // Handle SELECT *
         if self.consume(&Token::Star)? {
-            return Ok((vec![SelectItem::Wildcard], Vec::new())); // Empty legacy vec means all columns
+            return Ok((vec![SelectItem::Wildcard], Vec::new()));
         }
 
         let mut select_items = Vec::new();
@@ -1254,7 +1132,6 @@ impl<'a> Parser<'a> {
         Ok((select_items, projections))
     }
 
-    /// Parse a single projection — supports columns, aggregate functions, and scalar functions
     fn parse_projection(
         &mut self,
         allow_bare_alias: bool,
@@ -1276,7 +1153,6 @@ impl<'a> Parser<'a> {
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
-                // An adjacent identifier in 1abc is not a SQL alias.
                 && !self.lexer.source()[..self.position().offset as usize]
                     .ends_with(|c: char| c.is_ascii_digit())
                 && !self.is_clause_keyword()
@@ -1303,12 +1179,6 @@ pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
             is_aggregate_function(&name.to_uppercase())
                 || args.iter().any(contains_nested_aggregate)
         }
-        // Issue #589 slice 7a: a window function aggregate (e.g.
-        // `SUM(x) OVER (...)`) is NOT a plain aggregate from the
-        // group-by analyser's point of view — it operates over a
-        // partitioned window, not a GROUP BY group. We still recurse
-        // into args / partition / order keys so a *nested* aggregate
-        // (e.g. `SUM(COUNT(*) OVER ()) OVER (...)`) is caught.
         Expr::WindowFunctionCall { args, window, .. } => {
             args.iter().any(contains_nested_aggregate)
                 || window.partition_by.iter().any(contains_nested_aggregate)
@@ -1348,8 +1218,6 @@ pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
     }
 }
 
-// A scalar expression may consume ARRAY_AGG results. Aggregate arguments
-// themselves still cannot contain another aggregate.
 pub fn is_computed_array_aggregate(expr: &Expr) -> bool {
     let is_array_aggregate = |expr: &Expr| {
         matches!(
@@ -1445,7 +1313,6 @@ fn queue_projection_columns(columns: &[Projection]) -> Result<Vec<String>, Parse
 }
 
 impl<'a> Parser<'a> {
-    /// Parse table query clauses (AS OF, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT, OFFSET)
     pub fn parse_table_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
         self.parse_table_clauses_inner(query, false)
     }
@@ -1455,8 +1322,6 @@ impl<'a> Parser<'a> {
         query: &mut TableQuery,
         allow_latest: bool,
     ) -> Result<(), ParseError> {
-        // AS OF clause — time-travel anchor. Must come before WHERE
-        // so the executor can bind the snapshot before filter eval.
         if self.check(&Token::As) {
             let next_is_of = matches!(self.peek_next()?, Token::Of);
             if next_is_of {
@@ -1465,8 +1330,6 @@ impl<'a> Parser<'a> {
                 query.as_of = Some(self.parse_as_of_spec()?);
             }
         }
-
-        // WHERE clause
         if self.consume(&Token::Where)? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
             let filter = self.parse_filter();
@@ -1478,8 +1341,6 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
-
-        // GROUP BY clause
         if self.consume(&Token::Group)? {
             self.expect(Token::By)?;
             if matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("GROUPING"))
@@ -1505,8 +1366,6 @@ impl<'a> Parser<'a> {
                 query.group_by = group_by;
             }
         }
-
-        // Without GROUP BY, HAVING filters the single implicit group.
         if self.consume_ident_ci("HAVING")? {
             let previous = std::mem::replace(&mut self.allow_exists, true);
             let having = self.parse_filter();
@@ -1527,8 +1386,6 @@ impl<'a> Parser<'a> {
             self.parse_latest_on(query)?;
         }
         self.parse_select_output_clauses(query)?;
-
-        // WITH EXPAND clause
         if self.consume(&Token::With)? && self.consume_ident_ci("EXPAND")? {
             if latest {
                 return Err(ParseError::new(
@@ -1623,13 +1480,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_output_clauses(&mut self, query: &mut TableQuery) -> Result<(), ParseError> {
-        // ORDER BY clause
         if self.consume(&Token::Order)? {
             self.expect(Token::By)?;
             query.order_by = self.parse_order_by_list()?;
         }
-
-        // PostgreSQL allows OFFSET before or after LIMIT or FETCH.
         let leading_offset = self.consume(&Token::Offset)?;
         if leading_offset {
             (query.offset, query.offset_param) = self.parse_offset_rows()?;
@@ -1644,18 +1498,8 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parse an AS OF spec after `AS OF` has already been consumed.
-    /// Grammar:
-    ///   AS OF COMMIT   '<hex>'
-    ///   AS OF BRANCH   '<name>'
-    ///   AS OF TAG      '<name>'
-    ///   AS OF TIMESTAMP <integer-ms>
-    ///   AS OF SNAPSHOT  <xid>
     fn parse_as_of_spec(&mut self) -> Result<crate::ast::AsOfClause, ParseError> {
         use crate::ast::AsOfClause;
-
-        // Keyword — accept both tokenized forms (e.g. Token::Commit
-        // if present) and bare identifiers for flexibility.
         let keyword = match self.peek() {
             Token::Ident(s) => {
                 let s = s.to_ascii_uppercase();
@@ -1710,7 +1554,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse EXPAND options: GRAPH [DEPTH n], CROSS_REFS, ALL
     fn parse_expand_options(&mut self) -> Result<crate::ast::ExpandOptions, ParseError> {
         use crate::ast::ExpandOptions;
         let mut opts = ExpandOptions::default();
@@ -1749,7 +1592,6 @@ impl<'a> Parser<'a> {
         Ok(opts)
     }
 
-    /// Parse GROUP BY field list
     pub fn parse_group_by_list(&mut self) -> Result<Vec<String>, ParseError> {
         Ok(self.parse_group_by_items()?.1)
     }
@@ -1787,8 +1629,6 @@ impl<'a> Parser<'a> {
         cube: bool,
         source_bytes: usize,
     ) -> Result<Vec<Vec<Expr>>, ParseError> {
-        // CUBE enumerates every subset, and ROLLUP clones progressively shorter
-        // prefixes. Bound the expanded representation before cloning it.
         const MAX_CUBE_UNITS: usize = 12;
         const MAX_EXPANDED_KEYS: usize = 24_576;
         const MAX_EXPANDED_SOURCE_BYTES: usize = 4 * 1024 * 1024;
@@ -1863,17 +1703,6 @@ impl<'a> Parser<'a> {
         Ok((exprs, fields))
     }
 
-    /// Parse ORDER BY list.
-    ///
-    /// Fase 1.6 unlock: uses the new `Expr` Pratt parser so
-    /// `ORDER BY CAST(age AS INT)`, `ORDER BY a + b * 2`,
-    /// `ORDER BY last_seen - created_at` all parse cleanly. If the
-    /// parsed expression is a bare `Column`, we store it in the
-    /// legacy `field` slot and leave `expr` None so downstream
-    /// consumers (planner cost, mode translators) keep using the
-    /// fast path. Otherwise we stash the full tree in `expr` and
-    /// populate `field` with a synthetic marker that runtime code
-    /// never touches.
     pub fn parse_order_by_list(&mut self) -> Result<Vec<OrderByClause>, ParseError> {
         use crate::ast::Expr as AstExpr;
         let mut clauses = Vec::new();
@@ -1882,11 +1711,6 @@ impl<'a> Parser<'a> {
             let (field, expr_slot) = match parsed {
                 AstExpr::Column { field, .. } => (field, None),
                 other => (
-                    // Synthetic placeholder so legacy pattern-matches
-                    // on `OrderByClause.field` still destructure.
-                    // Runtime comparators check `expr` first when set,
-                    // so the sentinel never gets resolved against a
-                    // real record.
                     FieldRef::TableColumn {
                         table: String::new(),
                         column: String::new(),
@@ -1910,7 +1734,7 @@ impl<'a> Parser<'a> {
                     false
                 }
             } else {
-                !ascending // Default: nulls last for ASC, first for DESC
+                !ascending
             };
 
             clauses.push(OrderByClause {
@@ -1947,11 +1771,6 @@ impl<'a> Parser<'a> {
             }
             other => {
                 return Err(ParseError::new(
-                    // F-05: `other` is a `Token` whose Display arms emit raw
-                    // user bytes for `Ident` / `String` / `JsonLiteral`.
-                    // Render via `{:?}` so CR/LF/NUL/quotes are escaped
-                    // before the message reaches downstream serialization
-                    // sinks.
                     format!("expected number, got {:?}", other),
                     self.position(),
                 ));
@@ -1959,7 +1778,7 @@ impl<'a> Parser<'a> {
         };
 
         if let Token::Ident(unit) = self.peek().clone() {
-            if is_duration_unit(&unit) {
+            if super::expr::is_duration_unit(&unit) {
                 self.advance()?;
                 literal.push_str(&unit.to_ascii_lowercase());
             }
@@ -1967,33 +1786,6 @@ impl<'a> Parser<'a> {
 
         Ok(literal)
     }
-}
-
-fn is_duration_unit(unit: &str) -> bool {
-    matches!(
-        unit.to_ascii_lowercase().as_str(),
-        "ms" | "msec"
-            | "millisecond"
-            | "milliseconds"
-            | "s"
-            | "sec"
-            | "secs"
-            | "second"
-            | "seconds"
-            | "m"
-            | "min"
-            | "mins"
-            | "minute"
-            | "minutes"
-            | "h"
-            | "hr"
-            | "hrs"
-            | "hour"
-            | "hours"
-            | "d"
-            | "day"
-            | "days"
-    )
 }
 
 fn render_group_by_expr(expr: &Expr) -> Option<String> {
@@ -2059,6 +1851,7 @@ fn render_group_by_function_arg(arg: &Projection) -> Option<String> {
 mod tests {
     use super::*;
     use crate::ast::{AsOfClause, BinOp, CompareOp, ExpandOptions, TableSource};
+    use crate::parser::expr::is_duration_unit;
 
     fn parse_table(sql: &str) -> TableQuery {
         let parsed = crate::parser::parse(sql).unwrap().query;
@@ -2136,7 +1929,6 @@ mod tests {
         ] {
             assert!(reads_a_field(sql), "{sql}");
         }
-        // A subquery and the parts of a `UNION` keep the field.
         for sql in [
             "SELECT * FROM (SELECT user) AS s",
             "SELECT user UNION ALL SELECT user",
@@ -2145,7 +1937,6 @@ mod tests {
             let parsed = format!("{:?}", crate::parser::parse(sql).expect(sql).query);
             assert!(!parsed.contains("CURRENT_USER"), "{sql}: {parsed}");
         }
-
         let table = parse_table("SELECT user");
         let [SelectItem::Expr { expr, alias }] = table.select_items.as_slice() else {
             panic!("one expression");
@@ -2712,11 +2503,8 @@ mod tests {
         assert!(crate::parser::parse("SELECT * FROM (MATCH (n) RETURN n) AS g").is_err());
     }
 
-    // ── Table-valued function arguments (issues #795 / #796) ──
-
     #[test]
     fn louvain_tvf_parses_positional_and_named_args() {
-        // Bare positional form: louvain(<graph>).
         let table = parse_table("SELECT * FROM louvain(g)");
         match table.source {
             Some(TableSource::Function {
@@ -2730,8 +2518,6 @@ mod tests {
             }
             other => panic!("expected louvain TVF source, got {other:?}"),
         }
-
-        // Named-argument form: louvain(<graph>, resolution => <f64>).
         let table = parse_table("SELECT * FROM louvain(g, resolution => 0.5)");
         match table.source {
             Some(TableSource::Function {
@@ -2747,8 +2533,6 @@ mod tests {
             }
             other => panic!("expected louvain TVF source, got {other:?}"),
         }
-
-        // Integer resolution is accepted and coerced to f64.
         let table = parse_table("SELECT * FROM louvain(g, resolution => 2)");
         match table.source {
             Some(TableSource::Function { ref named_args, .. }) => {
@@ -2758,12 +2542,8 @@ mod tests {
         }
     }
 
-    // ── Inline graph TVF: `nodes => / edges =>` subqueries (issue #799) ──
-
     #[test]
     fn tvf_inline_form_parses_nodes_and_edges_subqueries() {
-        // The inline form must produce a structurally distinct AST node
-        // (InlineGraphFunction) from the graph-collection Function form.
         let table = parse_table(
             "SELECT * FROM components(nodes => (SELECT id FROM hosts), edges => (SELECT src, dst FROM links))",
         );
@@ -2785,7 +2565,6 @@ mod tests {
 
     #[test]
     fn tvf_inline_form_carries_numeric_named_args() {
-        // `resolution => <f64>` coexists with the inline subqueries.
         let table = parse_table(
             "SELECT * FROM louvain(nodes => (SELECT id FROM n), edges => (SELECT a, b FROM e), resolution => 0.5)",
         );
@@ -2806,12 +2585,10 @@ mod tests {
 
     #[test]
     fn tvf_inline_form_rejects_malformed_shapes() {
-        // A positional graph argument cannot mix with inline subqueries.
         assert!(crate::parser::parse(
             "SELECT * FROM components(g, nodes => (SELECT id FROM n), edges => (SELECT a, b FROM e))"
         )
         .is_err());
-        // The inline form requires both `nodes` and `edges`.
         assert!(
             crate::parser::parse("SELECT * FROM components(nodes => (SELECT id FROM n))").is_err()
         );
@@ -2819,12 +2596,10 @@ mod tests {
             crate::parser::parse("SELECT * FROM components(edges => (SELECT a, b FROM e))")
                 .is_err()
         );
-        // An unknown subquery key is rejected.
         assert!(crate::parser::parse(
             "SELECT * FROM components(nodes => (SELECT id FROM n), verts => (SELECT a, b FROM e))"
         )
         .is_err());
-        // A `=>` followed by a non-SELECT parenthesised group is rejected.
         assert!(crate::parser::parse(
             "SELECT * FROM components(nodes => (1 + 2), edges => (SELECT a, b FROM e))"
         )
@@ -2833,7 +2608,6 @@ mod tests {
 
     #[test]
     fn shortest_path_tvf_parses_graph_ref_with_scalar_named_args() {
-        // Required src/dst only.
         let table = parse_table("SELECT * FROM shortest_path(g, src => 1, dst => 4)");
         match table.source {
             Some(TableSource::Function {
@@ -2851,8 +2625,6 @@ mod tests {
             }
             other => panic!("expected shortest_path TVF source, got {other:?}"),
         }
-
-        // Optional max_hops named argument is accepted alongside src/dst.
         let table =
             parse_table("SELECT * FROM shortest_path(g, src => 1, dst => 4, max_hops => 3)");
         match table.source {
@@ -2867,9 +2639,6 @@ mod tests {
 
     #[test]
     fn centrality_tvfs_parse_positional_and_named_args() {
-        // Bare positional form for each centrality TVF (issue #797). These flow
-        // through the generic `ident(args)` path (not a dedicated keyword), so
-        // the parser records them as a `TableSource::Function`.
         for name in ["betweenness", "eigenvector", "pagerank"] {
             let table = parse_table(&format!("SELECT * FROM {name}(g)"));
             match table.source {
@@ -2885,8 +2654,6 @@ mod tests {
                 other => panic!("expected {name} TVF source, got {other:?}"),
             }
         }
-
-        // eigenvector(<graph>, max_iterations => <i64>, tolerance => <f64>).
         let table =
             parse_table("SELECT * FROM eigenvector(g, max_iterations => 50, tolerance => 0.0001)");
         match table.source {
@@ -2899,8 +2666,6 @@ mod tests {
             }
             other => panic!("expected eigenvector TVF source, got {other:?}"),
         }
-
-        // pagerank(<graph>, damping => <f64>, max_iterations => <i64>).
         let table =
             parse_table("SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)");
         match table.source {
@@ -2922,15 +2687,10 @@ mod tests {
 
     #[test]
     fn tvf_named_arg_grammar_rejects_malformed_forms() {
-        // A positional argument after a named argument is rejected.
         assert!(crate::parser::parse("SELECT * FROM louvain(g, resolution => 0.5, h)").is_err());
-        // `=>` must be followed by a number.
         assert!(crate::parser::parse("SELECT * FROM louvain(g, resolution => foo)").is_err());
-        // Zero-argument form is still rejected (issue #795 invariant).
         assert!(crate::parser::parse("SELECT * FROM louvain()").is_err());
     }
-
-    // ── SESSIONIZE operator (issue #585 slice 8) ──
 
     #[test]
     fn test_parse_sessionize_full_clause() {
@@ -2954,9 +2714,6 @@ mod tests {
 
     #[test]
     fn test_parse_sessionize_bare_defers_to_descriptor() {
-        // Both BY and GAP omitted — parser accepts the shape; the
-        // executor raises MissingSessionKey when the descriptor
-        // doesn't supply defaults.
         let q = parse_table("SELECT * FROM events SESSIONIZE");
         let s = q.sessionize.expect("sessionize present");
         assert!(s.actor_col.is_none());
@@ -2986,8 +2743,6 @@ mod tests {
 
     #[test]
     fn test_parse_sessionize_with_session_id_in_projection_e2e_shape() {
-        // Matches the literal shape e2e tests use — session_id in the
-        // projection list must not confuse the parser.
         let q = parse_table(
             "SELECT id, user_id, ts, session_id FROM events \
              SESSIONIZE BY user_id GAP 30 s ORDER BY ts",

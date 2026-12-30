@@ -1,63 +1,31 @@
-//! Core persisted file-format constants.
-//!
-//! Runtime crates can own page management and columnar execution, but these
-//! durable magic/version values are file compatibility contracts.
-
 use std::fmt;
 
-/// Magic bytes for database file identification: `RDDB`.
 pub const PAGE_FILE_MAGIC: [u8; 4] = [0x52, 0x44, 0x44, 0x42];
 
-/// The first version that reserves the in-file double-write buffer zone.
 pub const PAGE_DWB_ZONE_FILE_VERSION: u32 = 0x0001_0001;
-/// The first version with durable page-ownership recovery.
 pub const PAGE_OWNERSHIP_FILE_VERSION: u32 = 0x0001_0002;
-/// Checkpoint before-images must be restored before following published roots.
 pub const PAGE_CHECKPOINT_UNDO_FILE_VERSION: u32 = 0x0001_0003;
-/// Current database file version. The phase-3 DWB layout itself starts at
-/// 1.0.1; older readers reject this version before using the new contract.
 pub const PAGE_DISK_RESIDENCY_FILE_VERSION: u32 = 0x0001_0004;
-/// Generation-bound secondary trees participate in catalog ownership/reclamation.
-/// Older readers must reject the file before recovering or recycling pages.
 pub const PAGE_SECONDARY_INDEX_FILE_VERSION: u32 = 0x0001_0005;
-/// Legacy recovery output: identity high-water marks are unknown and every
-/// writer must refuse this file. Older readers reject the version outright.
 pub const PAGE_RECOVERY_READ_ONLY_FILE_VERSION: u32 = 0x0001_0006;
-/// Result-cache epoch fencing for resident paged stores.
 pub const PAGE_RESULT_CACHE_FILE_VERSION: u32 = 0x0001_0007;
-/// Result-cache epoch fencing for disk-resident paged stores.
 pub const PAGE_RESULT_CACHE_DISK_FILE_VERSION: u32 = 0x0001_0008;
-/// The first version whose superblock declares mandatory reader capabilities.
 pub const PAGE_REQUIRED_CAPABILITIES_FILE_VERSION: u32 = 0x0001_0009;
 pub const PAGE_FILE_VERSION: u32 = PAGE_REQUIRED_CAPABILITIES_FILE_VERSION;
 
-/// Native measured-temperature values may appear in entity payloads.
 pub const FILE_CAPABILITY_TEMPERATURE: u64 = 1 << 0;
-/// The file's published trees require a disk-resident writer.
 pub const FILE_CAPABILITY_DISK_RESIDENCY: u64 = 1 << 1;
-/// A copy-on-write catalog is independently sealed by both superblock copies.
 pub const FILE_CAPABILITY_CATALOG_ROOT: u64 = 1 << 2;
-/// Recovery output whose identity high-water marks are unknown cannot admit writers.
 pub const FILE_CAPABILITY_RECOVERY_READ_ONLY: u64 = 1 << 3;
-/// Published catalog roots carry independently sealed tree-image maps.
 pub const FILE_CAPABILITY_TREE_PROOFS: u64 = 1 << 4;
-/// Double-write frames require independent superblock publication authority.
 pub const FILE_CAPABILITY_DWB_PUBLICATION: u64 = 1 << 5;
-/// Native cron rules may appear in schema and entity payloads.
 pub const FILE_CAPABILITY_CRON: u64 = 1 << 6;
-/// Packed integer arrays and leaf-local reference vocabularies in paged records.
 pub const FILE_CAPABILITY_COMPACT_VALUES: u64 = 1 << 7;
-/// Schema constraints require a writer that enforces foreign keys.
 pub const FILE_CAPABILITY_FOREIGN_KEYS: u64 = 1 << 8;
-/// Entity values can share a compressed series block within their checkpoint leaf.
 pub const FILE_CAPABILITY_SEALED_SERIES: u64 = 1 << 9;
-/// Packed checkpoint blocks may carry timestamp bounds before their codec stream.
 pub const FILE_CAPABILITY_SEALED_TIME_BOUNDS: u64 = 1 << 10;
-// Freeze the old entry point's reader contract. An older engine may link a
-// newer compatible codec crate without implementing its new recovery rules.
 const FILE_CAPABILITIES_LEGACY_HEADER: u64 =
     FILE_CAPABILITY_TEMPERATURE | FILE_CAPABILITY_DISK_RESIDENCY;
-/// Capabilities understood by this reader. Unknown mandatory bits are fatal.
 pub const FILE_CAPABILITIES_SUPPORTED: u64 = FILE_CAPABILITY_TEMPERATURE
     | FILE_CAPABILITY_DISK_RESIDENCY
     | FILE_CAPABILITY_CATALOG_ROOT
@@ -70,23 +38,18 @@ pub const FILE_CAPABILITIES_SUPPORTED: u64 = FILE_CAPABILITY_TEMPERATURE
     | FILE_CAPABILITY_SEALED_SERIES
     | FILE_CAPABILITY_SEALED_TIME_BOUNDS;
 
-/// Whether a pre-capability format version implies disk residency.
-/// Capability-aware callers must use [`DatabaseHeader::requires_disk_residency`].
 pub fn page_format_is_disk_resident(version: u32) -> bool {
     (PAGE_DISK_RESIDENCY_FILE_VERSION..PAGE_REQUIRED_CAPABILITIES_FILE_VERSION).contains(&version)
         && version != PAGE_RESULT_CACHE_FILE_VERSION
 }
 
-/// Paged database page size.
 pub const PAGED_PAGE_SIZE: usize = 16_384;
 
-/// Paged database page-header size before the page-0 database header.
 pub const PAGED_PAGE_HEADER_SIZE: usize = 32;
 
 pub const PAGED_CELL_POINTER_SIZE: usize = 2;
 pub const PAGED_CELL_HEADER_SIZE: usize = 6;
 
-/// Raw persisted page header encoded at the start of every paged-store page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PagedPageHeader {
     pub page_type: u8,
@@ -189,10 +152,8 @@ pub fn set_paged_page_free_end(page: &mut [u8; PAGED_PAGE_SIZE], offset: u16) {
     write_u16(page, 6, offset).expect("paged page has header");
 }
 
-/// Byte offset of the 4-byte CRC32 checksum field in a paged page header.
 pub const PAGED_PAGE_CHECKSUM_OFFSET: usize = 28;
 
-/// Byte width of the CRC32 checksum field in a paged page header.
 pub const PAGED_PAGE_CHECKSUM_SIZE: usize = 4;
 
 pub fn paged_page_checksum(page: &[u8; PAGED_PAGE_SIZE]) -> u32 {
@@ -207,9 +168,6 @@ pub fn set_paged_page_checksum(page: &mut [u8; PAGED_PAGE_SIZE], checksum: u32) 
     write_u32(page, PAGED_PAGE_CHECKSUM_OFFSET, checksum).expect("paged page has header");
 }
 
-/// Return a 32-byte header copy with the checksum field zeroed alongside the
-/// borrowed page tail so callers can stream CRC32 verification without cloning
-/// the full 16 KiB page buffer (`M-15` Slice 0).
 #[inline]
 pub fn paged_page_checksum_parts(
     page: &[u8; PAGED_PAGE_SIZE],
@@ -318,14 +276,8 @@ pub fn write_paged_cell(
     true
 }
 
-/// Encryption marker embedded in page 0 when page encryption is enabled.
 pub const PAGED_ENCRYPTION_MARKER: [u8; 4] = *b"RDBE";
 
-/// Current page-0 encryption marker offset.
-///
-/// This preserves the existing on-disk placement. It overlaps the historical
-/// physical-header region, so callers must preserve page-0 bytes around normal
-/// header writes.
 pub const PAGED_ENCRYPTION_MARKER_OFFSET: usize = PAGED_PAGE_HEADER_SIZE + 32;
 
 pub const PAGED_ENCRYPTION_SALT_SIZE: usize = 32;
@@ -418,13 +370,9 @@ const DB_CHECKPOINT_IN_PROGRESS_OFFSET: usize = PAGED_PAGE_HEADER_SIZE + 192;
 const DB_CHECKPOINT_TARGET_LSN_OFFSET: usize = PAGED_PAGE_HEADER_SIZE + 193;
 const DB_REQUIRED_CAPABILITIES_OFFSET: usize = PAGED_PAGE_HEADER_SIZE + 208;
 const DB_HEADER_MIN_LEN: usize = DB_REQUIRED_CAPABILITIES_OFFSET + 8;
-// Keep the legacy encryption envelope (bytes 64..160) and all existing fields intact.
 const DB_MANIFEST_REFERENCE_OFFSET: usize = 256;
 const DB_MANIFEST_REFERENCE_END: usize = DB_MANIFEST_REFERENCE_OFFSET + 36;
 const _: () = assert!(DB_MANIFEST_REFERENCE_END < PAGED_SUPERBLOCK_TRAILER_OFFSET);
-// Maintained by protected page I/O, under the superblock publication lock.
-// Ordinary DatabaseHeader encoding preserves this extension from the newest
-// slot instead of copying stale publication state from the header cache.
 const DB_DWB_PUBLICATION_OFFSET: usize = 296;
 const DB_DWB_PUBLICATION_END: usize = DB_DWB_PUBLICATION_OFFSET + 40;
 const _: () = assert!(DB_MANIFEST_REFERENCE_END <= DB_DWB_PUBLICATION_OFFSET);
@@ -438,7 +386,6 @@ pub enum DwbPhase {
     Consumed = 3,
 }
 
-/// Authority over the complete raw frame, including encrypted page images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DwbPublication {
     pub phase: DwbPhase,
@@ -499,7 +446,6 @@ pub fn set_database_header_dwb_publication(
     Ok(())
 }
 
-/// Double-write-buffer file magic: `RDDW`.
 pub const DWB_MAGIC: [u8; 4] = [0x52, 0x44, 0x44, 0x57];
 pub const PAGED_DWB_HEADER_SIZE: usize = 12;
 pub const PAGED_DWB_ENTRY_HEADER_SIZE: usize = 4;
@@ -620,25 +566,18 @@ fn crc32(data: &[u8]) -> u32 {
     crc32fast::hash(data)
 }
 
-/// `b"RDCC"` — RedDB Columnar Chunk. Opens and closes every column block.
 pub const COLUMN_BLOCK_MAGIC: [u8; 4] = *b"RDCC";
 
-/// Column block on-disk format version.
 pub const COLUMN_BLOCK_VERSION_V1: u16 = 1;
 
-/// Reusable segment-level bloom frame v2 magic.
 pub const BLOOM_SEGMENT_V2_MAGIC: u8 = 0xC0;
 
-/// Legacy vector B-tree on-disk page format.
 pub const VECTOR_BTREE_FORMAT_VERSION_V1: u16 = 1;
 
-/// Current vector B-tree on-disk page format.
 pub const VECTOR_BTREE_FORMAT_VERSION_V2: u16 = 2;
 
-/// Vector B-tree format stamped into freshly-written page headers.
 pub const VECTOR_BTREE_FORMAT_VERSION: u16 = VECTOR_BTREE_FORMAT_VERSION_V2;
 
-/// Database file header information persisted in page 0 after the page header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseHeader {
     pub version: u32,
@@ -649,7 +588,6 @@ pub struct DatabaseHeader {
     pub checkpoint_lsn: u64,
     pub checkpoint_in_progress: bool,
     pub checkpoint_target_lsn: u64,
-    /// Monotonic set of byte-level features required to decode this file.
     pub required_capabilities: u64,
     pub physical: PhysicalFileHeader,
 }
@@ -660,12 +598,6 @@ impl DatabaseHeader {
             || self.required_capabilities & FILE_CAPABILITY_RECOVERY_READ_ONLY != 0
     }
 
-    /// Whether the file requires a writer that participates in the bounded
-    /// disk-residency protocol.
-    ///
-    /// Versions before the capability bitmap encoded that requirement in the
-    /// monotonically increasing version number. Newer files declare it as an
-    /// independent capability so unrelated codecs can evolve the format.
     pub fn requires_disk_residency(&self) -> bool {
         if self.version < PAGE_REQUIRED_CAPABILITIES_FILE_VERSION {
             page_format_is_disk_resident(self.version)
@@ -678,7 +610,6 @@ impl DatabaseHeader {
 impl Default for DatabaseHeader {
     fn default() -> Self {
         Self {
-            // Prepared disk residency is an explicit host opt-in.
             version: PAGE_CHECKPOINT_UNDO_FILE_VERSION,
             page_size: PAGED_PAGE_SIZE as u32,
             page_count: 1,
@@ -693,10 +624,6 @@ impl Default for DatabaseHeader {
     }
 }
 
-/// Minimal physical state mirrored into page 0 for paged databases.
-///
-/// The pager owns when this is read and written, but the field layout is a
-/// durable file compatibility contract.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PhysicalFileHeader {
     pub format_version: u32,
@@ -763,8 +690,6 @@ impl fmt::Display for DatabaseHeaderError {
 
 impl std::error::Error for DatabaseHeaderError {}
 
-/// Errors in the independently published catalog and recovery extensions.
-/// Keeping these separate preserves exhaustive matches on `DatabaseHeaderError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HeaderPublicationError {
@@ -866,9 +791,6 @@ pub fn set_database_header_manifest_reference(
     Ok(())
 }
 
-/// Digest over the catalog root and all continuation pages. The zero reference
-/// retains the legacy fixed page-1 bootstrap catalog. Storage owners validate
-/// this extension before recovery can modify the file.
 pub fn database_header_manifest_reference(
     page: &[u8],
 ) -> Result<crate::page_proof::PageReference, HeaderPublicationError> {
@@ -887,14 +809,10 @@ pub fn database_header_page_size(page: &[u8]) -> Result<u32, DatabaseHeaderError
     read_u32(page, DB_PAGE_SIZE_OFFSET)
 }
 
-/// Decode the legacy header contract. Engines implementing publication-aware
-/// recovery must explicitly opt into [`decode_published_database_header`].
 pub fn decode_database_header(page: &[u8]) -> Result<DatabaseHeader, DatabaseHeaderError> {
     decode_database_header_fields(page, FILE_CAPABILITIES_LEGACY_HEADER)
 }
 
-/// Validate the ordinary header and its required catalog/recovery publications.
-/// Only storage owners that implement those protocols should use this entry point.
 pub fn decode_published_database_header(
     page: &[u8],
 ) -> Result<DatabaseHeader, HeaderPublicationError> {
@@ -1108,65 +1026,35 @@ pub fn encode_database_header(
         DB_REQUIRED_CAPABILITIES_OFFSET,
         header.required_capabilities,
     )?;
-    // Independently published catalog and DWB authority carry forward from the
-    // newest slot; an ordinary header update must not replace either extension.
     Ok(())
 }
 
-// ── Paged superblock zone (ADR 0038 §2 phase 1) ─────────────────────────
-//
-// The first two sectors of a paged `.rdb` are the superblock zone: a
-// ping-pong pair of fixed-size slots. Each slot holds the page-0 image (page
-// header + database header + encryption header) followed by a trailer that
-// carries the slot's copy index, generation counter and CRC.
-//
-// An update always writes the *older* slot and fsyncs before it becomes the
-// newest valid copy, so a crash mid-write can only ever damage the copy that
-// was already stale. `select_paged_superblock` picks the highest generation
-// whose CRC verifies; both invalid means the store does not open.
-//
-// The zone lives inside page 0's 16 KiB, whose tail was unused. Page 0 is
-// therefore no longer a checksummed `Page` — the slot CRCs are its integrity
-// contract.
-
-/// Bytes per superblock slot. Sector-aligned so one slot write never touches
-/// its sibling.
 pub const PAGED_SUPERBLOCK_SLOT_SIZE: usize = 4096;
 
-/// The ping-pong pair.
 pub const PAGED_SUPERBLOCK_SLOT_COUNT: usize = 2;
 
-/// Total bytes reserved for the superblock zone at the head of the file.
 pub const PAGED_SUPERBLOCK_ZONE_SIZE: usize =
     PAGED_SUPERBLOCK_SLOT_SIZE * PAGED_SUPERBLOCK_SLOT_COUNT;
 
 const PAGED_SUPERBLOCK_MAGIC: [u8; 8] = *b"RDBPSBK1";
 const PAGED_SUPERBLOCK_SLOT_VERSION: u32 = 1;
 
-/// Offset of the trailer within a slot: magic(8) ‖ version(4) ‖ copy(4) ‖
-/// generation(8) ‖ crc(4) ‖ reserved(4). Everything before it is the page-0
-/// image, which is why the offline migration tool can strip the trailer to
-/// recover the sidecar-era page 0 byte for byte.
 pub const PAGED_SUPERBLOCK_TRAILER_OFFSET: usize = PAGED_SUPERBLOCK_SLOT_SIZE - 32;
 const PAGED_SUPERBLOCK_VERSION_OFFSET: usize = PAGED_SUPERBLOCK_TRAILER_OFFSET + 8;
 const PAGED_SUPERBLOCK_COPY_OFFSET: usize = PAGED_SUPERBLOCK_TRAILER_OFFSET + 12;
 const PAGED_SUPERBLOCK_GENERATION_OFFSET: usize = PAGED_SUPERBLOCK_TRAILER_OFFSET + 16;
 const PAGED_SUPERBLOCK_CRC_OFFSET: usize = PAGED_SUPERBLOCK_TRAILER_OFFSET + 24;
 
-/// The newest valid copy found in a superblock zone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PagedSuperblockSelection {
     pub copy_index: usize,
     pub generation: u64,
 }
 
-/// Byte offset of `copy_index`'s slot from the start of the file.
 pub fn paged_superblock_slot_offset(copy_index: usize) -> u64 {
     (copy_index % PAGED_SUPERBLOCK_SLOT_COUNT) as u64 * PAGED_SUPERBLOCK_SLOT_SIZE as u64
 }
 
-/// The copy a fresh update must target: always the one that is *not* newest,
-/// so the newest durable copy survives a crash during the write.
 pub fn paged_superblock_next_copy(newest: Option<PagedSuperblockSelection>) -> usize {
     match newest {
         Some(selection) => (selection.copy_index + 1) % PAGED_SUPERBLOCK_SLOT_COUNT,
@@ -1174,8 +1062,6 @@ pub fn paged_superblock_next_copy(newest: Option<PagedSuperblockSelection>) -> u
     }
 }
 
-/// Stamp `slot`'s trailer (copy index, generation) and seal it with a CRC over
-/// everything that precedes the checksum field.
 pub fn seal_paged_superblock_slot(
     slot: &mut [u8],
     copy_index: usize,
@@ -1197,12 +1083,9 @@ pub fn seal_paged_superblock_slot(
     write_u64(slot, PAGED_SUPERBLOCK_GENERATION_OFFSET, generation)?;
     let crc = paged_superblock_crc(&slot[..PAGED_SUPERBLOCK_CRC_OFFSET]);
     write_u32(slot, PAGED_SUPERBLOCK_CRC_OFFSET, crc)?;
-    // The 4 trailing reserved bytes stay zero.
     write_u32(slot, PAGED_SUPERBLOCK_CRC_OFFSET + 4, 0)
 }
 
-/// Decode `slot`'s generation, or `None` when the slot was never written, is
-/// torn, carries a foreign copy index, or fails its CRC.
 pub fn paged_superblock_slot_generation(slot: &[u8], copy_index: usize) -> Option<u64> {
     if slot.len() < PAGED_SUPERBLOCK_SLOT_SIZE {
         return None;
@@ -1215,8 +1098,6 @@ pub fn paged_superblock_slot_generation(slot: &[u8], copy_index: usize) -> Optio
     if read_u32(slot, PAGED_SUPERBLOCK_VERSION_OFFSET).ok()? != PAGED_SUPERBLOCK_SLOT_VERSION {
         return None;
     }
-    // A slot that names a different copy is a misdirected write, not a
-    // legitimately older generation.
     if read_u32(slot, PAGED_SUPERBLOCK_COPY_OFFSET).ok()? != u32::try_from(copy_index).ok()? {
         return None;
     }
@@ -1227,8 +1108,6 @@ pub fn paged_superblock_slot_generation(slot: &[u8], copy_index: usize) -> Optio
     read_u64(slot, PAGED_SUPERBLOCK_GENERATION_OFFSET).ok()
 }
 
-/// Pick the newest valid copy in a full superblock zone. `None` means both
-/// copies are invalid: the caller must refuse to open the store.
 pub fn select_paged_superblock(zone: &[u8]) -> Option<PagedSuperblockSelection> {
     (0..PAGED_SUPERBLOCK_SLOT_COUNT)
         .filter_map(|copy_index| {
@@ -1319,10 +1198,7 @@ mod tests {
     fn superblock_zone_fits_two_sector_aligned_slots_before_page_one() {
         assert_eq!(PAGED_SUPERBLOCK_SLOT_SIZE, 4096);
         assert_eq!(PAGED_SUPERBLOCK_ZONE_SIZE, 8192);
-        // Both slots live inside page 0, so page 1 is never touched by a
-        // superblock update.
         assert!(PAGED_SUPERBLOCK_ZONE_SIZE <= PAGED_PAGE_SIZE);
-        // The database header must not overrun into the slot trailer.
         assert!(DB_HEADER_MIN_LEN < PAGED_SUPERBLOCK_TRAILER_OFFSET);
         assert_eq!(paged_superblock_slot_offset(0), 0);
         assert_eq!(paged_superblock_slot_offset(1), 4096);
@@ -1351,8 +1227,6 @@ mod tests {
                 generation: 5
             })
         );
-
-        // Tear the newer copy: open falls back to the older intact one.
         let mut torn = zone.clone();
         torn[PAGED_SUPERBLOCK_SLOT_SIZE + 64] ^= 0xFF;
         assert_eq!(
@@ -1366,7 +1240,6 @@ mod tests {
 
     #[test]
     fn a_misdirected_slot_copy_is_rejected_not_read_as_an_older_generation() {
-        // Slot 0's bytes written at slot 1's offset: right data, wrong place.
         let zone = sealed_zone(Some(9), None);
         let (slot_zero, _) = zone.split_at(PAGED_SUPERBLOCK_SLOT_SIZE);
         assert_eq!(paged_superblock_slot_generation(slot_zero, 1), None);

@@ -1,13 +1,3 @@
-//! Foundation for `KIND blockchain` collections (issue #523).
-//!
-//! Persists kind in `red.config`, exposes the reserved-column set used by
-//! every block row, scans the collection to derive the current chain tip,
-//! and wraps the hash helpers from [`crate::storage::blockchain`].
-//!
-//! This iteration does NOT validate user-supplied prev_hash/height on INSERT
-//! (the engine computes them) and does NOT enforce conflict-retry semantics
-//! — those land alongside chain-tip RPC and `verify_chain` in a later slice.
-
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::storage::blockchain::{
@@ -17,7 +7,6 @@ use crate::storage::unified::{EntityData, RowData, SegmentManager, UnifiedStore}
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
-/// Value stored under `collection.{name}.kind` for blockchain collections.
 pub const CHAIN_KIND_TAG: &str = "chain";
 
 pub const COL_BLOCK_HEIGHT: &str = "block_height";
@@ -25,16 +14,10 @@ pub const COL_PREV_HASH: &str = "prev_hash";
 pub const COL_TIMESTAMP: &str = "timestamp";
 pub const COL_HASH: &str = "hash";
 
-/// Reserved column names auto-filled by the engine; user INSERTs that supply
-/// them are silently overwritten so the chain remains engine-controlled.
 pub const RESERVED_COLUMNS: &[&str] = &[COL_BLOCK_HEIGHT, COL_PREV_HASH, COL_TIMESTAMP, COL_HASH];
 
-/// Chain tip derived by scanning the collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainTip {
-    /// `block_height` of the highest block. `None` if the collection has no
-    /// rows yet (pre-genesis; callers should use [`GENESIS_PREV_HASH`] for
-    /// `prev_hash` and `0` for `block_height`).
     pub height: Option<u64>,
     pub hash: [u8; 32],
 }
@@ -47,7 +30,6 @@ impl ChainTip {
         }
     }
 
-    /// Returns `(prev_hash, next_height)` to use when appending a new block.
     pub fn next(&self) -> ([u8; 32], u64) {
         let next_height = self.height.map(|h| h + 1).unwrap_or(0);
         (self.hash, next_height)
@@ -58,7 +40,6 @@ fn kind_key(collection: &str) -> String {
     format!("collection.{collection}.kind")
 }
 
-/// Legacy best-effort adapter. Authoritative creation uses [`try_mark_as_chain`].
 pub fn mark_as_chain(store: &UnifiedStore, collection: &str) {
     let _ = try_mark_as_chain(store, collection);
 }
@@ -71,13 +52,10 @@ pub fn try_mark_as_chain(store: &UnifiedStore, collection: &str) -> RedDBResult<
     Ok(())
 }
 
-/// Compatibility probe fails closed; authoritative callers propagate errors.
 pub fn is_chain(store: &UnifiedStore, collection: &str) -> bool {
     try_is_chain(store, collection).unwrap_or(true)
 }
 
-/// Authoritative ADR 0087 probe: checks `CollectionContract::is_ledger()` first,
-/// falling back read-only to the legacy `red.config` marker for pre-ADR-0087 databases.
 pub fn try_is_chain_for_db(
     db: &crate::storage::unified::devx::RedDB,
     collection: &str,
@@ -90,7 +68,6 @@ pub fn try_is_chain_for_db(
     try_is_chain(&db.store(), collection)
 }
 
-/// Convenience wrapper for [`try_is_chain_for_db`] (fails closed on store errors).
 pub fn is_chain_for_db(db: &crate::storage::unified::devx::RedDB, collection: &str) -> bool {
     try_is_chain_for_db(db, collection).unwrap_or(true)
 }
@@ -105,8 +82,6 @@ pub fn try_is_chain(store: &UnifiedStore, collection: &str) -> RedDBResult<bool>
     }
 }
 
-/// Full chain tip including timestamp. Returned by `chain_tip_full` and
-/// `GET /collections/:name/chain-tip`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainTipFull {
     pub height: u64,
@@ -114,7 +89,6 @@ pub struct ChainTipFull {
     pub timestamp_ms: u64,
 }
 
-/// Legacy optional read. Authoritative append/HTTP paths use the fallible API.
 pub fn chain_tip_full(store: &UnifiedStore, collection: &str) -> Option<ChainTipFull> {
     try_chain_tip_full(store, collection).ok().flatten()
 }
@@ -140,7 +114,6 @@ pub fn try_chain_tip_full(
     Ok(best)
 }
 
-/// Legacy convenience adapter; creation uses [`try_chain_tip`].
 pub fn chain_tip(store: &UnifiedStore, collection: &str) -> ChainTip {
     try_chain_tip(store, collection).unwrap_or_else(|_| ChainTip::empty())
 }
@@ -222,9 +195,6 @@ fn hex32(bytes: &[u8; 32]) -> String {
     s
 }
 
-/// Build the `BlockchainConflict:<json>` error payload mapped to HTTP 409
-/// (#524). The JSON body carries the current tip so the caller can retry
-/// with the right `prev_hash` / `block_height`.
 pub fn chain_conflict_error(
     tip_height: u64,
     tip_hash: [u8; 32],
@@ -250,9 +220,6 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Canonicalize user-supplied fields for inclusion in the block hash. Sorted
-/// by key, `<key>=<plain_text>;` joined — stable across reorderings so the
-/// recomputed hash matches regardless of column order at INSERT-time.
 pub fn canonical_payload(fields: &[(String, Value)]) -> Vec<u8> {
     let mut pairs: Vec<(&str, String)> = fields
         .iter()
@@ -270,10 +237,6 @@ pub fn canonical_payload(fields: &[(String, Value)]) -> Vec<u8> {
     out
 }
 
-/// Build the reserved-column key/value pairs for a new block. Caller appends
-/// these to the row's `fields` AFTER stripping any user-supplied reserved
-/// columns. The returned `hash` is also returned so callers can advance the
-/// tip without recomputing.
 pub fn make_block_reserved_fields(
     prev_hash: [u8; 32],
     height: u64,
@@ -293,12 +256,6 @@ pub fn make_block_reserved_fields(
     (fields, hash)
 }
 
-/// Issue #525 — walk a chain collection in `block_height` order and rebuild the
-/// `Block` list expected by [`verify_chain`]. Genesis is identified by
-/// `block_height == 0`.  Returns `None` when the collection is absent or not a
-/// chain.  Reserved-column extraction and canonical payload encoding mirror
-/// what the engine writes at INSERT time — this is the alignment of the two
-/// encoders referenced in #524.
 pub fn collect_blocks(store: &UnifiedStore, collection: &str) -> Option<Vec<Block>> {
     try_collect_blocks(store, collection).ok().flatten()
 }
@@ -360,7 +317,6 @@ fn collect_blocks_from_store(
     Ok(Some(blocks))
 }
 
-/// Outcome of `POST /collections/:name/verify-chain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyChainOutcome {
     pub checked: u64,
@@ -368,8 +324,6 @@ pub struct VerifyChainOutcome {
     pub first_bad_height: Option<u64>,
 }
 
-/// Walk the chain end-to-end. Returns `(outcome, _)`.  Mismatches are detected
-/// via [`verify_chain`].  Callers persist the integrity flag on `ok == false`.
 pub fn verify_chain_outcome(store: &UnifiedStore, collection: &str) -> Option<VerifyChainOutcome> {
     try_verify_chain_outcome(store, collection).ok().flatten()
 }
@@ -420,7 +374,6 @@ fn integrity_key(collection: &str) -> String {
 const INTEGRITY_BROKEN: &str = "broken";
 const INTEGRITY_OK: &str = "ok";
 
-/// Legacy best-effort adapter; runtime verification uses the fallible API.
 pub fn persist_integrity_flag(store: &UnifiedStore, collection: &str, broken: bool) {
     let _ = try_persist_integrity_flag(store, collection, broken);
 }
@@ -462,8 +415,6 @@ pub fn try_is_integrity_broken_persisted(
     }
 }
 
-/// Convenience: produce the genesis row's full field list. Genesis carries
-/// an empty user payload — extra metadata is recorded in subsequent blocks.
 pub fn genesis_fields(timestamp_ms: u64) -> Vec<(String, Value)> {
     make_block_reserved_fields(GENESIS_PREV_HASH, 0, timestamp_ms, &[]).0
 }

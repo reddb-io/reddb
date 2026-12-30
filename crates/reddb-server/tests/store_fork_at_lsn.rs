@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn fork_lsn_is_an_actual_snapshot_boundary_not_a_historical_label() {
@@ -10,12 +13,8 @@ fn fork_lsn_is_an_actual_snapshot_boundary_not_a_historical_label() {
             .expect("profile"),
     )
     .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE items (id INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO items (id) VALUES (1)")
-        .expect("data");
+    runtime.exec("CREATE TABLE items (id INT)");
+    runtime.exec("INSERT INTO items (id) VALUES (1)");
     let current = runtime.cdc_current_lsn();
     assert!(current > 0);
     for lsn in [current - 1, current + 1] {
@@ -24,9 +23,7 @@ fn fork_lsn_is_an_actual_snapshot_boundary_not_a_historical_label() {
             .is_err());
     }
     assert!(runtime.list_store_forks().expect("listing").is_empty());
-    runtime
-        .execute_query(&format!("FORK STORE AS exact AT LSN {current}"))
-        .expect("current snapshot");
+    runtime.exec(&format!("FORK STORE AS exact AT LSN {current}"));
     assert_eq!(
         runtime.list_store_forks().expect("listing")[0].fork_lsn,
         current

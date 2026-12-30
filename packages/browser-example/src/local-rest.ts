@@ -5,7 +5,6 @@ export type LocalDB = Awaited<ReturnType<typeof openEmbedded>>
 type Reply = { status: number; headers: Record<string, string>; body: string }
 type Publication = { db: LocalDB; table: string; fields: string[] }
 
-// Per document, deliberately not stored in OPFS, the service worker or another tab.
 export const publication = writable<Publication | undefined>()
 export function stopRest() { publication.set(undefined) }
 
@@ -37,8 +36,6 @@ export function listenRest() {
   }
 }
 
-// An older cached worker could forward the request to the network. Require an
-// acknowledgement from this exact controller before sending any local data.
 async function controller() {
   const worker = navigator.serviceWorker?.controller
   if (!worker) throw new Error('The local service worker is not ready.')

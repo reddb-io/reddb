@@ -1,23 +1,12 @@
-//! Manual VACUUM / MVCC history reclamation.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::EntityKind;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn vacuum_message(rt: &RedDBRuntime, sql: &str) -> String {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     match result.result.records[0].get("message") {
         Some(Value::Text(message)) => message.to_string(),
         other => panic!("expected VACUUM message, got {other:?}"),
@@ -25,9 +14,7 @@ fn vacuum_message(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn selected_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records

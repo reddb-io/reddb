@@ -17,12 +17,10 @@ from urllib.error import URLError
 
 from api import  REST_PAGE_DEFAULTS, query, request
 
-
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 
 @contextlib.contextmanager
 def database(executable, port=0, meter=None, directory=None):
@@ -42,7 +40,6 @@ def database(executable, port=0, meter=None, directory=None):
                 "--bootstrap-preset", "production", "--bootstrap-admin", "demo_setup",
                 "--bootstrap-admin-password-file", str(secret),
                 "--bootstrap-cert-out", str(root / "unseal"), "--no-log-file"]
-        # Isolate the demo from operator credentials and deployment presets.
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("RED_", "REDDB_"))}
         if (root / "unseal").exists():
             env["REDDB_CERTIFICATE_FILE"] = str(root / "unseal")
@@ -73,9 +70,7 @@ def database(executable, port=0, meter=None, directory=None):
                     proc.kill()
                     proc.wait()
 
-
 def publish(sql, check=False):
-    # The public key and fields are application-owned. The bridge itself has no REST route.
     resources = {
         "forms": {"fields": ["id", "name"], "key": "id", "relations": {
             "leads": {"target": "leads", "local": "id", "foreign": "form_id"},
@@ -106,7 +101,6 @@ def publish(sql, check=False):
     payload = json.dumps(resources, separators=(",", ":")).replace("'", "''")
     sql(f"SET CONFIG rest.resources = '{payload}'")
 
-
 def seed(db, admin, check=False):
     forms = [("site", "Site", "acme"), ("expo", "Expo", "orbit")]
     def sql(statement, *params):
@@ -123,8 +117,6 @@ def seed(db, admin, check=False):
         "tags": "id TEXT PRIMARY KEY, label TEXT, org TEXT",
         "lead_tags": "lead_id TEXT NOT NULL, tag_id TEXT NOT NULL, org TEXT, UNIQUE (org, lead_id, tag_id)",
     }
-    # The two intake forms are fixed fixtures. Enforce their ownership in the
-    # collection schema so engine writes through any transport see the same rule.
     allowed_forms = [(key, org) for key, _, org in forms]
     if check:
         allowed_forms.append(("retired", "orbit"))
@@ -146,7 +138,6 @@ def seed(db, admin, check=False):
     sql("INSERT INTO tags (id,label,org) VALUES ('web','Web','acme')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','web','acme')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L99','partner','orbit')")
-    # These deliberately inconsistent links exercise RLS on both join hops.
     sql("INSERT INTO tags (id,label,org) VALUES ('internal','Internal','acme')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','internal','orbit')")
     sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','partner','acme')")
@@ -160,7 +151,6 @@ def seed(db, admin, check=False):
             ",".join(f"('L99','{label}','orbit')" for label in labels))
     sql("CREATE DOCUMENT notes")
     sql('INSERT INTO notes DOCUMENT VALUES ({"lead_id":"L42","title":"Demo requested","org":"acme"})')
-    # Same apparent application key on a document outside Acme exercises destination RLS.
     sql('INSERT INTO notes DOCUMENT VALUES ({"lead_id":"L42","title":"Orbit only","org":"orbit"})')
     for name in [*definitions, "notes"]:
         sql(f"ALTER TABLE {name} ENABLE TENANCY ON (org)")
@@ -225,7 +215,6 @@ def seed(db, admin, check=False):
         sessions[f"{tenant}.{name}"] = reply["token"]
     return sessions
 
-
 def main():
     parser = argparse.ArgumentParser(description="Local REST collections lab")
     parser.add_argument("--red", default="red", help="Path to the RedDB executable")
@@ -274,7 +263,6 @@ def main():
             webbrowser.open(playground)
         while True:
             time.sleep(60)
-
 
 if __name__ == "__main__":
     try:

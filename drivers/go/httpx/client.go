@@ -1,6 +1,3 @@
-// Package httpx is the HTTP / HTTPS transport for the RedDB Go driver. It
-// mirrors drivers/js/src/http.js so the REST surface is identical across
-// languages.
 package httpx
 
 import (
@@ -17,25 +14,17 @@ import (
 	"time"
 )
 
-// Options configures a Client.
 type Options struct {
 	BaseURL string
 	Token   string
-	// Timeout applied to every request. Defaults to 30s when zero.
 	Timeout time.Duration
-	// RootCAs trust store. nil = system roots.
 	RootCAs *x509.CertPool
-	// Certificates for mTLS.
 	Certificates []tls.Certificate
-	// InsecureSkipVerify disables TLS cert verification (dev).
 	InsecureSkipVerify bool
-	// UserAgent override. Defaults to "reddb-go/0.1".
 	UserAgent string
-	// ReadOnly sends `X-RedDB-Read-Only: true` on every HTTP request.
 	ReadOnly bool
 }
 
-// Client is the HTTP transport.
 type Client struct {
 	base      string
 	token     string
@@ -44,8 +33,6 @@ type Client struct {
 	readOnly  bool
 }
 
-// ResponseError preserves the server's machine-readable refusal contract.
-// RetryAfter is zero when the server did not provide a numeric delay.
 type ResponseError struct {
 	Status     int
 	Code       string
@@ -61,7 +48,6 @@ func (e *ResponseError) Error() string {
 	return fmt.Sprintf("httpx: %d: %s", e.Status, e.Message)
 }
 
-// NewClient builds a configured *Client; it does not perform any I/O.
 func NewClient(opts Options) (*Client, error) {
 	if opts.BaseURL == "" {
 		return nil, fmt.Errorf("httpx: BaseURL required")
@@ -77,8 +63,6 @@ func NewClient(opts Options) (*Client, error) {
 	}
 	transport := &http.Transport{
 		TLSClientConfig: tlsConfig,
-		// A custom Transport otherwise disables Go's automatic HTTP/2 attempt.
-		// Keep HTTP/1.1 fallback for clear-text and non-h2 TLS peers.
 		ForceAttemptHTTP2: true,
 	}
 	ua := opts.UserAgent
@@ -94,20 +78,15 @@ func NewClient(opts Options) (*Client, error) {
 	}, nil
 }
 
-// SetToken updates the bearer token used in subsequent requests.
 func (c *Client) SetToken(t string) { c.token = t }
 
-// Token returns the currently configured bearer token.
 func (c *Client) Token() string { return c.token }
 
-// LoginResult is the body returned by /auth/login.
 type LoginResult struct {
 	Token string         `json:"token"`
 	Body  map[string]any `json:"-"`
 }
 
-// Login exchanges username + password for a bearer token, stores it, and
-// returns the parsed envelope.
 func (c *Client) Login(ctx context.Context, username, password string) (*LoginResult, error) {
 	body, _ := json.Marshal(map[string]any{
 		"username": username,
@@ -132,7 +111,6 @@ func (c *Client) Login(ctx context.Context, username, password string) (*LoginRe
 	return out, nil
 }
 
-// Health hits /admin/health (or /health for older builds — we try both).
 func (c *Client) Health(ctx context.Context) (any, error) {
 	for _, path := range []string{"/admin/health", "/health"} {
 		resp, err := c.do(ctx, http.MethodGet, path, nil)
@@ -148,14 +126,6 @@ func (c *Client) Health(ctx context.Context) (any, error) {
 	return nil, fmt.Errorf("httpx: no health endpoint responded")
 }
 
-// Query sends a SQL string. Returns the parsed envelope (`{records: [...]}` or
-// the engine's wrapper).
-//
-// When `params` is non-empty the request body grows a typed `params` array
-// per ADR 0011 — positional `$N` bind values. Type mapping mirrors
-// `redwire.EncodeValue`'s native-Go table (see `paramToJSON` for the JSON
-// envelopes used for non-JSON-native types: `{"$bytes":…}`, `{"$ts":…}`,
-// `{"$uuid":…}`).
 func (c *Client) Query(ctx context.Context, sql string, params ...any) (any, error) {
 	req := map[string]any{"query": sql}
 	if len(params) > 0 {
@@ -177,9 +147,6 @@ func (c *Client) Query(ctx context.Context, sql string, params ...any) (any, err
 	return parseEnvelope(resp)
 }
 
-// Insert posts a single row to the engine via the same /query endpoint shape
-// the JS driver uses. We hit /collections/:name/rows which the engine routes
-// to its insert handler.
 func (c *Client) Insert(ctx context.Context, collection string, payload any) (any, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -194,7 +161,6 @@ func (c *Client) Insert(ctx context.Context, collection string, payload any) (an
 	return parseEnvelope(resp)
 }
 
-// BulkInsert delivers a batch of rows.
 func (c *Client) BulkInsert(ctx context.Context, collection string, payloads []any) (any, error) {
 	body, err := json.Marshal(map[string]any{"rows": payloads})
 	if err != nil {
@@ -209,7 +175,6 @@ func (c *Client) BulkInsert(ctx context.Context, collection string, payloads []a
 	return parseEnvelope(resp)
 }
 
-// Scan posts an ad-hoc scan request and returns the parsed envelope.
 func (c *Client) Scan(ctx context.Context, params map[string]any) (any, error) {
 	body, err := json.Marshal(params)
 	if err != nil {
@@ -222,7 +187,6 @@ func (c *Client) Scan(ctx context.Context, params map[string]any) (any, error) {
 	return parseEnvelope(resp)
 }
 
-// Get fetches one record by id.
 func (c *Client) Get(ctx context.Context, collection, id string) (any, error) {
 	resp, err := c.do(ctx, http.MethodGet,
 		fmt.Sprintf("/collections/%s/%s",
@@ -234,8 +198,6 @@ func (c *Client) Get(ctx context.Context, collection, id string) (any, error) {
 	return parseEnvelope(resp)
 }
 
-// Delete removes one record by id and returns the affected count (when the
-// engine supplies it).
 func (c *Client) Delete(ctx context.Context, collection, id string) (any, error) {
 	resp, err := c.do(ctx, http.MethodDelete,
 		fmt.Sprintf("/collections/%s/%s",
@@ -247,14 +209,10 @@ func (c *Client) Delete(ctx context.Context, collection, id string) (any, error)
 	return parseEnvelope(resp)
 }
 
-// Close releases resources. The HTTP client is stateless, but we expose the
-// method so callers can use httpx.Client behind an io.Closer interface.
 func (c *Client) Close() error {
 	c.httpc.CloseIdleConnections()
 	return nil
 }
-
-// --- internals -------------------------------------------------------
 
 func (c *Client) Topology(ctx context.Context, protocol string) (any, error) {
 	response, err := c.do(ctx, "GET", "/v1/topology?transport="+url.QueryEscape(protocol), nil)
@@ -264,8 +222,6 @@ func (c *Client) Topology(ctx context.Context, protocol string) (any, error) {
 	return parseEnvelope(response)
 }
 
-// ClusterTopology fetches sharded cluster topology from GET /cluster/topology.
-// Returns (nil, nil) when the endpoint responds 404.
 func (c *Client) ClusterTopology(ctx context.Context) (map[string]any, error) {
 	response, err := c.do(ctx, http.MethodGet, "/cluster/topology", nil)
 	if err != nil {
@@ -361,7 +317,6 @@ func parseEnvelope(resp *http.Response) (any, error) {
 			Body:       body,
 		}
 	}
-	// RedDB envelope: { ok, result, error? }. Unwrap when present.
 	if obj, ok := body.(map[string]any); ok {
 		if okVal, present := obj["ok"]; present {
 			if b, _ := okVal.(bool); !b {

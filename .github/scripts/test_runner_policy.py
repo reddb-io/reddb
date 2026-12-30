@@ -20,8 +20,15 @@ from stage_nano import stage
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
-
 class RunnerPolicy(unittest.TestCase):
+    def test_release_builds_only_save_rust_caches_on_main(self):
+        for job in ('build', 'build-static', 'build-addon', 'verify-cargo-packages'):
+            with self.subTest(job=job):
+                cache, = (step for step in RELEASE['jobs'][job]['steps']
+                          if step.get('uses', '').startswith('Swatinem/rust-cache@'))
+                self.assertEqual(cache['with'].get('save-if'), "${{ github.ref == 'refs/heads/main' }}")
+                self.assertNotIn('github.ref', cache.get('if', ''))
+
     def test_nightly_clippy_precedes_native_and_feature_tests(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         steps = ci['jobs']['quality']['steps']
@@ -221,6 +228,21 @@ for (const trial of ['true', 'false']) {
 }
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
+
+    def test_trial_checks_both_server_copies_around_stripping(self):
+        steps = RELEASE['jobs']['build']['steps']
+        names = [step.get('name') for step in steps]
+        before = names.index('Check trial server before stripping')
+        after = names.index('Check packaged trial server')
+        self.assertLess(names.index('Build'), before)
+        self.assertLess(before, names.index('Strip (Linux native)'))
+        self.assertLess(names.index('Package assets'), after)
+        self.assertLess(after, names.index('Smoke test'))
+        for step in (steps[before], steps[after]):
+            self.assertEqual(step['if'], "runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'")
+            self.assertIn('cmp ', step['run'])
+            self.assertIn('readelf ', step['run'])
+            self.assertIn(' version', step['run'])
 
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):
         job = RELEASE['jobs']['build-static']
@@ -642,7 +664,6 @@ npm() {
             page = root / 'dist/docs/index.html'
             self.assertEqual(page.read_text(), 'release site')
             page.unlink()
-            # A delayed release retry must not overwrite newer docs from main.
             result = prepare('v1.2.3', sha='newer-main')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
@@ -678,7 +699,6 @@ npm() {
             self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
             self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
 
-            # The first published firmware (1.57.1) used the shared SHA256SUMS.
             dest = root / 'dist/docs/guide/nano-esp32'
             dest.mkdir(parents=True)
             (dest / 'index.html').touch()
@@ -748,7 +768,6 @@ npm() {
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])
         self.assertIn('publish-js-client', jobs['publish-bun-client']['needs'])
-
 
 if __name__ == '__main__':
     unittest.main()

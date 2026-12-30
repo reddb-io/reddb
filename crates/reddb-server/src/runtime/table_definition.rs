@@ -1,5 +1,3 @@
-//! The SQL that creates a table again, for `SHOW CREATE TABLE` and `red dump`.
-
 use super::index_store::{IndexMethodKind, RegisteredIndex};
 use super::*;
 use crate::catalog::{CollectionModel, SchemaMode};
@@ -7,18 +5,13 @@ use crate::physical::{CollectionContract, DeclaredColumnContract};
 use reddb_rql::renderer::render_identifier;
 use reddb_types::{ConstraintType, DataType, SqlTypeName, TypeModifier};
 
-/// Statements in the order in which they have to run, without a final `;`.
-/// A table that no one declared has no statement that creates it.
 #[derive(Debug, Default)]
 pub struct TableDefinition {
     pub statements: Vec<String>,
-    /// Settings of this table that no statement above creates.
     pub left_out: Vec<String>,
 }
 
 impl RedDBRuntime {
-    /// Without `protections`, masks, tenancy and row policies are missing, and
-    /// so is every hint that the table has some.
     pub(crate) fn table_definition(
         &self,
         contract: &CollectionContract,
@@ -50,9 +43,6 @@ impl RedDBRuntime {
             .hypertables()
             .get(table)
             .filter(|_| contract.declared_model == CollectionModel::TABLE);
-
-        // Documents, key-value collections and hypertables get their columns
-        // with ALTER TABLE.
         let is_table = hypertable.is_none()
             && !matches!(
                 contract.declared_model,
@@ -121,7 +111,6 @@ impl RedDBRuntime {
                         .map(|column| format!("ALTER TABLE {name} ADD COLUMN {column}")),
                 );
             }
-            // Hypertables and streams are append-only from creation.
             if contract.append_only
                 != (hypertable.is_some() || contract.declared_model == CollectionModel::Stream)
             {
@@ -154,7 +143,6 @@ impl RedDBRuntime {
         }
 
         let mut indexes = self.index_store_ref().list_indices(table);
-        // The table creates these itself, `idx_id` with its first row.
         indexes.retain(|index| {
             index.name != format!("__pk_idx_{table}")
                 && index.name != format!("__tenant_idx_{table}")
@@ -182,9 +170,6 @@ impl RedDBRuntime {
             );
             return Ok(definition);
         }
-
-        // Tenancy turns row level security on by itself. This marker is what a
-        // person or a policy adds to it.
         if self.is_rls_enabled(table) && self.inner.rls_requires_policy.read().contains(table) {
             statements.push(format!("ALTER TABLE {name} ENABLE ROW LEVEL SECURITY"));
         }
@@ -231,12 +216,9 @@ impl RedDBRuntime {
 }
 
 impl TableDefinition {
-    /// One script. What it leaves out stands in a comment at the start.
     pub(crate) fn to_script(&self) -> String {
         let mut script = String::new();
         if !self.left_out.is_empty() {
-            // A line break or a semicolon in a name would end the comment, or
-            // split it for a client that runs one statement at a time.
             let left_out = self.left_out.join(", ").replace(['\n', '\r', ';'], " ");
             script.push_str(&format!("-- Not included: {left_out}\n"));
         }
@@ -246,13 +228,11 @@ impl TableDefinition {
     }
 }
 
-/// `TTL` is the lifetime of a block of rows, `RETENTION` that of one row.
 fn create_hypertable(
     name: &str,
     spec: &crate::storage::timeseries::HypertableSpec,
     contract: &CollectionContract,
 ) -> String {
-    // No unit of a duration is shorter than a millisecond.
     let ms = |ns: u64| ns / 1_000_000;
     let mut create = format!(
         "CREATE HYPERTABLE {name} TIME_COLUMN {} CHUNK_INTERVAL '{}ms'",
@@ -265,14 +245,12 @@ fn create_hypertable(
     if let Some(ttl_ns) = spec.default_ttl_ns {
         create.push_str(&format!(" TTL '{}ms'", ms(ttl_ns)));
     }
-    // 0 would let every restored row expire at once.
     if let Some(retention_ms) = contract.default_ttl_ms.filter(|ms| *ms > 0) {
         create.push_str(&format!(" RETENTION {retention_ms} ms"));
     }
     create
 }
 
-/// A string literal. The lexer reads a backslash as an escape.
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 }
@@ -289,7 +267,6 @@ fn table_elements(contract: &CollectionContract, protections: bool) -> Vec<Strin
     let mut elements: Vec<String> = contract
         .declared_columns
         .iter()
-        // `timestamps = true` adds these two.
         .filter(|column| {
             !contract.timestamps_enabled
                 || !matches!(column.name.as_str(), "created_at" | "updated_at")
@@ -441,8 +418,6 @@ fn sql_type(sql_type: &SqlTypeName) -> String {
     format!("{}({})", sql_type.base_name(), modifiers.join(","))
 }
 
-/// The catalog keeps a default as text. A literal without quotes is only right
-/// where the parser makes the same text of it again.
 fn column_default(
     column: &DeclaredColumnContract,
     default: &str,
@@ -512,7 +487,6 @@ fn table_options(
         options.push(format!("durability = {}", quote(durability)));
     }
     if let Some(column) = tenant_column {
-        // This form keeps a path as it is, whatever its parts are called.
         options.push(format!("tenant_by = {}", quote(column)));
     }
     options

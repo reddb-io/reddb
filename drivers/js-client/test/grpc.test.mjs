@@ -149,7 +149,6 @@ test(
       assert.equal(await limits.incr(key, { by: 2, expireMs: 60_000 }), 9007199254740993n)
 
       await db.insert('js_grpc_calls', { id: 1, name: 'Ada' })
-      // The form that earlier versions of the client needed.
       await db.insert('js_grpc_calls', { fields: { id: 2, name: 'Grace' } })
       const more = await db.bulkInsert('js_grpc_calls', [{ id: 3, name: 'Linus' }, { id: 4, name: 'Joan' }])
       assert.equal(more.affected, 2)

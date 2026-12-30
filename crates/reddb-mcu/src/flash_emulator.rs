@@ -1,5 +1,3 @@
-//! Host-side flash behavior model behind the ordinary `VfsFile` boundary.
-//! It models capacity and wear; it is not a CPU or filesystem emulator.
 use crate::{BoardProfile, VfsFile};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -110,10 +108,6 @@ impl FlashEmulatorFile {
         Ok(state.stats())
     }
 
-    /// Discard writes after the last sync and retain cumulative wear counters.
-    ///
-    /// This is a host-model restart. A real adapter must additionally prove
-    /// controller and filesystem behavior under power loss.
     pub fn power_cycle(mut self) -> io::Result<Self> {
         {
             let mut state = self.lock()?;

@@ -1,29 +1,19 @@
-//! Sharded per-range causal frontier bookmark contract (`rbm2`, ADR 0046 / ADR 0089 Step 6).
-//!
-//! Single-node `rbm1` bookmarks carry one `(term, commit_lsn)` pair, which cannot
-//! express read-your-writes causality across sharded ranges owned by independent
-//! writers. `rbm2` carries a bounded, canonically sorted frontier of
-//! `(collection_hash, range_id, ownership_epoch, range_lsn)` entries alongside the
-//! observed `catalog_version`.
-//!
-//! This module is the sole protocol authority for `rbm2` string and binary codecs.
-
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
-/// Wire prefix identifying an `rbm2` sharded range causal bookmark token.
 pub const RANGE_BOOKMARK_PREFIX: &str = "rbm2.";
 
-/// Maximum number of per-range entries permitted in a single causal bookmark
-/// (`STYLE.md` §7 bounded untrusted input cap).
 pub const RANGE_BOOKMARK_ENTRIES_MAX: usize = 64;
 
-/// 4-byte magic prefix for the deterministic little-endian binary codec.
 pub const RANGE_BOOKMARK_BINARY_MAGIC: [u8; 4] = *b"RBM2";
 
-/// Current version byte for the binary codec.
 pub const RANGE_BOOKMARK_BINARY_VERSION: u8 = 1;
+
+pub const RANGE_BOOKMARK_TOKEN_MAX_BYTES: usize = 4096;
+
+const LEGACY_BOOKMARK_PREFIX: &str = "rbm1.";
+const LEGACY_BOOKMARK_PAYLOAD_HEX_LEN: usize = 32;
 
 const CATALOG_VERSION_HEX_LEN: usize = 16;
 const RANGE_BOOKMARK_ENTRY_HEX_LEN: usize = 64;
@@ -32,12 +22,11 @@ const RANGE_BOOKMARK_ENTRY_BINARY_LEN: usize = 8 + 8 + 8 + 8;
 
 const _: () = assert!(RANGE_BOOKMARK_ENTRIES_MAX == 64);
 const _: () = assert!(RANGE_BOOKMARK_ENTRIES_MAX <= 255);
+const _: () = assert!(RANGE_BOOKMARK_TOKEN_MAX_BYTES == 4096);
 const _: () = assert!(RANGE_BOOKMARK_BINARY_HEADER_LEN == 15);
 const _: () = assert!(RANGE_BOOKMARK_ENTRY_BINARY_LEN == 32);
 const _: () = assert!(RANGE_BOOKMARK_ENTRY_HEX_LEN == RANGE_BOOKMARK_ENTRY_BINARY_LEN * 2);
 
-/// Canonical 8-byte collection identifier for `rbm2` entries: the first 8 bytes
-/// of `blake3::hash(collection.as_bytes())`.
 #[inline]
 pub fn collection_bookmark_hash(collection: &str) -> [u8; 8] {
     let digest = blake3::hash(collection.as_bytes());
@@ -46,7 +35,6 @@ pub fn collection_bookmark_hash(collection: &str) -> [u8; 8] {
         .expect("invariant: blake3 digest is 32 bytes")
 }
 
-/// One range's causal frontier inside a [`RangeCausalBookmark`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RangeBookmarkEntry {
     pub collection_hash: [u8; 8],
@@ -56,7 +44,6 @@ pub struct RangeBookmarkEntry {
 }
 
 impl RangeBookmarkEntry {
-    /// Construct an entry by hashing `collection` via [`collection_bookmark_hash`].
     pub fn for_collection(
         collection: &str,
         range_id: u64,
@@ -70,21 +57,16 @@ impl RangeBookmarkEntry {
             range_lsn,
         }
     }
-
-    /// Sorting and uniqueness identity `(collection_hash, range_id)`.
     #[inline]
     pub fn key(&self) -> ([u8; 8], u64) {
         (self.collection_hash, self.range_id)
     }
-
-    /// Monotonic causal position `(ownership_epoch, range_lsn)`.
     #[inline]
     pub fn position(&self) -> (u64, u64) {
         (self.ownership_epoch, self.range_lsn)
     }
 }
 
-/// Validation and decode errors for [`RangeCausalBookmark`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangeBookmarkError {
     EmptyEntries,
@@ -114,6 +96,16 @@ pub enum RangeBookmarkError {
     UnsupportedBinaryVersion(u8),
     TruncatedBinary,
     TrailingBinaryBytes(usize),
+    TokenTooLarge {
+        actual: usize,
+        max: usize,
+    },
+    ConflictingOwnershipEpoch {
+        collection_hash: [u8; 8],
+        range_id: u64,
+        left_epoch: u64,
+        right_epoch: u64,
+    },
 }
 
 impl fmt::Display for RangeBookmarkError {
@@ -170,13 +162,29 @@ impl fmt::Display for RangeBookmarkError {
                     "binary range causal bookmark has {count} unexpected trailing bytes"
                 )
             }
+            Self::TokenTooLarge { actual, max } => {
+                write!(
+                    f,
+                    "causal bookmark token is {actual} bytes (max {max} bytes)"
+                )
+            }
+            Self::ConflictingOwnershipEpoch {
+                collection_hash,
+                range_id,
+                left_epoch,
+                right_epoch,
+            } => write!(
+                f,
+                "conflicting ownership epoch for collection {:02x?} range {range_id}: \
+                 {left_epoch} vs {right_epoch}",
+                collection_hash
+            ),
         }
     }
 }
 
 impl std::error::Error for RangeBookmarkError {}
 
-/// Sharded per-range causal frontier bookmark (`rbm2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeCausalBookmark {
     pub catalog_version: u64,
@@ -184,12 +192,6 @@ pub struct RangeCausalBookmark {
 }
 
 impl RangeCausalBookmark {
-    /// Construct and validate a new sharded range causal bookmark.
-    ///
-    /// Enforces:
-    /// - `1 <= entries.len() <= RANGE_BOOKMARK_ENTRIES_MAX`
-    /// - strictly sorted and unique `(collection_hash, range_id)`
-    /// - `ownership_epoch >= 1` and `range_lsn >= 1` for every entry
     pub fn new(
         catalog_version: u64,
         entries: Vec<RangeBookmarkEntry>,
@@ -201,7 +203,6 @@ impl RangeCausalBookmark {
         })
     }
 
-    /// Construct a validated bookmark covering a single range.
     pub fn single(
         catalog_version: u64,
         entry: RangeBookmarkEntry,
@@ -209,17 +210,14 @@ impl RangeCausalBookmark {
         Self::new(catalog_version, vec![entry])
     }
 
-    /// Verify that this bookmark still satisfies all `rbm2` structural invariants.
     pub fn validate(&self) -> Result<(), RangeBookmarkError> {
         validate_entries(&self.entries)
     }
 
-    /// Look up the entry matching `(collection, range_id)` if present.
     pub fn entry_for(&self, collection: &str, range_id: u64) -> Option<&RangeBookmarkEntry> {
         self.entry_for_hash(collection_bookmark_hash(collection), range_id)
     }
 
-    /// Look up the entry matching `(collection_hash, range_id)` if present.
     pub fn entry_for_hash(
         &self,
         collection_hash: [u8; 8],
@@ -230,11 +228,6 @@ impl RangeCausalBookmark {
             .find(|entry| entry.collection_hash == collection_hash && entry.range_id == range_id)
     }
 
-    /// Merge another session causal frontier into `self` monotonically.
-    ///
-    /// Takes `max(catalog_version)` and, for each `(collection_hash, range_id)`,
-    /// keeps the highest `(ownership_epoch, range_lsn)`. Fails closed without
-    /// mutating `self` if the merged frontier exceeds [`RANGE_BOOKMARK_ENTRIES_MAX`].
     pub fn merge_frontier(&mut self, other: &Self) -> Result<(), RangeBookmarkError> {
         self.validate()?;
         other.validate()?;
@@ -272,7 +265,6 @@ impl RangeCausalBookmark {
         Ok(())
     }
 
-    /// Encode this bookmark into its canonical `rbm2.<catalog_hex>.<entry_hex,...>` token.
     pub fn encode_token(&self) -> String {
         assert!(
             self.validate().is_ok(),
@@ -303,7 +295,6 @@ impl RangeCausalBookmark {
         out
     }
 
-    /// Decode and strictly validate an `rbm2` wire token.
     pub fn decode_token(raw: &str) -> Result<Self, RangeBookmarkError> {
         let Some(rest) = raw.strip_prefix(RANGE_BOOKMARK_PREFIX) else {
             return Err(RangeBookmarkError::InvalidPrefix);
@@ -333,7 +324,6 @@ impl RangeCausalBookmark {
         Self::new(catalog_version, entries)
     }
 
-    /// Encode this bookmark into its deterministic little-endian binary wire layout.
     pub fn encode_binary(&self) -> Vec<u8> {
         assert!(
             self.validate().is_ok(),
@@ -358,7 +348,6 @@ impl RangeCausalBookmark {
         out
     }
 
-    /// Decode and strictly validate a little-endian binary `rbm2` payload.
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, RangeBookmarkError> {
         if bytes.len() < RANGE_BOOKMARK_BINARY_HEADER_LEN {
             return Err(RangeBookmarkError::TruncatedBinary);
@@ -409,6 +398,112 @@ impl RangeCausalBookmark {
         }
         Self::new(catalog_version, entries)
     }
+}
+
+pub type RangeBookmark = RangeCausalBookmark;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedBookmark {
+    Sharded(RangeBookmark),
+    LegacyLsn(u64),
+}
+
+pub fn encode_single_range_bookmark(
+    catalog_version: u64,
+    collection: &str,
+    range_id: u64,
+    ownership_epoch: u64,
+    range_lsn: u64,
+) -> Result<String, RangeBookmarkError> {
+    let entry =
+        RangeBookmarkEntry::for_collection(collection, range_id, ownership_epoch, range_lsn);
+    let bookmark = RangeCausalBookmark::single(catalog_version, entry)?;
+    Ok(bookmark.encode_token())
+}
+
+pub fn merge_bookmarks(
+    a: &RangeCausalBookmark,
+    b: &RangeCausalBookmark,
+) -> Result<RangeCausalBookmark, RangeBookmarkError> {
+    a.validate()?;
+    b.validate()?;
+
+    let mut merged: BTreeMap<([u8; 8], u64), (u64, u64)> = BTreeMap::new();
+    for entry in &a.entries {
+        merged.insert(entry.key(), entry.position());
+    }
+    for entry in &b.entries {
+        let key = entry.key();
+        if let Some((existing_epoch, existing_lsn)) = merged.get_mut(&key) {
+            if *existing_epoch != entry.ownership_epoch {
+                return Err(RangeBookmarkError::ConflictingOwnershipEpoch {
+                    collection_hash: entry.collection_hash,
+                    range_id: entry.range_id,
+                    left_epoch: *existing_epoch,
+                    right_epoch: entry.ownership_epoch,
+                });
+            }
+            if entry.range_lsn > *existing_lsn {
+                *existing_lsn = entry.range_lsn;
+            }
+        } else {
+            merged.insert(key, entry.position());
+        }
+    }
+
+    let entries: Vec<RangeBookmarkEntry> = merged
+        .into_iter()
+        .map(
+            |((collection_hash, range_id), (ownership_epoch, range_lsn))| RangeBookmarkEntry {
+                collection_hash,
+                range_id,
+                ownership_epoch,
+                range_lsn,
+            },
+        )
+        .collect();
+    let catalog_version = a.catalog_version.max(b.catalog_version);
+    RangeCausalBookmark::new(catalog_version, entries)
+}
+
+pub fn decode_bookmark_compat(raw: &str) -> Result<DecodedBookmark, RangeBookmarkError> {
+    if raw.len() > RANGE_BOOKMARK_TOKEN_MAX_BYTES {
+        return Err(RangeBookmarkError::TokenTooLarge {
+            actual: raw.len(),
+            max: RANGE_BOOKMARK_TOKEN_MAX_BYTES,
+        });
+    }
+    if raw.is_empty() {
+        return Err(RangeBookmarkError::InvalidFormat);
+    }
+    if raw.starts_with(RANGE_BOOKMARK_PREFIX) {
+        return RangeCausalBookmark::decode_token(raw).map(DecodedBookmark::Sharded);
+    }
+    if let Some(payload) = raw.strip_prefix(LEGACY_BOOKMARK_PREFIX) {
+        if payload.len() != LEGACY_BOOKMARK_PAYLOAD_HEX_LEN {
+            return Err(RangeBookmarkError::InvalidFormat);
+        }
+        if !payload.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err(RangeBookmarkError::InvalidHex);
+        }
+        let legacy = super::bookmark::CausalBookmark::decode(raw).map_err(|err| match err {
+            super::bookmark::BookmarkDecodeError::InvalidPrefix => {
+                RangeBookmarkError::InvalidPrefix
+            }
+            super::bookmark::BookmarkDecodeError::InvalidLength => {
+                RangeBookmarkError::InvalidFormat
+            }
+            super::bookmark::BookmarkDecodeError::InvalidHex => RangeBookmarkError::InvalidHex,
+        })?;
+        return Ok(DecodedBookmark::LegacyLsn(legacy.commit_lsn()));
+    }
+    if raw.as_bytes().iter().all(u8::is_ascii_digit) {
+        let lsn = raw
+            .parse::<u64>()
+            .map_err(|_| RangeBookmarkError::InvalidFormat)?;
+        return Ok(DecodedBookmark::LegacyLsn(lsn));
+    }
+    Err(RangeBookmarkError::InvalidPrefix)
 }
 
 fn validate_entries(entries: &[RangeBookmarkEntry]) -> Result<(), RangeBookmarkError> {
@@ -590,10 +685,6 @@ mod tests {
             vec![fixed_entry(1, 1, 2, 100), fixed_entry(2, 5, 3, 50)],
         )
         .expect("invariant: valid session bookmark");
-
-        // Incoming advances catalog_version, advances range (1,1) by epoch (even
-        // with lower LSN under newer epoch), leaves (2,5) unchanged when older,
-        // and adds range (3,9).
         let incoming = RangeCausalBookmark::new(
             14,
             vec![
@@ -616,9 +707,6 @@ mod tests {
                 fixed_entry(3, 9, 1, 77),
             ]
         );
-
-        // Merging a disjoint frontier that would push total past 64 fails closed
-        // without mutating `session`.
         let before_overflow = session.clone();
         let cap_u64 = u64::try_from(RANGE_BOOKMARK_ENTRIES_MAX).expect("invariant: cap fits u64");
         let mut big_entries = Vec::with_capacity(RANGE_BOOKMARK_ENTRIES_MAX);
@@ -672,8 +760,6 @@ mod tests {
                 expected: 64,
             }
         );
-
-        // Zero epoch and zero LSN.
         assert_eq!(
             RangeCausalBookmark::new(1, vec![fixed_entry(1, 7, 0, 10)]).expect_err("zero epoch"),
             RangeBookmarkError::ZeroOwnershipEpoch { range_id: 7 }
@@ -682,8 +768,6 @@ mod tests {
             RangeCausalBookmark::new(1, vec![fixed_entry(1, 7, 2, 0)]).expect_err("zero lsn"),
             RangeBookmarkError::ZeroRangeLsn { range_id: 7 }
         );
-
-        // Duplicate and unsorted entries.
         let dup_a = fixed_entry(1, 7, 1, 10);
         let dup_b = fixed_entry(1, 7, 2, 20);
         assert_eq!(
@@ -698,8 +782,6 @@ mod tests {
                 .expect_err("unsorted entries"),
             RangeBookmarkError::UnsortedEntries
         );
-
-        // Oversized token (> 64 entries).
         let entry_hex = "0100000000000001000000000000000100000000000000010000000000000001";
         let mut oversized = String::from("rbm2.0000000000000001.");
         for i in 0..=RANGE_BOOKMARK_ENTRIES_MAX {
@@ -722,8 +804,6 @@ mod tests {
         let bookmark = RangeCausalBookmark::single(5, fixed_entry(4, 11, 2, 99))
             .expect("invariant: valid single bookmark");
         let encoded = bookmark.encode_binary();
-
-        // Truncated header & truncated body.
         assert_eq!(
             RangeCausalBookmark::decode_binary(&encoded[..10]).expect_err("truncated header"),
             RangeBookmarkError::TruncatedBinary
@@ -733,16 +813,12 @@ mod tests {
                 .expect_err("truncated entry"),
             RangeBookmarkError::TruncatedBinary
         );
-
-        // Trailing bytes.
         let mut with_trailing = encoded.clone();
         with_trailing.extend_from_slice(&[0xaa, 0xbb]);
         assert_eq!(
             RangeCausalBookmark::decode_binary(&with_trailing).expect_err("trailing bytes"),
             RangeBookmarkError::TrailingBinaryBytes(2)
         );
-
-        // Bad magic and unsupported version.
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(
@@ -754,6 +830,171 @@ mod tests {
         assert_eq!(
             RangeCausalBookmark::decode_binary(&bad_version).expect_err("bad version"),
             RangeBookmarkError::UnsupportedBinaryVersion(99)
+        );
+    }
+
+    #[test]
+    fn encode_single_range_bookmark_roundtrips_and_rejects_zero_bounds() {
+        let token = encode_single_range_bookmark(9, "orders", 42, 3, 120)
+            .expect("valid single-range bookmark encodes");
+        let expected = RangeCausalBookmark::single(
+            9,
+            RangeBookmarkEntry::for_collection("orders", 42, 3, 120),
+        )
+        .expect("invariant: valid single-range bookmark");
+        assert_eq!(token, expected.encode_token());
+        assert_eq!(
+            decode_bookmark_compat(&token).expect("valid rbm2 token decodes"),
+            DecodedBookmark::Sharded(expected)
+        );
+        assert_eq!(
+            encode_single_range_bookmark(9, "orders", 42, 0, 120)
+                .expect_err("zero epoch must fail closed"),
+            RangeBookmarkError::ZeroOwnershipEpoch { range_id: 42 }
+        );
+        assert_eq!(
+            encode_single_range_bookmark(9, "orders", 42, 3, 0)
+                .expect_err("zero lsn must fail closed"),
+            RangeBookmarkError::ZeroRangeLsn { range_id: 42 }
+        );
+    }
+
+    #[test]
+    fn merge_bookmarks_takes_max_lsn_and_fails_closed_on_conflicting_epoch() {
+        let left = RangeCausalBookmark::new(
+            10,
+            vec![fixed_entry(1, 5, 2, 100), fixed_entry(2, 7, 4, 80)],
+        )
+        .expect("invariant: valid left bookmark");
+        let right = RangeCausalBookmark::new(
+            15,
+            vec![fixed_entry(1, 5, 2, 140), fixed_entry(3, 9, 1, 33)],
+        )
+        .expect("invariant: valid right bookmark");
+
+        let merged = merge_bookmarks(&left, &right).expect("compatible bookmarks merge");
+        assert_eq!(merged.catalog_version, 15);
+        assert_eq!(
+            merged.entries,
+            vec![
+                fixed_entry(1, 5, 2, 140),
+                fixed_entry(2, 7, 4, 80),
+                fixed_entry(3, 9, 1, 33),
+            ]
+        );
+        let conflicting = RangeCausalBookmark::single(16, fixed_entry(1, 5, 3, 200))
+            .expect("invariant: valid conflicting bookmark");
+        let err = merge_bookmarks(&left, &conflicting)
+            .expect_err("conflicting epoch on same range must fail closed");
+        assert_eq!(
+            err,
+            RangeBookmarkError::ConflictingOwnershipEpoch {
+                collection_hash: fixed_entry(1, 5, 2, 100).collection_hash,
+                range_id: 5,
+                left_epoch: 2,
+                right_epoch: 3,
+            }
+        );
+        let cap_u64 = u64::try_from(RANGE_BOOKMARK_ENTRIES_MAX).expect("invariant: cap fits u64");
+        let mut full_entries = Vec::with_capacity(RANGE_BOOKMARK_ENTRIES_MAX);
+        for range_id in 1..=cap_u64 {
+            full_entries.push(fixed_entry(8, range_id, 1, 1));
+        }
+        let full = RangeCausalBookmark::new(1, full_entries).expect("invariant: 64 entries valid");
+        let extra =
+            RangeCausalBookmark::single(2, fixed_entry(9, 1, 1, 1)).expect("invariant: valid");
+        assert_eq!(
+            merge_bookmarks(&full, &extra).expect_err("overflow past 64 entries must fail closed"),
+            RangeBookmarkError::TooManyEntries {
+                count: RANGE_BOOKMARK_ENTRIES_MAX + 1,
+                max: RANGE_BOOKMARK_ENTRIES_MAX,
+            }
+        );
+    }
+
+    #[test]
+    fn decode_bookmark_compat_handles_sharded_rbm1_numeric_and_rejects_corrupt_or_oversized() {
+        let sharded_token = encode_single_range_bookmark(7, "agent_memories", 3, 2, 55)
+            .expect("invariant: valid rbm2 token");
+        let expected_sharded = RangeCausalBookmark::single(
+            7,
+            RangeBookmarkEntry::for_collection("agent_memories", 3, 2, 55),
+        )
+        .expect("invariant: valid bookmark");
+        assert_eq!(
+            decode_bookmark_compat(&sharded_token).expect("rbm2 decodes"),
+            DecodedBookmark::Sharded(expected_sharded)
+        );
+        let legacy_token = super::super::bookmark::CausalBookmark::new(4, 0x2a).encode();
+        assert_eq!(
+            decode_bookmark_compat(&legacy_token).expect("rbm1 decodes to LegacyLsn"),
+            DecodedBookmark::LegacyLsn(0x2a)
+        );
+        assert_eq!(
+            decode_bookmark_compat("0").expect("zero numeric LSN decodes"),
+            DecodedBookmark::LegacyLsn(0)
+        );
+        assert_eq!(
+            decode_bookmark_compat("9876543210").expect("decimal LSN decodes"),
+            DecodedBookmark::LegacyLsn(9_876_543_210)
+        );
+        assert_eq!(
+            decode_bookmark_compat(&u64::MAX.to_string()).expect("u64::MAX decodes"),
+            DecodedBookmark::LegacyLsn(u64::MAX)
+        );
+        assert_eq!(
+            decode_bookmark_compat("").expect_err("empty token rejected"),
+            RangeBookmarkError::InvalidFormat
+        );
+        assert_eq!(
+            decode_bookmark_compat("18446744073709551616").expect_err("u64 overflow rejected"),
+            RangeBookmarkError::InvalidFormat
+        );
+        assert_eq!(
+            decode_bookmark_compat("+42").expect_err("plus-signed numeric rejected"),
+            RangeBookmarkError::InvalidPrefix
+        );
+        assert_eq!(
+            decode_bookmark_compat("-1").expect_err("negative numeric rejected"),
+            RangeBookmarkError::InvalidPrefix
+        );
+        assert_eq!(
+            decode_bookmark_compat(" 42 ").expect_err("whitespace-padded token rejected"),
+            RangeBookmarkError::InvalidPrefix
+        );
+        assert_eq!(
+            decode_bookmark_compat("rbm1.short").expect_err("short rbm1 rejected"),
+            RangeBookmarkError::InvalidFormat
+        );
+        assert_eq!(
+            decode_bookmark_compat("rbm1.+0000000000000010000000000000002")
+                .expect_err("signed rbm1 hex rejected"),
+            RangeBookmarkError::InvalidHex
+        );
+        assert_eq!(
+            decode_bookmark_compat("rbm1.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+                .expect_err("non-hex rbm1 rejected"),
+            RangeBookmarkError::InvalidHex
+        );
+        assert_eq!(
+            decode_bookmark_compat("rbm2.0000000000000001.badentry")
+                .expect_err("corrupt rbm2 rejected"),
+            RangeBookmarkError::InvalidEntryLength {
+                actual: 8,
+                expected: 64,
+            }
+        );
+        assert_eq!(
+            decode_bookmark_compat("rbm3.0000000000000001").expect_err("unknown prefix rejected"),
+            RangeBookmarkError::InvalidPrefix
+        );
+        let oversized = "9".repeat(RANGE_BOOKMARK_TOKEN_MAX_BYTES + 1);
+        assert_eq!(
+            decode_bookmark_compat(&oversized).expect_err("oversized token rejected"),
+            RangeBookmarkError::TokenTooLarge {
+                actual: RANGE_BOOKMARK_TOKEN_MAX_BYTES + 1,
+                max: RANGE_BOOKMARK_TOKEN_MAX_BYTES,
+            }
         );
     }
 }

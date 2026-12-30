@@ -18,49 +18,35 @@ import (
 	"time"
 )
 
-// Magic + minor-version bytes that prefix every RedWire connection.
 const (
 	Magic            byte = 0xFE
 	SupportedVersion byte = 0x01
 )
 
-// AuthMethod selects the credentials a client offers in Hello.
 type AuthMethod int
 
 const (
-	// AuthAnonymous — server must allow anonymous (auth disabled).
 	AuthAnonymous AuthMethod = iota
-	// AuthBearer — token (login session or API key).
 	AuthBearer
-	// AuthScram — username + password via SCRAM-SHA-256 (3 RTTs).
 	AuthScram
-	// AuthOAuthJWT — JWT bearer issued by an OAuth provider.
 	AuthOAuthJWT
 )
 
-// AuthCreds carries the secret material for the chosen method. Only the field
-// matching Method is consulted.
 type AuthCreds struct {
 	Method   AuthMethod
-	Token    string // bearer
-	Username string // scram
-	Password string // scram
-	JWT      string // oauth-jwt
+	Token    string
+	Username string
+	Password string
+	JWT      string
 }
 
-// TLSConfig configures the optional TLS layer.
 type TLSConfig struct {
-	// ServerName overrides SNI. Defaults to the dial host.
 	ServerName string
-	// RootCAs is the trusted CA bundle. nil = use system roots.
 	RootCAs *x509.CertPool
-	// Certificates carries client certs for mTLS.
 	Certificates []tls.Certificate
-	// InsecureSkipVerify disables cert verification. Dev only.
 	InsecureSkipVerify bool
 }
 
-// ConnOptions controls the dial + handshake.
 type ConnOptions struct {
 	Host        string
 	Port        int
@@ -68,12 +54,9 @@ type ConnOptions struct {
 	ClientName  string
 	TLS         *TLSConfig
 	DialTimeout time.Duration
-	// ReadOnly requests strict per-connection read-only enforcement in Hello
-	// (`features |= FeatureReadOnly`, `"read_only": true`).
 	ReadOnly bool
 }
 
-// MovedRedirectError is returned when the server replies with KindMovedRedirect (0x31).
 type MovedRedirectError struct {
 	Collection     string  `json:"collection"`
 	RangeID        uint64  `json:"range_id"`
@@ -91,7 +74,6 @@ func (e *MovedRedirectError) Error() string {
 	return fmt.Sprintf("redwire: moved: collection=%s range=%d owner=%s", e.Collection, e.RangeID, e.OwnerAddr)
 }
 
-// ReadOnlyError is returned when the server rejects a write on a read-only session.
 type ReadOnlyError struct {
 	Message string
 }
@@ -134,8 +116,6 @@ func parseEngineError(op string, payload []byte) error {
 	return fmt.Errorf("redwire: %s: %s", op, msg)
 }
 
-// Conn is a single, sequential RedWire connection. Reads and writes are
-// serialised through a mutex; correlation IDs are monotonically assigned.
 type Conn struct {
 	raw       net.Conn
 	mu        sync.Mutex
@@ -147,15 +127,11 @@ type Conn struct {
 	features  uint32
 }
 
-// BulkInsertResult is the parsed BulkOk envelope returned by the server.
 type BulkInsertResult struct {
 	Affected uint64   `json:"affected"`
 	IDs      []string `json:"ids,omitempty"`
 }
 
-// Dial opens a TCP (or TLS) connection, performs the handshake, and returns a
-// ready-to-use Conn. ctx controls dial + handshake; once that returns, deadlines
-// are managed per call by the operation methods.
 func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 	addr := fmt.Sprintf("%s:%d", opts.Host, opts.Port)
 	dialer := &net.Dialer{}
@@ -189,7 +165,6 @@ func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 	c := &Conn{raw: raw}
 	c.corr.Store(0)
 
-	// Apply ctx deadline to the handshake if one is set.
 	if dl, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(dl)
 	}
@@ -198,50 +173,35 @@ func Dial(ctx context.Context, opts ConnOptions) (*Conn, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	// Clear deadline so subsequent calls own it.
 	_ = raw.SetDeadline(time.Time{})
 	return c, nil
 }
 
-// Features returns the raw feature bitmask advertised by the server during
-// the handshake (HelloAck/AuthOk `features` field).
 func (c *Conn) Features() uint32 { return c.features }
 
-// SupportsParams reports whether the server advertised FeatureParams (the
-// `QueryWithParams` frame from #357). Clients gate parameterized queries on
-// this before emitting frame kind 0x28.
 func (c *Conn) SupportsParams() bool {
 	return c.features&FeatureParams == FeatureParams
 }
 
-// SupportsTypedMutations reports whether TypedInsert frames are safe to send.
 func (c *Conn) SupportsTypedMutations() bool {
 	return c.features&FeatureTypedMutations == FeatureTypedMutations
 }
 
-// SessionID returns the session id the server assigned during AuthOk.
 func (c *Conn) SessionID() string { return c.sessionID }
 
-// Username returns the authenticated username (server-side session label).
 func (c *Conn) Username() string { return c.username }
 
-// Role returns the authenticated role string.
 func (c *Conn) Role() string { return c.role }
 
-// nextCorr returns a monotonically-increasing correlation id, starting at 1.
 func (c *Conn) nextCorr() uint64 {
 	return c.corr.Add(1)
 }
 
-// applyDeadline enforces ctx cancellation on a single read/write step. It
-// returns a cleanup func the caller defers.
 func (c *Conn) applyDeadline(ctx context.Context) func() {
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.raw.SetDeadline(dl)
 		return func() { _ = c.raw.SetDeadline(time.Time{}) }
 	}
-	// Honour ctx.Done() without a deadline by hard-deadlining briefly when ctx
-	// is already cancelled. For an unbounded ctx we just clear deadlines.
 	_ = c.raw.SetDeadline(time.Time{})
 	return func() {}
 }
@@ -293,14 +253,11 @@ func (c *Conn) readFrame() (*Frame, error) {
 	return frame, err
 }
 
-// handshake drives the RedWire negotiation: magic + Hello/HelloAck + auth.
 func (c *Conn) handshake(opts ConnOptions) error {
-	// 1. Magic + minor version.
 	if err := c.writeAll([]byte{Magic, SupportedVersion}); err != nil {
 		return fmt.Errorf("redwire: write magic: %w", err)
 	}
 
-	// 2. Hello.
 	methods := authMethodsForCreds(opts.Auth.Method)
 	clientName := opts.ClientName
 	if clientName == "" {
@@ -324,14 +281,12 @@ func (c *Conn) handshake(opts ConnOptions) error {
 		return fmt.Errorf("redwire: write hello: %w", err)
 	}
 
-	// 3. Read HelloAck (or AuthFail).
 	ack, err := c.readFrame()
 	if err != nil {
 		return fmt.Errorf("redwire: read hello-ack: %w", err)
 	}
 	switch ack.Kind {
 	case KindHelloAck:
-		// fall through
 	case KindAuthFail:
 		return fmt.Errorf("redwire: auth refused at HelloAck: %s", parseReason(ack.Payload))
 	default:
@@ -341,11 +296,8 @@ func (c *Conn) handshake(opts ConnOptions) error {
 	if err != nil {
 		return err
 	}
-	// HelloAck.features is the authoritative server bitmask for older builds
-	// that don't repeat it in AuthOk; AuthOk wins when present (applied below).
 	c.features = parseFeatures(ack.Payload)
 
-	// 4. AuthResponse for the chosen method.
 	switch chosen {
 	case "anonymous":
 		if err := c.writeFrame(NewFrame(KindAuthResponse, c.nextCorr(), nil)); err != nil {
@@ -378,8 +330,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 		return fmt.Errorf("redwire: server picked unsupported auth method: %s", chosen)
 	}
 
-	// 5. Read AuthOk / AuthFail (SCRAM path consumes its own AuthOk inside
-	// runScram and short-circuits here when it returns nil with sessionID set).
 	if c.sessionID == "" {
 		final, err := c.readFrame()
 		if err != nil {
@@ -398,11 +348,6 @@ func (c *Conn) handshake(opts ConnOptions) error {
 }
 
 func (c *Conn) runScram(username, password string) error {
-	// SCRAM exchange:
-	//   client → server: AuthResponse with client-first
-	//   server → client: AuthRequest with server-first
-	//   client → server: AuthResponse with client-final
-	//   server → client: AuthOk (carries v=server-signature) | AuthFail
 	sess, err := NewScramSession(username, password)
 	if err != nil {
 		return err
@@ -411,9 +356,6 @@ func (c *Conn) runScram(username, password string) error {
 	if err := c.writeFrame(NewFrame(KindAuthResponse, c.nextCorr(), body)); err != nil {
 		return fmt.Errorf("redwire: scram: write client-first: %w", err)
 	}
-	// Engine ships server-first as the raw `r=...,s=...,i=...` SCRAM payload
-	// inside an AuthRequest frame. Some implementations wrap it in JSON
-	// {"server_first": ...} — accept either.
 	req, err := c.readFrame()
 	if err != nil {
 		return fmt.Errorf("redwire: scram: read server-first: %w", err)
@@ -446,7 +388,6 @@ func (c *Conn) runScram(username, password string) error {
 	}
 	switch ok.Kind {
 	case KindAuthOk:
-		// Verify server signature when present so a forged AuthOk can't pass.
 		if v := extractServerSignature(ok.Payload); v != nil {
 			if !VerifyServerSignature([]byte(password), sf.Salt, sf.Iter, am, v) {
 				return errors.New("redwire: scram: server signature did not verify")
@@ -461,19 +402,15 @@ func (c *Conn) runScram(username, password string) error {
 }
 
 func unwrapScramServerFirst(payload []byte) ([]byte, error) {
-	// Try JSON {"server_first": "..."} first.
 	var asObj map[string]any
 	if err := json.Unmarshal(payload, &asObj); err == nil {
 		if s, ok := asObj["server_first"].(string); ok {
 			return []byte(s), nil
 		}
 	}
-	// Otherwise treat the body as the raw SCRAM string.
 	return payload, nil
 }
 
-// extractServerSignature pulls the `v` (or `server_signature`) field out of an
-// AuthOk JSON payload. Returns nil if not present.
 func extractServerSignature(payload []byte) []byte {
 	var obj map[string]any
 	if err := json.Unmarshal(payload, &obj); err != nil {
@@ -481,7 +418,6 @@ func extractServerSignature(payload []byte) []byte {
 	}
 	for _, key := range []string{"v", "server_signature"} {
 		if v, ok := obj[key].(string); ok {
-			// Try base64 first (engine ships base64), then hex (spec mentions hex).
 			if dec, err := DecodeBase64Std(v); err == nil {
 				return dec
 			}
@@ -532,7 +468,6 @@ func (c *Conn) applyAuthOk(payload []byte) {
 	if s, ok := obj["session_id"].(string); ok {
 		c.sessionID = s
 	} else if s, ok := obj["sub"].(string); ok {
-		// Spec uses `sub`; engine emits `session_id`. Accept both.
 		c.sessionID = s
 	}
 	if s, ok := obj["username"].(string); ok {
@@ -594,9 +529,6 @@ func parseReason(payload []byte) string {
 	return "(no reason)"
 }
 
-// --- Operations ------------------------------------------------------
-
-// Topology returns the canonical reddb-wire payload on a negotiated control connection.
 func (c *Conn) Topology(ctx context.Context, protocol string) (data []byte, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -628,10 +560,6 @@ func (c *Conn) Topology(ctx context.Context, protocol string) (data []byte, err 
 	return reply.Payload, nil
 }
 
-// Query returns the full result envelope through QueryWithParams (0x28)
-// whenever FeatureParams is advertised, including zero-parameter queries.
-// Query (0x01) returns only a summary and is retained for older servers;
-// nonempty parameters on those servers trigger ErrParamsUnsupported.
 func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -672,15 +600,11 @@ func (c *Conn) Query(ctx context.Context, sql string, params ...any) ([]byte, er
 	return nil, fmt.Errorf("redwire: query: unexpected kind 0x%02x", resp.Kind)
 }
 
-// ErrParamsUnsupported is returned when a parameterized Query is issued
-// against a server that did not advertise FeatureParams during the handshake.
-// Mirrors the JS `PARAMS_UNSUPPORTED` error code.
 var ErrParamsUnsupported = errors.New(
 	"redwire: server did not advertise FEATURE_PARAMS — upgrade the server " +
 		"to one that supports parameterized queries",
 )
 
-// Insert delivers a single row into the named collection.
 func (c *Conn) Insert(ctx context.Context, collection string, payload any) error {
 	body, err := json.Marshal(map[string]any{
 		"collection": collection,
@@ -693,7 +617,6 @@ func (c *Conn) Insert(ctx context.Context, collection string, payload any) error
 	return err
 }
 
-// TypedInsert inserts one row without SQL or a JSON request body.
 func (c *Conn) TypedInsert(
 	ctx context.Context,
 	collection string,
@@ -743,7 +666,6 @@ func (c *Conn) TypedInsert(
 	}
 }
 
-// BulkInsert delivers a batch of rows.
 func (c *Conn) BulkInsert(ctx context.Context, collection string, rows []any) (*BulkInsertResult, error) {
 	body, err := json.Marshal(map[string]any{
 		"collection": collection,
@@ -817,7 +739,6 @@ func parseBulkInsertResult(payload []byte) (*BulkInsertResult, error) {
 	return result, nil
 }
 
-// Get fetches one row by id. Returns the raw envelope bytes (`{ok, found, ...}`).
 func (c *Conn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	body, _ := json.Marshal(map[string]any{
 		"collection": collection,
@@ -848,7 +769,6 @@ func (c *Conn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	return nil, fmt.Errorf("redwire: get: unexpected kind 0x%02x", resp.Kind)
 }
 
-// Delete removes one row by id.
 func (c *Conn) Delete(ctx context.Context, collection, id string) error {
 	body, _ := json.Marshal(map[string]any{
 		"collection": collection,
@@ -879,7 +799,6 @@ func (c *Conn) Delete(ctx context.Context, collection, id string) error {
 	return fmt.Errorf("redwire: delete: unexpected kind 0x%02x", resp.Kind)
 }
 
-// Ping sends a Ping and waits for Pong. Cheap keepalive.
 func (c *Conn) Ping(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -901,7 +820,6 @@ func (c *Conn) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close sends Bye (best-effort) and tears down the socket.
 func (c *Conn) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil

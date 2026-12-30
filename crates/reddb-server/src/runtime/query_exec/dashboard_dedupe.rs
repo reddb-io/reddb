@@ -1,32 +1,3 @@
-//! Opt-in same-cut in-flight aggregate deduplication (`B-84a`).
-//!
-//! Coalesces genuinely concurrent identical read-only aggregate `SELECT` queries
-//! executing against the exact same pinned MVCC & collection cut while a leader
-//! is actively in flight. Strictly off by default (`runtime.dashboard_dedupe.mode = 'off'`),
-//! with `'shadow'` (measure sharing opportunity without sharing results) and
-//! `'enabled'` (share same-cut in-flight results) modes.
-//!
-//! # Core Invariants
-//! - **Zero artificial wait & zero cross-cut caching:** entries are removed from
-//!   the in-flight table *before* waking waiters on completion, so post-completion
-//!   calls never reuse a prior cut and leaders never pause waiting for peers.
-//! - **Fail-closed scope isolation:** keys bind canonical span-free AST (with
-//!   bound parameter values), exact MVCC snapshot (`xid` + sorted `in_progress`),
-//!   per-collection mutation generation + backing/checkpoint revisions + count +
-//!   schema epoch, global DDL epoch, contract version, tenant, auth identity,
-//!   credential principal, projected user/role, anonymous/privileged flags, RLS
-//!   policy fingerprint, active column-masking plan, and read-only mode.
-//!   Explicit transactions (`BEGIN`), branches, SSI readers, TTL/retention tables,
-//!   secret columns, volatile/session/config/subquery expressions, and
-//!   `HAVING EXISTS` queries always bypass dedupe cleanly.
-//! - **Anti-livelock:** once a leader starts executing on its pinned cut, concurrent
-//!   writes to the same table never abort or restart it; newer arrivals naturally
-//!   land on a distinct cut key and run cleanly in parallel.
-//! - **RAII cancellation / drop / error safety:** an RAII drop guard guarantees
-//!   the in-flight entry is always removed (`active_inflight == 0`), even on panic
-//!   or leader cancellation; leader-local cancellation/timeout wakes waiting
-//!   followers to execute independently rather than inheriting the leader's abort.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -55,10 +26,8 @@ use crate::storage::query::is_universal_entity_source;
 use crate::storage::query::unified::UnifiedResult;
 use crate::storage::{RedDB, UnifiedStore};
 
-/// Managed `red.config` key controlling opt-in same-cut aggregate dedupe.
 pub const DASHBOARD_DEDUPE_MODE_CONFIG_KEY: &str = "runtime.dashboard_dedupe.mode";
 
-/// Operating mode for same-cut in-flight aggregate deduplication.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum DashboardDedupeMode {
@@ -83,7 +52,6 @@ impl DashboardDedupeMode {
         self as u8
     }
 
-    /// Parse a strict `SET CONFIG runtime.dashboard_dedupe.mode = '...'` value.
     pub(crate) fn parse_config_value(key: &str, value: &Value) -> Result<Self, String> {
         let raw = match value {
             Value::Text(text) => text.as_ref(),
@@ -108,7 +76,6 @@ impl DashboardDedupeMode {
     }
 }
 
-/// Point-in-time snapshot of `B-84a` dedupe counters and mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DashboardDedupeMetricsSnapshot {
     pub mode: DashboardDedupeMode,
@@ -206,7 +173,6 @@ struct DashboardDedupeKey {
     as_of_clause: Option<String>,
 }
 
-/// Per-store coordinator for same-cut in-flight aggregate deduplication.
 pub(crate) struct DashboardDedupeCoordinator {
     mode: AtomicU8,
     next_slot_id: AtomicU64,
@@ -258,7 +224,6 @@ impl DashboardDedupeCoordinator {
         }
     }
 
-    /// Render `B-84a` Prometheus series into `/metrics`.
     pub(crate) fn render_metrics(&self, body: &mut String) {
         render_metrics_snapshot(self.metrics_snapshot(), body);
     }
@@ -284,7 +249,6 @@ impl DashboardDedupeCoordinator {
     }
 }
 
-/// Render a [`DashboardDedupeMetricsSnapshot`] into Prometheus text exposition format.
 pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body: &mut String) {
     use std::fmt::Write as _;
 
@@ -364,9 +328,6 @@ static STORE_COORDINATORS: LazyLock<
     Mutex<Vec<(Weak<UnifiedStore>, Arc<DashboardDedupeCoordinator>)>>,
 > = LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Return (or initialize) the isolated [`DashboardDedupeCoordinator`] scoped to
-/// one [`UnifiedStore`]. Automatically prunes dropped stores so multiple runtimes
-/// never share state or leak memory.
 pub(crate) fn coordinator_for_store(store: &Arc<UnifiedStore>) -> Arc<DashboardDedupeCoordinator> {
     let mut entries = STORE_COORDINATORS.lock();
     entries.retain(|(weak, _)| weak.strong_count() > 0);
@@ -396,8 +357,6 @@ thread_local! {
     static ACTIVE_DEDUPE_SCOPE: RefCell<Option<ActiveDedupeScope>> = const { RefCell::new(None) };
 }
 
-/// RAII thread-local guard installing the caller's statement scope around
-/// top-level relational table execution.
 pub(crate) struct DashboardDedupeScopeGuard {
     installed: bool,
     previous: Option<ActiveDedupeScope>,
@@ -413,8 +372,6 @@ impl Drop for DashboardDedupeScopeGuard {
     }
 }
 
-/// Install a statement-local `B-84a` scope for top-level table reads.
-/// When mode is `'off'`, performs only a fast lookup and installs nothing.
 pub(crate) fn enter_runtime_scope(
     runtime: &RedDBRuntime,
     table_name: &str,
@@ -423,7 +380,6 @@ pub(crate) fn enter_runtime_scope(
     let store = runtime.inner.db.snapshot().store();
     let coordinator = coordinator_for_store(&store);
     if coordinator.mode() == DashboardDedupeMode::Off || runtime.has_subquery_policies() {
-        // Ensure nested scopes never accidentally observe a stale outer scope.
         let had_outer = ACTIVE_DEDUPE_SCOPE.with(|cell| cell.borrow().is_some());
         if !had_outer {
             return DashboardDedupeScopeGuard {
@@ -553,9 +509,6 @@ impl Drop for ScopeRestoreGuard {
     }
 }
 
-/// Execute an aggregate query through the opt-in `B-84a` same-cut in-flight
-/// deduplication coordinator when active and eligible, or run `execute_fn`
-/// directly otherwise.
 pub(crate) fn execute_aggregate_with_dedupe<F>(
     db: &RedDB,
     query: &TableQuery,
@@ -577,9 +530,6 @@ where
 
     let coordinator = Arc::clone(&scope.coordinator);
     let key = build_eligible_dedupe_key(db, query, index_store, has_exists_evaluator, &scope);
-    // Keep ACTIVE_DEDUPE_SCOPE empty while executing `execute_fn()` so nested
-    // helper queries inside the scan cannot accidentally re-enter this scope,
-    // and restore on exit.
     let _restore = ScopeRestoreGuard(Some(scope));
 
     let Some(key) = key else {
@@ -738,9 +688,6 @@ fn build_eligible_dedupe_key(
     }
 
     let manager = db.store().get_collection(&query.table)?;
-
-    // Fail-closed on TTL/retention collections (visibility depends on wall clock)
-    // and collections declaring SECRET columns (statement-local decryption keys).
     if db.collection_default_ttl_ms(&query.table).is_some() {
         return None;
     }
@@ -1242,9 +1189,6 @@ fn hash_order_by(h: &mut blake3::Hasher, clause: &OrderByClause) {
     }
 }
 
-/// Hash the semantic AST of `query` while ignoring source `Span` byte offsets so
-/// whitespace/formatting differences normalize identically while preserving exact
-/// bound parameter values and injected RLS predicates.
 fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
     h.update(b"b84a:tq:v1:");
     hash_str(h, &query.table);
@@ -1377,12 +1321,10 @@ mod tests {
     }
 
     fn seed_metrics_table(rt: &RedDBRuntime, table: &str, rows: usize) {
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(&format!(
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(&format!(
             "CREATE TABLE {table} (id INT PRIMARY KEY, region TEXT, tenant_id TEXT, amount INT)"
-        ))
-        .expect("create table");
+        ));
         for chunk_start in (0..rows).step_by(100) {
             let end = (chunk_start + 100).min(rows);
             let vals = (chunk_start..end)
@@ -1393,10 +1335,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO {table} (id, region, tenant_id, amount) VALUES {vals}"
-            ))
-            .expect("seed rows");
+            ));
         }
     }
 
@@ -1414,14 +1355,10 @@ mod tests {
                 DashboardDedupeMode::Off,
                 "dashboard dedupe must default to OFF"
             );
-
-            // Invalid modes must be rejected BEFORE persistence.
             for bad in ["'on'", "'true'", "'invalid'", "''", "1", "true"] {
-                let err = rt
-                    .execute_query(&format!(
-                        "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
-                    ))
-                    .expect_err("invalid mode must fail");
+                let err = rt.exec_err(&format!(
+                    "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
+                ));
                 assert!(
                     matches!(err, RedDBError::Query(_)),
                     "expected Query error for {bad}, got {err:?}"
@@ -1432,21 +1369,14 @@ mod tests {
                 None,
                 "invalid SET CONFIG must never persist"
             );
-
-            // OFF mode executes with zero shared hits.
             seed_metrics_table(&rt, "off_tbl", 40);
-            let r = rt
-                .execute_query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl")
-                .expect("off agg");
+            let r = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl");
             assert_eq!(extract_i64(&r, "n"), 40);
             assert_eq!(extract_i64(&r, "s"), 400);
             assert_eq!(coord.metrics_snapshot().shared_hits_total, 0);
-
-            // Switch to 'shadow' and verify /metrics rendering.
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
-            ))
-            .expect("set shadow");
+            ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Shadow);
             let mut metrics_body = String::new();
             rt.execution_admission()
@@ -1457,17 +1387,12 @@ mod tests {
             assert!(metrics_body.contains("reddb_dashboard_dedupe_shadow_proposed_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_discards_total "));
             assert!(metrics_body.contains("reddb_dashboard_dedupe_bypassed_total "));
-
-            // Switch to 'enabled' and checkpoint for cold boot reload.
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-            ))
-            .expect("set enabled");
+            ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
             rt.checkpoint().expect("checkpoint");
         }
-
-        // Reopen: persisted 'enabled' mode reloads cleanly.
         let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
         let coord = coordinator_for_store(&rt.db().store());
         assert_eq!(
@@ -1491,15 +1416,12 @@ mod tests {
         );
         seed_metrics_table(&rt, "dash_orders", 200);
         let sql = "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM dash_orders GROUP BY region ORDER BY region";
-        let expected = rt.execute_query(sql).expect("oracle").result;
+        let expected = rt.exec(sql).result;
 
         let coord = coordinator_for_store(&rt.db().store());
-
-        // 1. ENABLED mode: 8 simultaneous identical aggregate queries -> 1 physical + 7 shared hits.
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         {
@@ -1520,12 +1442,9 @@ mod tests {
 
         let before = coord.metrics_snapshot();
         let mut handles = Vec::new();
-        // Spawn leader first so it deterministically registers the in-flight slot.
         {
             let rt = Arc::clone(&rt);
-            handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("leader")
-            }));
+            handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
         {
             let mut entered = leader_entered.0.lock();
@@ -1539,18 +1458,16 @@ mod tests {
                 );
             }
         }
-        // Spawn 7 followers while leader holds the in-flight slot.
         let follower_start = Arc::new(Barrier::new(8));
         for _ in 0..7 {
             let rt = Arc::clone(&rt);
             let barrier = Arc::clone(&follower_start);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                rt.execute_query(sql).expect("follower")
+                rt.exec(sql)
             }));
         }
         follower_start.wait();
-        // Give followers a brief moment to enter wait on the Condvar before releasing leader.
         std::thread::sleep(Duration::from_millis(25));
         {
             let mut open = release.0.lock();
@@ -1579,12 +1496,9 @@ mod tests {
             "7 concurrent followers in enabled mode must hit shared in-flight result"
         );
         assert_eq!(after_enabled.active_inflight, 0);
-
-        // 2. SHADOW mode: 8 simultaneous identical aggregate queries -> 8 physical + shadow_proposed >= 7 + 0 shared hits.
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'shadow'"
-        ))
-        .expect("shadow dedupe");
+        ));
         let release2 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered2 = Arc::new((Mutex::new(false), Condvar::new()));
         {
@@ -1607,9 +1521,7 @@ mod tests {
         let mut shadow_handles = Vec::new();
         {
             let rt = Arc::clone(&rt);
-            shadow_handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("shadow leader")
-            }));
+            shadow_handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
         {
             let mut entered = leader_entered2.0.lock();
@@ -1619,11 +1531,8 @@ mod tests {
         }
         for _ in 0..7 {
             let rt = Arc::clone(&rt);
-            shadow_handles.push(std::thread::spawn(move || {
-                rt.execute_query(sql).expect("shadow follower")
-            }));
+            shadow_handles.push(std::thread::spawn(move || rt.exec(sql)));
         }
-        // Wait until all 7 shadow followers have independently completed while leader is still held!
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while coord.metrics_snapshot().shadow_proposed_total - before_shadow.shadow_proposed_total
             < 7
@@ -1670,36 +1579,27 @@ mod tests {
             )
             .expect("runtime"),
         );
-        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-            .expect("disable result cache");
-        rt.execute_query(&format!(
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
-        rt.execute_query(
+        ));
+        rt.exec(
             "CREATE TABLE iso_tbl (id INT PRIMARY KEY, region TEXT, tenant_id TEXT, secret_code TEXT MASKED WITH REDACT, amount INT)",
-        )
-        .expect("create iso_tbl");
-        rt.execute_query(
+        );
+        rt.exec(
             "INSERT INTO iso_tbl (id, region, tenant_id, secret_code, amount) VALUES \
              (1, 'us', 't1', 'ALPHA', 10), \
              (2, 'us', 't2', 'BETA', 20), \
              (3, 'eu', 't1', 'GAMMA', 30), \
              (4, 'eu', 't2', 'DELTA', 40)",
-        )
-        .expect("seed iso_tbl");
-        rt.execute_query("ALTER TABLE iso_tbl ENABLE ROW LEVEL SECURITY")
-            .expect("enable rls");
-        rt.execute_query(
+        );
+        rt.exec("ALTER TABLE iso_tbl ENABLE ROW LEVEL SECURITY");
+        rt.exec(
             "CREATE POLICY tenant_iso ON iso_tbl FOR SELECT USING (tenant_id = CURRENT_TENANT())",
-        )
-        .expect("create rls policy");
+        );
 
         let coord = coordinator_for_store(&rt.db().store());
         let start_hits = coord.metrics_snapshot().shared_hits_total;
-
-        // Hold a baseline leader in-flight on (region='us', tenant='t1', alice Reader) while
-        // running every single one of the 8 negative isolation controls concurrently!
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let hold_once = Arc::new(AtomicBool::new(true));
@@ -1729,9 +1629,7 @@ mod tests {
             set_current_connection_id(101);
             set_current_tenant("t1".to_string());
             set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-            let res = leader_rt
-                .execute_query_with_params(base_sql, &[Value::text("us")])
-                .expect("baseline leader");
+            let res = leader_rt.exec_params(base_sql, &[Value::text("us")]);
             clear_current_auth_identity();
             clear_current_tenant();
             clear_current_connection_id();
@@ -1750,98 +1648,61 @@ mod tests {
                 );
             }
         }
-
-        // (a) Different parameter value ('eu' vs 'us'): must NOT hit leader.
         set_current_connection_id(102);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_param = rt
-            .execute_query_with_params(base_sql, &[Value::text("eu")])
-            .expect("param eu");
+        let r_param = rt.exec_params(base_sql, &[Value::text("eu")]);
         assert_eq!(extract_i64(&r_param, "s"), 30);
-
-        // (b) Different tenant ('t2' vs 't1'): must NOT hit leader.
         set_current_tenant("t2".to_string());
-        let r_tenant = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("tenant t2");
+        let r_tenant = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tenant, "s"), 20);
-
-        // (c) Different principal/role (bob Admin vs alice Reader, same tenant 't1' & param 'us').
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("bob".to_string()), Role::Admin);
-        let r_role = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("role bob admin");
+        let r_role = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_role, "s"), 10);
-
-        // (d) Masking policy difference: Reader sees masked secret_code, Admin sees unmasked.
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_mask_reader = rt
-            .execute_query("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'")
-            .expect("masked reader");
+        let r_mask_reader =
+            rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         set_current_auth_principal(UserId::platform("bob".to_string()), Role::Admin);
-        let r_mask_admin = rt
-            .execute_query("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'")
-            .expect("unmasked admin");
+        let r_mask_admin =
+            rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         assert_ne!(
             r_mask_reader.result.records[0].get("sc"),
             r_mask_admin.result.records[0].get("sc"),
             "masked Reader and unmasked Admin must see distinct values"
         );
-
-        // (g) Explicit BEGIN transaction (same tenant 't1', alice Reader, param 'us'): must bypass!
         set_current_connection_id(103);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
         let bypassed_before_tx = coord.metrics_snapshot().bypassed_total;
-        rt.execute_query("BEGIN").expect("begin");
-        let r_tx = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("in-tx agg");
+        rt.exec("BEGIN");
+        let r_tx = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tx, "s"), 10);
-        rt.execute_query("ROLLBACK").expect("rollback");
+        rt.exec("ROLLBACK");
         assert!(
             coord.metrics_snapshot().bypassed_total > bypassed_before_tx,
             "explicit BEGIN transaction must bypass dashboard dedupe"
         );
-
-        // (h) Volatile expressions (NOW() / GEN_RANDOM_UUID()): must bypass!
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
-        let _ = rt
-            .execute_query("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl")
-            .expect("volatile NOW()");
-        let _ = rt
-            .execute_query("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl")
-            .expect("volatile GEN_RANDOM_UUID()");
+        let _ = rt.exec("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl");
+        let _ = rt.exec("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl");
         assert!(
             coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
             "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"
         );
-
-        // (e) Post-write snapshot/generation cut: commit a transactional INSERT (stamping
-        // xmin > leader snapshot.xid) for (us, t1) while leader is held on the older cut ->
-        // new reader sees updated sum (10 + 500 = 510) and NEVER hits old leader, while the
-        // older leader still observes its pinned cut (n=1, s=10)!
         clear_current_auth_identity();
         clear_current_tenant();
         set_current_connection_id(105);
-        rt.execute_query("BEGIN").expect("begin post-cut tx");
-        rt.execute_query(
+        rt.exec("BEGIN");
+        rt.exec(
             "INSERT INTO iso_tbl (id, region, tenant_id, secret_code, amount) VALUES (5, 'us', 't1', 'EPSILON', 500)",
-        )
-        .expect("insert post-cut row");
-        rt.execute_query("COMMIT").expect("commit post-cut tx");
+        );
+        rt.exec("COMMIT");
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_post_write = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("post-write agg");
+        let r_post_write = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_post_write, "s"), 510);
-
-        // Release baseline leader before DDL (ALTER TABLE requires an exclusive table lock
-        // while the baseline SELECT holds IntentShared), and confirm (a)-(e),(g),(h) had 0 hits!
         clear_current_auth_identity();
         clear_current_tenant();
         clear_current_connection_id();
@@ -1853,12 +1714,8 @@ mod tests {
         let r_leader = leader_handle.join().expect("leader join");
         assert_eq!(extract_i64(&r_leader, "n"), 1);
         assert_eq!(extract_i64(&r_leader, "s"), 10);
-
-        // (f) DDL/schema epoch change: ALTER TABLE bumps ddl_epoch & contract version;
-        // verify the pre-DDL key never collides with post-DDL execution (0 shared hits).
         let ddl_before = rt.ddl_epoch();
-        rt.execute_query("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT")
-            .expect("alter table");
+        rt.exec("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT");
         assert!(
             rt.ddl_epoch() > ddl_before,
             "ALTER TABLE must advance ddl_epoch"
@@ -1866,9 +1723,7 @@ mod tests {
         set_current_connection_id(106);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
-        let r_post_ddl = rt
-            .execute_query_with_params(base_sql, &[Value::text("us")])
-            .expect("post-ddl agg");
+        let r_post_ddl = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_post_ddl, "s"), 510);
         clear_current_auth_identity();
         clear_current_tenant();
@@ -1892,10 +1747,9 @@ mod tests {
             .expect("runtime"),
         );
         seed_metrics_table(&rt, "live_tbl", 50);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let coord = coordinator_for_store(&rt.db().store());
         let before = coord.metrics_snapshot();
 
@@ -1908,17 +1762,14 @@ mod tests {
             let mut next_id = 51i64;
             while !stop_clone.load(Ordering::Acquire) {
                 writer_rt
-                    .execute_query(&format!(
+                    .exec(&format!(
                         "INSERT INTO live_tbl (id, region, tenant_id, amount) VALUES ({next_id}, 'us', 't1', 10)"
-                    ))
-                    .expect("concurrent write");
+                    ));
                 next_id += 1;
                 writes_clone.fetch_add(1, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(2));
             }
         });
-
-        // Run 4 waves of 8 concurrent aggregate readers while continuous writes land on live_tbl.
         let sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM live_tbl";
         for _wave in 0..4 {
             let barrier = Arc::new(Barrier::new(8));
@@ -1928,7 +1779,7 @@ mod tests {
                 let b = Arc::clone(&barrier);
                 readers.push(std::thread::spawn(move || {
                     b.wait();
-                    let res = rt.execute_query(sql).expect("concurrent agg read");
+                    let res = rt.exec(sql);
                     (extract_i64(&res, "n"), extract_i64(&res, "s"))
                 }));
             }
@@ -1947,7 +1798,7 @@ mod tests {
         );
 
         let final_rows = 50 + writes_done.load(Ordering::Acquire) as i64;
-        let final_res = rt.execute_query(sql).expect("final agg");
+        let final_res = rt.exec(sql);
         assert_eq!(extract_i64(&final_res, "n"), final_rows);
         assert_eq!(extract_i64(&final_res, "s"), final_rows * 10);
 
@@ -1969,14 +1820,11 @@ mod tests {
             .expect("runtime"),
         );
         seed_metrics_table(&rt, "cancel_tbl", 100);
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
-        ))
-        .expect("enable dedupe");
+        ));
         let coord = coordinator_for_store(&rt.db().store());
         let sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM cancel_tbl";
-
-        // 1. Leader cancellation while follower waits: leader errors, follower wakes and succeeds!
         let before_cancel = coord.metrics_snapshot();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2043,8 +1891,6 @@ mod tests {
         let after_cancel = coord.metrics_snapshot();
         assert!(after_cancel.discards_total > before_cancel.discards_total);
         assert_eq!(after_cancel.active_inflight, 0);
-
-        // 2. Leader panic / early RAII drop: wakes follower cleanly with zero leaked entries!
         let before_panic = coord.metrics_snapshot();
         let release2 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered2 = Arc::new((Mutex::new(false), Condvar::new()));
@@ -2098,8 +1944,6 @@ mod tests {
         let after_panic = coord.metrics_snapshot();
         assert!(after_panic.discards_total > before_panic.discards_total);
         assert_eq!(after_panic.active_inflight, 0);
-
-        // 3. Genuine deterministic query error: propagates cleanly to both leader and follower with 0 leaks!
         let release3 = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_entered3 = Arc::new((Mutex::new(false), Condvar::new()));
         let err_once = Arc::new(AtomicBool::new(true));

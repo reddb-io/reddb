@@ -1,26 +1,3 @@
-//! Per-request execution identity for the HTTP edge.
-//!
-//! The runtime's privilege gate (`runtime::authz::privilege`), the
-//! column-policy / RLS projection gate and the tenant resolver all read a
-//! thread-local identity that a transport is expected to install before
-//! dispatching a statement. RedWire and PG-wire do this through their own
-//! RAII guards; the HTTP edge historically installed nothing, so every
-//! statement executed over `POST /query` (and the typed HTTP handlers)
-//! ran with **no identity**, which the gate treats as "embedded caller,
-//! enforcement off". IAM policies, legacy GRANTs, column policies, RLS and
-//! tenant scoping were therefore bypassed over HTTP.
-//!
-//! [`RequestIdentityGuard`] mirrors `RedWireExecutionContextGuard`: it
-//! installs the resolved bearer principal (username, role, tenant) for the
-//! duration of one buffered or streaming request and restores the previous
-//! thread state on drop. Because `dispatch_route` runs inside a single
-//! `spawn_blocking` closure, the thread-local holds for the whole handler.
-//!
-//! Anonymous callers (no bearer, permitted only when the auth store is
-//! disabled or `require_auth` is off) clear the identity **and the tenant**,
-//! so a `SET TENANT` issued by a previous request on the same pooled thread
-//! can no longer leak into an unrelated request.
-
 use crate::auth::{Role, UserId};
 use crate::runtime::execution_context::{
     clear_current_auth_identity, clear_current_tenant, current_auth_identity,
@@ -28,9 +5,6 @@ use crate::runtime::execution_context::{
     set_current_tenant,
 };
 
-/// RAII guard that scopes the thread-local execution identity to one HTTP
-/// request. Construct with [`RequestIdentityGuard::install`]; the previous
-/// identity and tenant are restored when the guard drops.
 pub(crate) struct RequestIdentityGuard {
     previous_identity: Option<(String, Role)>,
     previous_principal: Option<UserId>,
@@ -39,10 +13,6 @@ pub(crate) struct RequestIdentityGuard {
 }
 
 impl RequestIdentityGuard {
-    /// Install the identity of one transport request. A request without
-    /// credentials on a server whose auth store is enabled is marked
-    /// anonymous: it runs without identity but is never trusted like an
-    /// embedded call (see `current_caller_is_privileged`).
     pub(crate) fn install_request(caller: Option<(UserId, Role)>, auth_enabled: bool) -> Self {
         let anonymous = caller.is_none() && auth_enabled;
         let guard = Self::install(caller);
@@ -50,10 +20,6 @@ impl RequestIdentityGuard {
         guard
     }
 
-    /// Install `caller` as the current-thread identity. `None` clears both
-    /// identity and tenant and runs as the embedded identity (internal work
-    /// such as the REST meter); a transport request uses
-    /// [`Self::install_request`].
     pub(crate) fn install(caller: Option<(UserId, Role)>) -> Self {
         let previous_anonymous = set_anonymous_request(false);
         let previous_identity = current_auth_identity();
@@ -133,7 +99,6 @@ mod tests {
             assert_eq!(current_auth_identity(), None);
             assert_eq!(current_tenant(), None);
         }
-        // Previous state is restored on drop (the caller owns cleanup).
         assert_eq!(
             current_auth_identity(),
             Some(("leaked".to_string(), Role::Admin))

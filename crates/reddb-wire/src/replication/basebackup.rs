@@ -110,7 +110,6 @@ pub struct BaseBackupChunk {
     pub snapshot_lsn: Option<u64>,
     pub snapshot_token: Option<String>,
     pub snapshot_total_bytes: Option<u64>,
-    /// CRC-32 of the whole image, for a replica that puts it together from pieces.
     pub snapshot_checksum: Option<u64>,
     pub snapshot_offset: u64,
     pub next_snapshot_offset: Option<u64>,

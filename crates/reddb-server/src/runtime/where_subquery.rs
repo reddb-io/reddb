@@ -1,5 +1,3 @@
-//! Run the subqueries of a WHERE clause once, before any row is read.
-
 use super::authz::policy_columns::returning_public_envelope_column;
 use super::having_exists::rewrite_expr;
 use super::impl_core_outer_scope::{
@@ -30,7 +28,6 @@ pub(super) fn contains_subquery(expr: &Expr) -> bool {
     any_part(expr, |part| matches!(part, Expr::Subquery { .. }))
 }
 
-/// Whether `test` holds for an expression that `filter` compares.
 pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
     match filter {
         Filter::And(left, right) | Filter::Or(left, right) => {
@@ -42,9 +39,6 @@ pub(super) fn any_expr(filter: &Filter, test: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
-/// Whether `filter` reads other stored values, or asks an AI provider, with the
-/// rights of the user who runs the statement. A scan worker does not know who
-/// that is.
 pub(super) fn reads_as_caller(filter: &Filter) -> bool {
     any_expr(filter, &expr_reads_as_caller)
 }
@@ -57,8 +51,6 @@ fn expr_reads_as_caller(expr: &Expr) -> bool {
         )
 }
 
-/// Whether `expr` can only be worked out inside of a statement. `CONFIG` has a
-/// value of its own outside of one: the default that the caller names.
 pub(crate) fn expr_needs_statement(expr: &Expr) -> bool {
     any_part(expr, |part| {
         matches!(part, Expr::FunctionCall { name, .. }
@@ -76,7 +68,6 @@ pub(crate) fn expr_needs_statement(expr: &Expr) -> bool {
     })
 }
 
-/// The tables and SELECTs that `join` combines, at any depth.
 fn join_inputs<'a>(join: &'a JoinQuery, inputs: &mut Vec<&'a QueryExpr>) {
     for side in [join.left.as_ref(), join.right.as_ref()] {
         match side {
@@ -86,21 +77,17 @@ fn join_inputs<'a>(join: &'a JoinQuery, inputs: &mut Vec<&'a QueryExpr>) {
     }
 }
 
-/// Whether a SELECT, or one in its FROM, has a subquery in an expression.
 fn has_subquery(query: &QueryExpr) -> bool {
     !SelectReads::of(query).subqueries.is_empty()
         || selects_in_from(query).into_iter().any(has_subquery)
 }
 
-/// Whether a SELECT, or one in its FROM, is a UNION, INTERSECT or EXCEPT.
 fn has_set_operation(query: &QueryExpr) -> bool {
     matches!(query, QueryExpr::Table(table)
         if matches!(table.source, Some(TableSource::SetOperation { .. })))
         || selects_in_from(query).into_iter().any(has_set_operation)
 }
 
-/// Gives the columns of a joined view or SELECT their short names before it
-/// runs: a join in it would call them `b.n`, and the join around it reads `n`.
 pub(super) fn name_join_sides(join: &mut JoinQuery) {
     let right = (!join.lateral).then_some(&mut join.right);
     for side in std::iter::once(&mut join.left).chain(right) {
@@ -119,17 +106,12 @@ fn sort_keys(query: &QueryExpr) -> impl Iterator<Item = &Expr> {
     order_by.iter().filter_map(|key| key.expr.as_ref())
 }
 
-/// Whether `name` is a field of `table`, in any case. The name of a table can
-/// have a dot too.
 fn starts_with_table(name: &str, table: &str) -> bool {
     name.get(..table.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(table))
         && name[table.len()..].starts_with('.')
 }
 
-/// A field that a JOIN reads without the exact name of one of `tables`, and how
-/// to write it. For `deep.n` or `D.n` the JOIN finds no value, or takes the
-/// column `n`, so `NOT IN` and `IS NULL` accept every row.
 fn joins_by_unknown_table(join: &JoinQuery, tables: &[String]) -> Option<(String, String)> {
     let mut fields = vec![&join.on.left_field, &join.on.right_field];
     fields.extend(&join.group_by);
@@ -167,7 +149,6 @@ fn joins_by_unknown_table(join: &JoinQuery, tables: &[String]) -> Option<(String
         if table.is_empty() || tables.iter().any(is_in) {
             return None;
         }
-        // The same name in another case.
         let known = tables.iter().find(|table| starts_with_table(&name, table));
         let advice = match known {
             Some(table) => format!("{table}{}", &name[table.len()..]),
@@ -177,10 +158,6 @@ fn joins_by_unknown_table(join: &JoinQuery, tables: &[String]) -> Option<(String
     })
 }
 
-/// A field inside an object that LIMIT or OFFSET picks rows by, if its ORDER BY
-/// doesn't say which of `tables` it is in. The sort then takes `deep.n` for the
-/// column `n` of a table `deep`, and doesn't find it. Inside an
-/// expression the field is found.
 fn sorts_by_unknown_table(query: &QueryExpr, tables: &[String]) -> Option<String> {
     let (order_by, picks_rows, body) = match query {
         QueryExpr::Table(table) => {
@@ -217,7 +194,6 @@ fn both(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
-/// Conditions that a `Filter` tests wrong when an operand is NULL.
 pub(super) fn needs_null_logic(expr: &Expr) -> bool {
     matches!(
         expr,
@@ -238,9 +214,6 @@ pub(super) fn needs_null_logic(expr: &Expr) -> bool {
     )
 }
 
-/// Make a condition false where SQL makes it unknown. `Filter` has no third
-/// value, so there `id <> NULL` and `NOT (id = NULL)` accept rows. The
-/// expression evaluator returns NULL for both, and NULL is not TRUE.
 fn only_true(part: Expr) -> Expr {
     let is_value = |expr: &Expr| matches!(expr, Expr::Literal { value, .. } if !value.is_null());
     let exact = match expr_to_filter(&part) {
@@ -283,7 +256,6 @@ fn only_true(part: Expr) -> Expr {
         return part;
     }
     let is_true = |part| both(BinOp::Eq, part, Expr::lit(Value::Boolean(true)));
-    // A JOIN sends only these to the expression evaluator.
     if needs_null_logic(&part) {
         is_true(part)
     } else {
@@ -291,7 +263,6 @@ fn only_true(part: Expr) -> Expr {
     }
 }
 
-/// Apply `only_true` to each condition of a WHERE.
 fn only_true_where(predicate: Expr) -> Expr {
     match predicate {
         Expr::BinaryOp {
@@ -304,7 +275,6 @@ fn only_true_where(predicate: Expr) -> Expr {
     }
 }
 
-/// Names every stored row answers to without declaring them.
 pub(super) fn is_row_field(name: &str) -> bool {
     returning_public_envelope_column(name)
         || matches!(
@@ -320,7 +290,6 @@ pub(super) fn is_row_field(name: &str) -> bool {
 }
 
 impl RedDBRuntime {
-    /// Check that the caller may run each subquery of `expr` as a SELECT.
     pub(super) fn check_subquery_privileges(&self, expr: &Expr) -> RedDBResult<()> {
         let mut subqueries = Vec::new();
         visit_expr(expr, &mut |part| {
@@ -336,8 +305,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Refuse a condition with a subquery that would give a wrong answer, before
-    /// a write chooses its rows with it. `outer` has the tables of the write.
     pub(super) fn refuse_wrong_subqueries(
         &self,
         predicate: &Expr,
@@ -356,17 +323,14 @@ impl RedDBRuntime {
     }
 
     fn refuse_wrong_select(&self, query: &QueryExpr, outer: &[String]) -> RedDBResult<()> {
-        // The SELECT of a view runs too.
         let query = &self.rewrite_view_refs(query.clone())?;
         if let QueryExpr::Table(table) = query {
-            // A subquery reads the current rows, whatever its AS OF says.
             if table.as_of.is_some() {
                 return Err(RedDBError::Query(
                     "NOT_YET_SUPPORTED: AS OF in the subquery of an UPDATE or ON CONFLICT; run SELECT id ... AS OF ... first, then UPDATE ... WHERE id IN (...) with the values it returned".to_string(),
                 ));
             }
         }
-        // The sort ignores a window function (B-464).
         let is_window = |part: &Expr| matches!(part, Expr::WindowFunctionCall { .. });
         if sort_keys(query).any(|key| any_part(key, is_window)) {
             return Err(RedDBError::Query(
@@ -406,8 +370,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Replace every subquery of a WHERE clause with its result. Conditions
-    /// without one stay as they are; the others select a row only when TRUE.
     pub(super) fn resolve_where_subqueries(
         &self,
         expr: Expr,
@@ -429,7 +391,6 @@ impl RedDBRuntime {
             part if !contains_subquery(&part) => Ok(part),
             part => {
                 let part = self.resolve_expr_subqueries(part, outer_scopes, frame)?;
-                // EXISTS keeps its inner query and is bound to each outer row later.
                 let has_exists = any_part(
                     &part,
                     |part| matches!(part, Expr::FunctionCall { name, .. } if name == EXISTS_EXPR),
@@ -439,9 +400,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Replace the subqueries of a JOIN and of the SELECTs it joins with their
-    /// results. The conditions in the `ON` of an inner join are part of its
-    /// filter. HAVING refuses a subquery, and a LATERAL SELECT runs per row.
     pub(super) fn resolve_join_subqueries(
         &self,
         join: &mut JoinQuery,
@@ -477,9 +435,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The SELECT in `JOIN (SELECT ...) AS w` can't read the other inputs of the
-    /// join, which takes LATERAL. The parser refuses their names; this refuses a
-    /// name without a table that only they can have.
     pub(super) fn refuse_outer_names_in_joined_selects(&self, join: &JoinQuery) -> RedDBResult<()> {
         let mut inputs = Vec::new();
         join_inputs(join, &mut inputs);
@@ -502,9 +457,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// SQL reads an unqualified name that no table of the subquery has from the
-    /// outer row. The inner scan would read NULL instead, so refuse it.
-    /// `enclosing` has the SELECTs between `query` and the outer one.
     pub(super) fn refuse_unqualified_outer_columns(
         &self,
         query: &QueryExpr,
@@ -549,7 +501,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// The unqualified names in `inner` that none of its tables can have.
     fn names_from_outside(&self, inner: &TableQuery) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let inner = QueryExpr::Table(inner.clone());
@@ -558,8 +509,6 @@ impl RedDBRuntime {
         names
     }
 
-    /// The names without a table that `query` may read from the row around it:
-    /// all but those that its own FROM has for certain.
     pub(super) fn names_from_around(&self, query: &QueryExpr) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let mut names = unqualified_names(query);
@@ -567,13 +516,11 @@ impl RedDBRuntime {
         names
     }
 
-    /// Whether the rows of `table` can have a column `name`.
     pub(super) fn may_have_column(&self, table: &TableQuery, name: &str) -> bool {
         let table = QueryExpr::Table(table.clone());
         is_row_field(name) || may_read(&self.inner.db.snapshot(), &table, name)
     }
 
-    /// Whether a nested SELECT in `expr` reads the current row of `scopes`.
     pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
         any_part(expr, |part| match part {
             Expr::FunctionCall { name, .. } => name == EXISTS_EXPR,
@@ -586,8 +533,6 @@ impl RedDBRuntime {
         })
     }
 
-    /// Puts the values of `row` into the nested SELECTs of `expr`, and answers
-    /// each EXISTS.
     pub(super) fn bind_outer_row(
         &self,
         expr: &mut Expr,
@@ -596,7 +541,6 @@ impl RedDBRuntime {
         row: &[Expr],
         frame: &dyn ReadFrame,
     ) -> RedDBResult<()> {
-        // A join can name its columns `b.n`.
         let ends_with = |column: &String, name: &str| {
             column
                 .rsplit_once('.')
@@ -646,7 +590,6 @@ impl RedDBRuntime {
                     }
                     Ok(index.is_some())
                 })?;
-                // As in `having_exists`: a NULL equals nothing, not even NULL.
                 inner.where_expr = Some(if exists {
                     only_true_where(predicate)
                 } else {
@@ -680,7 +623,6 @@ impl RedDBRuntime {
     }
 }
 
-/// The names that `query` reads without the name of a table.
 fn unqualified_names(query: &QueryExpr) -> BTreeSet<String> {
     let reads = SelectReads::of(query);
     let unqualified = |field: &FieldRef| match field {
@@ -702,7 +644,6 @@ fn unqualified_names(query: &QueryExpr) -> BTreeSet<String> {
     names
 }
 
-/// `None` if `table` doesn't say which columns it has.
 fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
     let contract = db.collection_contract_arc(table)?;
     let columns = &contract.declared_columns;
@@ -713,7 +654,6 @@ fn declares(db: &RedDB, table: &str, name: &str) -> Option<bool> {
     })
 }
 
-/// Whether the FROM of `query` declares a column `name`.
 fn surely_reads(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     match query {
         QueryExpr::Table(table) => match &table.source {
@@ -727,7 +667,6 @@ fn surely_reads(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     }
 }
 
-/// Whether a column `name` can come from the FROM of `query`.
 pub(super) fn may_read(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     match query {
         QueryExpr::Table(table) => table_may_read(db, table, name),
@@ -763,7 +702,6 @@ pub(super) fn table_may_read(db: &RedDB, table: &TableQuery, name: &str) -> bool
         }
 }
 
-/// Whether the rows of `query` can have a column `name`.
 fn may_give(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
     let columns = output_columns(query);
     columns.is_empty() && may_read(db, query, name)
@@ -780,7 +718,6 @@ fn may_give(db: &RedDB, query: &QueryExpr, name: &str) -> bool {
                     },
                 ..
             } => column.eq_ignore_ascii_case(name),
-            // No column can be read by a name that the statement doesn't give.
             SelectItem::Expr { .. } => false,
         })
 }

@@ -1,6 +1,3 @@
-//! The rights of a caller come from the login. The tenant that a statement
-//! names chooses rows and objects, and never another account.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,8 +22,6 @@ const MAY_NAME_A_TENANT: &str =
     r#"{"effect":"allow","actions":["tenant:assume"],"resources":["tenant:*"]}"#;
 const NOTES: &str = r#"{"effect":"allow","actions":["select","insert","update","delete"],"resources":["table:notes","collection:notes"]}"#;
 
-/// How a statement can work for the tenant `acme`. HTTP, gRPC, RedWire and the
-/// PostgreSQL protocol end in one of them.
 #[derive(Clone, Copy, Debug)]
 enum Named {
     No,
@@ -37,7 +32,6 @@ enum Named {
 
 const NAMED: [Named; 3] = [Named::Within, Named::Session, Named::Local];
 
-/// `acme/<name>` has every right, and is another person than `<name>`.
 fn people(mode: PolicyEnforcementMode) -> (RedDBRuntime, Arc<AuthStore>) {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
@@ -86,7 +80,6 @@ fn people(mode: PolicyEnforcementMode) -> (RedDBRuntime, Arc<AuthStore>) {
     (runtime, store)
 }
 
-/// The answer of one statement, as text, or the refusal.
 fn run(
     runtime: &RedDBRuntime,
     login: &UserId,
@@ -151,7 +144,6 @@ fn a_ban_holds_whatever_tenant_a_statement_names() {
                         "{mode:?} {name} {named:?} {sql}: {answer:?}"
                     );
                 }
-                // A closed value reads as NULL there.
                 let sql = "SELECT CONFIG('app.closed') AS value";
                 if let Ok(answer) = run(&runtime, &login, Role::Write, named, sql) {
                     assert!(
@@ -164,7 +156,6 @@ fn a_ban_holds_whatever_tenant_a_statement_names() {
                     .unwrap_or_else(|error| panic!("{mode:?} {name} {named:?}: {error}"));
             }
         }
-        // The person of that tenant still has their own rights.
         let person = UserId::scoped("acme", "rich");
         for sql in ["SELECT id FROM hidden", "SELECT closed FROM notes"] {
             run(&runtime, &person, Role::Write, Named::No, sql).expect(sql);
@@ -172,8 +163,6 @@ fn a_ban_holds_whatever_tenant_a_statement_names() {
     }
 }
 
-/// Naming a tenant neither gives the rights of a person with the same name
-/// there, nor takes away the caller's own.
 #[test]
 fn the_rights_are_those_of_the_login() {
     let (runtime, _store) = people(PolicyEnforcementMode::PolicyOnly);
@@ -192,7 +181,6 @@ fn the_rights_are_those_of_the_login() {
             assert!(answer.is_err(), "{named:?} {sql}: {answer:?}");
         }
     }
-    // Nobody in `acme` has this name.
     let (runtime, store) = people(PolicyEnforcementMode::PolicyOnly);
     store
         .create_user("alone", "password", Role::Write)
@@ -217,8 +205,6 @@ fn the_rights_are_those_of_the_login() {
     }
 }
 
-/// A policy of a tenant counts for the objects of that tenant, and conditions
-/// see both the login and the tenant that the statement works for.
 #[test]
 fn conditions_see_the_login_and_the_named_tenant() {
     let (runtime, store) = people(PolicyEnforcementMode::PolicyOnly);
@@ -247,7 +233,6 @@ fn conditions_see_the_login_and_the_named_tenant() {
     }
 }
 
-/// The same text, first from the person of the tenant.
 #[test]
 fn a_kept_answer_belongs_to_one_login() {
     for mode in [
@@ -270,8 +255,6 @@ fn a_kept_answer_belongs_to_one_login() {
     }
 }
 
-/// An administrator who works for a tenant takes back what that tenant gave to
-/// everyone, and not what the others gave.
 #[test]
 fn a_revoke_from_everyone_stays_in_the_named_tenant() {
     use crate::auth::privileges::{Action, AuthzContext, Resource};
@@ -344,12 +327,10 @@ fn the_account_is_the_one_that_logged_in() {
     assert_eq!(current_tenant().as_deref(), Some("acme"));
     assert_eq!(caller_account("ana"), login);
     clear_current_auth_identity();
-    // Nobody logged in: a name alone is no user of the tenant.
     assert_eq!(caller_account("ana"), login);
     clear_current_tenant();
 }
 
-/// Lines of `source` outside of test modules.
 fn production_lines(source: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = source.lines().collect();
     let mut found = Vec::new();
@@ -390,21 +371,16 @@ fn rust_files(folder: &Path, found: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// A statement can work for a tenant that isn't the one of the login. Code that
-/// makes an account from the name of the caller and that tenant gives them the
-/// rights of another person. So only `caller_account` says who calls, and only
-/// `runtime_iam_context` and `AuthzContext::of` describe the caller.
 #[test]
 fn nothing_else_makes_an_account_for_the_caller() {
-    // The accounts that a statement or a stored record names, not the caller's.
     let known = [
-        ("cluster/live_coordinator.rs", 1), // the login that a peer forwards
-        ("runtime/authz/policy_columns.rs", 1), // `runtime_iam_context`
-        ("runtime/authz/statements.rs", 10), // the user in GRANT, ALTER USER, ATTACH …
-        ("runtime/continuous_materialized_view.rs", 1), // the stored owner
-        ("runtime/impl_core.rs", 2),        // the user in CREATE and ALTER USER
-        ("runtime/impl_migrations.rs", 1),  // the stored creator
-        ("runtime/quota_bucket.rs", 1),     // the login of a connection
+        ("cluster/live_coordinator.rs", 1),
+        ("runtime/authz/policy_columns.rs", 1),
+        ("runtime/authz/statements.rs", 10),
+        ("runtime/continuous_materialized_view.rs", 1),
+        ("runtime/impl_core.rs", 2),
+        ("runtime/impl_migrations.rs", 1),
+        ("runtime/quota_bucket.rs", 1),
     ];
     let makers = [
         "UserId::from_parts(",

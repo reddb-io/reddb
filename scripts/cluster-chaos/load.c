@@ -1,4 +1,3 @@
-// Saturate both cores for ten seconds. Measure the whole cgroup, including RedDB.
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <string.h>

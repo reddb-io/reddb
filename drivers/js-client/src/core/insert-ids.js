@@ -1,11 +1,3 @@
-/**
- * Insert-id normalization for `insert()` / `bulkInsert()` results.
- *
- * The server returns either `rid`/`rids` (current) or `id`/`ids` (legacy);
- * these helpers mirror one onto the other so callers see both, and raise
- * `ENGINE_TOO_OLD` when neither is present. Imports zero `node:` built-ins.
- */
-
 import { RedDBError } from './errors.js'
 
 export const MIN_INSERT_ID_ENGINE_VERSION = '1.0.9'

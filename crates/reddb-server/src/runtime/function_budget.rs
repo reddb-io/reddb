@@ -1,4 +1,3 @@
-//! Cooperative CALL budget. Only synchronous execution on the calling thread is covered.
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -20,8 +19,6 @@ thread_local! {
     static CURRENT: Cell<Option<Budget>> = const { Cell::new(None) };
 }
 
-/// Cannot move across threads: the synchronous runtime's scope and its cleanup
-/// belong to the thread that installed it. Drop before transaction cleanup.
 pub(super) struct Scope(PhantomData<Rc<()>>);
 
 impl Scope {
@@ -31,7 +28,6 @@ impl Scope {
                 "execution work_max and timeout_ms must be positive",
             ));
         }
-        // A function can write to more than tables.
         super::row_reservation::statement_has_changed();
         CURRENT.with(|slot| {
             assert!(
@@ -60,14 +56,10 @@ pub(crate) fn active() -> bool {
     CURRENT.with(|slot| slot.get().is_some()) || super::query_budget::active()
 }
 
-/// Stored-function work limits cannot be charged a second time for a retry.
 pub(crate) fn stored_function_active() -> bool {
     CURRENT.with(|slot| slot.get().is_some())
 }
 
-/// Charge work before doing it. Zero forces a deadline check at a statement or
-/// phase boundary. Row loops sample the clock every 256 units; no timer thread,
-/// allocation, lock, or atomic operation is needed per unit.
 pub(crate) fn charge(work: u64) -> RedDBResult<()> {
     super::query_budget::charge(work)?;
     CURRENT.with(|slot| {
@@ -108,9 +100,6 @@ pub(crate) fn graph_work_check(
     })
 }
 
-/// Adapt the storage visitor's stop flag to a query error. The caller receives
-/// Err immediately after the scan stops, never a successful truncated result.
-/// Ordinary queries take the original visitor without per-row budget checks.
 pub(crate) fn scan<T>(
     visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> T,
     mut consume: impl FnMut(&UnifiedEntity) -> bool,
@@ -134,8 +123,6 @@ pub(crate) fn scan<T>(
     Ok(result)
 }
 
-/// Preserve storage failures as query errors, including without a CALL budget.
-/// A failed disk scan must never become a successful truncated result.
 pub(crate) fn try_scan<T>(
     visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> bool,
@@ -143,8 +130,6 @@ pub(crate) fn try_scan<T>(
     scan(visit, consume)?.map_err(RedDBError::from)
 }
 
-/// Preserve the first consumer failure across a storage visitor's stop flag,
-/// including outside CALL. No later row may run after a rejected read.
 pub(crate) fn try_scan_result<T>(
     visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
@@ -152,8 +137,6 @@ pub(crate) fn try_scan_result<T>(
     visit_result(|consume| try_scan(visit, consume), consume)
 }
 
-/// The indexed caller can retain its existing up-front work charge while
-/// carrying operating failures through the same visitor stop boundary.
 pub(crate) fn visit_result<T>(
     visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> RedDBResult<T>,
     mut consume: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
@@ -197,8 +180,6 @@ mod tests {
         let mut consumed = 0;
         let result = try_scan_result(
             |visit| {
-                // Even a visitor that ignores the stop flag cannot consume
-                // later rows or replace the first rejected read with success.
                 assert!(visit(&entity));
                 assert!(!visit(&entity));
                 assert!(!visit(&entity));

@@ -1,13 +1,9 @@
-//! Grouped integration-test harness for the related domain files.
-//!
-//! Cargo builds one linked binary per integration target. Keep the
-//! original test files in `tests/` and include them here so test names
-//! remain scoped by their source file while link count stays small.
-
 #![allow(dead_code, unexpected_cfgs)]
 
 #[path = "schema_query_core/e2e_append_only.rs"]
 mod e2e_append_only;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "dml_updates/e2e_compound_assignment.rs"]
 mod e2e_compound_assignment;

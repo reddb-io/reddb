@@ -1,19 +1,17 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 #[test]
 fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    rt.execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
-        .expect("collection");
-    // More than the old k*32 candidates, with close directions and the best
-    // vector inserted last. Metadata selectivity changes the eligible winner.
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
     let mut vectors = Vec::new();
     for i in 0..160 {
         let angle = (160 - i) as f32 * 0.0007;
         let vector = [angle.cos(), angle.sin()];
         let eligible = i % 3 == 0;
-        rt.execute_query(&format!("INSERT INTO embeddings VECTOR (dense,content) VALUES ([{},{}],'v{i}') WITH METADATA (eligible={eligible})", vector[0], vector[1])).expect("vector");
+        rt.exec(&format!("INSERT INTO embeddings VECTOR (dense,content) VALUES ([{},{}],'v{i}') WITH METADATA (eligible={eligible})", vector[0], vector[1]));
         vectors.push((i, vector, eligible));
     }
     for (metric, clause) in [
@@ -45,7 +43,7 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
                 let query = format!(
                     "VECTOR SEARCH embeddings SIMILAR TO [1,0] {filter} {clause} {mode} LIMIT 3"
                 );
-                let result = rt.execute_query(&query).expect("exact query");
+                let result = rt.exec(&query);
                 let contents = result
                     .result
                     .records
@@ -60,8 +58,6 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
                 assert_eq!(stats.mode_executed, "exact");
                 assert!(!stats.index_used);
                 assert_eq!(stats.approximate_distance_evaluations, 0);
-                // The first search reads every eligible vector and stores a
-                // compact copy. Later ones skip vectors it rules out.
                 assert!(
                     (3..=oracle.len() as u64).contains(&stats.exact_distance_evaluations),
                     "{query}: {} of {}",
@@ -76,18 +72,14 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
 
 #[test]
 fn vector_exact_ties_and_threshold_are_stable() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    rt.execute_query("CREATE VECTOR ties DIM 2 METRIC cosine")
-        .expect("collection");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.exec("CREATE VECTOR ties DIM 2 METRIC cosine");
     for content in ["first", "second", "third"] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO ties VECTOR (dense,content) VALUES ([1,0],'{content}')"
-        ))
-        .expect("vector");
+        ));
     }
-    let result = rt
-        .execute_query("VECTOR SEARCH ties SIMILAR TO [1,0] THRESHOLD 1 LIMIT 2")
-        .expect("ties");
+    let result = rt.exec("VECTOR SEARCH ties SIMILAR TO [1,0] THRESHOLD 1 LIMIT 2");
     assert_eq!(
         result.result.records[0].get("content"),
         Some(&Value::text("first"))
@@ -96,9 +88,7 @@ fn vector_exact_ties_and_threshold_are_stable() {
         result.result.records[1].get("content"),
         Some(&Value::text("second"))
     );
-    let result = rt
-        .execute_query("VECTOR SEARCH ties SIMILAR TO [0,1] THRESHOLD 0.5 LIMIT 2")
-        .expect("threshold");
+    let result = rt.exec("VECTOR SEARCH ties SIMILAR TO [0,1] THRESHOLD 0.5 LIMIT 2");
     assert!(result.result.records.is_empty());
 }
 
@@ -112,41 +102,27 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
         }
     }
     let _connection = ConnectionGuard;
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     set_current_connection_id(99810);
-    rt.execute_query("CREATE VECTOR stream_snapshot DIM 2 METRIC cosine")
-        .expect("collection");
-    rt.execute_query("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([0,1],'base')")
-        .expect("base vector");
+    rt.exec("CREATE VECTOR stream_snapshot DIM 2 METRIC cosine");
+    rt.exec("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([0,1],'base')");
     rt.db()
         .store()
         .get_collection("stream_snapshot")
         .expect("manager")
         .force_seal()
         .expect("seal base segment");
-    rt.execute_query("BEGIN ISOLATION LEVEL SNAPSHOT")
-        .expect("begin reader");
+    rt.exec("BEGIN ISOLATION LEVEL SNAPSHOT");
     let query = "VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 3";
-    assert_eq!(
-        rt.execute_query(query)
-            .expect("initial read")
-            .result
-            .records
-            .len(),
-        1
-    );
+    assert_eq!(rt.exec(query).result.records.len(), 1);
 
     set_current_connection_id(99811);
-    rt.execute_query("BEGIN").expect("begin writer");
-    rt.execute_query("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([1,0],'later')")
-        .expect("new vector in growing segment");
-    rt.execute_query("COMMIT").expect("commit writer");
+    rt.exec("BEGIN");
+    rt.exec("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([1,0],'later')");
+    rt.exec("COMMIT");
 
     set_current_connection_id(99810);
-    // A distinct cache key exercises the scan under the original snapshot.
-    let result = rt
-        .execute_query("VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 4")
-        .expect("old snapshot read");
+    let result = rt.exec("VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 4");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("content"),
@@ -161,8 +137,8 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
             .exact_distance_evaluations,
         1
     );
-    rt.execute_query("COMMIT").expect("close reader");
-    let result = rt.execute_query(query).expect("fresh snapshot");
+    rt.exec("COMMIT");
+    let result = rt.exec(query);
     assert_eq!(result.result.records.len(), 2);
     assert_eq!(
         result.result.records[0].get("content"),
@@ -192,9 +168,8 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
         }
     }
     let _connection = ConnectionGuard;
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-    rt.execute_query("CREATE VECTOR publication_snapshot DIM 8 METRIC cosine")
-        .expect("collection");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
+    rt.exec("CREATE VECTOR publication_snapshot DIM 8 METRIC cosine");
     let store = rt.db().store();
     let mut dense = vec![0.0f32; 8];
     dense[0] = 1.0;
@@ -212,33 +187,26 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
         vector[7] = value;
         format!("VECTOR SEARCH publication_snapshot SIMILAR TO {vector:?} MODE EXACT LIMIT 3")
     };
-    rt.execute_query(&query_for(-0.5)).expect("warm planner");
+    rt.exec(&query_for(-0.5));
     set_current_connection_id(99820);
-    rt.execute_query("BEGIN ISOLATION LEVEL SNAPSHOT")
-        .expect("reader snapshot");
+    rt.exec("BEGIN ISOLATION LEVEL SNAPSHOT");
     let barrier = Barrier::new(2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _connection = ConnectionGuard;
             set_current_connection_id(99821);
-            // A substantial content payload widens the old save/get/stamp
-            // window. No timing assertion: every read must retain its view.
             let content = "w".repeat(65_536);
             let sql = format!("INSERT INTO publication_snapshot VECTOR (dense,content) VALUES ([0,1,0,0,0,0,0,0],'{content}')");
             barrier.wait();
             for i in 0..32 {
-                rt.execute_query("BEGIN").expect("writer begin");
-                rt.execute_query(&sql).expect("writer insert");
-                rt.execute_query(if i % 2 == 0 { "COMMIT" } else { "ROLLBACK" })
-                    .expect("writer finish");
+                rt.exec("BEGIN");
+                rt.exec(&sql);
+                rt.exec(if i % 2 == 0 { "COMMIT" } else { "ROLLBACK" });
             }
         });
         barrier.wait();
         for i in 1..=512 {
-            // A new vector each time prevents a cached result hiding a leak.
-            let result = rt
-                .execute_query(&query_for(i as f32 / 100.0))
-                .expect("snapshot query");
+            let result = rt.exec(&query_for(i as f32 / 100.0));
             assert_eq!(result.result.records.len(), 3);
             assert_eq!(
                 result
@@ -252,8 +220,8 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
             );
         }
     });
-    rt.execute_query("COMMIT").expect("reader finish");
-    let result = rt.execute_query(&query_for(-0.25)).expect("fresh view");
+    rt.exec("COMMIT");
+    let result = rt.exec(&query_for(-0.25));
     assert_eq!(
         result
             .result
@@ -285,20 +253,13 @@ fn vector_rolled_back_inserts_stay_hidden_after_reopen() {
             "INSERT INTO rollback_snapshot VECTOR (dense,content) VALUES ([1,0],'rollback')",
             "ROLLBACK",
         ] {
-            rt.execute_query(sql).expect("transaction setup");
+            rt.exec(sql);
         }
-        assert_eq!(
-            rt.execute_query(query)
-                .expect("live view")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(rt.exec(query).result.records.len(), 1);
         rt.flush().expect("persist completed transactions");
     }
     let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
-    let result = reopened.execute_query(query).expect("reopened view");
+    let result = reopened.exec(query);
     assert_eq!(
         result.result.records.len(),
         1,

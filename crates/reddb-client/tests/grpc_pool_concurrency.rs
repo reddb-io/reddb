@@ -1,22 +1,3 @@
-//! Concurrency property tests for the per-endpoint client pool
-//! introduced in #170.
-//!
-//! Spins up an in-process tonic gRPC server whose `Query` RPC sleeps
-//! for `RTT` before responding. Then fires N=10 concurrent
-//! `GrpcClient::query` calls and asserts the total elapsed time is
-//! close to `RTT` (parallel) — not `N * RTT` (serialized).
-//!
-//! The legacy `Mutex<RedDBClient>` baseline is reproduced by
-//! configuring the pool with `pool_size = 1`, which the
-//! implementation treats as a sanity fallback equivalent to the old
-//! single-client-behind-mutex path. The serialized run must come in
-//! at roughly `N * RTT`, while the pooled run must come in close to
-//! `RTT`.
-//!
-//! Only the `Query` RPC has a real implementation; every other
-//! method on the trait returns the reply type's `Default`. We never
-//! call them.
-
 #![cfg(feature = "grpc")]
 
 use std::net::SocketAddr;
@@ -36,23 +17,10 @@ use tokio::sync::{oneshot, Mutex};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 
-/// Per-call simulated RTT on the mock server. Picked so that
-/// (parallel ≈ RTT) and (serialized ≈ N * RTT) are clearly
-/// distinguishable even on a noisy CI runner.
 const RTT: Duration = Duration::from_millis(50);
 
-/// Number of concurrent requests fired in each scenario.
 const N: usize = 10;
 
-/// Generates a default-returning RPC implementation. Tonic's
-/// generated trait has 130+ methods and the concurrency test only
-/// touches `query`; everything else just needs to satisfy the trait.
-///
-/// Hand-desugared from `async fn` to the
-/// `Pin<Box<dyn Future + Send>>` shape that
-/// `#[tonic::async_trait]` produces, because the proc-macro runs
-/// before declarative macros expand and so cannot rewrite methods
-/// generated inside this `macro_rules!`.
 macro_rules! stub_rpc {
     ($name:ident, $req:ty, $resp:ty) => {
         fn $name<'life0, 'async_trait>(
@@ -140,9 +108,6 @@ impl RedDb for SlowMock {
             engine: "mock".into(),
             columns: vec!["endpoint".into()],
             record_count: 1,
-            // Minimal valid JSON the client's `parse_query_json`
-            // accepts. Include the endpoint so routing assertions
-            // observe which server handled the read.
             result_json: format!(
                 r#"{{"statement":"select","affected":0,"columns":["endpoint"],"rows":[{{"endpoint":"{}"}}]}}"#,
                 self.endpoint_label
@@ -189,9 +154,6 @@ impl RedDb for SlowMock {
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
-    // Every other RPC returns `<reply>::default()`. The concurrency
-    // test never exercises them, but the trait demands an impl.
     stub_rpc!(health, Empty, HealthReply);
     stub_rpc!(submit_ask_side_effects, JsonPayloadRequest, PayloadReply);
     stub_rpc!(ready, Empty, HealthReply);
@@ -350,9 +312,6 @@ impl RedDb for SlowMock {
     stub_rpc!(topology, TopologyRequest, TopologyReply);
 }
 
-/// Spawn the slow mock on `127.0.0.1:0` and return its bound address
-/// plus a shutdown trigger. The caller should drop the trigger to
-/// stop the server.
 async fn spawn_slow_mock() -> (SocketAddr, oneshot::Sender<()>) {
     spawn_labeled_mock("slow").await
 }
@@ -385,8 +344,6 @@ async fn spawn_labeled_tracking_mock(
             .await
             .ok();
     });
-    // Tonic spins up lazily; give the listener a tick to start
-    // accepting before we connect.
     tokio::time::sleep(Duration::from_millis(20)).await;
     (addr, tx, write_calls)
 }
@@ -403,8 +360,6 @@ fn endpoint_label(result: &reddb_client::QueryResult) -> &str {
     }
 }
 
-/// Drive `N` concurrent `query` calls through the new `GrpcClient`
-/// pool path and return the wall-clock elapsed time.
 async fn drive_pooled(client: Arc<GrpcClient>) -> Duration {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(N);
@@ -420,10 +375,6 @@ async fn drive_pooled(client: Arc<GrpcClient>) -> Duration {
     start.elapsed()
 }
 
-/// Drive `N` concurrent `query_reply` calls through a manual
-/// `Mutex<RedDBClient>` — exactly the dispatch shape the legacy
-/// `grpc.rs` used. Acquiring the mutex on `&mut self` serializes
-/// the calls. This is the regression baseline.
 async fn drive_legacy_mutex(client: Arc<Mutex<RedDBClient>>) -> Duration {
     let start = Instant::now();
     let mut handles = Vec::with_capacity(N);
@@ -449,31 +400,18 @@ async fn drive_legacy_mutex(client: Arc<Mutex<RedDBClient>>) -> Duration {
 async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
     let (addr, shutdown) = spawn_slow_mock().await;
     let url = format!("http://{addr}");
-
-    // Pooled (N=4): 10 concurrent queries dispatched across 4
-    // clones. Tonic multiplexes requests on the underlying
-    // channel, so observed elapsed should be ≈ RTT.
     let pooled_client = Arc::new(
         GrpcClient::connect_with_pool_size(url.clone(), 4)
             .await
             .expect("connect pooled"),
     );
     let pooled_elapsed = drive_pooled(pooled_client).await;
-
-    // Legacy baseline: a single `RedDBClient` behind a `Mutex`,
-    // matching the pre-refactor `Endpoint { inner: Mutex<...> }`
-    // dispatch. Each call has to acquire the mutex, so the N
-    // concurrent calls run end-to-end serialized.
     let legacy_client = Arc::new(Mutex::new(
         RedDBClient::connect(&url, None)
             .await
             .expect("connect legacy"),
     ));
     let legacy_elapsed = drive_legacy_mutex(legacy_client).await;
-
-    // pool_size=1 sanity fallback: still works, even if it doesn't
-    // recover full parallelism — used as a feature-flag-off
-    // emergency switch.
     let single_pool_client = Arc::new(
         GrpcClient::connect_with_pool_size(url, 1)
             .await
@@ -487,21 +425,12 @@ async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
     );
 
     let _ = shutdown.send(());
-
-    // Pooled run should be near-RTT, not near N*RTT. We use 5*RTT
-    // as a generous upper bound; on a healthy host the observed
-    // value is typically < 2*RTT.
     assert!(
         pooled_elapsed < RTT * 5,
         "pooled run took {:?}; expected close to {:?}",
         pooled_elapsed,
         RTT
     );
-
-    // Legacy mutex baseline must be at least ~N * RTT (tolerate
-    // -20% for scheduler slop). This is the regression check —
-    // if the assertion fails, the baseline isn't actually
-    // serializing and the comparison would be invalid.
     let serial_floor = RTT * (N as u32) * 4 / 5;
     assert!(
         legacy_elapsed >= serial_floor,
@@ -509,19 +438,12 @@ async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
         legacy_elapsed,
         serial_floor
     );
-
-    // The new pool must be materially faster than the legacy
-    // serialized baseline. Require at least 2x improvement.
     assert!(
         pooled_elapsed * 2 < legacy_elapsed,
         "pool_size=4 ({:?}) should be << legacy mutex ({:?})",
         pooled_elapsed,
         legacy_elapsed
     );
-
-    // pool=1 sanity fallback: still completes successfully. We
-    // don't pin its timing; tonic's underlying channel multiplexing
-    // means observed parallelism varies.
     let _ = single_pool_elapsed;
 }
 
@@ -601,8 +523,7 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
                 region: "us-east-1".into(),
                 healthy: true,
                 lag_ms: 500,
-                last_applied_lsn: 0,
-                rebootstrapping: false,
+                ..Default::default()
             },
             ReplicaInfo {
                 addr: fresh_url.clone(),
@@ -654,8 +575,6 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
         "fresh",
         "bounded-staleness reads must skip replicas outside the lag bound"
     );
-
-    // The client begins with one of the two at random.
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..8 {
         let local = client
@@ -700,9 +619,8 @@ async fn topology_promotion_moves_strong_reads_and_writes_to_the_new_primary() {
                 addr: old_url.clone(),
                 region: "us-east-1".into(),
                 healthy: true,
-                lag_ms: 0,
                 last_applied_lsn: 100,
-                rebootstrapping: false,
+                ..Default::default()
             }],
             epoch: 2,
         })

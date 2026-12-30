@@ -1,4 +1,3 @@
-//! The same resident storage assertions run natively and in browser workers.
 use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_engine::storage::metadata::{Metadata, MetadataValue};
 use reddb_engine::storage::segment::{GrowingSegment, UnifiedSegment, SCAN_BATCH_SIZE};
@@ -34,7 +33,6 @@ fn entity_shapes() {
         let stored = segment.get(entity.id).expect("canonical entity retained");
         let encode = |entity: &UnifiedEntity| {
             let mut entity = entity.clone();
-            // Storage assigns a fresh sequence on ordinary insert.
             entity.sequence_id = 0;
             let mut bytes = vec![];
             reddb_engine::storage::entity_codec::write_entity_binary(
@@ -101,7 +99,6 @@ fn bounded_scan() {
         .bulk_insert((1..=600).map(|id| row(id, "key", 0)).collect())
         .expect("flat rows");
     let mut cursor = segment.scan_cursor();
-    // New appends cannot extend a cursor's captured boundary.
     segment.insert(row(900, "later", 1)).expect("late append");
     let mut ids = vec![];
     while !cursor.finished() {

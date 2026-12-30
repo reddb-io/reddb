@@ -6,12 +6,6 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-// ---------------------------------------------------------------------------
-// Auto-cleaning temp helpers
-// ---------------------------------------------------------------------------
-
-/// An auto-cleaning temporary directory guard.  Derefs to `&Path`.  Removed on
-/// drop, including on panic.  The directory already exists when returned.
 pub struct TempDataDir {
     inner: TempDir,
 }
@@ -39,17 +33,12 @@ impl AsRef<Path> for TempDataDir {
     }
 }
 
-// Lets `&TempDataDir` satisfy `Into<PathBuf>` (via the std blanket
-// `From<&T> for PathBuf where T: AsRef<OsStr>`) and `Command::arg`.
 impl AsRef<std::ffi::OsStr> for TempDataDir {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.inner.path().as_os_str()
     }
 }
 
-/// An auto-cleaning `.rdb` file path guard inside a private temp directory.
-/// Derefs to `&Path`.  The parent directory (and the path itself if created)
-/// are removed on drop.
 pub struct TempDbFile {
     _dir: TempDir,
     path: PathBuf,
@@ -74,16 +63,12 @@ impl AsRef<Path> for TempDbFile {
     }
 }
 
-// Lets `&TempDbFile` satisfy `Into<PathBuf>` (via the std blanket
-// `From<&T> for PathBuf where T: AsRef<OsStr>`) and `Command::arg`, so
-// `RedDBOptions::persistent(&db_file)` and CLI subprocess args work.
 impl AsRef<std::ffi::OsStr> for TempDbFile {
     fn as_ref(&self) -> &std::ffi::OsStr {
         self.path.as_os_str()
     }
 }
 
-/// Return an auto-cleaning temporary directory.  The directory already exists.
 pub fn temp_data_dir(tag: &str) -> TempDataDir {
     let inner = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
@@ -92,7 +77,6 @@ pub fn temp_data_dir(tag: &str) -> TempDataDir {
     TempDataDir { inner }
 }
 
-/// Return an auto-cleaning `.rdb` file path inside a private temp directory.
 pub fn temp_db_file(tag: &str) -> TempDbFile {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-{tag}-"))
@@ -102,8 +86,6 @@ pub fn temp_db_file(tag: &str) -> TempDbFile {
     TempDbFile { _dir: dir, path }
 }
 
-/// Return an auto-cleaning persistent runtime and the guard that owns its
-/// parent temp directory.
 pub fn persistent_runtime(tag: &str) -> (TempDbFile, RedDBRuntime) {
     let path = temp_db_file(tag);
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path.path()))
@@ -111,8 +93,6 @@ pub fn persistent_runtime(tag: &str) -> (TempDbFile, RedDBRuntime) {
     (path, runtime)
 }
 
-/// Persistent test runtime that keeps the temp-db guard alive for as long as
-/// the runtime is in scope.
 pub struct PersistentRuntime {
     _db: TempDbFile,
     runtime: RedDBRuntime,
@@ -148,7 +128,7 @@ use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::application::{
     CreateDocumentInput, CreateEdgeInput, CreateKvInput, CreateNodeInput, CreateRowInput,
     CreateTableColumnInput, CreateTableInput, CreateTimeSeriesInput, CreateTimeSeriesPointInput,
-    CreateVectorInput, EntityUseCases, ExecuteQueryInput, NativeUseCases, SchemaUseCases,
+    CreateVectorInput, EntityUseCases, NativeUseCases, SchemaUseCases,
 };
 use reddb::json::{from_slice as json_from_slice, json, Value as JsonValue};
 use reddb::replication::cdc::{change_record_from_entity, ChangeOperation, ChangeRecord};
@@ -211,11 +191,6 @@ pub fn temp_db() -> (TempDir, PathBuf) {
     TestDb::new().into_parts()
 }
 
-/// A persistent `.rdb` path inside a private auto-cleaning temp directory.
-///
-/// The directory (and every engine artifact written beside `data.rdb`:
-/// `data.rdb.red/`, `-uwal`, lease, manifest, …) is removed when the guard
-/// drops, including on panic — so a failing test can never leak temp residue.
 #[derive(Debug)]
 pub struct PersistentDbPath {
     _dir: TempDir,
@@ -467,71 +442,38 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 CreateTableColumnInput {
                     name: "id".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
                     primary_key: true,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "username".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
                     unique: true,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "status".into(),
                     data_type: "TEXT".into(),
                     not_null: true,
                     default: Some("active".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "tier".into(),
                     data_type: "TEXT".into(),
-                    not_null: false,
                     default: Some("basic".into()),
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
                 CreateTableColumnInput {
                     name: "score".into(),
                     data_type: "FLOAT".into(),
-                    not_null: false,
-                    default: None,
-                    compress: None,
-                    unique: false,
-                    primary_key: false,
-                    enum_variants: Vec::new(),
-                    array_element: None,
-                    decimal_precision: None,
+                    ..Default::default()
                 },
             ],
-            if_not_exists: false,
             default_ttl_ms: Some(ACCOUNTS_TTL_MS),
             context_index_fields: vec!["username".into(), "status".into()],
             timestamps: true,
-            partition_by: None,
-            tenant_by: None,
-            append_only: false,
+            ..Default::default()
         })
         .expect("api create_table accounts should succeed");
 
@@ -544,9 +486,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("status".into(), Value::text("active")),
                 ("score".into(), Value::Float(91.5)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row alice should succeed");
     entity
@@ -559,9 +499,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("tier".into(), Value::text("enterprise")),
                 ("score".into(), Value::Float(72.0)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row bob should succeed");
     entity
@@ -574,9 +512,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 ("tier".into(), Value::text("pro")),
                 ("score".into(), Value::Float(88.25)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api row carol should succeed");
 
@@ -588,9 +524,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 "slug": "guide",
                 "title": "Guide"
             }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api document guide should succeed");
     entity
@@ -601,9 +535,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
                 "slug": "runbook",
                 "title": "Runbook"
             }),
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("api document runbook should succeed");
 
@@ -638,10 +570,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "gateway".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("gateway"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node gateway should succeed");
     let app = entity
@@ -650,10 +579,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "app".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("application"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node app should succeed");
     let db = entity
@@ -662,10 +588,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             label: "db".into(),
             node_type: Some("Host".into()),
             properties: vec![("role".into(), Value::text("database"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("api graph node db should succeed");
 
@@ -708,9 +631,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![1.0, 0.0],
             content: Some("gateway guide".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector gateway should succeed");
     entity
@@ -718,9 +639,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![0.0, 1.0],
             content: Some("database manual".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector database should succeed");
     entity
@@ -728,9 +647,7 @@ pub fn build_api_fixture(rt: &RedDBRuntime) {
             collection: "embeddings".into(),
             dense: vec![0.5, 0.5],
             content: Some("shared note".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("api vector shared should succeed");
 
@@ -1302,15 +1219,6 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
         "runtime health should not be unhealthy after reopen: {:?}",
         health
     );
-    // `native_bootstrap.ready` means "native pages alone can reconstruct the
-    // sidecar without any external file."  That flag is false when any section
-    // (e.g. indexes) has more entries than the per-page SAMPLE_LIMIT — a large
-    // fixture easily exceeds the limit.  What we actually want to verify is
-    // that (a) all three native-page sections were written (non-zero page IDs)
-    // and (b) they are in sync with the sidecar (`native_header.matches_metadata`).
-    // Operational readiness (`readiness_for_write`, `readiness_for_repair`) is
-    // checked below and is independent of the bootstrap-complete flag because
-    // the non-serverless path gates those on `sidecar_loaded_from.is_some()`.
     for key in [
         "native_header.registry_page",
         "native_header.recovery_page",
@@ -1416,9 +1324,7 @@ pub fn assert_native_consistency(rt: &RedDBRuntime) {
 
 fn exec(query: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
     query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
+        .execute_query(sql)
         .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"))
 }
 
@@ -1432,7 +1338,6 @@ fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
         .unwrap_or_else(|| panic!("graph node '{label}' not found in collection '{collection}'"))
 }
 
-/// Without deleted rows and old values: background cleanup may remove those at any time.
 fn collection_entities(rt: &RedDBRuntime, collection: &str) -> Vec<reddb::storage::UnifiedEntity> {
     rt.db()
         .store()

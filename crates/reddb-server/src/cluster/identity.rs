@@ -1,18 +1,9 @@
-//! Per-node cluster identities shared by replication and voting.
-
 #[cfg(not(target_family = "wasm"))]
 use rustls::pki_types::CertificateDer;
 
-/// Stable identity for a node participating in cluster protocols.
-///
-/// The value is the X.509 subject distinguished name from a validated
-/// node certificate. Replication peers and cluster voters intentionally
-/// use this same type so acknowledgements and votes cannot drift into
-/// separate identity namespaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeIdentity(String);
 
-/// Replication and witness-voting identities are the same cluster node identity.
 pub type ReplicationPeerIdentity = NodeIdentity;
 pub type ClusterVoterIdentity = NodeIdentity;
 

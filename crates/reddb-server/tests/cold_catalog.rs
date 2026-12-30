@@ -1,6 +1,9 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::{EntityId, UnifiedEntity};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn legacy_table_catalog_preserves_model_schema_and_count_after_cold_reopen() {
@@ -33,8 +36,6 @@ fn legacy_table_catalog_preserves_model_schema_and_count_after_cold_reopen() {
         runtime.checkpoint().expect("persist ordinary fixture");
         legacy_physical_indexes(&runtime)
     };
-    // The legacy profile creates a native paged file. Explicit bounded
-    // residency currently opens that file through the standalone profile.
     let cold_options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
@@ -75,22 +76,17 @@ fn legacy_physical_indexes(runtime: &RedDBRuntime) -> Vec<(String, String, Strin
 
 fn assert_legacy_table_catalog(runtime: &RedDBRuntime) {
     let result = runtime
-        .execute_query(
+        .exec(
             "SELECT model, schema_mode, entities FROM red.collections WHERE name = 'legacy_catalog_rows'",
-        )
-        .expect("authoritative catalog query");
+        );
     assert_eq!(result.result.records.len(), 1);
     let descriptor = &result.result.records[0];
     assert_eq!(descriptor.get("model"), Some(&Value::text("table")));
     assert_eq!(descriptor.get("schema_mode"), Some(&Value::text("strict")));
     assert_eq!(descriptor.get("entities"), Some(&Value::UnsignedInteger(3)));
-    let tables = runtime
-        .execute_query("SELECT name FROM red.tables WHERE name = 'legacy_catalog_rows'")
-        .expect("typed table catalog must include cold legacy tables");
+    let tables = runtime.exec("SELECT name FROM red.tables WHERE name = 'legacy_catalog_rows'");
     assert_eq!(tables.result.records.len(), 1);
-    let count = runtime
-        .execute_query("SELECT COUNT(*) AS total FROM legacy_catalog_rows")
-        .expect("cold data remains present");
+    let count = runtime.exec("SELECT COUNT(*) AS total FROM legacy_catalog_rows");
     assert_eq!(
         count.result.records[0]
             .get("total")
@@ -217,15 +213,11 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
             "{view}: {error}"
         );
     }
-    let fenced = runtime
-        .execute_query("SELECT * FROM red.collections")
-        .expect_err("restoring bytes alone must not clear a failed proof");
+    let fenced = runtime.exec_err("SELECT * FROM red.collections");
     assert!(
         fenced.to_string().contains("proof mutation failed"),
         "{fenced}"
     );
-    // Restoring bytes cannot clear a failed generation proof in a live tree.
-    // Reopen the prepared file through the default path and verify the catalog.
     drop(manager);
     drop(store);
     drop(runtime);
@@ -233,9 +225,8 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
         .with_memory_budget(64 * 1024 * 1024);
     let reopened = RedDBRuntime::with_options(options).expect("reopen restored generation");
     assert_legacy_table_catalog(&reopened);
-    let stats = reopened
-        .execute_query("SELECT metric, value FROM red.stats WHERE collection = 'red.memory_budget'")
-        .expect("active paging policy");
+    let stats =
+        reopened.exec("SELECT metric, value FROM red.stats WHERE collection = 'red.memory_budget'");
     assert!(stats.result.records.iter().any(|row| {
         row.get("metric") == Some(&Value::text("bounded_disk_residency"))
             && row.get("value") == Some(&Value::UnsignedInteger(1))

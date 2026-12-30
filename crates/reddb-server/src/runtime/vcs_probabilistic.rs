@@ -1,9 +1,3 @@
-//! Compatibility shim for VCS probabilistic hooks.
-//!
-//! Per ADR 0087, standalone probabilistic structures (`HLL`, `CountMinSketch`,
-//! `CuckooFilter`) are auxiliary synopses stored in the single replicated
-//! `red.sketches.state` system collection and surfaced via `red.sketches`, not
-//! top-level `CollectionModel` collections.
 use super::*;
 
 impl RedDBRuntime {

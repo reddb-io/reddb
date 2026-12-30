@@ -1,4 +1,3 @@
-//! Test-only admission followed by durable publication; this is not a SQL runtime.
 use reddb_engine::catalog::{codec::*, enforcement::*};
 use reddb_engine::storage::{
     entity::{EntityData, EntityId, RowData, UnifiedEntity},

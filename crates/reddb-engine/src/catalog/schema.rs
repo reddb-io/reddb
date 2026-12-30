@@ -1,4 +1,3 @@
-//! Native contract type resolution and stored-expression validation.
 use super::{CollectionContract, DeclaredColumnContract};
 use reddb_rql::analyzer::resolve_declared_data_type;
 use reddb_rql::expr_typing::{type_expr, TypeError};
@@ -31,11 +30,9 @@ pub struct ResolvedColumnRule {
     pub not_null: bool,
     pub default: Option<String>,
     pub enum_variants: Vec<String>,
-    /// The length in `VECTOR(n)`. `None` for `VECTOR` and for other types.
     pub vector_dimension: Option<usize>,
 }
 
-/// The `n` of a column that is declared as `VECTOR(n)`.
 pub(super) fn declared_vector_dimension(sql_type: &SqlTypeName) -> Option<usize> {
     match (sql_type.base_name().as_str(), sql_type.modifiers.as_slice()) {
         ("VECTOR", [TypeModifier::Number(dimension)]) => Some(*dimension as usize),
@@ -72,7 +69,6 @@ pub fn resolved_contract_columns(
                     .as_ref()
                     .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
                 enum_variants: column.enum_variants.clone(),
-                // The table definition doesn't have the length.
                 vector_dimension: (column.data_type == DataType::Vector)
                     .then(|| {
                         contract
@@ -177,15 +173,10 @@ fn data_type_name(data_type: DataType) -> &'static str {
     }
 }
 
-/// Check the expressions of a new or changed table.
 pub fn validate_contract_expressions(contract: &CollectionContract) -> SchemaResult<()> {
     validate_expressions(contract, true)
 }
 
-/// Check the expressions of a stored table. The version that stored it accepted
-/// their types, and the type of a function may differ between versions. That
-/// must not keep the database from opening: an unusable expression fails when it
-/// is evaluated.
 pub(super) fn validate_stored_expressions(contract: &CollectionContract) -> SchemaResult<()> {
     validate_expressions(contract, false)
 }

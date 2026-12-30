@@ -1,35 +1,15 @@
-//! Standalone vector clustering: K-Means and DBSCAN.
-//!
-//! Extracted from IVF internals and extended with DBSCAN for
-//! density-based clustering without a pre-specified K.
-
 use super::simd_distance::l2_squared_simd;
 
-/// Result of a clustering operation.
 #[derive(Debug, Clone)]
 pub struct ClusterResult {
-    /// Cluster assignment for each input vector (index → cluster_id).
-    /// -1 means noise (DBSCAN only).
     pub assignments: Vec<i32>,
-    /// Centroid vectors (one per cluster). Empty for DBSCAN noise points.
     pub centroids: Vec<Vec<f32>>,
-    /// Number of clusters found.
     pub k: usize,
-    /// Per-cluster sizes.
     pub cluster_sizes: Vec<usize>,
-    /// Iterations used (K-Means) or 0 (DBSCAN).
     pub iterations: usize,
-    /// Whether the algorithm converged (K-Means only).
     pub converged: bool,
 }
 
-// ── K-Means ─────────────────────────────────────────────────────────────────
-
-/// K-Means++ clustering.
-///
-/// Partitions `vectors` into `k` clusters by iteratively assigning each vector
-/// to its nearest centroid and recomputing centroids as cluster means.
-/// Uses K-Means++ initialization for better starting centroids.
 pub fn kmeans(
     vectors: &[Vec<f32>],
     k: usize,
@@ -49,8 +29,6 @@ pub fn kmeans(
 
     let k = k.min(vectors.len());
     let dim = vectors[0].len();
-
-    // K-Means++ initialization
     let mut centroids = kmeans_plusplus_init(vectors, k);
 
     let mut assignments = vec![0i32; vectors.len()];
@@ -64,8 +42,6 @@ pub fn kmeans(
 
     for iter in 0..max_iterations {
         iterations = iter + 1;
-
-        // Assign each vector to nearest centroid (parallel for large datasets)
         if use_parallel {
             std::thread::scope(|s| {
                 let chunk_size = (vectors.len() / 4).max(256);
@@ -101,8 +77,6 @@ pub fn kmeans(
         for (i, &a) in assignments.iter().enumerate() {
             cluster_groups[a as usize].push(i);
         }
-
-        // Recompute centroids
         let mut max_shift: f32 = 0.0;
         let mut new_centroids = Vec::with_capacity(k);
 
@@ -193,15 +167,6 @@ fn find_nearest_centroid(vector: &[f32], centroids: &[Vec<f32>]) -> usize {
         .unwrap_or(0)
 }
 
-// ── DBSCAN ──────────────────────────────────────────────────────────────────
-
-/// DBSCAN (Density-Based Spatial Clustering of Applications with Noise).
-///
-/// Finds clusters of arbitrary shape based on density. Points that are not
-/// reachable from any dense region are labeled as noise (-1).
-///
-/// - `eps`: maximum distance between two points to be neighbors (L2)
-/// - `min_points`: minimum neighbors to form a dense region
 pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResult {
     const UNVISITED: i32 = -2;
     const NOISE: i32 = -1;
@@ -235,8 +200,6 @@ pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResul
             assignments[i] = NOISE;
             continue;
         }
-
-        // Start new cluster
         assignments[i] = cluster_id;
         let mut seed_set: Vec<usize> = neighbors;
         let mut j = 0;
@@ -275,8 +238,6 @@ pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResul
     }
 
     let k = cluster_id as usize;
-
-    // Compute centroids for each cluster
     let dim = vectors[0].len();
     let mut centroids = Vec::with_capacity(k);
     let mut cluster_sizes = Vec::with_capacity(k);
@@ -320,7 +281,6 @@ pub fn dbscan(vectors: &[Vec<f32>], eps: f32, min_points: usize) -> ClusterResul
     }
 }
 
-/// Find all points within eps_sq (squared L2) distance of vectors[idx].
 fn range_query(vectors: &[Vec<f32>], idx: usize, eps_sq: f32) -> Vec<usize> {
     let point = &vectors[idx];
     vectors
@@ -330,8 +290,6 @@ fn range_query(vectors: &[Vec<f32>], idx: usize, eps_sq: f32) -> Vec<usize> {
         .map(|(i, _)| i)
         .collect()
 }
-
-// ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -350,7 +308,6 @@ mod tests {
         let result = kmeans(&vectors, 2, 100, 0.001);
         assert_eq!(result.k, 2);
         assert_eq!(result.assignments.len(), 6);
-        // First 3 should be in one cluster, last 3 in another
         assert_eq!(result.assignments[0], result.assignments[1]);
         assert_eq!(result.assignments[1], result.assignments[2]);
         assert_eq!(result.assignments[3], result.assignments[4]);
@@ -381,19 +338,15 @@ mod tests {
             vec![10.0, 10.0],
             vec![10.1, 10.0],
             vec![10.0, 10.1],
-            vec![100.0, 100.0], // noise
+            vec![100.0, 100.0],
         ];
         let result = dbscan(&vectors, 0.5, 2);
         assert_eq!(result.k, 2);
-        // First 3 in one cluster
         assert_eq!(result.assignments[0], result.assignments[1]);
         assert_eq!(result.assignments[1], result.assignments[2]);
-        // Last 3 (minus noise) in another cluster
         assert_eq!(result.assignments[3], result.assignments[4]);
         assert_eq!(result.assignments[4], result.assignments[5]);
-        // Two distinct clusters
         assert_ne!(result.assignments[0], result.assignments[3]);
-        // Noise point
         assert_eq!(result.assignments[6], -1);
     }
 

@@ -37,10 +37,6 @@ from . import scram as scram_lib
 from .params import normalize_json_value, normalize_params
 from .routing import decode_topology, FEATURE_TOPOLOGY, TOPOLOGY_KIND
 
-# ---------------------------------------------------------------------------
-# Protocol constants — keep in sync with src/wire/redwire/{frame,mod}.rs.
-# ---------------------------------------------------------------------------
-
 MAGIC: int = 0xFE
 SUPPORTED_VERSION: int = 0x01
 FRAME_HEADER_SIZE: int = 16
@@ -49,7 +45,6 @@ KNOWN_FLAGS: int = 0b0000_0011
 FEATURE_PARAMS: int = 0x0000_0001
 
 DEFAULT_TIMEOUT_SECS: float = 30.0
-
 
 class Kind:
     """Frame kind discriminator. Numeric values are wire-stable."""
@@ -76,7 +71,6 @@ class Kind:
     DeleteOk = 0x1B
     QueryWithParams = 0x28
 
-
 class ValueTag:
     Null = 0x00
     Bool = 0x01
@@ -89,23 +83,14 @@ class ValueTag:
     Timestamp = 0x08
     Uuid = 0x09
 
-
 _KIND_NAMES = {v: k for k, v in vars(Kind).items() if isinstance(v, int)}
-
 
 def kind_name(value: int) -> str:
     return _KIND_NAMES.get(value, f"0x{value:02x}")
 
-
 class Flags:
     COMPRESSED = 0b0000_0001
     MORE_FRAMES = 0b0000_0010
-
-
-# ---------------------------------------------------------------------------
-# Frame dataclass + codec.
-# ---------------------------------------------------------------------------
-
 
 @dataclass
 class Frame:
@@ -115,7 +100,6 @@ class Frame:
     flags: int = 0
     stream_id: int = 0
 
-
 def _zstd_module():
     """Return the ``zstandard`` module if importable, else ``None``."""
     try:
@@ -123,7 +107,6 @@ def _zstd_module():
     except ImportError:  # pragma: no cover - exercised only without dep
         return None
     return zstandard
-
 
 def encode_frame(frame: Frame) -> bytes:
     """Serialise a frame.
@@ -143,7 +126,6 @@ def encode_frame(frame: Frame) -> bytes:
                 cctx = zstd.ZstdCompressor(level=1)
                 payload = cctx.compress(frame.payload)
             except Exception:
-                # Drop the flag rather than fail outright.
                 flags &= ~Flags.COMPRESSED
                 payload = frame.payload
     length = FRAME_HEADER_SIZE + len(payload)
@@ -158,7 +140,6 @@ def encode_frame(frame: Frame) -> bytes:
         frame.correlation_id,
     )
     return header + payload
-
 
 def decode_frame(buf: bytes) -> Frame:
     """Decode a single complete frame (assumes ``buf`` is exactly one frame)."""
@@ -194,12 +175,6 @@ def decode_frame(buf: bytes) -> Frame:
         stream_id=stream_id,
     )
 
-
-# ---------------------------------------------------------------------------
-# Connection options.
-# ---------------------------------------------------------------------------
-
-
 @dataclass
 class RedwireOptions:
     host: str
@@ -215,12 +190,6 @@ class RedwireOptions:
     cert: str | None = None
     key: str | None = None
     timeout: float = DEFAULT_TIMEOUT_SECS
-
-
-# ---------------------------------------------------------------------------
-# Client.
-# ---------------------------------------------------------------------------
-
 
 class RedwireClient:
     """Asynchronous RedWire client.
@@ -265,8 +234,6 @@ class RedwireClient:
                 pass
             raise
         return cls(reader, writer, opts, session)
-
-    # -- public ops ---------------------------------------------------------
 
     async def query(
         self,
@@ -362,8 +329,6 @@ class RedwireClient:
         except Exception:
             pass
 
-    # -- internals ----------------------------------------------------------
-
     def _corr(self) -> int:
         c = self._next_corr
         self._next_corr = (self._next_corr + 1) & 0xFFFF_FFFF_FFFF_FFFF
@@ -383,12 +348,6 @@ class RedwireClient:
                 self._closed = True
                 self._writer.close()
                 raise
-
-
-# ---------------------------------------------------------------------------
-# Socket + frame I/O helpers.
-# ---------------------------------------------------------------------------
-
 
 async def _open_socket(
     opts: RedwireOptions,
@@ -416,7 +375,6 @@ async def _open_socket(
             pass
     return reader, writer
 
-
 def _make_tls_context(opts: RedwireOptions) -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     if opts.ca:
@@ -429,7 +387,6 @@ def _make_tls_context(opts: RedwireOptions) -> ssl.SSLContext:
         pass
     return ctx
 
-
 async def _write_frame(writer: asyncio.StreamWriter, frame: Frame, timeout: float) -> None:
     data = encode_frame(frame)
     writer.write(data)
@@ -437,7 +394,6 @@ async def _write_frame(writer: asyncio.StreamWriter, frame: Frame, timeout: floa
         await asyncio.wait_for(writer.drain(), timeout=timeout)
     except asyncio.TimeoutError as exc:
         raise ProtocolError("write timed out") from exc
-
 
 async def _read_exact(reader: asyncio.StreamReader, n: int, timeout: float) -> bytes:
     try:
@@ -450,7 +406,6 @@ async def _read_exact(reader: asyncio.StreamReader, n: int, timeout: float) -> b
         raise ProtocolError(f"read of {n} bytes timed out") from exc
     return data
 
-
 async def _read_frame(reader: asyncio.StreamReader, timeout: float) -> Frame:
     header = await _read_exact(reader, FRAME_HEADER_SIZE, timeout)
     length = struct.unpack_from("<I", header, 0)[0]
@@ -459,22 +414,14 @@ async def _read_frame(reader: asyncio.StreamReader, timeout: float) -> Frame:
     body = await _read_exact(reader, length - FRAME_HEADER_SIZE, timeout)
     return decode_frame(header + body)
 
-
-# ---------------------------------------------------------------------------
-# Handshake.
-# ---------------------------------------------------------------------------
-
-
 async def _perform_handshake(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     opts: RedwireOptions,
 ) -> dict[str, Any]:
-    # 1) magic + minor version.
     writer.write(bytes([MAGIC, SUPPORTED_VERSION]))
     await asyncio.wait_for(writer.drain(), timeout=opts.timeout)
 
-    # 2) Hello.
     methods = _hello_methods(opts.auth)
     hello_payload = _json_bytes(
         {
@@ -488,7 +435,6 @@ async def _perform_handshake(
         writer, Frame(kind=Kind.Hello, correlation_id=1, payload=hello_payload), opts.timeout
     )
 
-    # 3) HelloAck.
     ack = await _read_frame(reader, opts.timeout)
     if ack.kind == Kind.AuthFail:
         raise AuthRefused(_reason(ack.payload, "AuthFail at HelloAck"))
@@ -499,7 +445,6 @@ async def _perform_handshake(
     if not isinstance(chosen, str):
         raise ProtocolError("HelloAck missing 'auth' string")
 
-    # 4) AuthResponse — branch on chosen method.
     if chosen == "anonymous":
         await _write_frame(
             writer, Frame(kind=Kind.AuthResponse, correlation_id=2, payload=b""), opts.timeout
@@ -533,14 +478,12 @@ async def _perform_handshake(
     else:
         raise ProtocolError(f"server picked unsupported auth method: {chosen}")
 
-    # 5) AuthOk / AuthFail.
     final = await _read_frame(reader, opts.timeout)
     if final.kind == Kind.AuthFail:
         raise AuthRefused(_reason(final.payload, "auth refused"))
     if final.kind != Kind.AuthOk:
         raise ProtocolError(f"expected AuthOk, got {kind_name(final.kind)}")
     return _json_loads(final.payload) or {}
-
 
 async def _perform_scram(
     reader: asyncio.StreamReader,
@@ -552,14 +495,12 @@ async def _perform_scram(
     client_nonce = scram_lib.make_client_nonce()
     client_first, client_first_bare = scram_lib.build_client_first(opts.username, client_nonce)
 
-    # client-first
     await _write_frame(
         writer,
         Frame(kind=Kind.AuthResponse, correlation_id=2, payload=client_first.encode("utf-8")),
         opts.timeout,
     )
 
-    # server-first
     sf_frame = await _read_frame(reader, opts.timeout)
     if sf_frame.kind == Kind.AuthFail:
         raise AuthRefused(_reason(sf_frame.payload, "scram: AuthFail at server-first"))
@@ -570,7 +511,6 @@ async def _perform_scram(
     server_first = sf_frame.payload.decode("utf-8")
     combined_nonce, salt, iters = scram_lib.parse_server_first(server_first, client_nonce)
 
-    # client-final
     client_final_no_proof = f"c=biws,r={combined_nonce}"
     am = scram_lib.auth_message(client_first_bare, server_first, client_final_no_proof)
     proof = scram_lib.client_proof(opts.password.encode("utf-8"), salt, iters, am)
@@ -588,14 +528,12 @@ async def _perform_scram(
         raise ProtocolError(f"expected AuthOk, got {kind_name(final.kind)}")
     session = _json_loads(final.payload) or {}
 
-    # Verify the server signature (key field name is 'v' per build_scram_auth_ok).
     sig_b64 = session.get("v") or session.get("server_signature")
     if sig_b64 and not scram_lib.verify_server_signature(
         opts.password.encode("utf-8"), salt, iters, am, scram_lib.b64decode(sig_b64)
     ):
         raise AuthRefused("scram: server signature verification failed")
     return session
-
 
 def _hello_methods(auth: str) -> list[str]:
     auth = auth.lower()
@@ -609,15 +547,8 @@ def _hello_methods(auth: str) -> list[str]:
         return ["anonymous", "bearer"]
     raise ProtocolError(f"unknown auth selector: {auth!r}")
 
-
-# ---------------------------------------------------------------------------
-# Misc helpers.
-# ---------------------------------------------------------------------------
-
-
 def _json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, separators=(",", ":")).encode("utf-8")
-
 
 def _json_loads(buf: bytes) -> dict[str, Any]:
     if not buf:
@@ -628,10 +559,8 @@ def _json_loads(buf: bytes) -> dict[str, Any]:
         return {}
     return v if isinstance(v, dict) else {}
 
-
 def _as_int(value: Any) -> int:
     return int(value) if isinstance(value, (int, float)) else 0
-
 
 def encode_query_with_params(sql: str, params: list[Any]) -> bytes:
     if len(params) > 65_536:
@@ -647,7 +576,6 @@ def encode_query_with_params(sql: str, params: list[Any]) -> bytes:
         + struct.pack("<I", len(values))
         + b"".join(values)
     )
-
 
 def _encode_value(value: Any) -> bytes:
     if value is None:
@@ -722,18 +650,15 @@ def _encode_value(value: Any) -> bytes:
         code="UNSUPPORTED_PARAM",
     )
 
-
 def _encode_len_prefixed(tag: int, value: bytes) -> bytes:
     if len(value) > MAX_FRAME_SIZE:
         raise FrameTooLarge(f"value length {len(value)} > {MAX_FRAME_SIZE}")
     return bytes([tag]) + struct.pack("<I", len(value)) + value
 
-
 def _reason(payload: bytes, fallback: str) -> str:
     obj = _json_loads(payload)
     reason = obj.get("reason")
     return reason if isinstance(reason, str) else fallback
-
 
 def _expect_json(frame: Frame, *, ok_kinds: tuple[int, ...]) -> dict[str, Any]:
     if frame.kind in ok_kinds:
@@ -744,7 +669,6 @@ def _expect_json(frame: Frame, *, ok_kinds: tuple[int, ...]) -> dict[str, Any]:
     raise ProtocolError(
         f"expected one of {[kind_name(k) for k in ok_kinds]}, got {kind_name(frame.kind)}"
     )
-
 
 __all__ = [
     "MAGIC",

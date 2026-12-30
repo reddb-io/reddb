@@ -8,7 +8,6 @@ fn runtime(statements: &[&str]) -> RedDBRuntime {
     runtime
 }
 
-/// In `has`, `later` and `loose`, only the first row has an `email`.
 fn people() -> RedDBRuntime {
     runtime(&[
         "CREATE TABLE people (n INT PRIMARY KEY, email TEXT)",
@@ -37,11 +36,8 @@ fn cell(value: Option<&Value>) -> String {
     }
 }
 
-/// The rows as `1 own`, in order.
 fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<String> {
-    let found = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let found = runtime.exec(sql);
     let mut rows: Vec<_> = found
         .result
         .records
@@ -101,7 +97,6 @@ fn a_joined_row_reads_the_column_of_the_relation_it_names() {
                 .is_empty(),
                 "{from}"
             );
-            // A join of three tables can't be grouped.
             if from.contains("link") {
                 continue;
             }
@@ -154,7 +149,6 @@ fn a_write_chooses_its_rows_by_the_column_that_a_join_names() {
     }
 }
 
-/// The two tables of a join can be the same one.
 #[test]
 fn a_table_beside_itself_keeps_its_own_values() {
     let runtime = people();
@@ -185,22 +179,15 @@ fn select_star_shows_no_name_that_the_join_added() {
             .any(|name| name.contains("join_hidden") || name == "o.email"),
         "{names:?}"
     );
-    // The table alone shows what its rows have.
     let sql = "SELECT * FROM has o JOIN people p ON o.n = p.n WHERE o.n = 2";
     assert_eq!(rows(&runtime, sql, &["email", "p.email"]), ["- p2"]);
 }
 
-/// The next join copies the rows of the first one. It must keep the names of a
-/// written `SELECT` and of a table whose name begins with `_`.
 #[test]
 fn a_third_relation_keeps_the_values_of_the_first_two() {
     let runtime = people();
-    runtime
-        .execute_query("CREATE DOCUMENT _loose")
-        .expect("create");
-    runtime
-        .execute_query("INSERT INTO _loose DOCUMENT VALUES ({\"n\": 1, \"email\": \"own\"})")
-        .expect("insert");
+    runtime.exec("CREATE DOCUMENT _loose");
+    runtime.exec("INSERT INTO _loose DOCUMENT VALUES ({\"n\": 1, \"email\": \"own\"})");
     for (first, name) in [
         ("(SELECT n, email FROM has WHERE n = 1) o", "o"),
         ("(SELECT * FROM loose WHERE n = 1) AS o", "o"),

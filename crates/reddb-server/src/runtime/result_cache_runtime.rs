@@ -15,8 +15,6 @@ const RESULT_CACHE_MAX_ENTRIES: usize = 1000;
 const RESULT_CACHE_ENABLED_KEY: &str = "runtime.result_cache.enabled";
 const RESULT_CACHE_TTL_KEY: &str = "runtime.result_cache.ttl_seconds";
 const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
-/// Raise the number also when a release answers a statement differently. A
-/// result that an older version stored must not outlive the upgrade.
 const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0004";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const FIRST_READ_L2_BYTES_MAX: usize = 64 * 1024;
@@ -165,7 +163,6 @@ fn read_bytes<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 fn encode_result_cache_payload(entry: &RuntimeResultCacheEntry) -> Option<Vec<u8>> {
     let result = &entry.result;
-    // Execution measurements must not survive as a persisted cached execution.
     if entry.scopes.iter().any(|scope| {
         reddb_engine::storage::system_collection_names::canonical_or_self(scope).starts_with("red.")
     }) || result.result.stats.vector.is_some()
@@ -185,7 +182,6 @@ fn encode_result_cache_payload(entry: &RuntimeResultCacheEntry) -> Option<Vec<u8
 
     let mut out = Vec::new();
     out.extend_from_slice(RESULT_CACHE_PAYLOAD_MAGIC);
-    // A rebuilt index can change a previously cached miss without a data write.
     out.extend_from_slice(&runtime_secondary_index_codec_version().to_le_bytes());
     out.extend_from_slice(&entry.data_epoch.to_le_bytes());
     write_string(&mut out, &result.query)?;
@@ -307,9 +303,6 @@ fn decode_result_cache_payload(
     ))
 }
 
-/// Forgets every plan and every stored answer when it goes, so after a change of
-/// rights and on each way out of it. A change that fails counts too: a statement
-/// can have used the new rights before they were taken back.
 #[must_use]
 pub(crate) struct ForgetAnswers<'a>(&'a RedDBRuntime);
 
@@ -333,9 +326,6 @@ impl RedDBRuntime {
         let QueryExpr::Table(query) = expr else {
             return None;
         };
-        // Bound the evidence to a direct table read with a single integer
-        // predicate. Expressions that could read other rows or resources use
-        // the ordinary collection proof.
         if query.as_of.is_some()
             || query.expand.is_some()
             || query.sessionize.is_some()
@@ -513,10 +503,6 @@ impl RedDBRuntime {
                 let version = pager.header().ok()?.version.max(required_version);
                 pager.fence_file_format_version(version).ok()?;
             } else {
-                // Sealing the epoch appends WAL in V3 single-barrier mode (which
-                // no longer overwrites the alternate superblock on every commit).
-                // Mirror the active snapshot copy onto the inactive superblock so
-                // both roots fence older readers before any result is cached.
                 if store.config().embedded_wal_path.is_none()
                     || !store.result_cache_snapshot_format_current()
                 {
@@ -611,15 +597,11 @@ impl RedDBRuntime {
         epoch.and_then(|epoch| self.get_blob_result_cache_entry(key, epoch))
     }
 
-    /// Whether rows of these scopes can expire without a write. After a
-    /// definition change this loads the definitions under the publication
-    /// fence, so never call it while holding a lock of the stored answers.
     pub(super) fn result_depends_on_time(&self, scopes: &HashSet<String>) -> bool {
         #[cfg(test)]
         crash_tests::before_time_question();
         let db = self.inner.db.snapshot();
         if scopes.contains(ANY_COLLECTION) {
-            // The stored answers expire too, but no statement reads them.
             return db.store().list_collections().iter().any(|name| {
                 name != crate::storage::cache::blob::INTERNAL_L2_COLLECTION
                     && db.collection_has_timed_visibility(name)
@@ -630,8 +612,6 @@ impl RedDBRuntime {
             .any(|scope| db.collection_has_timed_visibility(scope))
     }
 
-    /// Whether no write changed the answer. The caller has asked
-    /// `result_depends_on_time` before: this one runs under the map lock.
     fn result_cache_entry_unchanged(&self, entry: &RuntimeResultCacheEntry) -> bool {
         let store = self.inner.db.snapshot().store();
         let runtime_table_entry = matches!(
@@ -677,11 +657,6 @@ impl RedDBRuntime {
         {
             return None;
         }
-        // Nobody takes the publication fence while holding a lock of the stored
-        // answers. Writers and definition changes hold the fence when they
-        // clear the map, so the two would wait for each other for good. Reading
-        // the configuration or the definitions can take the fence: drop the map
-        // first, and check its revision again under the lock.
         let (revision, volatile, scopes) = {
             let cache = self.inner.result_blob_entries.read();
             let rev = self
@@ -716,7 +691,6 @@ impl RedDBRuntime {
                     entry.result.clone()
                 });
         }
-        // L2 can also reclaim an expired entry through the publication fence.
         let hit = self
             .inner
             .result_blob_cache
@@ -731,8 +705,6 @@ impl RedDBRuntime {
             {
                 return None;
             }
-            // An entry that came meanwhile is not checked for expiry yet. Its
-            // stored copy is, below.
             if let Some(entry) = cache.0.get(key).filter(|_| scopes.is_some()) {
                 return self
                     .result_cache_entry_unchanged(entry)
@@ -754,9 +726,6 @@ impl RedDBRuntime {
             data_epoch,
             l2_ready: std::sync::OnceLock::from(()),
         };
-        // The lifecycle gate may close while the durable cache read is in
-        // flight.  Re-check the decoded dependencies before publishing the
-        // entry into L1 or returning its result.
         if self.result_depends_on_time(&new_entry.scopes)
             || !self.result_cache_entry_unchanged(&new_entry)
         {
@@ -779,7 +748,6 @@ impl RedDBRuntime {
             cache.6 = data_epoch;
         }
         let (ref mut map, ref mut order, ref mut untracked, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
         match map.entry(key.to_string()) {
             Entry::Occupied(mut slot) => {
                 slot.insert(new_entry);
@@ -803,9 +771,6 @@ impl RedDBRuntime {
         Some(result)
     }
 
-    // The cache sweeper calls this after writes have been quiet. A single
-    // promotion runs at a time, and it does not hold the result-map lock
-    // during L2 I/O. Invalidation and foreground puts take the same gate.
     pub(super) fn promote_volatile_result_cache_entry(&self) {
         let store = self.inner.db.snapshot().store();
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
@@ -866,7 +831,6 @@ impl RedDBRuntime {
         {
             cache.4.remove(&key);
         } else {
-            // A failed or evicted publication may still have left L2 state.
             cache.2 = true;
             if result.is_err() {
                 cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
@@ -892,8 +856,6 @@ impl RedDBRuntime {
             return;
         }
         if epoch.is_some() && !self.may_hold_typed_secret(&entry) {
-            // Writes report system tables by their canonical name, but a query
-            // may use the legacy one.
             entry.scopes = entry
                 .scopes
                 .into_iter()
@@ -903,10 +865,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// The cache writes the text of a statement to the database file. That text
-    /// must not take a typed password or secret there, so such a statement is
-    /// not cached: it calls `PASSWORD()` or `SECRET()`, it read a stored secret,
-    /// or one of its tables has a protected column.
     fn may_hold_typed_secret(&self, entry: &RuntimeResultCacheEntry) -> bool {
         super::execution_context::statement_read_a_secret()
             || super::impl_core::calls_password_function(&entry.result.query)
@@ -928,21 +886,12 @@ impl RedDBRuntime {
         revision: u64,
     ) {
         let store = self.inner.db.snapshot().store();
-        // Caching a result is optional. Every cacheable statement comes here:
-        // one that finds a publication or a long index read in progress goes
-        // without its cache entry instead of queueing behind it.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return;
         };
-        // Non-blocking: foreground reads must never stall behind an in-progress
-        // background L2 promotion fsync.
         let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
             return;
         };
-        // Dekker SeqCst fence paired with empty-cache fast invalidation:
-        // mark populated BEFORE checking `result_cache_revision` so a concurrent
-        // writer either sees `populated == true` (and takes the lock path) or
-        // bumps `result_cache_revision` before our check below.
         self.inner
             .result_cache_populated
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -959,17 +908,12 @@ impl RedDBRuntime {
         if cache.0.is_empty() {
             cache.6 = entry.data_epoch;
         }
-        // The statement keeps its result in memory only. Writing it to the
-        // durable tier is a WAL append that waits for an fsync under the
-        // publication fence, which a read must not pay for; the sweeper
-        // promotes eligible entries once writes have been quiet.
         if cache.5.is_none() {
             cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
         }
         cache.4.insert(key.to_string());
         let capacity = self.result_cache_capacity();
         let (ref mut map, ref mut order, ref mut untracked, ref mut cache_rev, ..) = *cache;
-        // Single hash lookup: drive the LRU-order push_back only on Vacant.
         match map.entry(key.to_string()) {
             Entry::Occupied(mut slot) => {
                 slot.insert(entry);
@@ -1000,7 +944,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache_inner();
     }
 
-    /// Hold the result while rights change. See [`ForgetAnswers`].
     pub(crate) fn forget_answers_after(&self) -> ForgetAnswers<'_> {
         ForgetAnswers(self)
     }
@@ -1028,10 +971,6 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        // Lock-free empty-cache short-circuit: bump the global revision with
-        // SeqCst BEFORE loading `result_cache_populated` (Dekker pair with
-        // `put_blob_result_cache_entry`). When empty, OLTP writes pay zero
-        // store/promotion/cache locks.
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1105,9 +1044,6 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
-        // Lock-free empty-cache short-circuit: eliminates `vault_publication_lock`
-        // + `result_blob_promotion` + `result_blob_entries.write()` contention on
-        // every single INSERT/UPDATE/DELETE when no cached query results exist.
         self.inner
             .result_cache_revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1151,14 +1087,11 @@ impl RedDBRuntime {
                         }
                     }
                 } else if previous_epoch != epoch && !blob_entries.0.is_empty() {
-                    // Multiple or out-of-order writes leave dependencies
-                    // uncertain. Recompute without synchronous publication.
                     blob_entries.5 =
                         Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
                 }
                 blob_entries.6 = epoch;
             }
-            // A query that started before any write must not publish after it.
             blob_entries.3 = blob_entries.3.wrapping_add(1);
             self.inner
                 .result_cache_revision
@@ -1191,8 +1124,6 @@ impl RedDBRuntime {
                 *revision = revision.wrapping_add(1);
             }
             if has_match || !retained_ranges.is_empty() {
-                // The disk dependency remains collection-scoped. Publish the
-                // proved entries from memory until the normal L2 promotion.
                 volatile_keys.extend(retained_ranges);
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
@@ -1239,8 +1170,7 @@ mod vector_tests {
         )
         .expect("runtime");
         rt.stop_background_tasks_for_test();
-        rt.execute_query("CREATE VECTOR template DIM 2 METRIC cosine")
-            .expect("vector collection");
+        rt.exec("CREATE VECTOR template DIM 2 METRIC cosine");
         let db = rt.db();
         let mut contract = db.collection_contract("template").expect("vector contract");
         contract.name = "embeddings".to_string();
@@ -1249,21 +1179,11 @@ mod vector_tests {
             .expect("legacy collection");
         db.save_collection_contract(contract)
             .expect("legacy vector contract");
-        rt.execute_query("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])")
-            .expect("fractional vector");
+        rt.exec("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])");
 
         let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
         let key = crate::runtime::statement_frame::result_cache_key(sql);
-        let search = || {
-            rt.execute_query(sql)
-                .expect("search")
-                .result
-                .stats
-                .vector
-                .expect("metrics")
-        };
-        // Admission tries the reentrant store fence before the promotion lock.
-        // Keep the fence on this reader so only the promotion gate can refuse it.
+        let search = || rt.exec(sql).result.stats.vector.expect("metrics");
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
         rt.ensure_result_cache_format().expect("cache format");
@@ -1271,15 +1191,10 @@ mod vector_tests {
         assert!(!search().cache_hit);
         drop(promotion);
         assert!(!rt.inner.result_blob_entries.read().4.contains(&key));
-
-        // The blocked admission left no entry. Require a cold search followed
-        // by a hit, then prove ANALYZE bypasses that same warm entry.
         assert!(!search().cache_hit);
         assert!(rt.inner.result_blob_entries.read().4.contains(&key));
         assert!(search().cache_hit);
-        let analyzed = rt
-            .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
-            .expect("fresh analysis");
+        let analyzed = rt.exec(&format!("EXPLAIN ANALYZE {sql}"));
         let metrics = analyzed.result.stats.vector.expect("fresh metrics");
         assert!(!metrics.cache_hit);
         assert_eq!(metrics.access_path, "vector_exact_scan");
@@ -1315,8 +1230,6 @@ mod crash_tests {
             return;
         };
         assert_eq!(key, expected);
-        // A writer owning the publication fence must be free to invalidate
-        // the map while the reader waits for backed configuration metadata.
         let store = runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
         assert!(
@@ -1327,12 +1240,10 @@ mod crash_tests {
     }
 
     fn invalidate_during_lookup(config: &'static str) {
-        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE cached (id INT)")
-            .unwrap();
-        runtime.execute_query("SELECT id FROM cached").unwrap();
+        runtime.exec("CREATE TABLE cached (id INT)");
+        runtime.exec("SELECT id FROM cached");
         let epoch = runtime.result_cache_snapshot().0.unwrap();
         let key = runtime
             .inner
@@ -1399,14 +1310,12 @@ mod crash_tests {
             runtime.execute_query(sql).expect(sql);
         }
         let hits = runtime.result_cache_metrics().0;
-        runtime.execute_query(READ).expect("repeated read");
+        runtime.exec(READ);
         assert_eq!(
             runtime.result_cache_metrics().0,
             hits + 1,
             "no stored answer"
         );
-
-        // Stop a repeated read where it asks whether its rows can expire.
         let (asks_tx, asks_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (read_tx, read_rx) = mpsc::channel();
@@ -1420,9 +1329,6 @@ mod crash_tests {
             let _ = read_tx.send(rows);
         });
         asks_rx.recv_timeout(LIMIT).expect("question");
-
-        // DROP keeps the publication fence, empties the cache of the
-        // definitions and then clears the stored answers.
         let (drop_tx, drop_rx) = mpsc::channel();
         let writer = runtime.clone();
         std::thread::spawn(move || {
@@ -1433,7 +1339,6 @@ mod crash_tests {
         let read = read_rx.recv_timeout(LIMIT);
         let changed = early.or_else(|_| drop_rx.recv_timeout(LIMIT));
         if read.is_err() || changed.is_err() {
-            // Closing the database would wait for the two threads as well.
             std::mem::forget((runtime, directory));
             panic!("the read and the definition change wait for each other");
         }
@@ -1445,23 +1350,16 @@ mod crash_tests {
     fn payload_without_a_data_epoch_is_not_rehydrated() {
         assert!(super::decode_result_cache_payload(b"invalid-payload").is_none());
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE cache_version (id INT)")
-            .expect("table");
-        runtime
-            .execute_query("SELECT id FROM cache_version")
-            .expect("cache empty read");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE cache_version (id INT)");
+        runtime.exec("SELECT id FROM cache_version");
         let entries = runtime.inner.result_blob_entries.read();
         let entry = entries.0.values().next().expect("cached result");
         let bytes = super::encode_result_cache_payload(entry).expect("encode");
         assert!(super::decode_result_cache_payload(&bytes).is_some());
-
-        // Version 2 carried an epoch but had no secondary index identity.
         let mut old = b"RDRC0002".to_vec();
         old.extend_from_slice(&bytes[super::RESULT_CACHE_PAYLOAD_MAGIC.len() + 4..]);
         assert!(super::decode_result_cache_payload(&old).is_none());
-        // Version 3 has today's layout, but not today's number.
         let mut old = bytes.clone();
         old[..8].copy_from_slice(b"RDRC0003");
         assert!(super::decode_result_cache_payload(&old).is_none());
@@ -1471,7 +1369,7 @@ mod crash_tests {
 
     #[test]
     fn result_cache_format_waits_for_wal_capture_to_finish() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         crate::storage::UnifiedStore::begin_deferred_store_wal_capture();
         let during_capture = runtime.result_cache_snapshot().0;
         let actions = crate::storage::UnifiedStore::take_deferred_store_wal_capture();
@@ -1484,27 +1382,23 @@ mod crash_tests {
 
     #[test]
     fn write_and_control_statements_do_not_initialize_result_cache_format() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE cache_format_gate (id INT)",
             "INSERT INTO cache_format_gate (id) VALUES (1)",
             "BEGIN",
             "ROLLBACK",
         ] {
-            runtime.execute_query(sql).expect("non-read statement");
+            runtime.exec(sql);
             assert!(!runtime.db().store().result_cache_format_fenced(), "{sql}");
         }
-        runtime.execute_query("SCRUB").expect("uncached scrub");
+        runtime.exec("SCRUB");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT * FROM red.stats WHERE collection = 'cache_format_gate'")
-            .expect("computed stats read");
+        runtime.exec("SELECT * FROM red.stats WHERE collection = 'cache_format_gate'");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime.execute_query("SHOW STATS").expect("show stats");
+        runtime.exec("SHOW STATS");
         assert!(!runtime.db().store().result_cache_format_fenced());
-        runtime
-            .execute_query("SELECT id FROM cache_format_gate")
-            .expect("read statement");
+        runtime.exec("SELECT id FROM cache_format_gate");
         assert!(runtime.db().store().result_cache_format_fenced());
     }
 
@@ -1512,7 +1406,7 @@ mod crash_tests {
     fn uncached_native_read_frame_does_not_initialize_result_cache_format() {
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let _frame = StatementExecutionFrame::build(
             &runtime,
             StatementIdentity::UncachedText("SEARCH CONTEXT"),
@@ -1525,10 +1419,7 @@ mod crash_tests {
     fn a_statement_leaves_the_durable_tier_to_the_sweeper() {
         use std::sync::atomic::Ordering;
         use std::time::Instant;
-
-        // Both foreground admission and promotion try the same locks. Give
-        // this test sole control of the sweeper and its quiet-period deadline.
-        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
         runtime.stop_background_tasks_for_test();
         for sql in [
             "CREATE TABLE cached_rows (id INT)",
@@ -1536,11 +1427,9 @@ mod crash_tests {
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        // Writes have been quiet: a read used to publish its own result to the
-        // durable tier here, waiting for the WAL under the publication fence.
         runtime.inner.result_blob_entries.write().5 = Some(Instant::now());
         let sql = "SELECT id FROM cached_rows ORDER BY id";
-        runtime.execute_query(sql).expect("read");
+        runtime.exec(sql);
         assert_eq!(
             runtime.inner.result_blob_entries.read().4.len(),
             1,
@@ -1548,15 +1437,7 @@ mod crash_tests {
         );
 
         let hits = runtime.inner.result_cache_hits.load(Ordering::Relaxed);
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec(sql).result.records.len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 1,
@@ -1569,15 +1450,7 @@ mod crash_tests {
             runtime.inner.result_blob_entries.read().4.is_empty(),
             "the sweeper moves it to the durable tier"
         );
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("hit")
-                .result
-                .records
-                .len(),
-            1
-        );
+        assert_eq!(runtime.exec(sql).result.records.len(), 1);
         assert_eq!(
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 2
@@ -1587,8 +1460,6 @@ mod crash_tests {
     #[test]
     fn large_result_needs_reuse_before_a_cache_wal_append() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        // checkpoint_delta_progress counts the external commit WAL. The
-        // default embedded, single-file profile stores its WAL elsewhere.
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("attachments.rdb"))
                 .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
@@ -1597,15 +1468,11 @@ mod crash_tests {
         )
         .expect("runtime");
         runtime.stop_background_tasks_for_test();
-        runtime
-            .execute_query("CREATE TABLE attachments (id INT, payload TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE attachments (id INT, payload TEXT)");
         let payload = "x".repeat(250_000);
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO attachments (id, payload) VALUES (1, '{payload}')"
-            ))
-            .expect("insert attachment");
+        runtime.exec(&format!(
+            "INSERT INTO attachments (id, payload) VALUES (1, '{payload}')"
+        ));
         let sql = "SELECT payload FROM attachments ORDER BY id";
         let store = runtime.db().store();
         let l2_bytes = || runtime.result_blob_cache().stats().l2_bytes_in_use();
@@ -1620,7 +1487,7 @@ mod crash_tests {
             runtime.promote_volatile_result_cache_entry();
         };
 
-        let first = runtime.execute_query(sql).expect("cold read");
+        let first = runtime.exec(sql);
         assert_eq!(first.result.records.len(), 1);
         assert!(first.result.retained_memory_bytes() >= payload.len());
         let before = wal_bytes();
@@ -1634,7 +1501,7 @@ mod crash_tests {
         );
 
         let hits = runtime.result_cache_metrics().0;
-        let second = runtime.execute_query(sql).expect("memory hit");
+        let second = runtime.exec(sql);
         assert_eq!(runtime.result_cache_metrics().0, hits + 1);
         assert_eq!(
             second.result.records[0].get("payload"),
@@ -1646,15 +1513,8 @@ mod crash_tests {
         assert!(l2_bytes() > 0, "sweeper skipped a reused result");
         assert!(wal_bytes() > before, "no WAL append on L2 publication");
 
-        runtime
-            .execute_query("DELETE FROM attachments WHERE id = 1")
-            .expect("invalidate dependency");
-        assert!(runtime
-            .execute_query(sql)
-            .expect("fresh read")
-            .result
-            .records
-            .is_empty());
+        runtime.exec("DELETE FROM attachments WHERE id = 1");
+        assert!(runtime.exec(sql).result.records.is_empty());
     }
 
     #[test]
@@ -1662,7 +1522,7 @@ mod crash_tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in [
             "CREATE TABLE promotion_gate (id INT)",
             "INSERT INTO promotion_gate (id) VALUES (1)",
@@ -1670,7 +1530,7 @@ mod crash_tests {
             "INSERT INTO promotion_gate (id) VALUES (2)",
             "SELECT id FROM promotion_gate ORDER BY id",
         ] {
-            runtime.execute_query(sql).expect("prepare volatile result");
+            runtime.exec(sql);
         }
 
         let guard = runtime.inner.result_blob_promotion.lock();
@@ -1678,8 +1538,7 @@ mod crash_tests {
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
-                .execute_query("SELECT id FROM promotion_gate ORDER BY id")
-                .expect("cached read")
+                .exec("SELECT id FROM promotion_gate ORDER BY id")
                 .result
                 .records
                 .len();
@@ -1714,8 +1573,7 @@ mod crash_tests {
         let before = runtime.result_cache_metrics();
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM promotion_gate ORDER BY id")
-                .expect("read after invalidation")
+                .exec("SELECT id FROM promotion_gate ORDER BY id")
                 .result
                 .records
                 .len(),
@@ -1780,12 +1638,6 @@ mod crash_tests {
                 .send(result)
                 .expect("report cache publication result");
         });
-
-        // Before the fix, a result-cache fill takes the promotion gate and then
-        // waits for the durable publication fence. Resuming the writer makes it
-        // wait for that same promotion gate and closes the AB/BA cycle. With the
-        // canonical order, the fill waits for the durable fence without holding
-        // the promotion gate, so the writer can always finish.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if runtime.inner.result_blob_promotion.try_lock().is_none() {
@@ -1822,7 +1674,7 @@ mod crash_tests {
             "INSERT INTO live_gap (id) VALUES (1)",
             "SELECT id FROM live_gap ORDER BY id",
         ] {
-            runtime.execute_query(sql).expect("prepare cache");
+            runtime.exec(sql);
         }
         let (published_tx, published_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
@@ -1850,8 +1702,7 @@ mod crash_tests {
         let (read_tx, read_rx) = mpsc::channel();
         let reader_thread = std::thread::spawn(move || {
             let rows = reader
-                .execute_query("SELECT id FROM live_gap ORDER BY id")
-                .expect("read during publication")
+                .exec("SELECT id FROM live_gap ORDER BY id")
                 .result
                 .records
                 .len();
@@ -1895,9 +1746,7 @@ mod crash_tests {
             runtime.execute_query(sql).expect(sql);
         }
         let before = runtime.result_cache_metrics();
-        runtime
-            .execute_query("SELECT id FROM cached_items ORDER BY id")
-            .expect("warm hit");
+        runtime.exec("SELECT id FROM cached_items ORDER BY id");
         assert_eq!(runtime.result_cache_metrics().0 - before.0, 1);
         let (pending_tx, pending_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
@@ -1985,9 +1834,7 @@ mod crash_tests {
                         },
                     ));
                 }
-                runtime
-                    .execute_query("SELECT * FROM format_data")
-                    .expect("format activation");
+                runtime.exec("SELECT * FROM format_data");
                 panic!("format crash point was not reached");
             }
             for sql in [
@@ -1995,7 +1842,7 @@ mod crash_tests {
                 "INSERT INTO cache_gap (id) VALUES (1)",
                 "SELECT id FROM cache_gap ORDER BY id",
             ] {
-                runtime.execute_query(sql).expect("prepare cache");
+                runtime.exec(sql);
             }
             if operation == "format_fence" {
                 assert!(runtime.db().store().result_cache_format_fenced());
@@ -2008,23 +1855,17 @@ mod crash_tests {
                     (key.clone(), entry.clone())
                 };
                 super::super::execution_context::set_current_connection_id(901);
-                runtime.execute_query("BEGIN").expect("begin transaction");
-                runtime
-                    .execute_query("INSERT INTO cache_gap (id) VALUES (2)")
-                    .expect("stage insert");
+                runtime.exec("BEGIN");
+                runtime.exec("INSERT INTO cache_gap (id) VALUES (2)");
                 let reader = runtime.clone();
                 std::thread::spawn(move || {
                     super::super::execution_context::set_current_connection_id(902);
-                    let read = reader
-                        .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                        .expect("cache committed view");
+                    let read = reader.exec("SELECT id FROM cache_gap ORDER BY id");
                     assert_eq!(
                         read.result.records.len(),
                         1,
                         "uncommitted row must not be visible"
                     );
-                    // Fault-inject an old durable result after transaction DML.
-                    // Normal queries bypass the cache while any xid is active.
                     old_entry.data_epoch = reader.db().store().result_cache_epoch().expect("epoch");
                     let payload =
                         super::encode_result_cache_payload(&old_entry).expect("encode old result");
@@ -2074,9 +1915,7 @@ mod crash_tests {
                 "transaction" => "COMMIT",
                 _ => panic!("unknown operation"),
             };
-            runtime
-                .execute_query(sql)
-                .expect("hook must terminate before return");
+            runtime.exec(sql);
             panic!("storage-published hook was not reached");
         }
 
@@ -2115,9 +1954,7 @@ mod crash_tests {
             )
             .expect("reopen");
             let before = runtime.result_cache_metrics();
-            let cached = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("cached read");
+            let cached = runtime.exec("SELECT id FROM cache_gap ORDER BY id");
             let after = runtime.result_cache_metrics();
             let values = |result: &crate::runtime::RuntimeQueryResult| {
                 result
@@ -2130,12 +1967,8 @@ mod crash_tests {
                     })
                     .collect::<Vec<_>>()
             };
-            runtime
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable cache");
-            let actual = runtime
-                .execute_query("SELECT id FROM cache_gap ORDER BY id")
-                .expect("authoritative read");
+            runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
+            let actual = runtime.exec("SELECT id FROM cache_gap ORDER BY id");
             let actual = values(&actual);
             if let Some(expected) = expected {
                 assert_eq!(actual, expected, "{operation} committed data must survive");
@@ -2229,8 +2062,7 @@ mod crash_tests {
         let before = runtime.result_cache_metrics();
         assert_eq!(
             runtime
-                .execute_query("SELECT id FROM warm_fence ORDER BY id")
-                .expect("read")
+                .exec("SELECT id FROM warm_fence ORDER BY id")
                 .result
                 .records
                 .len(),
@@ -2282,9 +2114,7 @@ mod crash_tests {
                     .count(),
                 1
             );
-            runtime
-                .execute_query("SELECT * FROM format_data")
-                .expect("activate format after recovery");
+            runtime.exec("SELECT * FROM format_data");
             assert!(runtime.db().store().result_cache_format_fenced());
         }
     }

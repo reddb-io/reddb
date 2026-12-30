@@ -1,9 +1,4 @@
-//! End-to-end: ML_CLASSIFY / ML_PREDICT_PROBA / SEMANTIC_CACHE_* via SQL.
-//!
-//! Proves the AI-first claim: ML models trained in Rust are callable
-//! from SQL scalars, and the semantic cache is reachable from a
-//! user session.
-
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::storage::ml::classifier::{
     IncrementalClassifier, LogisticRegression, LogisticRegressionConfig, TrainingExample,
@@ -18,9 +13,6 @@ fn rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ml-classify")
 }
 
-/// Train a tiny 2-feature, 2-class logistic regression that separates
-/// points by the sign of x[0] - x[1]. Register it with the runtime's
-/// `ModelRegistry` under `model_name` and return the runtime handle.
 fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
     let mut model = LogisticRegression::new(LogisticRegressionConfig {
         learning_rate: 0.1,
@@ -28,8 +20,6 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
         epochs: 50,
         shuffle_seed: 42,
     });
-
-    // Class 0: x0 > x1. Class 1: x1 > x0. Linearly separable.
     let mut examples = Vec::new();
     for i in 0..40 {
         let a = (i as f32) * 0.1;
@@ -61,7 +51,7 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
     };
     db.ml_runtime()
         .registry()
-        .register_version(model_name.to_string(), version, /*make_active=*/ true)
+        .register_version(model_name.to_string(), version, true)
         .expect("register model version");
 }
 
@@ -70,25 +60,13 @@ fn ml_classify_returns_predicted_class_from_sql() {
     let rt = rt();
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
-
-    // Class 0: first feature bigger. The scalar takes an   literal.
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls".into(),
-        })
-        .expect("ML_CLASSIFY should run");
+    let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
         matches!(cls, Value::Integer(0)),
         "expected class 0, got {cls:?}"
     );
-
-    // Class 1: second feature bigger.
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls".into(),
-        })
-        .expect("ML_CLASSIFY should run");
+    let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(
         matches!(cls, Value::Integer(1)),
@@ -101,12 +79,7 @@ fn ml_predict_proba_returns_normalised_probabilities() {
     let rt = rt();
     train_and_register(&rt, "xor_toy2");
     let q = rt.runtime();
-
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs".into(),
-        })
-        .expect("ML_PREDICT_PROBA should run");
+    let r = q.exec("SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs");
     let probs = r.result.records[0].get("probs").expect("probs present");
     let arr = match probs {
         Value::Array(v) => v,
@@ -121,7 +94,6 @@ fn ml_predict_proba_returns_normalised_probabilities() {
         (sum - 1.0).abs() < 0.01,
         "probs should sum to ~1.0, got {sum}"
     );
-    // First class should dominate.
     let p0 = match &arr[0] {
         Value::Float(f) => *f,
         other => panic!("expected Float, got {other:?}"),
@@ -133,11 +105,7 @@ fn ml_predict_proba_returns_normalised_probabilities() {
 fn ml_classify_unknown_model_returns_null() {
     let rt = rt();
     let q = rt.runtime();
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls".into(),
-        })
-        .expect("call should not error — NULL on missing model");
+    let r = q.exec("SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls present");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
 }
@@ -146,8 +114,6 @@ fn ml_classify_unknown_model_returns_null() {
 fn semantic_cache_roundtrip_via_sql() {
     let rt = rt();
     let q = rt.runtime();
-
-    // PUT then GET — same embedding should hit.
     q.execute(ExecuteQueryInput {
         query: "SELECT SEMANTIC_CACHE_PUT('qa', 'what is redb?', \
                 'AI-first multi-model db', \
@@ -155,12 +121,7 @@ fn semantic_cache_roundtrip_via_sql() {
             .into(),
     })
     .expect("cache put ok");
-
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached".into(),
-        })
-        .expect("cache get ok");
+    let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(
         matches!(cached, Value::Text(s) if s.as_ref() == "AI-first multi-model db"),
@@ -174,26 +135,17 @@ fn embed_reports_a_missing_provider_key() {
 }
 
 fn check_missing_provider() {
-    // EMBED needs a provider with a key. Without one it says so, before it
-    // opens a connection.
     let rt = rt();
     let error = rt
         .runtime()
-        .execute(ExecuteQueryInput {
-            query: "SELECT EMBED('hello world', 'openai') AS emb".into(),
-        })
-        .expect_err("a missing key is an error");
+        .exec_err("SELECT EMBED('hello world', 'openai') AS emb");
     let text = error.to_string();
     assert!(text.contains("missing openai API key"), "{text}");
 }
 
 #[test]
 fn model_register_then_classify_roundtrip() {
-    // Register a pre-trained classifier via SQL and classify against
-    // it without touching the Rust API. Exercises MODEL_REGISTER +
-    // ML_CLASSIFY in one session.
     let rt = rt();
-    // First train a local classifier so we have real weights.
     let mut model = LogisticRegression::new(LogisticRegressionConfig {
         learning_rate: 0.1,
         l2_penalty: 0.0,
@@ -228,13 +180,7 @@ fn model_register_then_classify_roundtrip() {
         matches!(v, Value::Integer(n) if *n >= 1),
         "expected version id >= 1, got {v:?}"
     );
-
-    // Now classify against the registered model.
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls".into(),
-        })
-        .expect("classify ok");
+    let r = q.exec("SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(
         matches!(cls, Value::Integer(1)),
@@ -247,17 +193,8 @@ fn model_drop_archives_versions() {
     let rt = rt();
     train_and_register(&rt, "drop_me");
     let q = rt.runtime();
-    q.execute(ExecuteQueryInput {
-        query: "SELECT MODEL_DROP('drop_me') AS ok".into(),
-    })
-    .expect("drop ok");
-
-    // After drop, classification should return Null (no active version).
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls".into(),
-        })
-        .expect("ok");
+    q.exec("SELECT MODEL_DROP('drop_me') AS ok");
+    let r = q.exec("SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls");
     let cls = r.result.records[0].get("cls").expect("cls");
     assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
 }
@@ -266,11 +203,7 @@ fn model_drop_archives_versions() {
 fn semantic_cache_miss_returns_null() {
     let rt = rt();
     let q = rt.runtime();
-    let r = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached".into(),
-        })
-        .expect("cache get ok");
+    let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached");
     let cached = r.result.records[0].get("cached").expect("cached present");
     assert!(
         matches!(cached, Value::Null),

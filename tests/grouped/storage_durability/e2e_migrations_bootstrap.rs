@@ -1,19 +1,11 @@
-//! Bootstrap tests for native migrations (issue #8).
-//!
-//! Verifies that `red.migration.definitions` and `red.migration.dependencies` exist after
-//! engine startup and that querying them returns zero rows on a fresh
-//! in-memory instance.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{author, rt};
 use reddb::application::vcs::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
+    CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
 };
 use reddb::application::VcsUseCases;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
 
 fn text(value: Option<&Value>) -> &str {
     match value {
@@ -22,21 +14,13 @@ fn text(value: Option<&Value>) -> &str {
     }
 }
 
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
-}
-
 fn commit_input(conn: u64, msg: &str) -> CreateCommitInput {
     CreateCommitInput {
         connection_id: conn,
         message: msg.to_string(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     }
 }
 
@@ -47,9 +31,7 @@ fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
 #[test]
 fn canonical_migration_definitions_exist_and_are_empty() {
     let rt = rt();
-    let result = rt
-        .execute_query("SELECT * FROM red.migration.definitions")
-        .expect("SELECT * FROM red.migration.definitions should not error");
+    let result = rt.exec("SELECT * FROM red.migration.definitions");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -60,9 +42,7 @@ fn canonical_migration_definitions_exist_and_are_empty() {
 #[test]
 fn canonical_migration_dependencies_exist_and_are_empty() {
     let rt = rt();
-    let result = rt
-        .execute_query("SELECT * FROM red.migration.dependencies")
-        .expect("SELECT * FROM red.migration.dependencies should not error");
+    let result = rt.exec("SELECT * FROM red.migration.dependencies");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -91,11 +71,10 @@ fn migration_registration_is_global_across_vcs_branches() {
         })
         .expect("checkout feature branch");
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION branch_visible AS \
          CREATE TABLE branch_visible_accounts (id BIGINT)",
-    )
-    .expect("register migration on feature branch");
+    );
 
     vcs(&rt)
         .checkout(CheckoutInput {
@@ -105,9 +84,7 @@ fn migration_registration_is_global_across_vcs_branches() {
         })
         .expect("checkout main");
 
-    let migrations = rt
-        .execute_query("SELECT name FROM red.migration.definitions")
-        .expect("list migrations from main");
+    let migrations = rt.exec("SELECT name FROM red.migration.definitions");
     let names: Vec<&str> = migrations
         .result
         .records
@@ -124,47 +101,38 @@ fn migration_registration_is_global_across_vcs_branches() {
 fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
     let rt = rt();
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION create_accounts AS \
          CREATE TABLE mig_accounts (id BIGINT, name TEXT)",
-    )
-    .expect("create_accounts migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION seed_accounts \
          DEPENDS ON create_accounts AS \
          INSERT INTO mig_accounts (id, name) VALUES (1, 'Ada')",
-    )
-    .expect("seed_accounts migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION create_audit AS \
          CREATE TABLE mig_audit (id BIGINT, event TEXT)",
-    )
-    .expect("create_audit migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION seed_audit \
          DEPENDS ON create_audit AS \
          INSERT INTO mig_audit (id, event) VALUES (1, 'created')",
-    )
-    .expect("seed_audit migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION seed_accounts_second \
          DEPENDS ON seed_accounts AS \
          INSERT INTO mig_accounts (id, name) VALUES (2, 'Grace')",
-    )
-    .expect("seed_accounts_second migration");
+    );
 
-    let applied = rt
-        .execute_query("APPLY MIGRATION *")
-        .expect("bulk apply migrations");
+    let applied = rt.exec("APPLY MIGRATION *");
     let message = text(applied.result.records[0].get("message"));
     assert!(
         message.contains("applied 5 migration(s)"),
         "unexpected bulk apply message: {message}"
     );
 
-    let migrations = rt
-        .execute_query("SELECT name, status, vcs_commit_hash FROM red.migration.definitions")
-        .expect("list migrations");
+    let migrations = rt.exec("SELECT name, status, vcs_commit_hash FROM red.migration.definitions");
     assert_eq!(migrations.result.records.len(), 5);
     for record in &migrations.result.records {
         assert_eq!(text(record.get("status")), "applied");
@@ -174,14 +142,10 @@ fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
         );
     }
 
-    let accounts = rt
-        .execute_query("SELECT * FROM mig_accounts")
-        .expect("accounts visible after dependency-ordered apply");
+    let accounts = rt.exec("SELECT * FROM mig_accounts");
     assert_eq!(accounts.result.records.len(), 2);
 
-    let audit = rt
-        .execute_query("SELECT * FROM mig_audit")
-        .expect("audit visible after independent migration apply");
+    let audit = rt.exec("SELECT * FROM mig_audit");
     assert_eq!(audit.result.records.len(), 1);
 }
 
@@ -189,26 +153,21 @@ fn apply_migration_all_applies_pending_migrations_in_dependency_order() {
 fn explain_migration_all_lists_pending_migrations_in_dependency_order() {
     let rt = rt();
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION a_root AS \
          CREATE TABLE explain_root (id BIGINT)",
-    )
-    .expect("a_root migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION b_child \
          DEPENDS ON a_root AS \
          INSERT INTO explain_root (id) VALUES (1)",
-    )
-    .expect("b_child migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION c_independent AS \
          CREATE TABLE explain_independent (id BIGINT)",
-    )
-    .expect("c_independent migration");
+    );
 
-    let explained = rt
-        .execute_query("EXPLAIN MIGRATION *")
-        .expect("explain all migrations");
+    let explained = rt.exec("EXPLAIN MIGRATION *");
     let names: Vec<&str> = explained
         .result
         .records
@@ -223,33 +182,25 @@ fn explain_migration_all_lists_pending_migrations_in_dependency_order() {
 fn rollback_migration_refuses_when_applied_dependents_exist() {
     let rt = rt();
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION create_parent AS \
          CREATE TABLE rollback_parent (id BIGINT)",
-    )
-    .expect("create_parent migration");
-    rt.execute_query(
+    );
+    rt.exec(
         "CREATE MIGRATION seed_child \
          DEPENDS ON create_parent AS \
          INSERT INTO rollback_parent (id) VALUES (1)",
-    )
-    .expect("seed_child migration");
-    rt.execute_query("APPLY MIGRATION *")
-        .expect("apply migrations");
+    );
+    rt.exec("APPLY MIGRATION *");
 
-    let err = rt
-        .execute_query("ROLLBACK MIGRATION create_parent")
-        .expect_err("rollback must reject applied dependents");
-    // B-347: refused for every migration until it can undo only its own changes.
+    let err = rt.exec_err("ROLLBACK MIGRATION create_parent");
     let msg = err.to_string();
     assert!(
         msg.contains("'create_parent' was not rolled back and nothing changed"),
         "rollback error should say that nothing changed, got: {msg}"
     );
 
-    let migrations = rt
-        .execute_query("SELECT name, status FROM red.migration.definitions")
-        .expect("list migrations");
+    let migrations = rt.exec("SELECT name, status FROM red.migration.definitions");
     for record in &migrations.result.records {
         assert_eq!(text(record.get("status")), "applied");
     }
@@ -259,13 +210,11 @@ fn rollback_migration_refuses_when_applied_dependents_exist() {
 fn rollback_migration_keeps_status_when_vcs_revert_fails() {
     let rt = rt();
 
-    rt.execute_query(
+    rt.exec(
         "CREATE MIGRATION revert_target AS \
          CREATE TABLE rollback_vcs_failure (id BIGINT)",
-    )
-    .expect("revert_target migration");
-    rt.execute_query("APPLY MIGRATION revert_target")
-        .expect("apply migration");
+    );
+    rt.exec("APPLY MIGRATION revert_target");
     let manager = rt
         .db()
         .store()
@@ -291,21 +240,15 @@ fn rollback_migration_keeps_status_when_vcs_revert_fails() {
     );
     manager.update(migration).expect("replace commit hash");
 
-    let err = rt
-        .execute_query("ROLLBACK MIGRATION revert_target")
-        .expect_err("rollback must not report success");
-    // B-347: refused before it reaches version control.
+    let err = rt.exec_err("ROLLBACK MIGRATION revert_target");
     let msg = err.to_string();
     assert!(
         msg.contains("'revert_target' was not rolled back and nothing changed"),
         "rollback error should say that nothing changed, got: {msg}"
     );
 
-    let migrations = rt
-        .execute_query(
-            "SELECT name, status FROM red.migration.definitions WHERE name = 'revert_target'",
-        )
-        .expect("list migration");
+    let migrations =
+        rt.exec("SELECT name, status FROM red.migration.definitions WHERE name = 'revert_target'");
     assert_eq!(migrations.result.records.len(), 1);
     assert_eq!(text(migrations.result.records[0].get("status")), "applied");
 }

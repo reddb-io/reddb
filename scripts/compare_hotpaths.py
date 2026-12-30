@@ -20,9 +20,7 @@ EXTRA = {
     "http_select_indexed_p99_us": "Indexed HTTP SELECT P99 (us)",
 }
 
-
 def run(binary, probe=None):
-    # GNU time measures this child alone, including its threads. Never time Cargo.
     with tempfile.TemporaryDirectory() as tmp:
         result, usage = Path(tmp) / "metrics.json", Path(tmp) / "usage"
         env = dict(os.environ, LC_ALL="C", REDDB_BENCH_JSON=str(result))
@@ -37,10 +35,7 @@ def run(binary, probe=None):
         sample["latency"].update(cpu_s=user + system, peak_rss_mib=rss / 1024)
         return sample
 
-
 def summarize(samples):
-    # Validate every round before taking medians. A missing value or broken
-    # invariant must not be hidden by five healthy runs.
     for sample in samples:
         if sample["structural"]["growing_segment_should_seal"] is not True:
             raise ValueError("growing_segment_should_seal failed")
@@ -55,7 +50,6 @@ def summarize(samples):
     return {section: {key: median(s[section][key] for s in samples)
                       for key in samples[0][section]}
             for section in ("latency", "throughput")}
-
 
 def compare(pairs, tolerance):
     base, candidate = [summarize(side) for side in zip(*pairs)]
@@ -78,9 +72,7 @@ def compare(pairs, tolerance):
         rows.append(f"| {label} | {a:.3f} | {b:.3f} | {change:+.2f}% | {status} |")
     return rows, failures, warnings
 
-
 def collect(base, candidate, count):
-    # One discarded warm-up for each binary, followed by AB, BA, AB, BA...
     run(base)
     run(candidate)
     for index in range(count):
@@ -89,7 +81,6 @@ def collect(base, candidate, count):
         else:
             a, b = run(base), run(candidate)
         yield a, b
-
 
 def write_controls(base, candidate, rounds=24):
     """Interleave same-binary controls and candidate pairs for the two write probes."""
@@ -104,7 +95,6 @@ def write_controls(base, candidate, rounds=24):
         measure(base)
         measure(candidate)
         groups = results[key] = {"AA": [], "AB": []}
-        # Balance both the order of groups and the order of binaries within each group.
         for i in range(rounds):
             order = ("AA", "AB") if i % 4 < 2 else ("AB", "AA")
             for group in order:
@@ -115,7 +105,6 @@ def write_controls(base, candidate, rounds=24):
                     a, b = measure(base), measure(other)
                 groups[group].append((a, b))
     return results
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -163,7 +152,6 @@ def main():
         with open(path, "a", encoding="utf8") as out:
             print(report, file=out)
     return int(bool(failures or (args.strict_timing and warnings)))
-
 
 if __name__ == "__main__":
     sys.exit(main())

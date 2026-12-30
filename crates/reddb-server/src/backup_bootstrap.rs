@@ -1,38 +1,3 @@
-//! Env-driven `BackupBootstrap` (issue #517).
-//!
-//! Parses the canonical `REDDB_BACKUP_*` env contract into a
-//! [`BackupConfig`]. Pure function — env access is injected as a
-//! closure so unit tests need no real process env. The `red` binary
-//! calls [`from_env`] at boot; the returned `Option<BackupConfig>`
-//! drives `Options::with_remote_backend` + `with_atomic_remote_backend`
-//! wiring and the archiver / checkpointer task intervals.
-//!
-//! Contract:
-//!   * `REDDB_BACKUP_S3_ENDPOINT`   (required)
-//!   * `REDDB_BACKUP_S3_BUCKET`     (required)
-//!   * `REDDB_BACKUP_S3_PREFIX`     (required)
-//!   * `REDDB_BACKUP_S3_ACCESS_KEY_ID`     (required)
-//!   * `REDDB_BACKUP_S3_SECRET_ACCESS_KEY` (required)
-//!   * `REDDB_BACKUP_S3_CREDENTIALS_FILE` (optional alternative to both keys;
-//!     absolute path to atomically rotated, scoped temporary credentials)
-//!   * `REDDB_BACKUP_S3_REGION`     (default `auto`)
-//!   * `REDDB_BACKUP_CHECKPOINT_INTERVAL_SECS` (default 3600, must be > 0)
-//!   * `REDDB_BACKUP_WAL_FLUSH_INTERVAL_SECS`  (default 30,   must be > 0)
-//!   * `REDDB_BACKUP_PAUSE_ON_LAG_SECS`        (default 0 = disabled; > 0 enables
-//!     graceful read-only mode when WAL archive lag exceeds the threshold —
-//!     issue #519)
-//!
-//! Resolution:
-//!   * All required vars absent → `Ok(None)` (standalone; identical to
-//!     today's behaviour).
-//!   * All required vars present → `Ok(Some(BackupConfig))`.
-//!   * Partial config (at least one required present, at least one
-//!     missing) → `Err` naming the missing var.
-//!   * Non-numeric / zero interval → `Err`.
-
-/// Parsed configuration produced by [`from_env`]. Carries everything
-/// the `red` binary needs to construct an `S3Backend` and the two
-/// background tasks (archiver + checkpointer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupConfig {
     pub endpoint: String,
@@ -44,11 +9,6 @@ pub struct BackupConfig {
     pub prefix: String,
     pub checkpoint_interval_secs: u64,
     pub wal_flush_interval_secs: u64,
-    /// Issue #519 — when > 0, the engine monitors archive lag (`now -
-    /// last_successful_archive_at`) and transitions to a graceful
-    /// read-only mode when the lag exceeds this threshold. `0` keeps
-    /// the legacy behaviour (writes always accepted while local volume
-    /// has room, regardless of remote backend health).
     pub pause_on_lag_secs: u64,
 }
 
@@ -71,8 +31,6 @@ const DEFAULT_CHECKPOINT_SECS: u64 = 3600;
 const DEFAULT_WAL_FLUSH_SECS: u64 = 30;
 const DEFAULT_PAUSE_ON_LAG_SECS: u64 = 0;
 
-/// Parse the `REDDB_BACKUP_*` env contract using the supplied
-/// env-var lookup. See module docs for the contract.
 pub fn from_env<F>(env: F) -> Result<Option<BackupConfig>, String>
 where
     F: Fn(&str) -> Option<String>,

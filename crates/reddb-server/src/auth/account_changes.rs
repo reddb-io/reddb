@@ -1,10 +1,3 @@
-//! Who may change an account. HTTP, gRPC, MCP and SQL all ask
-//! [`AuthStore::authorize_account_change`].
-//!
-//! A key, a new password or a group gives rights away as much as
-//! `ATTACH POLICY` does. So nobody gives rights this way that they couldn't
-//! attach directly.
-
 use std::sync::Arc;
 
 use super::action_catalog::ACTIONS;
@@ -12,19 +5,14 @@ use super::enforcement_mode::{legacy_rbac_decision, PolicyEnforcementMode};
 use super::policies::{ActionPattern, Effect, Policy, ResourcePattern, ResourceRef};
 use super::{AuthStore, Role, UserId};
 
-/// One change to an account.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AccountChange<'a> {
     Create(Role),
     Delete,
     Disable,
-    /// Settings that open nothing, such as a connection limit.
     Settings,
-    /// The account works again: `ENABLE`, or a later `VALID UNTIL`.
     Enable,
-    /// A new password from somebody who doesn't know the old one.
     Password,
-    /// The old password already opens the account.
     PasswordWithOldOne,
     CreateKey,
     RevokeKey,
@@ -33,8 +21,6 @@ pub(crate) enum AccountChange<'a> {
 }
 
 impl AccountChange<'_> {
-    /// The policy action. A key opens the account like a password, so a policy
-    /// that protects the password of an account protects its keys too.
     fn action(self) -> &'static str {
         match self {
             Self::Create(_) => "user:create",
@@ -50,8 +36,6 @@ impl AccountChange<'_> {
     }
 }
 
-/// Whether policies limit an administrator. A `GRANT` only adds a right.
-/// Whoever may detach or drop their own last policy has no limits afterwards.
 pub(super) fn limits_an_administrator(own: &[Arc<Policy>]) -> bool {
     own.iter().any(|policy| !policy.id.starts_with("_grant_"))
 }
@@ -60,7 +44,6 @@ fn has(policy: &Policy, effect: Effect) -> bool {
     policy.statements.iter().any(|rule| rule.effect == effect)
 }
 
-/// Whether `policy` allows everything, always.
 fn allows_everything(policy: &Policy) -> bool {
     policy.statements.iter().any(|rule| {
         rule.effect == Effect::Allow
@@ -70,16 +53,13 @@ fn allows_everything(policy: &Policy) -> bool {
     })
 }
 
-/// Whether `role` alone opens `action` when no policy names it.
 fn opened_by_role(mode: PolicyEnforcementMode, role: Role, action: &str) -> bool {
     match mode {
         PolicyEnforcementMode::LegacyRbac => legacy_rbac_decision(role, action),
-        // See `check_user_lifecycle_authz`.
         PolicyEnforcementMode::PolicyOnly => role.can_admin() && action.starts_with("user:"),
     }
 }
 
-/// Whether `ban` closes something that `role` alone opens.
 fn closes_for_role(ban: &Policy, mode: PolicyEnforcementMode, role: Role) -> bool {
     ban.statements
         .iter()
@@ -101,8 +81,6 @@ fn closes_for_role(ban: &Policy, mode: PolicyEnforcementMode, role: Role) -> boo
 }
 
 impl AuthStore {
-    /// Whether `actor` may make `change` to `target`. The error is the text for
-    /// the caller.
     pub(crate) fn authorize_account_change(
         &self,
         actor: &UserId,
@@ -114,7 +92,6 @@ impl AuthStore {
         if !self.check_user_lifecycle_authz(actor, actor_role, action, target) {
             return Err(format!("policy denied {action} on user:{target}"));
         }
-        // Until the first policy, the role decides everything.
         if !self.iam_authorization_enabled() {
             return Ok(());
         }
@@ -126,7 +103,6 @@ impl AuthStore {
             | AccountChange::RevokeKey => Ok(()),
             AccountChange::Create(role) => self.may_open_account(actor, actor_role, target, role),
             AccountChange::Enable | AccountChange::Password | AccountChange::CreateKey => {
-                // The change itself reports an unknown name.
                 let role = self
                     .get_user(target.tenant.as_deref(), &target.username)
                     .map_or(Role::Read, |user| user.role);
@@ -141,8 +117,6 @@ impl AuthStore {
         }
     }
 
-    /// Whether `actor` may put and attach any policy, or no policy limits it:
-    /// an administrator without a tenant and without policies.
     pub(super) fn may_give_everything(&self, actor: &UserId, role: Role) -> bool {
         (actor.tenant.is_none()
             && role == Role::Admin
@@ -151,8 +125,6 @@ impl AuthStore {
                 && self.may_manage(actor, role, "policy:attach", None))
     }
 
-    /// The check of `ATTACH POLICY` and `DETACH POLICY`. `None` stands for any
-    /// policy.
     fn may_manage(
         &self,
         actor: &UserId,
@@ -163,7 +135,6 @@ impl AuthStore {
         let mut resource =
             ResourceRef::new("policy", policy.map_or("*", |policy| policy.id.as_str()));
         if let Some(tenant) = &actor.tenant {
-            // An administrator of a tenant changes only the policies it owns.
             if policy.is_some_and(|policy| policy.tenant.as_ref() != Some(tenant)) {
                 return false;
             }
@@ -196,7 +167,6 @@ impl AuthStore {
                 policy.id
             ));
         }
-        // Somebody can attach a policy to the group later.
         if policies.is_empty()
             && action == "policy:attach"
             && !self.may_manage(actor, role, action, None)
@@ -208,8 +178,6 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Whether `actor` may use the rights of `target`, or already has them.
-    /// Both belong to the same tenant, or `actor` to none.
     fn may_open_account(
         &self,
         actor: &UserId,
@@ -218,8 +186,6 @@ impl AuthStore {
         target_role: Role,
     ) -> Result<(), String> {
         let mine = self.own_policies(actor);
-        // An administrator without policies has no limits, a tenant's one
-        // inside the tenant.
         if actor_role == Role::Admin && !limits_an_administrator(&mine) {
             return Ok(());
         }
@@ -230,22 +196,17 @@ impl AuthStore {
             .filter(|policy| !theirs.iter().any(|other| other.id == policy.id))
             .collect::<Vec<_>>();
         let mode = self.enforcement_mode();
-        // In this mode the role allows what no policy denies.
         if mode == PolicyEnforcementMode::LegacyRbac && actor_role == Role::Admin && bans.is_empty()
         {
             return Ok(());
         }
-        // Whoever may remove a ban isn't held by it.
         let holds = |ban: &Policy| !self.may_manage(actor, actor_role, "policy:detach", Some(ban));
         let everything = if actor.tenant.is_none() {
             self.may_manage(actor, actor_role, "policy:attach", None)
         } else {
-            // A tenant can't attach the policies of the platform, so here the
-            // administrator has to hold everything already.
             mine.iter().any(|policy| allows_everything(policy))
                 && !bans.iter().any(|ban| holds(ban))
         };
-        // This account has no limits either, or can do more by its role.
         let unlimited = target_role == Role::Admin && !limits_an_administrator(&theirs);
         if (unlimited || target_role > actor_role) && !everything {
             return Err(format!(
@@ -289,8 +250,6 @@ mod tests {
     const NO_RIGHTS_WORK: &str =
         r#"{"effect":"deny","actions":["policy:*"],"resources":["policy:*"]}"#;
 
-    /// `boss` belongs to everybody who may do everything. `narrow`, `helper` and
-    /// `banned` are administrators with limits, `free` and `free2` have none.
     fn people(mode: PolicyEnforcementMode) -> AuthStore {
         let store = AuthStore::new(AuthConfig {
             enabled: true,
@@ -389,13 +348,10 @@ mod tests {
             for (actor, target, expected) in [
                 ("narrow", "rich", false),
                 ("narrow", "boss", false),
-                // Without limits, so with everything.
                 ("narrow", "free", false),
-                // The same policy as the actor, and nothing more.
                 ("narrow", "nobody", true),
                 ("helper", "reader", true),
                 ("helper", "rich", false),
-                // The same policy, but not the ban.
                 ("banned", "rich", false),
                 ("banned", "nobody", true),
                 ("boss", "rich", true),
@@ -429,7 +385,6 @@ mod tests {
         ] {
             assert!(!may(&store, "no_users", change, "nobody"), "{change:?}");
         }
-        // Taking a key away gives no rights.
         assert!(may(&store, "narrow", AccountChange::RevokeKey, "rich"));
     }
 
@@ -449,7 +404,6 @@ mod tests {
                 assert!(may(&store, actor, AccountChange::Create(role), "new"));
             }
         }
-        // The name can hold a policy before the account exists.
         let waiting = PrincipalRef::User(UserId::platform("waiting"));
         store.attach_policy(waiting, "p_boss").expect("attach");
         assert!(!may(
@@ -521,8 +475,6 @@ mod tests {
         }
     }
 
-    /// Without policies, an administrator of a tenant is free inside it. So
-    /// that account is worth more than one with limits, from both sides.
     #[test]
     fn who_has_limits_gets_no_administrator_of_a_tenant_without_limits() {
         for mode in [
@@ -550,7 +502,6 @@ mod tests {
                 ("banned", false),
                 ("acme/lead", true),
                 ("acme/boss", true),
-                // In the older mode an allow limits nobody.
                 ("acme/limited", mode == PolicyEnforcementMode::LegacyRbac),
                 ("acme/banned", false),
             ] {
@@ -575,8 +526,6 @@ mod tests {
     fn a_ban_counts_where_the_role_opens_the_rest() {
         let store = people(PolicyEnforcementMode::LegacyRbac);
         for change in OPENING {
-            // `narrow` is banned only from changing policies, which `write`
-            // can't do anyway.
             assert!(may(&store, "narrow", change, "nobody"), "{change:?}");
             assert!(!may(&store, "narrow", change, "free"), "{change:?}");
             assert!(!may(&store, "banned", change, "nobody"), "{change:?}");
@@ -585,7 +534,6 @@ mod tests {
         }
     }
 
-    /// The role `admin` opens `user:*` in both modes.
     #[test]
     fn a_ban_on_one_account_is_not_avoided_through_another_administrator() {
         for mode in [
@@ -600,7 +548,6 @@ mod tests {
                         r#"{{"effect":"deny","actions":["user:delete"],"resources":["user:boss"]}},{NO_RIGHTS_WORK}"#
                     ),
                 ),
-                // The policy belongs to the platform, so `acme` can't remove it.
                 (
                     Some("acme"),
                     r#"{"effect":"deny","actions":["user:delete"],"resources":["user:*"]}"#.into(),

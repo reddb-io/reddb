@@ -1,9 +1,5 @@
-//! Construct the pre-proof native byte contract in a new test file. This is
-//! fixture generation, never a downgrade path for an existing database.
 use super::*;
 
-// Modern leaf dictionaries require a newer reader. A pre-proof fixture
-// must contain the old records themselves, including in retired trees.
 fn legacy_record(bytes: &[u8], version: u32) -> Result<Vec<u8>> {
     use reddb_engine::storage::metadata_codec::{
         deserialize_entity_record, serialize_entity_record,
@@ -87,8 +83,6 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
         }
         roots.insert(root, tree.root_page_id());
     }
-    // Keep a genuine detached legacy tree in the durable retirement ledger,
-    // including the overflow chain of a serialized application record.
     let spill = catalog
         .roots
         .iter()

@@ -1,6 +1,5 @@
 use sha2::{Digest, Sha256 as Sha256Impl};
 
-/// Compute SHA-256 hash of data (one-shot)
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256Impl::new();
     hasher.update(data);
@@ -10,7 +9,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Incremental SHA-256 hasher
 #[derive(Clone)]
 pub struct Sha256 {
     hasher: Sha256Impl,

@@ -39,7 +39,6 @@ export function analyzeGraph(mode: string, { columns, rows }: Rows, start: strin
     return { columns: ['component', 'airport', 'component_size'], rows: groups }
   }
   if (mode === 'cycles' || mode === 'topology') {
-    // Kahn's algorithm consumes every edge of a DAG before the queue empties.
     const degree = new Map(nodes.map(node => [node, incoming.get(node)!.length]))
     const order = nodes.filter(node => degree.get(node) === 0)
     for (const node of order) {

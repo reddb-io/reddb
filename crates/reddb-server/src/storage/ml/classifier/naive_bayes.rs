@@ -1,17 +1,3 @@
-//! Multinomial Naive Bayes with Laplace smoothing.
-//!
-//! Ideal counterpart to [`super::LogisticRegression`] for the
-//! incremental story: `partial_fit` is a pure additive update
-//! (class counts + per-feature counts accumulate), so you get
-//! identical results whether you train on the whole set in one
-//! pass or drip-feed examples through many calls. No epochs, no
-//! learning rate, no randomisation — the algorithm is
-//! deterministic given its counts.
-//!
-//! Features are treated as non-negative counts (TF-IDF values
-//! also work as long as they're ≥ 0). Smoothing parameter is
-//! configurable; default `alpha = 1.0` (classic Laplace).
-
 use crate::json::{Map, Value as JsonValue};
 
 use super::{IncrementalClassifier, TrainingExample};
@@ -30,12 +16,8 @@ impl Default for NaiveBayesConfig {
 #[derive(Debug, Clone)]
 pub struct MultinomialNaiveBayes {
     config: NaiveBayesConfig,
-    /// `class_counts[c]` = number of examples seen with label c.
     class_counts: Vec<u64>,
-    /// `feature_counts[c][f]` = sum of `features[f]` across examples
-    /// with label c.
     feature_counts: Vec<Vec<f64>>,
-    /// `feature_totals[c]` = total mass in class c (for smoothing).
     feature_totals: Vec<f64>,
     num_features: usize,
     num_classes: usize,
@@ -77,7 +59,7 @@ impl MultinomialNaiveBayes {
         let mut total = 0.0;
         for (i, &v) in ex.features.iter().enumerate() {
             if v < 0.0 {
-                continue; // counts stay non-negative
+                continue;
             }
             self.feature_counts[c][i] += v as f64;
             total += v as f64;
@@ -251,7 +233,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
             }
             *log_score = lp;
         }
-        // Softmax over log-scores → normalised probabilities.
         let max = log_scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let mut probs = Vec::with_capacity(self.num_classes);
         let mut sum = 0.0f64;
@@ -285,8 +266,6 @@ impl IncrementalClassifier for MultinomialNaiveBayes {
 mod tests {
     use super::*;
 
-    /// Two-class bag-of-words dataset: class 0 docs mention "cat",
-    /// class 1 docs mention "dog". Three-dim vectors: [cat, dog, the].
     fn bow_dataset() -> Vec<TrainingExample> {
         vec![
             TrainingExample {
@@ -335,8 +314,6 @@ mod tests {
         for ex in &data {
             incremental.partial_fit(std::slice::from_ref(ex));
         }
-        // Predictions on the training set must agree — NB with the
-        // same counts produces identical probabilities.
         for ex in &data {
             assert_eq!(
                 full.predict(&ex.features),
@@ -372,7 +349,6 @@ mod tests {
             label: 2,
         }]);
         assert_eq!(m.num_classes(), 3);
-        // Class 1 was never seen — counts stay zero.
         assert_eq!(m.class_counts[1], 0);
     }
 

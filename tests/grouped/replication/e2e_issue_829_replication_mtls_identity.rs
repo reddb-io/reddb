@@ -1,5 +1,4 @@
-//! Issue #829 — replication mTLS peer identity and ack attribution.
-
+use crate::runtime_ext::{bind_port, wait_for_port};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,26 +17,6 @@ use reddb::{GrpcServerOptions, GrpcTlsOptions, RedDBGrpcServer, RedDBOptions};
 use rustls::pki_types::CertificateDer;
 use tonic::transport::{Certificate as TonicCertificate, ClientTlsConfig, Endpoint, Identity};
 use tonic::Code;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
-
-async fn wait_for_port(port: u16, max_ms: u64) {
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("gRPC server never came up on port {port}");
-}
 
 struct TestCa {
     cert: Certificate,

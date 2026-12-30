@@ -1,10 +1,6 @@
-//! Native projection scalar arithmetic and coercion, separate from typed evaluation.
 use reddb_rql::ast::BinOp;
 use reddb_types::Value;
 
-/// The arithmetic of the scalar functions `ADD`, `SUB`, `MUL`, `DIV` and `MOD`.
-/// They can't report an error: `NULL` when an operand is no number, when the
-/// divisor is zero, or when the result doesn't fit.
 pub fn arith_binop(op: &str, a: Value, b: Value) -> Value {
     let op = match op {
         "DIV" => BinOp::Div,
@@ -79,7 +75,6 @@ pub fn value_as_number(v: &Value) -> Option<NumOperand> {
     }
 }
 
-/// The scalar function `CAST`: `NULL` when the value has no form in `target`.
 pub fn cast_value_to(src: &Value, target: reddb_types::DataType) -> Value {
     super::expression::runtime_cast(src, target).unwrap_or(Value::Null)
 }

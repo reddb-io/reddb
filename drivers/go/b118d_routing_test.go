@@ -59,7 +59,7 @@ func encodeTestTopologyV1(primary string, replicas []contract.Replica) []byte {
 		*buf = append(*buf, s...)
 	}
 	var body []byte
-	body = append(body, make([]byte, 8)...) // epoch
+	body = append(body, make([]byte, 8)...)
 	writeStr(&body, primary)
 	writeStr(&body, "")
 	var cnt [4]byte
@@ -76,7 +76,7 @@ func encodeTestTopologyV1(primary string, replicas []contract.Replica) []byte {
 		var lag [4]byte
 		binary.LittleEndian.PutUint32(lag[:], r.LagMS)
 		body = append(body, lag[:]...)
-		body = append(body, make([]byte, 8)...) // lsn
+		body = append(body, make([]byte, 8)...)
 	}
 	for _, r := range replicas {
 		if r.Rebootstrapping {
@@ -252,7 +252,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 	primary.topology = topoFn
 	replica.topology = topoFn
 
-	// 1. Healthy replica: Hello.read_only=true, SELECT -> replica, write -> CodeReadOnly
 	conn, err := Connect(ctx, primary.redAddr()+"?mode=read-only&maxLagMs=50")
 	if err != nil {
 		t.Fatalf("connect read-only: %v", err)
@@ -275,7 +274,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 		t.Fatalf("expected READ_ONLY on write, got %v", err)
 	}
 
-	// 2. Unhealthy replica + default allowPrimaryFallback=false fails closed!
 	topoMu.Lock()
 	replicaHealthy = false
 	topoMu.Unlock()
@@ -291,7 +289,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 		t.Fatalf("strict read-only fell back to primary (%d)", primary.queryCount())
 	}
 
-	// 3. Explicit WithAllowPrimaryFallback(true) permits primary read!
 	fbConn, err := Connect(ctx, primary.redAddr(), WithMode(ModeReadOnly), WithAllowPrimaryFallback(true))
 	if err != nil {
 		t.Fatalf("connect fallback read-only: %v", err)
@@ -430,7 +427,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 	}))
 	defer clusterHTTP.Close()
 
-	// 1. RW direct: tenant-1 -> owner2, orders:1001 MOVED -> owner2, cached thereafter.
 	rw, err := Connect(ctx, owner1.redAddr(), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect rw: %v", err)
@@ -450,7 +446,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		t.Fatalf("RoutingCache did not retain MOVED owner: body=%s err=%v", body, err)
 	}
 
-	// 2. Dropped write must NEVER be auto-retried.
 	rwDrop, err := Connect(ctx, owner1.redAddr(), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect rwDrop: %v", err)
@@ -464,7 +459,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		t.Fatalf("dropped write retried: count=%d want %d", owner1.queryCount(), beforeDrop+1)
 	}
 
-	// MOVED with reason="transaction" must be terminal (NEVER auto-retried on another node).
 	owner2BeforeTx := owner2.queryCount()
 	if _, err := QueryForKey(ctx, rwDrop, "orders", []byte("orders:1001"), "SELECT 'TRIGGER_TX_MOVED'"); !IsCode(err, CodeMoved) {
 		t.Fatalf("expected terminal MOVED error for reason=transaction, got %v", err)
@@ -473,7 +467,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		t.Fatalf("MOVED reason=transaction auto-retried on owner2 (%d -> %d)", owner2BeforeTx, owner2.queryCount())
 	}
 
-	// 3. RO direct: range 2 -> mirror2, range 1 (no mirrors) -> CodeReadOnly!
 	ro, err := Connect(ctx, owner1.redAddr(), WithMode(ModeReadOnly), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect ro: %v", err)

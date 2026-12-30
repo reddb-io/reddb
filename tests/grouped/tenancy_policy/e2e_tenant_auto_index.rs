@@ -1,20 +1,5 @@
-//! Auto-index for `TENANT BY` tables.
-//!
-//! Declaring `TENANT BY (col)` (or retrofitting via `ALTER TABLE ...
-//! ENABLE TENANCY ON (col)`) should create a hash index on the tenant
-//! column automatically, since every read/write picks up an implicit
-//! `col = CURRENT_TENANT()` predicate from the auto-policy.
-
-use reddb::{RedDBOptions, RedDBRuntime};
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
+use reddb::RedDBRuntime;
 
 fn auto_idx_name(table: &str) -> String {
     format!("__tenant_idx_{table}")
@@ -89,7 +74,6 @@ fn dotted_tenant_path_skips_auto_index() {
         "CREATE TABLE events (id INT, event_kind TEXT, meta TEXT) \
          TENANT BY (meta.tenant)",
     );
-    // Dotted paths aren't covered by flat secondary indices today.
     assert!(rt.index_store_ref().list_indices("events").is_empty());
 }
 

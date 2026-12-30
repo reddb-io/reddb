@@ -1,5 +1,3 @@
-//! Fallible serialization into buffers admitted by the shared runtime budget.
-
 use super::memory_admission::QueryBufferReservation;
 use super::RedDBRuntime;
 use std::fmt;
@@ -17,8 +15,6 @@ pub(crate) enum QueryBufferError {
     MemoryBudget,
 }
 
-/// Fields drop in declaration order: free the allocation before returning its
-/// budget. Bytes owns this object through clones, slices and HTTP transport.
 struct OwnedQueryBuffer {
     value: Vec<u8>,
     _reservation: QueryBufferReservation,
@@ -39,9 +35,6 @@ struct QueryBufferWriter<'runtime, F> {
 }
 
 impl RedDBRuntime {
-    /// Admit an exact output allocation and its existing encoding scratch.
-    /// The callback must free its scratch before returning; the output's charge
-    /// travels with Bytes through queues, clones and the final socket write.
     pub(crate) fn serialize_query_buffer(
         &self,
         capacity: usize,
@@ -79,8 +72,6 @@ impl RedDBRuntime {
         self.serialize_query_json_with(|out| value.write_compact_to(out))
     }
 
-    /// Stream JSON directly into an admitted query buffer without constructing
-    /// an intermediate `JsonValue` DOM tree.
     pub(crate) fn serialize_query_json_with<F>(
         &self,
         render: F,
@@ -124,16 +115,9 @@ impl<F: Fn(&mut dyn fmt::Write) -> fmt::Result> QueryBufferWriter<'_, F> {
             .max(1024)
             .max(needed)
             .min(self.limit);
-        // Reallocation temporarily owns both allocations. Admit the full new
-        // capacity while the old buffer is still charged; never credit its
-        // bytes until the copy has finished and the old allocation is freed.
         let (capacity, reservation) = match self.runtime.try_reserve_query_buffer(preferred) {
             Some(reservation) => (preferred, reservation),
             None => {
-                // Under pressure, exact per-fragment growth can copy the same
-                // large prefix thousands of times. Count once without allocating
-                // and admit the complete final capacity instead. Ordinary
-                // serialization still takes one pass; this fallback takes two.
                 let mut count = JsonByteCount {
                     length: 0,
                     limit: self.limit,
@@ -232,15 +216,11 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .unwrap();
-        runtime
-            .execute_query("CREATE TABLE direct_response_budget (payload TEXT)")
-            .unwrap();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO direct_response_budget (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(64 * 1024))],
-            )
-            .unwrap();
+        runtime.exec("CREATE TABLE direct_response_budget (payload TEXT)");
+        runtime.exec_params(
+            "INSERT INTO direct_response_budget (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(64 * 1024))],
+        );
         let sql = "SELECT payload FROM direct_response_budget LIMIT 1";
         let response = crate::wire::query_direct::try_handle_query_binary_direct(&runtime, sql)
             .expect("LIMIT scan stays on the direct path");
@@ -345,22 +325,14 @@ mod tests {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
                 .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE binary_response_budget (payload TEXT)")
-            .unwrap();
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO binary_response_budget (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(64 * 1024))],
-            )
-            .unwrap();
-        // OFFSET excludes the separate direct-scan implementation so this
-        // exercises the real materialized query/serialization path.
+        runtime.exec("CREATE TABLE binary_response_budget (payload TEXT)");
+        runtime.exec_params(
+            "INSERT INTO binary_response_budget (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(64 * 1024))],
+        );
         let sql = "SELECT payload FROM binary_response_budget OFFSET 0";
         assert!(crate::wire::query_direct::try_handle_query_binary_direct(&runtime, sql).is_none());
         let mut statements = crate::wire::listener::PreparedStatements::default();
-        // The binary PREPARE contract auto-parameterizes literals; it does
-        // not bind SQL $N placeholders. OFFSET remains a shape property.
         let prepare = reddb_wire::redwire::encode_prepare_payload(7, sql).unwrap();
         assert_eq!(
             crate::wire::listener::handle_prepare(&runtime, &prepare, &mut statements)[4],
@@ -602,9 +574,6 @@ mod tests {
         runtime.refresh_memory_accounting();
         let headroom =
             runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
-        // The last geometric growth would temporarily own 32KiB + 64KiB.
-        // The complete escaped JSON needs only 60,000 bytes, which fits
-        // alongside the existing 32KiB prefix within this shared headroom.
         let other = runtime
             .try_reserve_query_buffer(
                 usize::try_from(headroom).expect("test budget fits usize") - (3 * 32768 - 1000),

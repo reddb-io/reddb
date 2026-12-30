@@ -1,11 +1,3 @@
-//! PostgreSQL catalog compatibility views for PG-wire clients.
-//!
-//! Generic PostgreSQL clients probe `pg_catalog` and `information_schema`
-//! before they run user SQL. RedDB's canonical metadata lives in `red.*`
-//! virtual tables, so this module maps a small read-only catalog slice onto
-//! familiar PostgreSQL shapes without teaching the SQL parser every driver
-//! metadata query.
-
 mod driver_metadata;
 pub(super) use driver_metadata::MetadataQuery;
 
@@ -106,7 +98,6 @@ struct RedCatalogRows {
 }
 
 impl RedCatalogRows {
-    /// Only what the caller may read. Call it with the login installed.
     fn load(runtime: &RedDBRuntime) -> RedDBResult<Self> {
         Ok(Self {
             collections: runtime.collections_for_caller()?,
@@ -510,17 +501,16 @@ fn stable_oid(input: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RedDBOptions, RedDBRuntime};
+    use crate::RedDBRuntime;
 
     fn runtime() -> RedDBRuntime {
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
+        RedDBRuntime::in_memory().expect("runtime")
     }
 
     #[test]
     fn information_schema_columns_comes_from_red_columns() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)")
-            .expect("create users");
+        rt.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)");
 
         let result = translate_pg_catalog_query(
             &rt,
@@ -553,10 +543,8 @@ mod tests {
     #[test]
     fn pg_indexes_comes_from_red_indices() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-            .expect("create users");
-        rt.execute_query("CREATE INDEX users_email_idx ON users (email) USING HASH")
-            .expect("create index");
+        rt.exec("CREATE TABLE users (id INT, email TEXT)");
+        rt.exec("CREATE INDEX users_email_idx ON users (email) USING HASH");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_indexes")
             .expect("translate")
@@ -572,10 +560,8 @@ mod tests {
     #[test]
     fn pg_class_lists_tables_and_indexes() {
         let rt = runtime();
-        rt.execute_query("CREATE TABLE users (id INT, email TEXT)")
-            .expect("create users");
-        rt.execute_query("CREATE INDEX users_email_idx ON users (email)")
-            .expect("create index");
+        rt.exec("CREATE TABLE users (id INT, email TEXT)");
+        rt.exec("CREATE INDEX users_email_idx ON users (email)");
 
         let result = translate_pg_catalog_query(&rt, "SELECT * FROM pg_catalog.pg_class")
             .expect("translate")

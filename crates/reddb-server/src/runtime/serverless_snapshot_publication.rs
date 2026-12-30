@@ -1,11 +1,3 @@
-//! Lease-generation-fenced publication of serverless snapshots.
-//!
-//! Payloads are uploaded under immutable keys. Only the small `HEAD.json`
-//! pointer is mutable, and every owner claims and advances it with backend CAS.
-//! A stale process may finish an expensive payload upload after its lease has
-//! expired, but it cannot make that payload current after a successor claims
-//! the head under a newer lease generation.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -39,11 +31,9 @@ impl From<BackendError> for SnapshotPublicationError {
     }
 }
 
-/// An uploaded generation a writer is about to make current.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenerationPointer {
     pub manifest_key: String,
-    /// Object key of the generation's main data file (`snapshot_key`).
     pub data_key: String,
     pub wal_lsn: u64,
 }
@@ -61,8 +51,6 @@ impl GenerationPointer {
     }
 }
 
-/// Drop claims whose whole range is already inside the generation; the claim
-/// that owns `wal_lsn + 1` and every later claim stay.
 fn prune_wal_epochs(generation: &mut reddb_file::ServerlessGenerationRef) {
     let first_needed = generation.wal_lsn.saturating_add(1);
     while generation.wal_epochs.len() > 1 && generation.wal_epochs[1].start_lsn <= first_needed {
@@ -83,7 +71,6 @@ enum PublicationState {
     Fenced,
 }
 
-/// Claim ids kept while none of them is known to have succeeded.
 const MAX_NOTED_CLAIMS: usize = 64;
 
 pub struct SnapshotPublicationStore {
@@ -91,7 +78,6 @@ pub struct SnapshotPublicationStore {
     database_key: String,
     head_key: String,
     state: Mutex<PublicationState>,
-    /// Data file whose folder remembers the claims made here.
     local_files: OnceLock<PathBuf>,
 }
 
@@ -108,14 +94,10 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// Remember every claim next to `data_path`, so that the next start can
-    /// tell whether another server has claimed the store since.
     pub(crate) fn remember_claims_beside(&self, data_path: PathBuf) {
         let _ = self.local_files.set(data_path);
     }
 
-    /// Note a new claim id before the head carries it. If the process ends in
-    /// between, both the old and the new owner id are known.
     fn start_claim(
         &self,
         next: &mut reddb_file::ServerlessSnapshotHead,
@@ -123,8 +105,6 @@ impl SnapshotPublicationStore {
         let claim = crate::crypto::uuid::Uuid::new_v4().to_string();
         let previous = next.claim_id.replace(claim.clone());
         self.update_local_state(|local| {
-            // Earlier attempts stay: the store can have accepted one whose
-            // answer never arrived.
             if local.claims.len() >= MAX_NOTED_CLAIMS {
                 let oldest = local
                     .claims
@@ -140,7 +120,6 @@ impl SnapshotPublicationStore {
         Ok(())
     }
 
-    /// From here on the local files can have changes of their own.
     fn finish_claim(
         &self,
         head: &reddb_file::ServerlessSnapshotHead,
@@ -154,8 +133,6 @@ impl SnapshotPublicationStore {
         })
     }
 
-    /// The writer has stopped and the remote store holds every change.
-    /// `stream`: where the archived write log ends, if there is one.
     pub(crate) fn note_clean_stop(
         &self,
         stream: Option<reddb_file::ServerlessStreamPosition>,
@@ -201,9 +178,6 @@ impl SnapshotPublicationStore {
         local.store(path).map_err(failed)
     }
 
-    /// Observe the exact head version used to hydrate this boot. The later
-    /// claim must CAS this version; if publication advances while the runtime
-    /// is opening, the claim fails and boot retries from the newer snapshot.
     pub fn observe_for_boot(&self) -> Result<Option<String>, SnapshotPublicationError> {
         let mut state = self
             .state
@@ -230,9 +204,6 @@ impl SnapshotPublicationStore {
         Ok(snapshot_key)
     }
 
-    /// Claim the observed head for `lease`. On the first serverless boot there
-    /// is no head yet, so the already-open local database is uploaded once as
-    /// an initial immutable snapshot and installed with `IfAbsent`.
     pub fn claim(
         &self,
         lease: &WriterLease,
@@ -270,9 +241,6 @@ impl SnapshotPublicationStore {
                     )));
                 }
                 let mut next = current.head;
-                // Release deletes the lease object, so generations may repeat.
-                // Reserve a sequence on every claim to avoid both payload-key
-                // reuse and identical HEAD bytes (ABA) across clean restarts.
                 next.publication_sequence =
                     next.publication_sequence.checked_add(1).ok_or_else(|| {
                         SnapshotPublicationError::InvalidState("snapshot sequence exhausted".into())
@@ -394,8 +362,6 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// Head observed at boot (or claimed since). Generation restore reads the
-    /// generation pointer and stream ownership from it.
     pub fn observed_head(&self) -> Option<reddb_file::ServerlessSnapshotHead> {
         let state = self
             .state
@@ -409,9 +375,6 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// The publication sequence the boot claim will install. Generation mode
-    /// uses it as the writer's WAL stream epoch: it is unique per claim and
-    /// strictly greater than every earlier claim and publication on this head.
     pub fn next_claim_epoch(&self) -> Result<u64, SnapshotPublicationError> {
         let state = self
             .state
@@ -433,7 +396,6 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// The publication sequence the next `publish_generation` will install.
     pub fn next_publication_sequence(&self) -> Result<u64, SnapshotPublicationError> {
         let state = self
             .state
@@ -454,10 +416,6 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// Claim the observed head for a generation-mode writer. The claim bumps
-    /// the publication sequence (the writer's stream epoch) and records that
-    /// this epoch owns the archive stream from `stream_start_lsn` on. A first
-    /// boot, or a migration from a single-file head, installs `initial`.
     pub fn claim_generation_stream(
         &self,
         lease: &WriterLease,
@@ -558,9 +516,6 @@ impl SnapshotPublicationStore {
         }
     }
 
-    /// Make an uploaded generation current. Returns the head it replaced so
-    /// the caller can garbage-collect objects older than the previous
-    /// generation. Fails with `Fenced` once a successor claimed the head.
     pub fn publish_generation(
         &self,
         lease: &WriterLease,
@@ -740,8 +695,6 @@ mod tests {
         old.observe_for_boot().expect("observe first boot");
         old.claim(&lease("same-holder", 1), &local)
             .expect("first claim");
-        // A clean release removes the lease key. Even with the same holder,
-        // term and generation, the next boot must change the HEAD CAS version.
         let successor = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
         successor.observe_for_boot().expect("observe next boot");
         successor
@@ -789,13 +742,10 @@ mod tests {
         assert_eq!(generation.wal_lsn, 40);
         assert_eq!(generation.owner_of(57), Some(epoch_a));
         assert_eq!(generation.owner_of(58), Some(epoch_b));
-
-        // The stale writer can no longer move the head.
         assert!(matches!(
             first.publish_generation(&lease("a", 1), &pointer("a3", 60)),
             Err(SnapshotPublicationError::Fenced(_))
         ));
-        // Once a generation covers the old epoch's range, it is pruned.
         successor
             .publish_generation(&lease("b", 2), &pointer("b1", 70))
             .expect("successor publishes");

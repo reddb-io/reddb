@@ -1,5 +1,3 @@
-﻿//! Shared cluster identity and membership model.
-
 pub mod archive_recovery;
 pub mod bootstrap_authority;
 pub mod commit_resolution;

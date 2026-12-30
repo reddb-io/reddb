@@ -1,4 +1,3 @@
-//! join_filter unit tests.
 use super::*;
 use crate::storage::query::unified::MatchedNode;
 
@@ -137,11 +136,6 @@ fn test_compare_runtime_values_preserves_integer_unsigned_boundaries() {
     ));
 }
 
-// ── Top-K parity tests ───────────────────────────────────────────
-// Each test asserts `top_k_records_by_order_by_with_db(k)` returns
-// a result byte-for-byte identical to `sort_records_by_order_by_with_db`
-// followed by `records.truncate(k)`. Any divergence here is a bug.
-
 fn rec_i(col: &str, v: i64) -> UnifiedRecord {
     let mut r = UnifiedRecord::with_capacity(1);
     r.set(col, Value::Integer(v));
@@ -255,8 +249,6 @@ fn topk_desc_matches_sort_truncate() {
 
 #[test]
 fn topk_ties_preserve_stable_order() {
-    // Multiple records with the same sort key but distinct secondary
-    // column — stable sort keeps insertion order, top-k must match.
     let rows = vec![
         rec_pair("k", Value::Integer(1), "tag", Value::text("a")),
         rec_pair("k", Value::Integer(2), "tag", Value::text("b")),
@@ -336,10 +328,6 @@ fn topk_nulls_first_and_last() {
 
 #[test]
 fn topk_nan_float_count_and_subset() {
-    // NaN breaks total ordering: both `sort_by` and our quickselect
-    // produce implementation-defined orderings when NaN participates.
-    // The real invariant is "doesn't panic" + "returns k elements
-    // drawn from the input" — verify that much.
     let rows = vec![
         rec_f("a", 1.5),
         rec_f("a", f64::NAN),
@@ -383,8 +371,6 @@ fn topk_k_ge_len_full_sorted() {
 
 #[test]
 fn topk_text_abbrev_path_matches_sort() {
-    // Text sort triggers the abbreviated u64 prefix fast path in
-    // both functions — ensures both traverse it identically.
     let rows: Vec<_> = [
         "delta", "alpha", "echo", "bravo", "charlie", "foxtrot", "golf",
     ]
@@ -401,15 +387,13 @@ fn topk_text_abbrev_path_matches_sort() {
 
 #[test]
 fn topk_property_random_matches_sort() {
-    // Pseudo-random but deterministic — same seed each run so a
-    // failure reproduces. 200 rows × 4 k-values × 2 directions.
     let mut rows: Vec<UnifiedRecord> = Vec::with_capacity(200);
     let mut state: u64 = 0x9E3779B97F4A7C15;
     for _ in 0..200 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        let v = (state % 50) as i64; // intentionally high collision rate
+        let v = (state % 50) as i64;
         rows.push(rec_i("a", v));
     }
     for asc in [true, false] {
@@ -425,13 +409,6 @@ fn topk_property_random_matches_sort() {
         }
     }
 }
-
-// ── Runtime join semantics coverage (#1339) ──────────────────────────────
-// Tests exercise the lowest-level join algorithms directly so changes to
-// the join-key representation cannot silently break observable query results.
-// Both `execute_runtime_nested_loop_join` and `execute_runtime_hash_join`
-// are exercised; they must produce the same row count for all cases where
-// their semantics agree.
 
 fn jrec(col: &str, val: Value) -> UnifiedRecord {
     let mut r = UnifiedRecord::with_capacity(1);
@@ -561,7 +538,6 @@ fn both_join_count(
 
 #[test]
 fn join_semantics_integer_inner_basic() {
-    // left [1,2,3] ⋈ right [2,3,4] on integer key → 2 matched pairs
     let left: Vec<_> = [1i64, 2, 3]
         .iter()
         .map(|v| jrec("k", Value::Integer(*v)))
@@ -583,7 +559,6 @@ fn join_semantics_integer_inner_basic() {
 
 #[test]
 fn join_semantics_float_inner_basic() {
-    // float values matched by equality
     let left: Vec<_> = [1.0f64, 2.5, 3.0]
         .iter()
         .map(|v| jrec("f", Value::Float(*v)))
@@ -605,7 +580,6 @@ fn join_semantics_float_inner_basic() {
 
 #[test]
 fn join_semantics_boolean_inner() {
-    // left [T,F,T] ⋈ right [T,F] → (T,T),(T,T),(F,F) = 3 rows
     let left = vec![
         jrec("b", Value::Boolean(true)),
         jrec("b", Value::Boolean(false)),
@@ -628,7 +602,6 @@ fn join_semantics_boolean_inner() {
 
 #[test]
 fn join_semantics_text_inner() {
-    // text key matching is case-sensitive
     let left: Vec<_> = ["alice", "bob", "carol"]
         .iter()
         .map(|s| jrec("name", Value::text(s.to_string())))
@@ -650,9 +623,6 @@ fn join_semantics_text_inner() {
 
 #[test]
 fn join_semantics_null_both_sides_inner() {
-    // Both join types treat NULL = NULL as a match via their respective
-    // equality paths (PartialEq for nested loop; identical "NULL" hash key
-    // for hash join). This protects the current semantics.
     let left = vec![jrec("k", Value::Null), jrec("k", Value::Integer(1))];
     let right = vec![jrec("k", Value::Null), jrec("k", Value::Integer(1))];
     let tq = left_tq();
@@ -684,7 +654,6 @@ fn join_semantics_null_both_sides_inner() {
         JoinType::Inner,
     )
     .unwrap();
-    // Both must agree: Null=Null matches, Integer(1)=Integer(1) matches → 2 rows
     assert_eq!(nl.len(), 2, "nested_loop null=null inner");
     assert_eq!(
         nl.len(),
@@ -695,10 +664,8 @@ fn join_semantics_null_both_sides_inner() {
 
 #[test]
 fn join_semantics_missing_field_nested_loop_no_inner_match() {
-    // Nested loop returns false when the join field is absent from a record
-    // (join_condition_matches → None on either side → false).
-    let left = vec![jrec("x", Value::Integer(1))]; // no "k" column
-    let right = vec![jrec("y", Value::Integer(1))]; // no "k" column
+    let left = vec![jrec("x", Value::Integer(1))];
+    let right = vec![jrec("y", Value::Integer(1))];
     let tq = left_tq();
     let lf = jfield("k");
     let rf = jfield("k");
@@ -724,7 +691,6 @@ fn join_semantics_missing_field_nested_loop_no_inner_match() {
 
 #[test]
 fn join_semantics_duplicate_key_many_to_many() {
-    // 2 left rows with key=1 × 2 right rows with key=1 → 4 result rows
     let left = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(1))];
     let right = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(1))];
     both_join_count(
@@ -740,7 +706,6 @@ fn join_semantics_duplicate_key_many_to_many() {
 
 #[test]
 fn join_semantics_left_outer_unmatched_left_row() {
-    // key=2 has no right match; left outer includes it padded with nulls
     let left = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(2))];
     let right = vec![jrec("k", Value::Integer(1))];
     both_join_count(
@@ -756,7 +721,6 @@ fn join_semantics_left_outer_unmatched_left_row() {
 
 #[test]
 fn join_semantics_right_outer_unmatched_right_row() {
-    // right key=5 has no left match; right outer includes it
     let left = vec![jrec("k", Value::Integer(1))];
     let right = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(5))];
     both_join_count(
@@ -772,10 +736,8 @@ fn join_semantics_right_outer_unmatched_right_row() {
 
 #[test]
 fn join_semantics_full_outer_both_sides_unmatched() {
-    // left key=2 and right key=3 are both unmatched; full outer emits both
     let left = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(2))];
     let right = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(3))];
-    // (1,1) matched + left 2 unmatched + right 3 unmatched = 3 rows
     both_join_count(
         &left,
         &right,
@@ -789,7 +751,6 @@ fn join_semantics_full_outer_both_sides_unmatched() {
 
 #[test]
 fn join_semantics_cross_join_cartesian_product() {
-    // 3 × 4 = 12 rows; join key is irrelevant for cross join
     let left: Vec<_> = (0i64..3).map(|i| jrec("a", Value::Integer(i))).collect();
     let right: Vec<_> = (0i64..4).map(|i| jrec("b", Value::Integer(i))).collect();
     both_join_count(
@@ -805,9 +766,6 @@ fn join_semantics_cross_join_cartesian_product() {
 
 #[test]
 fn join_semantics_mixed_type_integer_float_numeric_equality() {
-    // Integer(2) on left equals Float(2.0) on right via numeric coercion in
-    // both join algorithms (nested loop: runtime_value_number path;
-    // hash join: identical Display strings "2").
     let left = vec![jrec("k", Value::Integer(2)), jrec("k", Value::Integer(3))];
     let right = vec![jrec("k", Value::Float(2.0)), jrec("k", Value::Float(4.0))];
     both_join_count(
@@ -823,8 +781,6 @@ fn join_semantics_mixed_type_integer_float_numeric_equality() {
 
 #[test]
 fn join_semantics_noderef_identity_match() {
-    // NodeRef values match when the underlying id string is equal (both
-    // nested loop via text-str borrow path and hash join via to_string key).
     let left = vec![
         jrec("id", Value::NodeRef("svc:1".to_string())),
         jrec("id", Value::NodeRef("svc:2".to_string())),
@@ -846,15 +802,11 @@ fn join_semantics_noderef_identity_match() {
 
 #[test]
 fn join_semantics_result_columns_preserved_after_join() {
-    // Verify that the merged records produced by both join algorithms carry
-    // the expected columns from both sides. Uses distinct column names to
-    // avoid the name-collision prefix logic in merge_join_records.
     let left = vec![jrec("l_id", Value::Integer(7))];
     let right = vec![jrec("r_val", Value::text("hello".to_string()))];
-    // No match — both produce 0 inner rows. Use left outer to get a merged row.
     let tq = left_tq();
     let lf = jfield("l_id");
-    let rf = jfield("l_id"); // right has no "l_id" → left outer pads right with nulls
+    let rf = jfield("l_id");
     let nl = nested_loop_join(
         &tq,
         &left,
@@ -869,17 +821,11 @@ fn join_semantics_result_columns_preserved_after_join() {
     )
     .unwrap();
     assert_eq!(nl.len(), 1, "left outer must emit the unmatched left row");
-    // The merged row must carry the left-side column
     assert_eq!(nl[0].get("l_id"), Some(&Value::Integer(7)));
 }
 
 #[test]
 fn indexed_join_borrowed_candidate_list_matches_hash_join() {
-    // execute_runtime_indexed_join probes the right-side hash bucket by
-    // borrowing the candidate index list in place (no per-left-row clone,
-    // #1346). Duplicate keys force multi-element candidate lists — the exact
-    // path the borrow touches — and both inner and outer results must stay
-    // identical to the hash join over the same inputs.
     let left: Vec<_> = [1i64, 1, 2, 3]
         .iter()
         .map(|v| jrec("k", Value::Integer(*v)))
@@ -918,15 +864,12 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         JoinType::Inner,
     )
     .expect("hash inner join");
-    // key 1: 2 left × 2 right = 4, key 2: 1 × 1 = 1, keys 3/4 unmatched → 5
     assert_eq!(indexed_inner.len(), 5, "indexed inner many-to-many fan-out");
     assert_eq!(
         indexed_inner.len(),
         hashed_inner.len(),
         "indexed inner row count must match hash join after borrow change"
     );
-
-    // Left outer pads the unmatched left key (3) with a null right side.
     let indexed_left = indexed_join(
         &tq,
         &left,
@@ -947,12 +890,6 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
     );
 }
 
-// ── Typed internal join key + indexed-join coverage (#1345) ───────────────
-// The indexed and graph-lookup join paths now build/probe a typed
-// `RuntimeJoinKey` index instead of formatted, prefix-namespaced strings.
-// These tests pin the key-class namespacing and prove the indexed join
-// still agrees with the nested-loop reference on the key classes it covers.
-
 fn indexed_count(
     left: &[UnifiedRecord],
     right: &[UnifiedRecord],
@@ -968,17 +905,14 @@ fn indexed_count(
 
 #[test]
 fn typed_join_key_classes_are_disjoint_namespaces() {
-    // numeric 1 and textual "1" never collide (was "n:1" vs "t:1")
     assert_ne!(
         runtime_join_lookup_key(&Value::Integer(1)),
         runtime_join_lookup_key(&Value::text("1".to_string()))
     );
-    // boolean true and textual "true" never collide (was "b:true" vs "t:true")
     assert_ne!(
         runtime_join_lookup_key(&Value::Boolean(true)),
         runtime_join_lookup_key(&Value::text("true".to_string()))
     );
-    // Integer(2) and Float(2.0) share one numeric key (was both "n:2")
     assert_eq!(
         runtime_join_lookup_key(&Value::Integer(2)),
         runtime_join_lookup_key(&Value::Float(2.0))
@@ -987,15 +921,11 @@ fn typed_join_key_classes_are_disjoint_namespaces() {
         runtime_join_lookup_key(&Value::Integer(2)),
         Some(RuntimeJoinKey::Number(2.0f64.to_bits()))
     );
-    // null / array / blob produce no value key (unchanged)
     assert_eq!(runtime_join_lookup_key(&Value::Null), None);
 }
 
 #[test]
 fn typed_identity_key_matches_numeric_to_reference_suffix() {
-    // A numeric value's identity key collides with the trailing-segment
-    // identity of a reference string, preserving the graph-join identity
-    // match that used to compare "id:2" == "id:2".
     let num_keys = runtime_join_lookup_keys(&Value::Integer(2));
     let ref_keys = runtime_join_lookup_keys(&Value::NodeRef("svc:2".to_string()));
     assert!(num_keys.contains(&RuntimeJoinKey::Identity("2".to_string())));
@@ -1042,8 +972,6 @@ fn indexed_join_text_inner_matches_reference() {
 
 #[test]
 fn indexed_join_mixed_int_float_inner() {
-    // Integer(2) key probes the same numeric bucket as Float(2.0) and the
-    // candidate is confirmed by join_condition_matches → 1 matched pair.
     let left = vec![jrec("k", Value::Integer(2)), jrec("k", Value::Integer(3))];
     let right = vec![jrec("k", Value::Float(2.0)), jrec("k", Value::Float(4.0))];
     assert_eq!(
@@ -1064,7 +992,6 @@ fn indexed_join_duplicate_key_many_to_many() {
 
 #[test]
 fn indexed_join_left_outer_pads_unmatched() {
-    // key=2 has no right candidate → padded as an unmatched left row.
     let left = vec![jrec("k", Value::Integer(1)), jrec("k", Value::Integer(2))];
     let right = vec![jrec("k", Value::Integer(1))];
     assert_eq!(

@@ -69,10 +69,6 @@ const OPS_PUBLIC_PROBE: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: PUBLIC_NO_QUOTA_MIDDLEWARE,
 };
 
-// Eventual-consistency per-field mutation + status endpoints. The legacy
-// dispatcher served these from the untyped `/ec/{collection}/{field}/{action}`
-// fallthrough (authenticated user, public listener only, quota-gated, no ops
-// policy); the discovered group reproduces that surface/auth/middleware shape.
 const OPS_EC_FIELD: RouteGroupDefaults = RouteGroupDefaults {
     family: "ops",
     audience: RouteAudience::Client,
@@ -283,8 +279,6 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         ),
         admin_replication_confirm_rewind,
     ),
-    // Taking a replication snapshot writes to the backend; it sat in the
-    // read-capability group, so any read-role bearer could trigger one.
     RouteEntry::with_aliases(
         "ops.replication.snapshot",
         RouteMethod::Post,
@@ -672,9 +666,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(OPS_PUBLIC, OPS_PUBLIC_ROUTES);
     registry.routes(OPS_EC_FIELD, OPS_EC_FIELD_ROUTES);
 }
-
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
 
 fn admin_shutdown(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_admin_shutdown())
@@ -1613,8 +1604,6 @@ fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpRe
     Some(handlers_ec::handle_ec_global_status(&server.runtime))
 }
 
-/// EC reads and writes bypass the normal query engine and touch raw rows.
-/// Gate the collection here, before any transaction is queued or field read.
 fn ec_collection_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,

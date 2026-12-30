@@ -1,13 +1,3 @@
-//! Names of fields in a SELECT that reads one table.
-//!
-//! Two of them used to stand for something else:
-//!
-//! - `ORDER BY deep.n` means the field `n` in the object `deep`. The sort took
-//!   it for the column `n` of a table `deep` and sorted by nothing, or by
-//!   another field `n` (B-525). It gets its table: `docs.deep.n`.
-//! - `ABS(a.n)` means the field `n` of the table `a`. The calculation looked in
-//!   a field `a` of the row, if the row has one (B-533). It loses its table.
-
 use std::borrow::Cow;
 
 use reddb_engine::query::labels::projection_name;
@@ -22,7 +12,6 @@ use super::where_subquery::any_part;
 use super::RedDB;
 use crate::RedDBResult;
 
-/// `query` with the names that find these fields.
 pub(super) fn own_fields<'q>(
     db: &RedDB,
     query: &'q TableQuery,
@@ -65,8 +54,6 @@ pub(super) fn own_fields<'q>(
             .then(|| FieldRef::column(label, &format!("{table}.{column}")))
     };
     let sorts_by_own = |key: &OrderByClause| key.expr.as_ref().is_some_and(has_own);
-
-    // The columns of a grouped answer are found by how the statement writes them.
     if label.is_empty()
         || !(query.select_items.iter().any(to_change)
             || query
@@ -96,7 +83,6 @@ pub(super) fn own_fields<'q>(
         if !to_change(item) {
             continue;
         }
-        // The answer keeps the name that the statement gives the column.
         let name = select_item_to_projection(item).map(|column| projection_name(&column));
         if let SelectItem::Expr { expr, alias } = item {
             without_table(expr)?;
@@ -115,7 +101,6 @@ pub(super) fn own_fields<'q>(
     Ok(Cow::Owned(own))
 }
 
-/// The field behind `x` in `SELECT deep.n AS x … ORDER BY x`.
 fn renamed_field<'q>(query: &'q TableQuery, field: &FieldRef) -> Option<&'q FieldRef> {
     let FieldRef::TableColumn { table, column } = field else {
         return None;

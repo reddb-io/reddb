@@ -1,7 +1,3 @@
-//! What two writers of one row leave behind when one or both are undone, and an
-//! INSERT during an undo. The indexes must hold what a full read shows, and a
-//! unique key must be there once.
-
 use super::index_store::MutationTestPhase;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBResult, RedDBRuntime};
@@ -20,7 +16,6 @@ struct Server {
 }
 
 impl Server {
-    /// `key`: how `id` is unique. `method`: of the index of `v`.
     fn start(key: &str, method: &str, on_disk: bool, rows: usize) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
@@ -105,7 +100,6 @@ impl Server {
         ids
     }
 
-    /// Every row as (id, v), read without an index.
     fn all(&self) -> Vec<(i64, i64)> {
         let answer = self.run(1, "SELECT id, v FROM items").expect("all rows");
         let number =
@@ -118,12 +112,10 @@ impl Server {
             .collect()
     }
 
-    /// What is wrong with row `id` and the row that an UPDATE of its id makes.
     fn faults(&self, id: usize) -> Vec<String> {
         self.faults_beside(id, &self.all())
     }
 
-    /// [`faults`](Self::faults), where `all` are the rows of the table.
     fn faults_beside(&self, id: usize, all: &[(i64, i64)]) -> Vec<String> {
         let mut faults = Vec::new();
         for id in [id, id + MOVED] {
@@ -170,8 +162,6 @@ fn said(answer: Answer) -> String {
     }
 }
 
-/// How a transaction ends: COMMIT, ROLLBACK, ROLLBACK TO its savepoint and
-/// COMMIT, or its connection breaks.
 const ENDS: [&str; 4] = ["C", "R", "T", "X"];
 
 fn end(server: &Server, connection: u64, how: &str) -> String {
@@ -183,7 +173,6 @@ fn end(server: &Server, connection: u64, how: &str) -> String {
             format!("{undone}, {}", said(server.run(connection, "COMMIT")))
         }
         _ => {
-            // What every session does when its connection is gone.
             let id = 71_500 + connection;
             let undone = server.runtime.rollback_connection(id);
             server.runtime.end_connection(id);
@@ -192,13 +181,11 @@ fn end(server: &Server, connection: u64, how: &str) -> String {
     }
 }
 
-/// Two writers change one row, in every order of their statements and ends.
 fn two_writers(key: &str, method: &str, on_disk: bool) {
     let mut cases = Vec::new();
     for first in ["owner", "v", "id", "delete"] {
         for second in ["owner", "v", "id", "delete", "insert"] {
             for one in ENDS {
-                // The second writer has no transaction.
                 cases.push((first, second, vec![(2, one)]));
                 for two in ENDS {
                     cases.push((first, second, vec![(2, one), (3, two)]));
@@ -259,9 +246,6 @@ fn two_writers(key: &str, method: &str, on_disk: bool) {
     assert_eq!(wrong, 0, "{key}, {method}, disk {on_disk}");
 }
 
-/// A writer takes a key away from its row and is still open: nobody else gets
-/// the key, readers still find the row by it, and after the end the indexes
-/// hold what a full read shows.
 fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
     let writers: [&[&str]; 6] = [
         &["delete"],

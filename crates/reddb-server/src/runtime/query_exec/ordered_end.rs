@@ -1,9 +1,3 @@
-//! `ORDER BY column LIMIT n` from one end of a BTREE index on `column`.
-//!
-//! The index names the rows at that end and the usual plan answers from them,
-//! with the whole WHERE, the order and the window. Too few rows left by the
-//! WHERE: a few more are read, and then the statement reads as it did before.
-
 use super::super::index_store::IndexStore;
 use super::super::paged_btree_index::OrderedEnd;
 use super::*;
@@ -16,15 +10,11 @@ use std::collections::HashSet;
 #[path = "covering_scan.rs"]
 pub(super) mod covering_scan;
 
-/// A smaller table is read as fast as it is looked up.
 const ROWS_MIN: usize = 256;
-/// Postings read beyond `OFFSET` and `LIMIT`, for rows that don't fit.
 const SPARE_MIN: usize = 8;
 const SPARE_MAX: usize = 1_024;
 const SPARE_GROWTH: usize = 8;
 
-/// The index end this statement starts at, and its `OFFSET` and `LIMIT`
-/// together. The caller vouches for the indexes under the current snapshot.
 pub(in crate::runtime) fn plan(
     db: &RedDB,
     query: &TableQuery,
@@ -63,7 +53,6 @@ pub(in crate::runtime) fn plan(
     }) {
         return None;
     }
-    // `SELECT a AS b … ORDER BY b` sorts by the new `b`.
     let renamed = effective_table_projections(query)
         .iter()
         .any(|projection| match projection {
@@ -101,7 +90,6 @@ pub(in crate::runtime) fn plan(
         filter.as_ref(),
         &filter_columns,
     )?;
-    // Too small a table to look up even a few rows that may not match.
     (unmatched_max(&end) >= SPARE_MIN).then_some((end, top))
 }
 
@@ -125,9 +113,6 @@ fn seen_bytes(capacity: usize) -> usize {
     capacity.saturating_mul(2 * std::mem::size_of::<EntityId>())
 }
 
-/// The first scan uses its usual temporary set. Only a continuation retains
-/// that set. Admit a replacement allocation while the old one is still live,
-/// then keep only the actual capacity charged.
 fn grow_seen(
     seen: &mut HashSet<EntityId>,
     additional: usize,
@@ -153,7 +138,6 @@ fn grow_seen(
     true
 }
 
-/// The answer, or `None` if the statement has to read as it did before.
 pub(super) fn try_read(
     db: &RedDB,
     query: &TableQuery,
@@ -184,7 +168,6 @@ pub(super) fn try_read(
         return Ok(None);
     };
     let rows_max = crate::runtime::materialization_limit::max_materialized_rows(db)?;
-    // Drop the set before releasing its charge, including on errors.
     let mut seen_charge = None;
     let seen = RefCell::new(HashSet::new());
     let incomplete = Cell::new(false);
@@ -196,7 +179,6 @@ pub(super) fn try_read(
         crate::runtime::query_budget::charge(0)?;
         let mut target = top.saturating_add(spare);
         let most = if end.promises(accepted.len(), top, top.saturating_add(SPARE_MAX)) {
-            // What was read counted on all of it.
             end.limit()
         } else {
             unmatched_max(&end)
@@ -246,15 +228,11 @@ pub(super) fn try_read(
         if incomplete.get() || !end.current() || !stable() {
             return Ok(None);
         }
-        // One key group belongs to exactly one interval. Within a group the
-        // canonical scan still supplies physical ID order. Sort and apply the
-        // original window and projection once, only after obtaining enough rows.
         let ready = accepted.len().saturating_add(fresh.len()) >= top || found.complete;
         if !ready {
             if found.exhausted {
                 return Ok(None);
             }
-            // A boundary tie can cover one or more later targets.
             while top.saturating_add(spare) <= end.spent() {
                 if spare == SPARE_MAX {
                     end.looked_in_vain();
@@ -270,8 +248,6 @@ pub(super) fn try_read(
             }
         }
         if !ready || !accepted.is_empty() {
-            // Hold the extra workspace admission across calls to the index.
-            // Each ID batch has its own shorter-lived lookup reservation.
             let slots = accepted.len().saturating_add(fresh.len());
             let bytes = accepted
                 .iter()
@@ -323,8 +299,6 @@ pub(super) fn try_read(
     }
 }
 
-/// Only the scan and optional WHERE are safe to run separately per interval.
-/// A future planner shape must opt in before this optimization can use it.
 fn sort_input(mut node: &CanonicalLogicalNode) -> Option<&CanonicalLogicalNode> {
     while matches!(
         node.operator.as_str(),

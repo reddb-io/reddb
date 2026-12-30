@@ -1,18 +1,9 @@
-//! Persisted value-cell layout for B-tree leaf payloads.
-//!
-//! This module owns the byte contract only. Runtime decisions such as page
-//! allocation, overflow-chain IO, and MVCC stay with the storage engine.
-
 use crate::vector_value_codec;
 
-/// Three eighths leaves room for two maximum keys, flags, headers and slots.
-/// The threshold affects new writes, not the persisted cell grammar.
 pub const BTREE_VALUE_OVERFLOW_THRESHOLD: usize = crate::PAGED_PAGE_SIZE * 3 / 8;
 
-/// Keep the established compression trigger independent of leaf packing.
 pub const BTREE_VALUE_COMPRESSION_THRESHOLD: usize = 1024;
 
-/// Hard upper bound on logical B-tree value size: 2^28 = 256 MiB.
 pub const BTREE_VALUE_MAX_SIZE: usize = 256 * 1024 * 1024;
 
 const FLAG_POINTER: u8 = 0b0000_0001;
@@ -21,10 +12,8 @@ const FLAG_RESERVED_MASK: u8 = !(FLAG_POINTER | FLAG_COMPRESSED);
 
 const POINTER_PAYLOAD_LEN: usize = 4 + 8;
 
-/// Total stored bytes for a pointer cell: flag byte + pointer payload.
 pub const BTREE_VALUE_POINTER_CELL_LEN: usize = 1 + POINTER_PAYLOAD_LEN;
 
-/// Decoded persisted B-tree value-cell shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BTreeValueCell<'a> {
     Inline {
@@ -58,7 +47,6 @@ impl std::fmt::Display for BTreeValueCellError {
 
 impl std::error::Error for BTreeValueCellError {}
 
-/// Encode an inline raw value-cell payload.
 pub fn encode_btree_inline_raw(value: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + value.len());
     out.push(0);
@@ -66,7 +54,6 @@ pub fn encode_btree_inline_raw(value: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode an inline compressed value-cell payload.
 pub fn encode_btree_inline_compressed(codec_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + codec_bytes.len());
     out.push(FLAG_COMPRESSED);
@@ -74,7 +61,6 @@ pub fn encode_btree_inline_compressed(codec_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encode an overflow pointer value-cell payload.
 pub fn encode_btree_pointer(head_page_id: u32, total_len: u64, is_compressed: bool) -> Vec<u8> {
     let mut flag = FLAG_POINTER;
     if is_compressed {
@@ -88,7 +74,6 @@ pub fn encode_btree_pointer(head_page_id: u32, total_len: u64, is_compressed: bo
     out
 }
 
-/// Decode the persisted value-cell shape without materialising overflow data.
 pub fn decode_btree_value_cell(stored: &[u8]) -> Result<BTreeValueCell<'_>, BTreeValueCellError> {
     if stored.is_empty() {
         return Ok(BTreeValueCell::Inline {
@@ -131,7 +116,6 @@ pub fn decode_btree_value_cell(stored: &[u8]) -> Result<BTreeValueCell<'_>, BTre
     })
 }
 
-/// Return the overflow head page id when `stored` is a valid pointer cell.
 pub fn btree_value_pointer_head(stored: &[u8]) -> Option<u32> {
     match decode_btree_value_cell(stored).ok()? {
         BTreeValueCell::Pointer { head_page_id, .. } => Some(head_page_id),
@@ -139,7 +123,6 @@ pub fn btree_value_pointer_head(stored: &[u8]) -> Option<u32> {
     }
 }
 
-/// Return the value-cell size the B-tree stores for the chosen codec length.
 pub fn btree_projected_cell_len(input_len: usize, codec_len: usize) -> usize {
     if input_len <= BTREE_VALUE_COMPRESSION_THRESHOLD {
         return 1 + input_len;
@@ -153,7 +136,6 @@ pub fn btree_projected_cell_len(input_len: usize, codec_len: usize) -> usize {
     }
 }
 
-/// Decode an inline payload using the shared persisted value codec.
 pub fn decode_btree_inline_payload(
     is_compressed: bool,
     payload: &[u8],
@@ -230,14 +212,10 @@ mod tests {
     }
 }
 
-/// Leaf-local reference vocabulary cell. Its two-byte offset addresses an
-/// immutable entry in the same checksummed leaf image. It never owns a page.
 pub const BTREE_REFERENCE_VOCABULARY: u8 = 4;
 pub const SEALED_SERIES_MAGIC: &[u8; 4] = b"RDSB";
-// Fit the entire self-contained record below the B-tree compression trigger.
 pub const SEALED_SERIES_VOCABULARY_MAX: usize = 768;
 
-/// Read the length prefix and vocabulary without following any page pointers.
 pub fn leaf_vocabulary(bytes: &[u8]) -> Option<&[u8]> {
     let first = *bytes.first()?;
     let (len, prefix) = if first < 128 {
@@ -259,9 +237,6 @@ pub fn leaf_vocabulary(bytes: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// Split a raw portable RER2 into its shareable length-prefixed vocabulary
-/// and its opaque remainder. A new dictionary entry plus a cell costs exactly
-/// the original bytes. Bound expansion so arbitrary B-tree keys still split.
 pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
     if !stored.starts_with(b"\0RER2") {
         return None;
@@ -269,14 +244,8 @@ pub fn btree_reference_parts(stored: &[u8]) -> Option<(&[u8], &[u8])> {
     let names = leaf_vocabulary(stored.get(5..)?)?;
     let body = &stored[5 + names.len()..];
     let prefix = if names[0] < 128 { 1 } else { 2 };
-    // The special record contains one sample index and no per-row metadata.
     let sealed = names[prefix..].starts_with(SEALED_SERIES_MAGIC)
         && matches!(body, [1, 0, 0, 0, _, 0, 0, 0, 0]);
-    // Since `prefix == 1` caps `names.len() <= 128` (entry cost v <= 130 B),
-    // requiring `v <= 2 * body.len()` bounds split-spanning duplication below
-    // 130 / 278 (~46.8%) of leaf bytes (< 1889 B), guaranteeing every leaf
-    // split always fits in two pages even under worst-case interleaved schemas
-    // while allowing compact integer-heavy rows to share table/column names.
     if !sealed && (prefix != 1 || names.len() + 2 > body.len().saturating_mul(2)) {
         return None;
     }

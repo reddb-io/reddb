@@ -1,4 +1,3 @@
-//! Disposable physical candidates for keyed rows. Visibility belongs to the caller.
 use std::collections::{hash_map::RandomState, BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 
@@ -11,7 +10,6 @@ pub struct SegmentKeyLookup {
     entries: HashMap<u64, Vec<EntityId>>,
     ids_bytes: usize,
     mutated: HashSet<EntityId>,
-    /// A row without column names came in. Its key can't be found here.
     positional: bool,
     queue_expirations: BTreeSet<(u64, u64, EntityId)>,
 }
@@ -51,7 +49,6 @@ impl SegmentKeyLookup {
             .is_some_and(super::entity::RowData::is_positional);
     }
 
-    /// True also after such a row was removed or replaced.
     pub(super) fn may_miss_positional_rows(&self) -> bool {
         self.positional
     }
@@ -95,8 +92,6 @@ impl SegmentKeyLookup {
         }
     }
 
-    /// Internal producer-dedup rows remain ordinary source rows. Index all
-    /// physical versions; visibility and full-string checks belong to readers.
     pub fn queue_dedup(entity: &UnifiedEntity) -> Option<(&str, Option<&str>, u64)> {
         let row = entity.data.as_row()?;
         if text(row.get_field("kind")?)? != "queue_push_dedup" {

@@ -1,4 +1,3 @@
-// Diagnóstico de replicação: lê os marcadores nos dois lados e compara.
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 
 const read = async (port, label, keys) => {

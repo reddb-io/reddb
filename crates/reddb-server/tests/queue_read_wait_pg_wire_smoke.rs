@@ -1,55 +1,13 @@
-//! Issue #733 / slice H of PRD #718 — PostgreSQL-wire smoke for
-//! `QUEUE READ … WAIT <duration>`.
-//!
-//! The runtime path (#728), telemetry (#729), and the HTTP / gRPC /
-//! RedWire transports (#730 / #732 / #731) are already pinned by their
-//! own runtime-level and smoke tests. This file exists only to verify
-//! that the four canonical WAIT outcomes survive a real PG-wire
-//! round-trip through `start_pg_wire_listener_on` — the same simple-query
-//! path PG-compatible clients drive:
-//!
-//!   1. Empty queue + WAIT 1s → a `SELECT 0` CommandComplete with zero
-//!      DataRow frames, and the round-trip blocks for ~the budget.
-//!   2. Producer enqueues from a separate PG-wire connection during the
-//!      waiter's WAIT → the message is delivered to the waiter (one
-//!      DataRow frame carrying the payload).
-//!   3. WAIT > server cap → an ErrorResponse frame whose message names
-//!      the cap key (`queue.max_wait_ms` in `red.config`) and the active cap
-//!      value (60000ms default), with no park.
-//!   4. Registry cancellation while a WAIT is parked → an ErrorResponse
-//!      frame with the explicit `QUEUE READ WAIT cancelled` message —
-//!      not a `SELECT 0` empty-timeout reply.
-//!
-//! LISTEN/NOTIFY is explicitly out of scope (PG-wire carries the RedDB
-//! queue-wait behaviour only).
-//!
-//! On cancellation: the brief frames it as "Terminate / connection
-//! drop". The pg-wire session loop drives `RedDBRuntime::execute_query`
-//! synchronously inside the connection's tokio task, so a Terminate
-//! frame queued behind the parked read cannot be processed until the
-//! read returns, and a TCP drop is not observed until the next frame
-//! read. The only cancellation primitive that reaches a parked waiter
-//! today is `QueueWaitRegistry::cancel_all()` — the same sanctioned
-//! pattern the landed HTTP (#730) and gRPC (#732) smokes use. The
-//! load-bearing contract pinned here is the *outcome* (explicit
-//! cancellation error, not an empty timeout) over a PG-wire-originated
-//! WAIT. Per-connection disconnect→cancel wiring in the session loop is
-//! a transport follow-up, identical to the gap noted in those smokes.
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-/// Generous ceiling on any single backend exchange. The WAIT budgets
-/// used below are <=5s; a read that outlives this means the waiter
-/// never returned (a regression), and the bound turns that hang into a
-/// fast, legible failure instead of a watchdog-reaped iteration.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct ServerHandle {
@@ -62,21 +20,11 @@ async fn start_server() -> ServerHandle {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()
     };
-
-    // The listener runs on this test's own multi-thread runtime — the
-    // same one that fires the cancel/producer timers and pumps the
-    // client socket. That is deliberate: the pg-wire session loop drives
-    // the synchronous, possibly-parking `execute_query` via
-    // `block_in_place`, so a parked `QUEUE READ … WAIT` frees its worker
-    // for the other connections and the timer driver instead of stalling
-    // the runtime. The enqueue/cancel cases below would deadlock against
-    // the parked waiter if that offload regressed, so sharing one
-    // runtime is the regression guard, not an accident.
     let runtime_for_task = Arc::clone(&runtime);
     let join = tokio::spawn(async move {
         start_pg_wire_listener_on(listener, cfg, runtime_for_task)
@@ -90,8 +38,6 @@ async fn start_server() -> ServerHandle {
     }
 }
 
-/// Open a fresh PG-wire connection and complete the startup handshake,
-/// leaving the stream parked at ReadyForQuery.
 async fn connect(addr: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
     write_startup(&mut stream).await;
@@ -99,9 +45,6 @@ async fn connect(addr: SocketAddr) -> TcpStream {
     stream
 }
 
-/// Run one simple-query exchange and return every backend frame up to
-/// and including the terminating ReadyForQuery. Bounded by
-/// `EXCHANGE_TIMEOUT` so a never-returning WAIT fails fast.
 async fn simple_query(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
     write_frontend_frame(stream, b'Q', query_body(sql)).await;
     timeout(EXCHANGE_TIMEOUT, read_until_ready(stream))
@@ -109,7 +52,6 @@ async fn simple_query(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
         .unwrap_or_else(|_| panic!("pg-wire exchange timed out for: {sql}"))
 }
 
-/// Convenience: run `sql` and assert it produced no ErrorResponse.
 async fn exec_ok(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
     let frames = simple_query(stream, sql).await;
     if let Some((_, body)) = frames.iter().find(|(tag, _)| *tag == b'E') {
@@ -267,13 +209,6 @@ async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
 
     exec_ok(&mut stream, "CREATE QUEUE qpg_cancel").await;
     exec_ok(&mut stream, "QUEUE GROUP CREATE qpg_cancel workers").await;
-
-    // Drive cancellation mid-WAIT through the runtime registry — see the
-    // module doc-comment for why a Terminate frame / TCP drop cannot
-    // unwind the parked synchronous read in today's session loop. The
-    // waiter parks under `block_in_place`, so this canceler timer still
-    // fires on schedule on the shared runtime and `cancel_all`'s condvar
-    // wake reaches the parked waiter.
     let registry = Arc::clone(&h.runtime.queue_wait_registry());
     let canceler = tokio::spawn(async move {
         sleep(Duration::from_millis(150)).await;
@@ -303,13 +238,8 @@ async fn pg_wire_wait_cancellation_returns_explicit_error_not_empty_timeout() {
         "cancellation must not deliver rows, frames={:?}",
         frame_tags(&frames)
     );
-
-    // Leave the shared registry in a known state in case future cases
-    // share a process-wide counter (none today, cheap insurance).
     h.runtime.queue_wait_registry().reset_cancelled();
 }
-
-// --- PG-wire frame helpers (subset of tests/postgres_wire_extended.rs) ---
 
 fn frame_tags(frames: &[(u8, Vec<u8>)]) -> Vec<char> {
     frames.iter().map(|(tag, _)| *tag as char).collect()

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ports::RuntimeEntityPort;
 use reddb::application::{
     Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, DeleteEntityInput,
@@ -38,9 +39,9 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
     for (create, insert, patch) in fixtures {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         set_current_connection_id(9401);
-        runtime.execute_query(create).expect("collection");
+        runtime.exec(create);
         runtime.vcs_set_versioned("items", true).expect("versioned");
-        runtime.execute_query(insert).expect("base");
+        runtime.exec(insert);
         let base = runtime
             .scan_collection("items", None, 10)
             .expect("scan")
@@ -55,9 +56,8 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                     name: "test".into(),
                     email: "test@reddb.io".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("checkpoint");
         runtime
@@ -96,7 +96,7 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                 .data,
             base.data
         );
-        runtime.execute_query("BEGIN").expect("begin");
+        runtime.exec("BEGIN");
         assert!(
             runtime
                 .delete_entity(DeleteEntityInput {
@@ -110,7 +110,7 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
             .get_collection_entity("items", id)
             .expect("own delete")
             .is_none());
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         assert!(runtime
             .get_collection_entity("items", id)
             .expect("revived")
@@ -142,12 +142,10 @@ fn native_patch_and_delete_resolve_branch_versions_and_preserve_history() {
                 .data,
             base.data
         );
-        let history = runtime
-            .execute_query(&format!(
-                "SELECT * FROM items AS OF COMMIT '{}'",
-                checkpoint.hash
-            ))
-            .expect("retained history");
+        let history = runtime.exec(&format!(
+            "SELECT * FROM items AS OF COMMIT '{}'",
+            checkpoint.hash
+        ));
         assert_eq!(history.result.records.len(), 1);
         clear_current_connection_id();
     }

@@ -1,4 +1,3 @@
-//! Native compatibility path and error classification for shared transaction state.
 use reddb_engine::transaction::state::SavepointError;
 pub(crate) use reddb_engine::transaction::state::TransactionState;
 

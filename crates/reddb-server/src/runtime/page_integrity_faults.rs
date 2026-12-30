@@ -1,4 +1,3 @@
-//! A valid CRC must not authorize a misdirected page or an unproven WAL LSN.
 use super::*;
 use crate::storage::engine::{Page, PageType, Pager, PagerConfig, PAGE_SIZE};
 use std::collections::BTreeMap;
@@ -396,9 +395,6 @@ fn reused_collection_page(path: &Path) -> (u32, Page) {
     seed(path);
     let (old_root, old_image) = collection_root(path, "records");
     let mut previous = BTreeMap::from([(old_root, old_image)]);
-    // Which retired page a checkpoint picks for the new root depends on what
-    // else allocated in between, so the first repeat is a birthday problem
-    // over the free pages, not a fixed distance.
     for generation in 1..=64 {
         let runtime = open(path).expect("healthy writer");
         let payload = format!("committed-{generation}");

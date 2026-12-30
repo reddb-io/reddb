@@ -176,9 +176,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(CATALOG_DEPRECATED, DEPRECATED_CATALOG_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
 fn catalog_readiness(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let native = server.native_use_cases();
     let health = native.health();
@@ -523,9 +520,7 @@ mod b164_tests {
             "CREATE VECTOR b164_hidden_vec DIM 2 METRIC cosine",
             "INSERT INTO b164_hidden_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'x')",
         ] {
-            runtime
-                .execute_query(statement)
-                .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            runtime.exec(statement);
         }
         runtime.checkpoint().expect("checkpoint");
 
@@ -561,8 +556,6 @@ mod b164_tests {
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
         let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
         let (root, limited) = (login("root"), login("limited"));
-
-        // Listings keep what the caller may read and leave the rest out.
         for (method, path) in [
             ("GET", "/collections"),
             ("GET", "/catalog"),
@@ -594,8 +587,6 @@ mod b164_tests {
             assert_eq!(status, 200, "{path}: {body}");
             assert!(!body.contains("b164_hidden"), "{path}: {body}");
         }
-
-        // The physical layout is for platform administrators.
         for path in [
             "/physical/metadata",
             "/physical/native-state",
@@ -604,9 +595,6 @@ mod b164_tests {
             assert_eq!(call(&server, Some(&limited), "GET", path).0, 403, "{path}");
             assert_ne!(call(&server, Some(&root), "GET", path).0, 403, "{path}");
         }
-
-        // Probes answer everyone with the same status, and name collections
-        // only to an administrator.
         let (healthy, admin_body) = call(&server, Some(&root), "GET", "/health");
         assert!(admin_body.contains("b164_"), "{admin_body}");
         for path in ["/health", "/ready", "/ready/serverless"] {
@@ -622,11 +610,7 @@ mod b164_tests {
 
     fn tenant_view_scenario() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query(
-                "CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)",
-            )
-            .expect("source");
+        runtime.exec("CREATE TABLE b196_src (id INTEGER, org TEXT, note TEXT) TENANT BY (org)");
         let auth = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
             require_auth: true,
@@ -660,14 +644,12 @@ mod b164_tests {
             "INSERT INTO b196_src (id, org, note) VALUES (1, 'acme', 'MARKACME zebra')",
             "CREATE MATERIALIZED VIEW b196_http_view AS SELECT * FROM b196_src",
             "REFRESH MATERIALIZED VIEW b196_http_view",
-            // From here on only the view holds the text.
             "DELETE FROM b196_src",
         ] {
             let body = format!(r#"{{"query":"{statement}"}}"#);
             let (status, text) = send(&server, Some(&ann), "POST", "/query", &body);
             assert_eq!(status, 200, "{statement}: {text}");
         }
-        // A slow statement above caches its caller's collections for a minute.
         auth.invalidate_visible_collections_cache();
 
         for (method, path, body) in [

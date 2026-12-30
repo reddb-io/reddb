@@ -1,10 +1,3 @@
-// Package redserver carries an end-to-end smoke that spawns the real `red`
-// engine binary and drives it via the Go driver. It is opt-in:
-//
-//   - Skipped by default and when RED_SKIP_SMOKE=1.
-//   - When RED_SMOKE=1 is set, the test compiles + spawns the engine. Set
-//     RED_BIN=<path> to point at a pre-built binary; otherwise the test runs
-//     `cargo build --bin red --release` from the repo root, which can be slow.
 package redserver
 
 import (

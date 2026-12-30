@@ -9,7 +9,6 @@ extern "C" {
 }
 
 pub(super) fn wait(delay: Duration) {
-    // The host parks only this database's dedicated worker.
     unsafe { ai_retry_wait(delay.as_secs_f64() * 1000.0) }
 }
 
@@ -27,8 +26,6 @@ pub(super) fn send(
         .unwrap_or(u32::MAX)
         .max(1);
     let mut length = 0;
-    // The host reads the descriptor during this call and retains one bounded
-    // response until ai_http_read. The worker serializes all database calls.
     let status = unsafe {
         ai_http_send(
             descriptor.as_ptr(),

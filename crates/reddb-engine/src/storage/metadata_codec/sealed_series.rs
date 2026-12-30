@@ -1,6 +1,3 @@
-//! Packed checkpoint records. A leaf owns one compressed stream and its
-//! record selectors. The logical entity codec and WAL stay portable.
-
 use super::{decode_error, deserialize_entity_frame, UnifiedEntity};
 use crate::storage::{entity::EntityData, error::StoreError};
 use reddb_file::btree_value_layout::{SEALED_SERIES_MAGIC, SEALED_SERIES_VOCABULARY_MAX};
@@ -26,13 +23,9 @@ const SCRAPE_SCOPE: [&str; 7] = [
     "park",
     "instance",
 ];
-// Legacy selectors are 0..MAX_SAMPLES. The high bit signals a bounded block,
-// with [column_len, min_ns:u64 LE, max_ns:u64 LE, column, LZ4 stream].
 const TIMED_SELECTOR: u8 = 0x80;
 const TIME_HEADER_BYTES: usize = 17;
 
-/// A conservative, inclusive window on the record's declared time axis.
-/// None is the native sample timestamp and Some names an SQL time column.
 #[derive(Clone, Copy)]
 pub struct SealedTimeFilter<'a> {
     pub column: Option<&'a str>,
@@ -54,8 +47,6 @@ struct SeriesDay {
     day: u64,
 }
 
-/// Physical grouping for an append-only SQL collection. These bounds leave
-/// the table's access policy and logical row format with its existing readers.
 pub struct AppendOnlyBlockPolicy {
     pub tenant_column: Option<String>,
     pub time_partition: Option<(String, NonZeroU64)>,
@@ -83,7 +74,6 @@ impl AppendOnlyBlockPolicy {
         };
         let (partition, timestamp) = match &self.time_partition {
             Some((column, width)) => {
-                // Use the same integer nanoseconds accepted by hypertable INSERT routing.
                 let timestamp = match row.get_field(column)? {
                     Value::Integer(ts) | Value::BigInt(ts) => u64::try_from(*ts).ok()?,
                     Value::UnsignedInteger(ts) => *ts,
@@ -148,8 +138,6 @@ fn block_parts<'a>(
     ))
 }
 
-/// Only the authenticated page's stored bounds can exclude a packed record.
-/// Older blocks and ordinary rows must reach the exact predicate.
 pub fn sealed_record_outside_time_range(
     record: &[u8],
     filter: SealedTimeFilter<'_>,
@@ -192,8 +180,6 @@ fn decompress_stream(compressed: &[u8]) -> Result<Vec<u8>, StoreError> {
     vector_value_codec::decode(ValueFlag::Lz4, compressed).map_err(|_| invalid())
 }
 
-/// One bounded decompressed payload per scan. Selectors share the stream
-/// but still identify distinct records with their own visibility metadata.
 #[derive(Default)]
 pub(in crate::storage) struct SealedBlockCache {
     compressed_hash: u64,
@@ -203,8 +189,6 @@ pub(in crate::storage) struct SealedBlockCache {
 
 #[inline]
 fn fast_compressed_fingerprint(bytes: &[u8]) -> u64 {
-    // Sample length + head/mid/tail bytes for O(1) mismatch rejection before
-    // verifying exact slice equality.
     let len = bytes.len();
     let mut h = (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     if len >= 8 {
@@ -231,7 +215,6 @@ impl SealedBlockCache {
         budget: &mut DecodeBudget,
     ) -> Result<&[u8], StoreError> {
         let (_, compressed) = block_parts(&frame)?;
-        // A hit must satisfy the same per-record read limit as a miss.
         admit_stream(compressed, budget)?;
         let fp = fast_compressed_fingerprint(compressed);
         let hit = !self.decoded.is_empty()
@@ -277,8 +260,6 @@ fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
         return None;
     }
     let day = point.timestamp_ns / DAY_NS;
-    // Consecutive remote_write samples often differ in metric or histogram bucket.
-    // Only the compression key is shared. Each frame retains its full label set.
     if point.series_id.is_none()
         && point.tags.contains_key("__reddb_kind")
         && SCRAPE_SCOPE
@@ -302,18 +283,13 @@ fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
 }
 
 fn entity_kind(frame: &NativeEntityRecordFrame<'_>) -> Option<u8> {
-    // The kind byte follows the variable-length entity ID.
     let id_end = frame.entity.iter().position(|byte| byte & 0x80 == 0)?;
-    // Table rows encode a literal table name (0) or a reference into
-    // the RER2 vocabulary (6). Both need the same grouping and recovery rules.
     match frame.entity.get(id_end + 1).copied()? {
         6 => Some(0),
         kind => Some(kind),
     }
 }
 
-/// Pack a bounded checkpoint write batch without changing its keys or entity
-/// bytes. An incompressible set keeps the ordinary record representation.
 pub fn pack_checkpoint_records(
     records: &mut [(Vec<u8>, Vec<u8>)],
     version: u32,
@@ -326,14 +302,10 @@ pub fn pack_checkpoint_records(
         let Some(frame) = decode_native_entity_record_frame(bytes).map_err(decode_error)? else {
             continue;
         };
-        // A tree replacement repacks its surviving members so it does not
-        // carry payloads of samples removed by retention.
         if is_sealed(&frame) {
             let selector = record_selector(&frame);
             let block = sealed_cache.decode(frame, &mut DecodeBudget::new(MAX_DECODED_BYTES))?;
             let selected = select_record(block, selector)?;
-            // Early store recovery can copy an existing row block before
-            // the runtime has loaded its grouping policy.
             if row_policy.is_none() && entity_kind(&selected) == Some(0) {
                 continue;
             }
@@ -407,7 +379,6 @@ pub fn pack_checkpoint_records(
             let (flag, body) = vector_value_codec::encode(&raw);
             let plain_size = SEALED_SERIES_MAGIC.len() + body.len();
             let saves_space = |size| {
-                // Charge both copies if the run crosses a leaf boundary.
                 size <= SEALED_SERIES_VOCABULARY_MAX
                     && 2 * (size + 4) + 12 * samples.len() < raw.len() - samples.len()
             };

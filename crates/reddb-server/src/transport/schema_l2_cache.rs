@@ -1,24 +1,3 @@
-//! Shared immutable `Arc` L2 catalog/schema descriptor cache with per-key
-//! single-flight build locks (`Wave 5F-C`).
-//!
-//! Under a 1,000-connection reconnect storm (or after a DDL invalidation),
-//! building table/schema descriptors independently per session duplicates
-//! storage reads, allocations, and CPU work 1,000×.
-//!
-//! [`SharedSchemaL2Cache`] eliminates cold-start thundering herds while keeping
-//! unrelated keys fully parallel:
-//!
-//! - **Lock-free-friendly read fast path:** concurrent readers clone a single
-//!   shared immutable `Arc<V>` under a short `RwLock` read guard.
-//! - **Per-key single-flight build lock:** only concurrent misses on the *same*
-//!   key serialize behind that key's `Arc<Mutex<()>>`; distinct tables/keys
-//!   build in full parallel.
-//! - **Generation-safe DDL invalidation:** `invalidate_key` and
-//!   `invalidate_all` never block behind an in-flight build and bump generation
-//!   counters so a stale build never overwrites a newer DDL mutation.
-//! - **Bounded footprint:** enforces a hard `max_entries` ceiling so metadata
-//!   caches cannot grow unboundedly on multi-tenant hosts.
-
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,10 +5,8 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
-/// Default hard entry bound when constructed with [`SharedSchemaL2Cache::default`].
 pub const DEFAULT_SCHEMA_L2_MAX_ENTRIES: usize = 4_096;
 
-/// Point-in-time telemetry snapshot for [`SharedSchemaL2Cache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchemaL2CacheStats {
     pub entries: usize,
@@ -51,8 +28,6 @@ struct CacheMap<K, V> {
     entries: HashMap<K, Entry<V>>,
 }
 
-/// Shared immutable `Arc<V>` L2 descriptor cache with per-key single-flight
-/// build locks and generation-safe invalidation.
 pub struct SharedSchemaL2Cache<K, V> {
     max_entries: usize,
     map: RwLock<CacheMap<K, V>>,
@@ -77,8 +52,6 @@ impl<K, V> SharedSchemaL2Cache<K, V>
 where
     K: Eq + Hash + Clone,
 {
-    /// Create a bounded L2 descriptor cache holding at most `max_entries`
-    /// shared immutable `Arc<V>` entries (`max_entries >= 1`).
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
@@ -95,7 +68,6 @@ where
         }
     }
 
-    /// Look up an already-cached descriptor without invoking a builder.
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
         let guard = self.map.read();
         if let Some(entry) = guard.entries.get(key) {
@@ -105,15 +77,11 @@ where
         None
     }
 
-    /// Return the shared immutable `Arc<V>` for `key`, building it at most once
-    /// across concurrent reconnect-storm callers on the same key.
     pub fn get_or_build(&self, key: K, build: impl FnOnce() -> V) -> Arc<V> {
         let Ok(value) = self.try_get_or_build(key, || Ok::<V, std::convert::Infallible>(build()));
         value
     }
 
-    /// Fallible variant of [`Self::get_or_build`]. Errors are never cached and
-    /// release the per-key build lock immediately for the next caller.
     pub fn try_get_or_build<E>(
         &self,
         key: K,
@@ -122,15 +90,8 @@ where
         if let Some(hit) = self.get(&key) {
             return Ok(hit);
         }
-
-        // Acquire the per-key single-flight lock while keeping all other keys
-        // completely unblocked.
         let key_lock = self.acquire_key_lock(&key);
         let _singleflight_guard = key_lock.lock();
-
-        // Double-check after winning the per-key build lock: if a sibling
-        // connection built and published the descriptor while we waited,
-        // reuse its immutable `Arc<V>` immediately!
         let snapshot_gen = {
             let guard = self.map.read();
             if let Some(entry) = guard.entries.get(&key) {
@@ -154,10 +115,6 @@ where
                 return Err(err);
             }
         };
-
-        // Publish only if no invalidation raced with our build. If a DDL
-        // invalidated the cache mid-build, return the freshly constructed `Arc`
-        // to the caller without poisoning the cache with a pre-DDL snapshot.
         {
             let mut guard = self.map.write();
             if guard.global_generation == snapshot_gen {
@@ -187,8 +144,6 @@ where
         Ok(built)
     }
 
-    /// Invalidate one key (e.g., `ALTER TABLE` / `DROP TABLE` / `CREATE INDEX`).
-    /// Never blocks behind an in-flight per-key build.
     pub fn invalidate_key(&self, key: &K) -> bool {
         let mut guard = self.map.write();
         guard.global_generation = guard.global_generation.wrapping_add(1);
@@ -196,7 +151,6 @@ where
         guard.entries.remove(key).is_some()
     }
 
-    /// Invalidate every cached descriptor (e.g., snapshot restore or bulk DDL).
     pub fn invalidate_all(&self) {
         let mut guard = self.map.write();
         guard.global_generation = guard.global_generation.wrapping_add(1);
@@ -204,7 +158,6 @@ where
         self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Point-in-time observability snapshot.
     pub fn stats(&self) -> SchemaL2CacheStats {
         let entries = self.map.read().entries.len();
         SchemaL2CacheStats {
@@ -229,8 +182,6 @@ where
 
     fn prune_unused_key_lock(&self, key: &K, held: &Arc<Mutex<()>>) {
         let mut locks = self.key_locks.lock();
-        // Only remove if the map holds the sole other strong reference
-        // (`strong_count == 2`: map entry + our local `held` handle).
         if let Some(existing) = locks.get(key) {
             if Arc::ptr_eq(existing, held) && Arc::strong_count(existing) == 2 {
                 locks.remove(key);
@@ -321,7 +272,7 @@ mod tests {
             c_builder.get_or_build("users".into(), || {
                 e_b.wait();
                 r_b.wait();
-                1 // stale pre-DDL version
+                1
             })
         });
 
@@ -330,7 +281,6 @@ mod tests {
         release.wait();
 
         assert_eq!(*t.join().unwrap(), 1);
-        // Stale build must NOT have been cached after invalidation!
         assert!(cache.get(&"users".into()).is_none());
         let fresh = cache.get_or_build("users".into(), || 2);
         assert_eq!(*fresh, 2);

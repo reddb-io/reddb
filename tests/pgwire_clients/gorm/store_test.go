@@ -179,8 +179,6 @@ func TestForeignKeyIntegrity(t *testing.T) {
 	}
 	exec("DELETE FROM fk_keys WHERE id='one'")
 	exec("DELETE FROM fk_accounts WHERE id='a'")
-	// The parent may disappear between child insertion and commit.
-	// Either the delete or the child's commit must lose this race.
 	exec("INSERT INTO fk_accounts (id) VALUES ('racing')")
 	tx, err := pool.Begin(ctx)
 	must(t, err)
@@ -201,7 +199,6 @@ func TestForeignKeyIntegrity(t *testing.T) {
 			must(t, tx.Commit(ctx))
 		}
 	case <-time.After(300 * time.Millisecond):
-		// PostgreSQL holds a key-share lock until the child commits.
 		must(t, tx.Commit(ctx))
 		checkViolation(<-deleted)
 	}
@@ -393,7 +390,6 @@ func TestDeleteOrphanedConnections(t *testing.T) {
 	}
 	tx, err := c.Begin(ctx)
 	must(t, err)
-	// An uncommitted parent on another session must not protect a child.
 	other, err := pgx.Connect(ctx, dsn(t))
 	must(t, err)
 	defer other.Close(ctx)

@@ -1,4 +1,3 @@
-//! What a transaction may change: only the rows that it can see (B-1043).
 use super::mvcc::set_current_connection_id;
 use super::RedDBRuntime;
 use reddb_types::Value;
@@ -11,7 +10,6 @@ fn open(directory: &tempfile::TempDir) -> Arc<RedDBRuntime> {
     Arc::new(RedDBRuntime::with_options(options).expect("runtime"))
 }
 
-/// Runs `sql` for a client and returns how many rows it changed.
 fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
     set_current_connection_id(client);
     let answer = runtime.execute_query(sql);
@@ -31,8 +29,6 @@ fn number(runtime: &RedDBRuntime, sql: &str) -> i64 {
     }
 }
 
-/// B-1043. A row that somebody else stored after `BEGIN` is not there for a
-/// `SELECT` of the transaction, so its `UPDATE` and `DELETE` leave it alone.
 #[test]
 fn a_transaction_leaves_rows_alone_that_it_cannot_see() {
     let mut wrong = Vec::new();

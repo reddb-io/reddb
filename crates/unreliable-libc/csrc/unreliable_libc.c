@@ -1,24 +1,3 @@
-/*
- * unreliable-libc: an LD_PRELOAD fault-injection shim (DST Fatia 0, #1351).
- *
- * A direct port of Turso's `unreliable-libc` approach: interpose the real libc
- * durability calls (`write`, `pwrite`, `fsync`, `fdatasync`, `rename`) and make
- * them lie the way a real disk lies under stress -- short writes, `EIO`, and a
- * seed-driven "freeze after N syscalls then SIGKILL" power-cut.
- *
- * Everything is controlled by a single seed so a discovered failure reproduces
- * byte-for-byte. With `UNRELIABLE_SEED` unset the shim is a fully transparent
- * pass-through, so preloading it into an unrelated process changes nothing.
- *
- * Only regular-file descriptors (fd >= 3, `S_ISREG`) are faulted; stdout,
- * stderr, and pipes are left alone so the harness can still read the workload's
- * `SEED=<n>` line and so the kill counter stays deterministic regardless of
- * incidental logging.
- *
- * Build: compiled to `libunreliable_libc.so` by this crate's `build.rs` and
- * loaded via `LD_PRELOAD`. No engine source change is required.
- */
-
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -41,15 +20,13 @@ static fsync_fn real_fsync = NULL;
 static fsync_fn real_fdatasync = NULL;
 static rename_fn real_rename = NULL;
 
-/* Configuration, parsed once from the environment at load time. */
-static int g_active = 0;          /* UNRELIABLE_SEED present */
-static uint64_t g_seed = 0;       /* UNRELIABLE_SEED */
-static int g_powercut = 0;        /* UNRELIABLE_POWERCUT=1 */
-static uint64_t g_kill_after = 0; /* eligible-syscall index that SIGKILLs */
-static uint64_t g_eio_ppm = 0;    /* UNRELIABLE_EIO_PPM (per-million) */
-static uint64_t g_short_ppm = 0;  /* UNRELIABLE_SHORT_PPM (per-million) */
+static int g_active = 0;
+static uint64_t g_seed = 0;
+static int g_powercut = 0;
+static uint64_t g_kill_after = 0;
+static uint64_t g_eio_ppm = 0;
+static uint64_t g_short_ppm = 0;
 
-/* Monotonic count of eligible (regular-file durability) syscalls. */
 static uint64_t g_counter = 0;
 
 static uint64_t splitmix64(uint64_t x) {
@@ -99,14 +76,12 @@ __attribute__((constructor)) static void unreliable_init(void) {
     if (max_syscalls == 0) {
       max_syscalls = 1;
     }
-    /* Seed-derived crash point, stable for a given seed. */
     g_kill_after = 1 + (splitmix64(g_seed ^ 0xC0FFEE1234ULL) % max_syscalls);
   } else {
     g_kill_after = 0;
   }
 }
 
-/* A regular file we are allowed to fault: fd >= 3 and S_ISREG. */
 static int eligible_fd(int fd) {
   if (!g_active || fd < 3) {
     return 0;
@@ -118,10 +93,8 @@ static int eligible_fd(int fd) {
   return S_ISREG(st.st_mode) ? 1 : 0;
 }
 
-/* SIGKILL self if this eligible-syscall index is the seed-chosen crash point. */
 static void maybe_powercut(uint64_t index) {
   if (g_kill_after != 0 && index == g_kill_after) {
-    /* Power loss: the pending write never reaches the platter. */
     raise(SIGKILL);
   }
 }
@@ -184,7 +157,6 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   return real_pwrite(fd, buf, count, offset);
 }
 
-/* 64-bit positioned write alias used by some libc/std code paths. */
 ssize_t pwrite64(int fd, const void *buf, size_t count, off_t offset) {
   return pwrite(fd, buf, count, offset);
 }

@@ -283,9 +283,8 @@ mod tests {
                     name: "Test".into(),
                     email: "test@example.test".into(),
                 },
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit fixture");
         };

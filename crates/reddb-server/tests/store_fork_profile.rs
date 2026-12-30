@@ -1,5 +1,8 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::engine::pager_warmup::warmup_manifest_path;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 
 fn options(path: &Path, preset: StorageDeployPreset) -> RedDBOptions {
@@ -11,8 +14,7 @@ fn options(path: &Path, preset: StorageDeployPreset) -> RedDBOptions {
 
 fn values(runtime: &RedDBRuntime) -> Vec<String> {
     runtime
-        .execute_query("SELECT value FROM items ORDER BY id")
-        .expect("rows")
+        .exec("SELECT value FROM items ORDER BY id")
         .result
         .records
         .iter()
@@ -24,12 +26,8 @@ fn values(runtime: &RedDBRuntime) -> Vec<String> {
 }
 
 fn seed(runtime: &RedDBRuntime) {
-    runtime
-        .execute_query("CREATE TABLE items (id INT PRIMARY KEY, value TEXT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO items (id,value) VALUES (1,'original')")
-        .expect("row");
+    runtime.exec("CREATE TABLE items (id INT PRIMARY KEY, value TEXT)");
+    runtime.exec("INSERT INTO items (id,value) VALUES (1,'original')");
 }
 
 fn no_metadata_sidecars(root: &Path) {
@@ -47,7 +45,6 @@ fn no_metadata_sidecars(root: &Path) {
                 || name.ends_with("-uwal")
                 || name.ends_with(".audit.log")
                 || name.ends_with(".writer.lock")
-                // Page numbers to read early on the next open, not metadata.
                 || name.ends_with(".rdb.warmup"),
             "unexpected metadata artifact: {}",
             path.display()
@@ -73,9 +70,7 @@ fn independent_fork_preserves_rows_contracts_and_isolation_after_cold_boot() {
             .fork_store_path("experiment")
             .expect("path")
             .expect("fork");
-        parent
-            .execute_query("UPDATE items SET value='parent' WHERE id=1")
-            .expect("parent update");
+        parent.exec("UPDATE items SET value='parent' WHERE id=1");
         let child = RedDBRuntime::with_options(options(&fork_path, preset)).expect("open fork");
         assert_eq!(values(&child), ["original"]);
         assert!(
@@ -84,9 +79,7 @@ fn independent_fork_preserves_rows_contracts_and_isolation_after_cold_boot() {
                 .is_err(),
             "primary key contract survives fork"
         );
-        child
-            .execute_query("UPDATE items SET value='fork' WHERE id=1")
-            .expect("fork update");
+        child.exec("UPDATE items SET value='fork' WHERE id=1");
         assert_eq!(values(&parent), ["parent"]);
         child.checkpoint().expect("fork checkpoint");
         parent.checkpoint().expect("parent checkpoint");
@@ -116,22 +109,17 @@ fn fork_drop_detach_and_promotion_preserve_the_right_database() {
     let preset = StorageDeployPreset::Serverless;
     let parent = RedDBRuntime::with_options(options(&path, preset)).expect("parent");
     seed(&parent);
-    parent
-        .execute_query("FORK STORE AS discard")
-        .expect("SQL create");
+    parent.exec("FORK STORE AS discard");
     let discarded = parent
         .fork_store_path("discard")
         .expect("path")
         .expect("fork");
-    // Closing a fork leaves the list of its hot pages next to it.
     drop(RedDBRuntime::with_options(options(&discarded, preset)).expect("open the fork"));
     assert!(warmup_manifest_path(&discarded).exists());
-    parent.execute_query("DROP FORK discard").expect("SQL drop");
+    parent.exec("DROP FORK discard");
     assert!(!discarded.exists());
     assert!(!warmup_manifest_path(&discarded).exists());
-    parent
-        .execute_query("DROP FORK IF EXISTS discard")
-        .expect("idempotent drop");
+    parent.exec("DROP FORK IF EXISTS discard");
     parent.fork_store("keep").expect("fork");
     let detached = parent.fork_store_path("keep").expect("path").expect("fork");
     assert!(parent.detach_fork_store("keep").expect("detach"));
@@ -145,14 +133,10 @@ fn fork_drop_detach_and_promotion_preserve_the_right_database() {
         .expect("fork");
     {
         let child = RedDBRuntime::with_options(options(&promoted, preset)).expect("candidate");
-        child
-            .execute_query("UPDATE items SET value='replacement' WHERE id=1")
-            .expect("diverge");
+        child.exec("UPDATE items SET value='replacement' WHERE id=1");
         child.checkpoint().expect("durable candidate");
     }
-    parent
-        .execute_query("PROMOTE FORK replacement")
-        .expect("promote");
+    parent.exec("PROMOTE FORK replacement");
     assert!(parent.list_store_forks().expect("listing").is_empty());
     assert_eq!(
         parent
@@ -183,16 +167,15 @@ fn forks_reject_read_only_transactions_and_busy_destinations() {
     let preset = StorageDeployPreset::Serverless;
     let runtime = RedDBRuntime::with_options(options(&path, preset)).expect("parent");
     seed(&runtime);
-    runtime.execute_query("BEGIN").expect("begin");
+    runtime.exec("BEGIN");
     assert!(runtime.fork_store("transaction").is_err());
-    runtime.execute_query("ROLLBACK").expect("rollback");
+    runtime.exec("ROLLBACK");
     runtime.fork_store("busy").expect("fork");
     let child_path = runtime
         .fork_store_path("busy")
         .expect("path")
         .expect("fork");
     let child = RedDBRuntime::with_options(options(&child_path, preset)).expect("child");
-    // Even a format probe through a different profile must reject a live writer.
     assert!(
         RedDBRuntime::with_options(options(&child_path, StorageDeployPreset::Embedded)).is_err()
     );
@@ -228,12 +211,8 @@ fn bounded_fork_excludes_another_connections_uncommitted_versions() {
     seed(&parent);
     parent.checkpoint().expect("committed baseline");
     set_current_connection_id(42);
-    parent
-        .execute_query("BEGIN")
-        .expect("begin another connection");
-    parent
-        .execute_query("UPDATE items SET value='pending' WHERE id=1")
-        .expect("uncommitted update");
+    parent.exec("BEGIN");
+    parent.exec("UPDATE items SET value='pending' WHERE id=1");
     clear_current_connection_id();
     parent
         .fork_store("committed")
@@ -243,7 +222,7 @@ fn bounded_fork_excludes_another_connections_uncommitted_versions() {
         .expect("path")
         .expect("fork");
     set_current_connection_id(42);
-    parent.execute_query("COMMIT").expect("later commit");
+    parent.exec("COMMIT");
     clear_current_connection_id();
     assert_eq!(values(&parent), ["pending"]);
     parent.checkpoint().expect("parent checkpoint");

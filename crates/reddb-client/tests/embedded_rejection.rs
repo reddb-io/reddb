@@ -1,11 +1,3 @@
-//! Pins the `red_client` contract: embedded schemes are rejected
-//! at parse time with exit code 2 and a message pointing the user
-//! at the full `red` binary.
-//!
-//! The bin is exercised through its release binary so the test
-//! covers the actual end-to-end exit code, not just the internal
-//! `resolve_endpoint` helper.
-
 use std::process::Command;
 
 fn run_red_client(uri: &str) -> (i32, String, String) {
@@ -74,7 +66,6 @@ fn rejects_red_file_path() {
 
 #[test]
 fn rejects_pg_scheme_with_clear_message() {
-    // `red://host:5432?proto=pg` → server-only PostgreSQL wire.
     let (code, _stdout, stderr) = run_red_client("red://localhost:5432?proto=pg");
     assert_eq!(code, 5, "expected exit code 5 (transport unsupported)");
     assert!(

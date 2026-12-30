@@ -15,8 +15,6 @@ struct LiveFixture {
     second_credentials_file: PathBuf,
 }
 
-/// Deliberately opt-in: requires newly minted, single-prefix staging credentials.
-/// Writes only a unique synthetic object, preserving it for independent review.
 #[test]
 #[ignore = "requires REDDB_S3_ROTATION_FIXTURE with scoped staging credentials"]
 fn rotating_credentials_put_get_list_without_restart() {

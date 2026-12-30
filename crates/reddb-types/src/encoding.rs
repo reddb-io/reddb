@@ -3,12 +3,10 @@ pub mod hex;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
-/// Encode bytes with the padded RFC 4648 standard base64 alphabet.
 pub fn base64_encode(input: &[u8]) -> String {
     base64::Base64::Standard.encode(input)
 }
 
-/// Escape string content for insertion between JSON double quotes.
 pub fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for character in input.chars() {

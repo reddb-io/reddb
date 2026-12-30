@@ -1,6 +1,3 @@
-//! What the lists under `red.*` show a user who may do everything but is denied
-//! some objects or columns.
-
 use super::*;
 use crate::auth::store::{AuthStore, PrincipalRef};
 use crate::auth::{AuthConfig, Role, UserId};
@@ -61,7 +58,6 @@ fn setup() -> RedDBRuntime {
     runtime
 }
 
-/// Every user may do everything, except what `denied` names.
 fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -94,20 +90,17 @@ fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
     runtime.set_auth_store(auth);
 }
 
-/// Do `work` as this user.
 fn act<T>((name, tenant, role): User, work: impl FnOnce() -> T) -> T {
     let bundle = SnapshotBundle {
-        anonymous: false,
-        snapshot: None,
         auth: Some((name.to_string(), role)),
         auth_principal: Some(UserId::from_parts(tenant, name)),
         tenant: tenant.map(str::to_string),
         peer: crate::runtime::execution_context::RequestPeer::Unknown,
+        ..Default::default()
     };
     with_snapshot_bundle(&bundle, work)
 }
 
-/// The answer as text, or the refusal.
 fn run(runtime: &RedDBRuntime, user: User, statement: &str) -> Result<String, String> {
     let result =
         act(user, || runtime.execute_query(statement)).map_err(|error| error.to_string())?;
@@ -137,7 +130,6 @@ fn lists_leave_out_denied_objects() {
             let answer = run(&runtime, user, &statement).unwrap_or_default();
             assert!(!answer.contains("hid_"), "{list}, {}: {answer}", user.0);
         }
-        // The list still has the objects that nobody denies.
         let part = run(&runtime, LIMITED, &statement).expect(list);
         assert_eq!(
             all.contains("open_"),
@@ -168,7 +160,6 @@ fn a_queue_goes_with_the_table_whose_events_it_takes() {
     }
     let one = "SELECT * FROM red.collections WHERE name = 'news_of_hid'";
     assert_eq!(run(&runtime, LIMITED, one).expect(one), "");
-    // The right to the queue is its own.
     run(&runtime, LIMITED, "QUEUE LEN news_of_hid").expect("length");
 }
 
@@ -200,7 +191,6 @@ fn a_denied_list_is_closed_under_both_names() {
                 assert!(refusal.is_err(), "{denied}, {}: {statement}", user.0);
             }
         }
-        // Everything else stays open.
         run(&runtime, LIMITED, "SELECT * FROM open_rows").expect("another table");
     }
 }
@@ -261,7 +251,6 @@ fn a_denied_column_of_a_list_is_refused_as_in_a_table() {
                 );
             }
         }
-        // It closes no other list.
         if denied != "column:*.role" {
             run(&runtime, LIMITED, "SELECT * FROM red.collections").expect("another list");
         }
@@ -389,7 +378,6 @@ fn lists_leave_out_denied_labels() {
     }
 }
 
-/// The most common values of a column, in both places that have them.
 const VALUES: [&str; 7] = [
     "SELECT * FROM red.stats",
     "SELECT * FROM __red_schema_stats",
@@ -453,7 +441,6 @@ fn statistics_show_no_values_that_a_policy_denies() {
         }
         let part = run(&runtime, LIMITED, "SELECT * FROM red.stats").expect("part");
         assert_eq!(part.contains("MARKOTHER"), open, "{denied:?}: {part}");
-        // The numbers stay.
         if !denied.contains(&"table:secrets") {
             let numbers = run(&runtime, LIMITED, "SHOW STATS secrets").expect("numbers");
             for metric in ["null_count", "distinct_count", "row_count"] {

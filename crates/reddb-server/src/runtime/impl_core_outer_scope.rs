@@ -11,7 +11,6 @@ pub(super) fn relation_scopes_for_query(query: &QueryExpr) -> Vec<String> {
     scopes
 }
 
-/// The names that a nested SELECT can give to a row of `table`.
 pub(super) fn table_scopes(table: &TableQuery) -> Vec<String> {
     let mut scopes = Vec::from_iter(table.alias.clone());
     if !table.table.is_empty() {
@@ -39,8 +38,6 @@ fn collect_relation_scopes(query: &QueryExpr, scopes: &mut Vec<String>) {
     }
 }
 
-/// What a subquery could read from the statement around it: the FROM of a
-/// SELECT, or the table that a statement writes.
 pub(super) struct OuterScope<'a> {
     pub(super) names: Vec<String>,
     pub(super) from: Vec<&'a QueryExpr>,
@@ -65,7 +62,6 @@ pub(super) fn written_table(table: &str, alias: Option<&str>) -> QueryExpr {
     QueryExpr::Table(query)
 }
 
-/// `relation` with the columns of a row that no collection holds.
 pub(super) fn derived_row(relation: &str, columns: &[String]) -> QueryExpr {
     let mut query = TableQuery::new(relation);
     query.source = Some(reddb_rql::ast::TableSource::Values {
@@ -89,13 +85,10 @@ pub(super) fn selects_in_from(query: &QueryExpr) -> Vec<&QueryExpr> {
     }
 }
 
-/// What a SELECT reads, without what the SELECTs inside it read.
 #[derive(Default)]
 pub(super) struct SelectReads {
     pub(super) fields: Vec<FieldRef>,
-    /// In GROUP BY, HAVING and ORDER BY a name can also be an output column.
     pub(super) fields_after_grouping: Vec<FieldRef>,
-    /// The SELECTs in expressions.
     pub(super) subqueries: Vec<QueryExpr>,
 }
 
@@ -163,8 +156,6 @@ impl SelectReads {
     }
 }
 
-/// The names that `query` takes from the statement around it. `FROM emp e`
-/// leaves the name `emp` to that statement.
 fn hidden_names(query: &QueryExpr) -> Vec<String> {
     match query {
         QueryExpr::Table(table) => vec![table.alias.as_ref().unwrap_or(&table.table).clone()],
@@ -177,13 +168,10 @@ fn hidden_names(query: &QueryExpr) -> Vec<String> {
     }
 }
 
-/// Whether `query` names a table of the outer query, or a subquery in its
-/// expressions names one of its own tables. Neither can run on its own.
 pub(super) fn query_references_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
     names_scope(query, outer_scopes, true)
 }
 
-/// Whether `query`, or a SELECT inside it, names a table of the outer query.
 pub(super) fn names_outer_scope(query: &QueryExpr, outer_scopes: &[String]) -> bool {
     names_scope(query, outer_scopes, false)
 }
@@ -231,7 +219,6 @@ pub(super) fn first_column_values(
         .map(|name| name.to_string());
     let column = result.columns.first().cloned().or(fallback_column);
     let Some(column) = column else {
-        // Rows without the column are NULL, which is not the same as no rows.
         return Ok(vec![Value::Null; result.records.len()]);
     };
     Ok(result

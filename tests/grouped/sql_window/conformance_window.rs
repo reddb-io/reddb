@@ -1,12 +1,3 @@
-//! Issue #592 — Analytics slice 7d conformance harness.
-//!
-//! Each pair under `tests/conformance/window/sql/<name>.sql`
-//! plus `tests/conformance/window/expected/<name>.out` is run
-//! against an in-memory RedDB runtime; the rendered output is
-//! diffed against the frozen golden hand-computed from the
-//! PG 17 manual (§4.2.8 + §3.5) per the HITL decision recorded
-//! on the issue.
-
 use std::path::Path;
 
 use reddb::regress::{discover_cases, format_result, run_case};

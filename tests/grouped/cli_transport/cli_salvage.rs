@@ -1,9 +1,5 @@
-use std::path::PathBuf;
+use crate::runtime_ext::red_binary;
 use std::process::{Command, Stdio};
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 #[test]
 fn salvage_json_writes_fresh_store_and_reports_zero_loss_for_healthy_source() {

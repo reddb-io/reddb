@@ -1,45 +1,10 @@
 #!/usr/bin/env node
-/**
- * npm-platform-packages.mjs — ship the `red` binary as per-platform npm
- * packages (esbuild-style) instead of a `postinstall` download.
- *
- * `@reddb-io/cli` and `@reddb-io/sdk` list these packages as
- * `optionalDependencies`; npm/pnpm/yarn install only the one whose
- * `os`/`cpu`/`libc` match the host, so installing needs no script and no
- * network beyond the registry. See ADR 0007 (amendment: alternative D).
- *
- * Subcommands (run from the repo root):
- *
- *   build  --tag vX.Y.Z --version X.Y.Z --assets <dir> --out <dir> [--allow-missing]
- *     Turn release assets (`red-linux-x86_64`, ... + `SHA256SUMS`) into
- *     publishable package directories under <out>, verifying every binary
- *     against SHA256SUMS. Prints one package directory per line.
- *     Missing optional platforms (macOS, Windows) are skipped; a missing
- *     required one is an error unless --allow-missing (release candidates
- *     only build linux-x86_64).
- *     When the release also carries the in-process Node addon for a platform
- *     (`reddb-node-<suffix>.node`) it is verified the same way and shipped in
- *     the package as `reddb.node`, which `@reddb-io/sdk` loads instead of
- *     spawning `red`. The addon is optional: a platform without one still
- *     gets its package, and the SDK falls back to the `red` subprocess.
- *
- *   inject --version X.Y.Z <package.json>...
- *     Add every platform package as an exact-version `optionalDependency`.
- *     Done at publish time, not committed: the packages do not exist in the
- *     registry until the release publishes them, so declaring them in the
- *     workspace would break `pnpm-lock.yaml`.
- */
 
 import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/**
- * `key` is `<process.platform>-<process.arch>[-musl]` — the same key the
- * runtime resolver (`drivers/js/src/platform-binary.js`) derives. A contract
- * test keeps the two tables identical.
- */
 export const PLATFORMS = [
   { key: 'linux-x64', os: 'linux', cpu: 'x64', libc: 'glibc', asset: 'red-linux-x86_64', required: true },
   { key: 'linux-x64-musl', os: 'linux', cpu: 'x64', libc: 'musl', asset: 'red-linux-x86_64-static', required: true },
@@ -49,7 +14,6 @@ export const PLATFORMS = [
   { key: 'win32-x64', os: 'win32', cpu: 'x64', asset: 'red-windows-x86_64.exe', required: false },
 ]
 
-// Unset flags preserve local tooling; CI validates explicit true/false values.
 export function enabledPlatforms(env = process.env) {
   return PLATFORMS.filter((p) => {
     const os = p.os === 'win32' ? 'WINDOWS' : p.os === 'darwin' ? 'MACOS' : 'LINUX'
@@ -59,14 +23,8 @@ export function enabledPlatforms(env = process.env) {
 
 export const packageName = (p) => `@reddb-io/red-${p.key}`
 
-/**
- * Maximum unpacked payload size (in bytes) permitted for a single
- * `@reddb-io/red-*` npm platform package. Keeping unpacked tarballs safely
- * under 95 MiB avoids long asynchronous npm registry processing delays.
- */
 export const MAX_UNPACKED_PACKAGE_BYTES = 95 * 1024 * 1024
 
-/** Release asset name of the Node addon built for platform `p`. */
 export const addonAssetName = (p) => `${p.asset.replace(/^red-/, 'reddb-node-').replace(/\.exe$/, '')}.node`
 
 export function parseSha256Sums(text) {

@@ -170,8 +170,6 @@ impl RedDBRuntime {
         }
         drop(publication);
         self.send_logged_records(last_lsn)?;
-
-        // Sync mode: consolidate immediately
         if config.mode == EcMode::Sync {
             let result = self.consolidate_counter(&config, Some(target_id))?;
             if let Some(error) = result.error {
@@ -486,8 +484,6 @@ impl RedDBRuntime {
         statuses
     }
 
-    /// Graceful EC shutdown: consolidate all pending, stop worker, flush.
-    /// Call during serverless reclaim or application shutdown.
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_worker.stop();
@@ -703,9 +699,7 @@ mod tests {
         )
         .expect("new primary");
         let after = primary.primary_logical_head_lsn();
-        primary
-            .execute_query("SET CONFIG ec.wallets.balance.reducer = 'sum'")
-            .expect("change reducer");
+        primary.exec("SET CONFIG ec.wallets.balance.reducer = 'sum'");
         let applier = LogicalChangeApplier::new(after);
         let replication = primary.primary_replication().expect("primary log");
         for (_, bytes) in replication.wal_buffer.read_since(after, usize::MAX) {

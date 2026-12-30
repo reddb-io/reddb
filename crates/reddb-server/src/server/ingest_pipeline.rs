@@ -1,46 +1,10 @@
-//! JSON-first ingest pipeline — autodetects JSON-array bodies,
-//! NDJSON streams, and envelope-style payloads, then hands the
-//! rows over to the storage layer as a `Vec<HashMap<String, Value>>`.
-//!
-//! The goal is ergonomic JSON ingest without forcing callers into
-//! the SQL path. Log shippers (Vector / Fluent Bit / custom
-//! collectors), browser agents, and mobile clients all want to
-//! `POST /ingest/{collection}` with a JSON body and get a compact
-//! ack back — not synthesise INSERT statements.
-//!
-//! # Supported shapes
-//!
-//! * **JSON array**: `[{...}, {...}]` — bulk call, one HTTP request.
-//!   Already served by the existing `/collections/{name}/bulk/rows`;
-//!   re-implemented here for parity + uniform error model.
-//! * **NDJSON** (newline-delimited): `{...}\n{...}\n` — pipeable,
-//!   streaming-friendly, no outer brackets. Content-Type
-//!   `application/x-ndjson` triggers this path.
-//! * **Envelope**: `{"rows":[{...},{...}], "ts_field":"ts"}` —
-//!   self-describing, lets the caller override per-request settings
-//!   without changing the collection schema.
-//! * **Single object**: `{...}` — degrades to a 1-row bulk. Dumb
-//!   convenience so curl smoke-tests don't need an array wrapper.
-//!
-//! # Streaming
-//!
-//! [`IngestSession`] is the streaming entry point. Feed it byte
-//! chunks as they arrive (HTTP chunked reads, WebSocket frames,
-//! WAL tail), and it emits rows as soon as each newline-delimited
-//! record completes. The session tolerates split-at-any-byte
-//! chunks without losing state.
-
 use std::collections::HashMap;
 
 use crate::json::{parse_json, Map, Value as JsonValue};
 use reddb_types::Value;
 
-/// One parsed row ready for the storage batch path.
 pub type IngestRow = HashMap<String, Value>;
 
-/// Content-Type hints the caller may pass. `Auto` inspects the
-/// first non-whitespace byte to pick between JSON-array / object /
-/// NDJSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestContentType {
     Auto,
@@ -50,8 +14,6 @@ pub enum IngestContentType {
 }
 
 impl IngestContentType {
-    /// Map a Content-Type header value onto the enum. Unknown /
-    /// missing types fall back to `Auto`.
     pub fn from_header(header: Option<&str>) -> Self {
         let Some(h) = header else {
             return IngestContentType::Auto;
@@ -72,12 +34,9 @@ impl IngestContentType {
     }
 }
 
-/// Outcome of a parse pass.
 #[derive(Debug, Clone, Default)]
 pub struct IngestReport {
     pub rows: Vec<IngestRow>,
-    /// 1-based line numbers (for NDJSON) or array indices (for
-    /// JSON arrays) that failed to parse, paired with the reason.
     pub failed: Vec<(usize, String)>,
 }
 
@@ -99,24 +58,16 @@ impl IngestReport {
     }
 }
 
-/// One-shot parser — call this from a regular request handler.
-/// Reads the entire body up-front; fine for payloads up to a few
-/// MiB. For larger / truly streaming sources use [`IngestSession`].
 pub fn parse_body(body: &[u8], hint: IngestContentType) -> IngestReport {
     if matches!(hint, IngestContentType::NdJson) {
         return parse_ndjson(body);
     }
-    // Autodetect: inspect first non-whitespace byte.
     let first = body.iter().copied().find(|b| !b.is_ascii_whitespace());
     match first {
         Some(b'[') => parse_json_array(body),
         Some(b'{') => parse_json_object_or_envelope(body),
         Some(b'\n') | Some(b'\r') | None => IngestReport::default(),
-        _ => {
-            // Could be NDJSON starting with a literal like `true`
-            // or a number — try NDJSON as a last resort.
-            parse_ndjson(body)
-        }
+        _ => parse_ndjson(body),
     }
 }
 
@@ -162,7 +113,6 @@ fn parse_json_object_or_envelope(body: &[u8]) -> IngestReport {
             .push((0, "JSON root is not an object".to_string()));
         return report;
     };
-    // Envelope: { "rows": [...] } — optionally with metadata.
     if let Some(rows) = obj.get("rows") {
         if let Some(arr) = rows.as_array() {
             let mut report = IngestReport::default();
@@ -175,7 +125,6 @@ fn parse_json_object_or_envelope(body: &[u8]) -> IngestReport {
             return report;
         }
     }
-    // Fallback: treat the object as a single row.
     match decode_row(&value) {
         Ok(row) => {
             let mut report = IngestReport::default();
@@ -196,7 +145,7 @@ fn parse_ndjson(body: &[u8]) -> IngestReport {
     for (line_idx, raw) in text.lines().enumerate() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue; // allow blank lines + comment-style pipes
+            continue;
         }
         match parse_json(trimmed) {
             Ok(parsed) => {
@@ -246,15 +195,10 @@ fn json_to_value(v: &JsonValue) -> Value {
         JsonValue::Null => Value::Null,
         JsonValue::Bool(b) => Value::Boolean(*b),
         JsonValue::Integer(n) => Value::Integer(*n),
-        JsonValue::Number(n) => {
-            // Preserve integer-ness when the number has no fraction —
-            // downstream codecs pick T64 / Delta on i64 columns and
-            // would lose compression if we widened everything to f64.
-            match v.as_i64() {
-                Some(integer) if n.fract() == 0.0 => Value::Integer(integer),
-                _ => Value::Float(*n),
-            }
-        }
+        JsonValue::Number(n) => match v.as_i64() {
+            Some(integer) if n.fract() == 0.0 => Value::Integer(integer),
+            _ => Value::Float(*n),
+        },
         JsonValue::Decimal(n) => Value::DecimalText(n.clone()),
         JsonValue::String(s) => Value::text(s.clone()),
         JsonValue::Array(arr) => Value::Array(arr.iter().map(json_to_value).collect()),
@@ -262,27 +206,6 @@ fn json_to_value(v: &JsonValue) -> Value {
     }
 }
 
-// ============================================================================
-// Streaming session — chunked / WebSocket / NDJSON-over-time source.
-// ============================================================================
-
-/// Incremental NDJSON parser. Feed arbitrary byte chunks via
-/// [`Self::feed`]; it buffers across chunk boundaries and returns
-/// every complete row as soon as the trailing newline arrives.
-///
-/// Typical flow:
-///
-/// ```rust
-/// # use reddb_server::server::ingest_pipeline::IngestSession;
-/// let mut session = IngestSession::new();
-/// let rows1 = session.feed(b"{\"ts\":1,\"msg\":\"a\"}\n{\"ts\":");
-/// assert_eq!(rows1.rows.len(), 1);
-///
-/// let rows2 = session.feed(b"2,\"msg\":\"b\"}\n");
-/// assert_eq!(rows2.rows.len(), 1);
-/// // Flush at the end to surface any trailing (newline-less) line.
-/// let _tail = session.finish();
-/// ```
 #[derive(Debug, Default)]
 pub struct IngestSession {
     buffer: Vec<u8>,
@@ -296,17 +219,11 @@ impl IngestSession {
         Self::default()
     }
 
-    /// Accept raw bytes; emit complete rows. The returned report
-    /// only contains rows / failures for newline-terminated lines
-    /// observed in this call. The buffered tail is kept for the
-    /// next call.
     pub fn feed(&mut self, chunk: &[u8]) -> IngestReport {
         self.buffer.extend_from_slice(chunk);
         let mut report = IngestReport::default();
-        // Drain complete lines (terminated by `\n`).
         while let Some(newline) = self.buffer.iter().position(|b| *b == b'\n') {
             let line_bytes: Vec<u8> = self.buffer.drain(..=newline).collect();
-            // `line_bytes` includes the trailing `\n` (and maybe `\r`).
             let line_str = std::str::from_utf8(&line_bytes)
                 .unwrap_or("")
                 .trim_end_matches(&['\r', '\n'][..])
@@ -338,8 +255,6 @@ impl IngestSession {
         report
     }
 
-    /// Flush any buffered line (last record without trailing `\n`).
-    /// Call once when the source closes.
     pub fn finish(&mut self) -> IngestReport {
         if self.buffer.is_empty() {
             return IngestReport::default();
@@ -362,13 +277,6 @@ impl IngestSession {
     }
 }
 
-// ============================================================================
-// Ack payload helpers — callers render these to JSON responses.
-// ============================================================================
-
-/// Canonical response body shape. Kept in one place so every
-/// transport (HTTP bulk, HTTP NDJSON, WebSocket frame, gRPC) speaks
-/// the same ack contract.
 pub fn ack_payload(accepted: usize, rejected: usize, failures: &[(usize, String)]) -> JsonValue {
     let mut obj = Map::new();
     obj.insert("ok".to_string(), JsonValue::Bool(rejected == 0));
@@ -506,7 +414,7 @@ mod tests {
         let report = parse_body(body, IngestContentType::Auto);
         assert_eq!(report.accepted(), 2);
         assert_eq!(report.rejected(), 1);
-        assert_eq!(report.failed[0].0, 1); // zero-based array index
+        assert_eq!(report.failed[0].0, 1);
     }
 
     #[test]
@@ -524,8 +432,6 @@ mod tests {
         let body = br#"[{"payload": {"nested": "value"}}]"#;
         let report = parse_body(body, IngestContentType::Auto);
         let row = &report.rows[0];
-        // Nested objects are serialised compactly so they round-trip
-        // through schemas that don't know about nested docs yet.
         let text = val_text(&row["payload"]).unwrap_or("");
         assert!(text.contains("nested"));
     }
@@ -548,9 +454,8 @@ mod tests {
         let mut s = IngestSession::new();
         s.feed(b"{\"ts\":1}\n");
         let end = s.finish();
-        assert_eq!(end.accepted(), 0); // no buffered tail
+        assert_eq!(end.accepted(), 0);
         s.feed(b"{\"ts\":2}");
-        // With no newline, the 2nd row isn't emitted yet.
         assert_eq!(s.total_accepted(), 1);
         let end = s.finish();
         assert_eq!(end.accepted(), 1);

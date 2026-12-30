@@ -1,26 +1,5 @@
-//! `WITHIN TENANT '<id>' [USER '<u>'] [AS ROLE '<r>'] <stmt>` —
-//! a per-statement scope override for tenant + auth identity.
-//!
-//! Designed for SaaS deployments where one process / one connection
-//! pool serves many tenants. The clause carries the scope inline with
-//! the query, so:
-//!   * no thread-local state survives the call
-//!   * connection pools cannot leak tenant context between checkouts
-//!   * async runtimes that move tasks between threads stay correct
-//!     (the scope lives in a stack pushed/popped by the same execute
-//!     call — no `.await` in between)
-//!   * clients can use prepared statements normally
-//!
-//! Values: string literal (`'acme'`) or `NULL` (clears just that field).
-
 use reddb_rql::lexer::{Lexer, Token};
 
-/// Tri-state for a single overridable field. `Inherit` means the
-/// `WITHIN` clause didn't mention this field and the runtime should
-/// fall through to its prior source (session-level or auth-installed).
-/// `Clear` means the clause explicitly set the field to NULL — this
-/// must hide the inherited value, not fall through. `Set(v)` carries
-/// the literal value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum FieldOverride {
     #[default]
@@ -30,15 +9,10 @@ pub enum FieldOverride {
 }
 
 impl FieldOverride {
-    /// Is this override active — i.e. it should win over any
-    /// inherited value?
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::Inherit)
     }
 
-    /// Resolve the override against an inherited value. `Inherit`
-    /// passes the inherited through; `Clear` returns `None`; `Set`
-    /// returns its literal.
     pub fn resolve(&self, inherited: Option<String>) -> Option<String> {
         match self {
             Self::Inherit => inherited,
@@ -48,7 +22,6 @@ impl FieldOverride {
     }
 }
 
-/// Per-statement scope override extracted from a `WITHIN ...` prefix.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScopeOverride {
     pub tenant: FieldOverride,
@@ -62,10 +35,6 @@ impl ScopeOverride {
     }
 }
 
-/// Try to recognise a `WITHIN TENANT ... <stmt>` prefix at the start
-/// of `input`. Returns the parsed scope plus the remainder slice
-/// (the inner statement), or `None` when the input doesn't start with
-/// `WITHIN`. A malformed `WITHIN ...` clause returns `Err`.
 pub fn try_strip_within_prefix(input: &str) -> Result<Option<(ScopeOverride, &str)>, String> {
     let trimmed = input.trim_start();
     let first_word = trimmed
@@ -111,9 +80,6 @@ pub fn try_strip_within_prefix(input: &str) -> Result<Option<(ScopeOverride, &st
                 }
                 scope.role = parse_value(&mut lexer)?;
             }
-            // Anything else is the start of the inner statement — peel
-            // back to the offset where this token began so the inner
-            // query string slice keeps the leading keyword intact.
             _ => {
                 if !tenant_seen {
                     return Err("WITHIN clause requires at least TENANT '<id>' (or NULL)".into());
@@ -132,7 +98,6 @@ pub fn try_strip_within_prefix(input: &str) -> Result<Option<(ScopeOverride, &st
     }
 }
 
-/// `input` without its `WITHIN` prefixes: the statement that runs.
 pub(crate) fn inner_statement(mut input: &str) -> Result<&str, String> {
     while let Some((_, inner)) = try_strip_within_prefix(input)? {
         input = inner;

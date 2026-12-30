@@ -1,19 +1,16 @@
-//! `MIN` and `MAX` over a `JOIN` give the same answer in every form of the
-//! query, and also when a table of the database has a mask (B-549).
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::auth::{AuthConfig, AuthStore, Role};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
-/// Each row with its values in the order of `columns`.
 fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Vec<String>> {
-    let answer = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let answer = runtime.exec(sql);
     let show = |row: &reddb_server::storage::query::unified::UnifiedRecord, column: &str| match row
         .get(column)
     {
-        // Text comes in quotes.
         Some(value) if !value.is_null() => value.to_string().trim_matches('\'').to_string(),
         _ => "NULL".to_string(),
     };
@@ -64,11 +61,9 @@ fn check(runtime: &RedDBRuntime, who: &str) {
 
 #[test]
 fn min_and_max_over_a_join() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     };
     for sql in [
         "CREATE TABLE a (id INT, n INT, name TEXT)",
@@ -79,8 +74,6 @@ fn min_and_max_over_a_join() {
         run(sql);
     }
     check(&runtime, "no mask");
-
-    // A mask on a table that is not in the query.
     run("CREATE TABLE card (id INT, pin TEXT MASKED WITH DEFAULT)");
     run("INSERT INTO card (id, pin) VALUES (1, '4711')");
     let users = Arc::new(AuthStore::new(AuthConfig {

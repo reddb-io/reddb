@@ -1,5 +1,5 @@
-//! Atomic TxCommitBatch WAL recovery for explicit table transactions.
-
+use crate::runtime_ext::exec_ok as exec;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -25,15 +25,8 @@ fn db_wal_path(db: &support::TempDbFile) -> PathBuf {
     reddb_file::unified_wal_path(db.path())
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn label_for_id(rt: &RedDBRuntime, table: &str, id: i64) -> Option<String> {
-    let result = rt
-        .execute_query(&format!("SELECT id, label FROM {table}"))
-        .expect("select rows");
+    let result = rt.exec(&format!("SELECT id, label FROM {table}"));
     result.result.records.iter().find_map(|record| {
         let row_id = match record
             .get("id")
@@ -68,7 +61,6 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    // A preallocated WAL can have megabytes of zeros after the commit.
     let mut records = WalReader::open(path).expect("open wal").iter();
     let mut end = None;
     while let Some(record) = records.next() {

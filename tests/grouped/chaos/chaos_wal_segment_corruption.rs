@@ -1,10 +1,3 @@
-//! Chaos test: WAL segment payload corruption (PLAN.md Phase 2.4 / 8 slice).
-//!
-//! Archives three WAL segments with valid sha256 sidecars, then
-//! tampers segment 2's recorded sha256 to a value that doesn't match
-//! the on-disk payload. Restore must fail closed before applying any
-//! record from the corrupted segment.
-
 use reddb::storage::backend::LocalBackend;
 use reddb::storage::wal::{
     archive_change_records, load_wal_segment_manifest, publish_snapshot_manifest,
@@ -68,9 +61,6 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
         prev = m.sha256.clone();
         metas.push(m);
     }
-
-    // Tamper segment 2's recorded sha256 — payload bytes are intact,
-    // but the sidecar lies about their digest.
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
         .expect("segment 2 sidecar");

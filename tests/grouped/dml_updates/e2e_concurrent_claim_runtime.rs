@@ -1,40 +1,12 @@
-//! #1608 — concurrent claim runtime, end-to-end.
-//!
-//! The claim execution path is implemented in the server runtime
-//! (`impl_dml.rs`): partial (`CLAIM LIMIT n`) and exact (`CLAIM EXACT n`)
-//! cardinality, skip-locked over `pending_claim_locks`, lock release on
-//! commit/rollback, the RLS read+update dual-policy gate, and `RETURNING`.
-//! These tests exercise and pin each of those behaviors through public SQL.
-//!
-//! Coverage:
-//!   1. Partial claim (`CLAIM LIMIT n`): up-to-n, `RETURNING id`, and
-//!      rollback releasing the claim locks so the same records claim again.
-//!   2. Exact claim (`CLAIM EXACT n`): success, miss (zero writes), and the
-//!      explicit-transaction commit-publishes / rollback-restores boundary.
-//!   3. Concurrency / skip-locked: two connection ids claiming from one pool
-//!      take disjoint sets — no record claimed twice.
-//!   4. RLS: claim candidate selection obeys both the read and update policy.
-//!   5. Tenant isolation: one tenant's claim cannot select another's records.
-
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::runtime::mvcc::{
     clear_current_connection_id, clear_current_tenant, set_current_connection_id,
     set_current_tenant,
 };
 use reddb::runtime::RuntimeQueryResult;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
-
-/// The integer `id` cell of every returned record, in row order. Works for
-/// both `RETURNING id` results and `SELECT id …` reads.
 fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
     result
         .result
@@ -48,7 +20,6 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
         .collect()
 }
 
-/// The `id`s of every row of `table` currently carrying `status`, ascending.
 fn ids_with_status(rt: &RedDBRuntime, table: &str, status: &str) -> Vec<i64> {
     let mut found = ids(&exec(
         rt,
@@ -58,7 +29,6 @@ fn ids_with_status(rt: &RedDBRuntime, table: &str, status: &str) -> Vec<i64> {
     found
 }
 
-/// A pool of `count` rows `(id 1..=count, status='ready')`.
 fn seed_ready_pool(rt: &RedDBRuntime, table: &str, count: i64) {
     exec(rt, &format!("CREATE TABLE {table} (id INT, status TEXT)"));
     let rows: Vec<String> = (1..=count).map(|id| format!("({id}, 'ready')")).collect();
@@ -71,10 +41,6 @@ fn seed_ready_pool(rt: &RedDBRuntime, table: &str, count: i64) {
     );
 }
 
-// ── Criterion 1: partial claim (`CLAIM LIMIT n`) ──────────────────────
-
-/// `CLAIM LIMIT n` claims up to n immediately-claimable rows matching the
-/// WHERE filter and `RETURNING id` delivers exactly those identities.
 #[test]
 fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
     let rt = runtime();
@@ -103,8 +69,6 @@ fn partial_claim_takes_up_to_n_and_returns_claimed_ids() {
     );
 }
 
-/// A `CLAIM LIMIT n` whose n exceeds the claimable population takes only
-/// what is available — "up to n", never more.
 #[test]
 fn partial_claim_limit_over_supply_claims_only_available() {
     let rt = runtime();
@@ -127,9 +91,6 @@ fn partial_claim_limit_over_supply_claims_only_available() {
     );
 }
 
-/// Rolling back an explicit transaction that partial-claimed rows releases
-/// the claim locks and reverts the writes, so the very same identities are
-/// claimable again in a subsequent transaction.
 #[test]
 fn partial_claim_rollback_releases_locks_for_reclaim() {
     let rt = runtime();
@@ -146,9 +107,6 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
     let first_ids = ids(&first);
     assert_eq!(first_ids, vec![1, 2]);
     exec(&rt, "ROLLBACK");
-
-    // After rollback the rows are ready again and unlocked: a fresh claim
-    // (auto-commit, no open transaction) reclaims the identical identities.
     let second = exec(
         &rt,
         "UPDATE partial_rollback SET status = 'claimed' WHERE status = 'ready' \
@@ -164,10 +122,6 @@ fn partial_claim_rollback_releases_locks_for_reclaim() {
     );
 }
 
-// ── Criterion 2: exact claim (`CLAIM EXACT n`) ────────────────────────
-
-/// `CLAIM EXACT n` succeeds when at least n rows are claimable: it applies
-/// exactly n writes and reports `affected_rows = n`.
 #[test]
 fn exact_claim_succeeds_when_enough_are_claimable() {
     let rt = runtime();
@@ -184,8 +138,6 @@ fn exact_claim_succeeds_when_enough_are_claimable() {
     assert_eq!(ids_with_status(&rt, "exact_ok", "ready"), vec![4, 5]);
 }
 
-/// `CLAIM EXACT n` misses when fewer than n rows are claimable: it applies
-/// zero writes, `affected_rows = 0`, and `RETURNING` is empty.
 #[test]
 fn exact_claim_misses_and_writes_nothing_when_short() {
     let rt = runtime();
@@ -216,14 +168,10 @@ fn exact_claim_misses_and_writes_nothing_when_short() {
     );
 }
 
-/// An exact claim inside an explicit transaction: commit publishes the
-/// claimed state, and a rollback of an identical claim restores it.
 #[test]
 fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     let rt = runtime();
     seed_ready_pool(&rt, "exact_txn", 4);
-
-    // Commit path — the claim becomes durable after COMMIT.
     set_current_connection_id(160_802);
     exec(&rt, "BEGIN");
     let committed = exec(
@@ -238,8 +186,6 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
         vec![1, 2],
         "COMMIT publishes the claimed state"
     );
-
-    // Rollback path — a second claim inside a transaction is undone.
     exec(&rt, "BEGIN");
     let rolled = exec(
         &rt,
@@ -266,19 +212,10 @@ fn exact_claim_in_explicit_transaction_commit_then_rollback() {
     );
 }
 
-// ── Criterion 3: concurrency / skip-locked ────────────────────────────
-
-/// Two distinct connection ids concurrently claiming from the same pool of
-/// eligible rows each take a disjoint set — the second claimer skips the
-/// rows the first still holds in its open transaction, so no record is
-/// claimed twice.
 #[test]
 fn two_connections_claim_disjoint_sets_from_one_pool() {
     let rt = runtime();
     seed_ready_pool(&rt, "claim_pool", 4);
-
-    // Connection A opens a transaction and claims the head of the pool. Its
-    // pending claim locks persist for the life of the open transaction.
     set_current_connection_id(9001);
     exec(&rt, "BEGIN");
     let a = exec(
@@ -289,10 +226,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     assert_eq!(a.affected_rows, 2);
     let a_ids = ids(&a);
     assert_eq!(a_ids, vec![1, 2]);
-
-    // Connection B — a separate session — claims while A is still open. A's
-    // uncommitted rows are still 'ready' under B's snapshot, but the
-    // skip-locked filter hides them, so B takes the disjoint tail.
     set_current_connection_id(9002);
     exec(&rt, "BEGIN");
     let b = exec(
@@ -316,8 +249,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     union.sort_unstable();
     union.dedup();
     assert_eq!(union, vec![1, 2, 3, 4], "no record was claimed twice");
-
-    // Publish both transactions.
     exec(&rt, "COMMIT");
     set_current_connection_id(9001);
     exec(&rt, "COMMIT");
@@ -330,10 +261,6 @@ fn two_connections_claim_disjoint_sets_from_one_pool() {
     );
 }
 
-// ── Criterion 4: RLS read + update dual policy ────────────────────────
-
-/// Claim candidate selection intersects the read (SELECT) policy and the
-/// update (UPDATE) policy: a row must be admitted by BOTH to be claimed.
 #[test]
 fn claim_obeys_both_read_and_update_policy() {
     let rt = runtime();
@@ -341,9 +268,6 @@ fn claim_obeys_both_read_and_update_policy() {
         &rt,
         "CREATE TABLE claim_rls (id INT, tenant_id TEXT, status TEXT)",
     );
-    // Row 1,2: acme + ready  → admitted by both policies.
-    // Row 3:   globex + ready → read policy (tenant) denies.
-    // Row 4:   acme + done    → update policy (status='ready') denies.
     exec(
         &rt,
         "INSERT INTO claim_rls (id, tenant_id, status) VALUES \
@@ -359,7 +283,6 @@ fn claim_obeys_both_read_and_update_policy() {
         "CREATE POLICY rls_update ON claim_rls FOR UPDATE USING (status IN ('ready', 'claimed'))",
     );
     exec(&rt, "ALTER TABLE claim_rls ENABLE ROW LEVEL SECURITY");
-
     set_current_tenant("acme".to_string());
     let claimed = exec(
         &rt,
@@ -374,9 +297,6 @@ fn claim_obeys_both_read_and_update_policy() {
         "only rows admitted by both the read and the update policy are claimed"
     );
     assert_eq!(claimed.affected_rows, 2);
-
-    // The globex row (read-denied) and the acme/done row (update-denied)
-    // are both untouched.
     set_current_tenant("globex".to_string());
     assert_eq!(
         ids_with_status(&rt, "claim_rls", "ready"),
@@ -393,11 +313,6 @@ fn claim_obeys_both_read_and_update_policy() {
     clear_current_tenant();
 }
 
-// ── Criterion 5: tenant isolation ─────────────────────────────────────
-
-/// One tenant's claim cannot select another tenant's records — even when
-/// the WHERE clause explicitly names the other tenant, the RLS read policy
-/// scopes the candidate set to the caller's tenant.
 #[test]
 fn cross_tenant_claim_is_denied() {
     let rt = runtime();
@@ -419,9 +334,6 @@ fn cross_tenant_claim_is_denied() {
         "CREATE POLICY tenant_update ON claim_tenants FOR UPDATE USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE claim_tenants ENABLE ROW LEVEL SECURITY");
-
-    // acme deliberately targets globex rows — RLS forces tenant='acme', so
-    // the candidate set is empty and nothing is claimed.
     set_current_tenant("acme".to_string());
     let cross = exec(
         &rt,
@@ -434,9 +346,6 @@ fn cross_tenant_claim_is_denied() {
         "a cross-tenant claim selects nothing"
     );
     assert!(cross.result.records.is_empty());
-
-    // The globex rows are still claimable by their own tenant, proving they
-    // were withheld by isolation and not by some unrelated condition.
     set_current_tenant("globex".to_string());
     let owned = exec(
         &rt,

@@ -1,4 +1,3 @@
-//! Portable operators, used by both the native runtime and WASM.
 pub mod engine;
 pub mod evaluator;
 pub mod executor;

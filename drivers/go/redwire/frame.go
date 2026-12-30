@@ -1,7 +1,3 @@
-// Package redwire encodes / decodes RedWire frames and runs the
-// handshake state machine over a TCP / TLS stream. Mirrors
-// drivers/rust/src/redwire/ and drivers/js/src/redwire.js — the wire
-// shape is fixed by ADR 0001.
 package redwire
 
 import (
@@ -10,30 +6,19 @@ import (
 	"fmt"
 )
 
-// FrameHeaderSize is the fixed 16-byte header that prefixes every frame.
 const FrameHeaderSize = 16
 
-// MaxFrameSize is the largest legal encoded frame (header + on-wire payload).
-// Anything larger is rejected at decode time so a malformed peer can't allocate
-// arbitrary memory on the receiver.
 const MaxFrameSize uint32 = 16 * 1024 * 1024
 
-// KnownFlags is the bitmask of every flag the spec defines today. Decoders
-// reject any frame that sets bits outside this mask so future flag additions
-// fail loudly instead of silently passing.
 const KnownFlags uint8 = 0b11
 
-// Flag bits.
 const (
-	FlagCompressed uint8 = 1 << 0 // 0x01
-	FlagMoreFrames uint8 = 1 << 1 // 0x02
+	FlagCompressed uint8 = 1 << 0
+	FlagMoreFrames uint8 = 1 << 1
 )
 
-// MessageKind is the single-byte kind discriminator. Numeric values are part of
-// the wire spec — never repurpose a value once shipped.
 type MessageKind uint8
 
-// Message kinds. Mirrors src/wire/redwire/frame.rs.
 const (
 	KindQuery                  MessageKind = 0x01
 	KindResult                 MessageKind = 0x02
@@ -61,31 +46,20 @@ const (
 	KindTypedInsert            MessageKind = 0x33
 )
 
-// Server feature bitmask advertised in HelloAck / AuthOk `features` field.
 const (
-	// FeatureParams is set when the server understands the `QueryWithParams`
-	// frame (#357). Old servers leave it clear and clients must keep emitting
-	// the plain `Query` frame.
 	FeatureParams uint32 = 0x0000_0001
-	// FeatureTypedMutations gates the TypedInsert frame. Clients must not
-	// send kind 0x33 to a server that did not advertise this bit.
 	FeatureTypedMutations uint32 = 0x0000_0004
-	// FeatureReadOnly signals strict per-connection read-only enforcement in
-	// RedWire Hello / HelloAck (`B-118a`).
 	FeatureReadOnly uint32 = 0x0000_0020
 )
 
-// FrameHeader captures the parsed 16-byte header.
 type FrameHeader struct {
-	Length        uint32 // total frame length incl. header
+	Length        uint32
 	Kind          MessageKind
 	Flags         uint8
 	StreamID      uint16
 	CorrelationID uint64
 }
 
-// Frame is a decoded RedWire frame. Payload is always the plaintext body — the
-// codec inflates compressed frames before delivery so callers never see zstd.
 type Frame struct {
 	Kind          MessageKind
 	Flags         uint8
@@ -94,9 +68,6 @@ type Frame struct {
 	Payload       []byte
 }
 
-// EncodeFrame serialises the frame to its wire form. Compresses the payload
-// when FlagCompressed is set; the COMPRESSED bit on the wire stays so the peer
-// knows to decompress.
 func EncodeFrame(f *Frame) ([]byte, error) {
 	if f == nil {
 		return nil, errors.New("redwire: encode nil frame")
@@ -110,8 +81,6 @@ func EncodeFrame(f *Frame) ([]byte, error) {
 	if flags&FlagCompressed != 0 {
 		c, err := compressZstd(f.Payload)
 		if err != nil {
-			// Fallback: ship plaintext, drop the COMPRESSED flag so the peer
-			// doesn't try to decompress.
 			flags &^= FlagCompressed
 		} else {
 			onWire = c
@@ -134,9 +103,6 @@ func EncodeFrame(f *Frame) ([]byte, error) {
 	return buf, nil
 }
 
-// DecodeFrame parses a single frame from the start of buf. Returns the frame
-// and the number of bytes consumed (always equal to header.Length on success).
-// Compressed frames are inflated before return.
 func DecodeFrame(buf []byte) (*Frame, int, error) {
 	if len(buf) < FrameHeaderSize {
 		return nil, 0, fmt.Errorf("redwire: decode: header truncated (%d < %d)",
@@ -176,8 +142,6 @@ func DecodeFrame(buf []byte) (*Frame, int, error) {
 		}
 		payload = plain
 	} else {
-		// Defensive copy — the input buffer is owned by the reader and gets
-		// reused across calls.
 		payload = append([]byte(nil), onWire...)
 	}
 	return &Frame{
@@ -189,7 +153,6 @@ func DecodeFrame(buf []byte) (*Frame, int, error) {
 	}, int(length), nil
 }
 
-// NewFrame builds a plaintext frame ready for EncodeFrame.
 func NewFrame(kind MessageKind, corr uint64, payload []byte) *Frame {
 	return &Frame{
 		Kind:          kind,
@@ -210,8 +173,6 @@ func isKnownKind(k MessageKind) bool {
 		KindQueryWithParams, KindMovedRedirect, KindTopology, KindTypedInsert:
 		return true
 	}
-	// Accept the control-plane numeric range that the engine reserves so we
-	// don't reject frames the engine might mint (cancel/notice/etc.).
 	if k >= 0x20 && k <= 0x27 {
 		return true
 	}

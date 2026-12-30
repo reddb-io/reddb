@@ -24,21 +24,15 @@ fn admitted_rows_keep_their_index_topology_until_maintenance_finishes() {
             "drop_table",
         ] {
             let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-            runtime
-                .execute_query("CREATE TABLE topology_records (record_key INT, tenant_key INT)")
-                .expect("table");
+            runtime.exec("CREATE TABLE topology_records (record_key INT, tenant_key INT)");
             if operation != "create" {
                 runtime
-                    .execute_query(
-                        "CREATE INDEX record_lookup ON topology_records (record_key) USING HASH",
-                    )
-                    .expect("existing index");
+                    .exec("CREATE INDEX record_lookup ON topology_records (record_key) USING HASH");
             }
             if operation == "tenant_drop" {
                 runtime.register_tenant_table("topology_records", "tenant_key");
             }
             if operation == "rehydrate" {
-                // Retain the persisted descriptor, as at startup before replay.
                 runtime
                     .index_store_ref()
                     .drop_index("record_lookup", "topology_records");
@@ -138,9 +132,7 @@ fn admitted_rows_keep_their_index_topology_until_maintenance_finishes() {
 fn index_backfill_keeps_rows_stable_until_registration() {
     for batch_size in [1, 3] {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE topology_records (record_key INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE topology_records (record_key INT)");
         let (snapshot_send, snapshot_receive) = mpsc::channel();
         let (release_send, release_receive) = mpsc::channel();
         let release_receive = std::sync::Mutex::new(release_receive);
@@ -184,8 +176,6 @@ fn index_backfill_keeps_rows_stable_until_registration() {
             writer.join().expect("writer thread").expect("insert");
             published_early
         });
-        // This content check also detects the old missed-backfill bug if the
-        // scheduler did not run the writer during the bounded blocking probe.
         for id in 0..batch_size {
             assert_eq!(
                 runtime
@@ -207,12 +197,8 @@ fn index_backfill_keeps_rows_stable_until_registration() {
 #[test]
 fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
     let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE topology_records (record_key INT)")
-        .expect("table");
-    runtime
-        .execute_query("CREATE TABLE other_records (record_key INT)")
-        .expect("other table");
+    runtime.exec("CREATE TABLE topology_records (record_key INT)");
+    runtime.exec("CREATE TABLE other_records (record_key INT)");
     let (admitted_send, admitted_receive) = mpsc::channel();
     let (release_send, release_receive) = mpsc::channel();
     let release_receive = std::sync::Mutex::new(release_receive);
@@ -233,14 +219,11 @@ fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
         admitted_receive
             .recv_timeout(Duration::from_secs(10))
             .expect("writer paused");
-        // Both operations must complete while the first writer remains paused.
         MutationEngine::new(&runtime)
             .with_suppress_events()
             .apply("topology_records".to_string(), vec![row(2)])
             .expect("parallel row writer");
-        runtime
-            .execute_query("CREATE INDEX other_lookup ON other_records (record_key) USING HASH")
-            .expect("independent collection DDL");
+        runtime.exec("CREATE INDEX other_lookup ON other_records (record_key) USING HASH");
         release_send.send(()).expect("release first writer");
         first.join().expect("first thread").expect("first insert");
     });
@@ -260,9 +243,7 @@ fn admitted_writer_allows_other_row_writers_and_unrelated_ddl() {
 fn concurrent_first_id_inserts_share_one_complete_automatic_index() {
     for batch_size in [1, 3] {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE topology_records (id INT)")
-            .expect("table");
+        runtime.exec("CREATE TABLE topology_records (id INT)");
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for worker in 0..8 {
@@ -310,9 +291,7 @@ fn denied_admission_releases_topology_for_ddl_and_retry() {
         crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024),
     )
     .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE topology_records (id INT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE topology_records (id INT)");
     runtime.refresh_memory_accounting();
     let remaining =
         runtime.memory_budget().resolved_bytes - runtime.memory_accounting().total_used_bytes();
@@ -338,21 +317,15 @@ fn denied_admission_releases_topology_for_ddl_and_retry() {
         .list_indices("topology_records")
         .is_empty());
     drop(reservation);
-    runtime
-        .execute_query("CREATE INDEX record_lookup ON topology_records (id) USING HASH")
-        .expect("DDL after rejected admission");
-    runtime
-        .execute_query("INSERT INTO topology_records (id) VALUES (1)")
-        .expect("retry");
+    runtime.exec("CREATE INDEX record_lookup ON topology_records (id) USING HASH");
+    runtime.exec("INSERT INTO topology_records (id) VALUES (1)");
 }
 
 #[test]
 fn newly_published_unique_index_serializes_waiting_writers_before_storage() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE topology_records (record_key INT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE topology_records (record_key INT)");
     let (snapshot_send, snapshot_receive) = mpsc::channel();
     let (build_release_send, build_release_receive) = mpsc::channel();
     let build_release_receive = std::sync::Mutex::new(build_release_receive);
@@ -407,7 +380,6 @@ fn newly_published_unique_index_serializes_waiting_writers_before_storage() {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("writers attempting");
         }
-        // None may reach admission while the unique descriptor is unpublished.
         let admitted_before_publication = admitted_receive
             .recv_timeout(Duration::from_millis(100))
             .is_ok();

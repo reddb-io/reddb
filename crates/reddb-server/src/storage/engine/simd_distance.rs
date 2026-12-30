@@ -1,42 +1,15 @@
-//! SIMD-Optimized Distance Functions
-//!
-//! Provides hardware-accelerated distance computations using x86_64 (SSE/AVX/FMA)
-//! and AArch64 (NEON) SIMD intrinsics, plus 4-way cache-tiled batched kernels
-//! that share query loads across four candidates while preserving bit-exact
-//! per-candidate reduction order. Falls back to scalar implementation when SIMD
-//! is not available.
-//!
-//! # Supported Instructions
-//!
-//! - **SSE**: 128-bit vectors, 4 f32 operations in parallel (x86_64)
-//! - **AVX**: 256-bit vectors, 8 f32 operations in parallel (x86_64)
-//! - **FMA**: Fused multiply-add for better precision and performance (x86_64)
-//! - **NEON**: 128-bit vectors, 4 f32 FMA operations in parallel (aarch64)
-//!
-//! # Runtime Detection
-//!
-//! Uses `is_x86_feature_detected!` on x86_64 and base-ISA NEON on aarch64 to
-//! select the best available implementation at runtime.
-
 use super::distance::DistanceMetric;
 
-/// SIMD capability level detected at runtime
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimdLevel {
-    /// No SIMD available, use scalar
     Scalar,
-    /// SSE 128-bit SIMD (4 x f32)
     Sse,
-    /// AVX 256-bit SIMD (8 x f32)
     Avx,
-    /// AVX with FMA (fused multiply-add)
     AvxFma,
-    /// AArch64 NEON 128-bit SIMD (4 x f32 FMA)
     Neon,
 }
 
 impl SimdLevel {
-    /// Detect the best available SIMD level at runtime
     #[inline]
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
@@ -60,8 +33,6 @@ impl SimdLevel {
             SimdLevel::Scalar
         }
     }
-
-    /// Stable lowercase identifier for capabilities & Prometheus `/metrics`.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -74,20 +45,13 @@ impl SimdLevel {
     }
 }
 
-/// Global SIMD level (detected once at first use)
 static SIMD_LEVEL: std::sync::OnceLock<SimdLevel> = std::sync::OnceLock::new();
 
-/// Get the detected SIMD level
 #[inline]
 pub fn simd_level() -> SimdLevel {
     *SIMD_LEVEL.get_or_init(SimdLevel::detect)
 }
 
-// ============================================================================
-// L2 Squared Distance
-// ============================================================================
-
-/// Compute L2 squared distance using the best available SIMD
 #[inline]
 pub fn l2_squared_simd(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
@@ -105,7 +69,6 @@ pub fn l2_squared_simd(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-/// Scalar fallback for L2 squared distance
 #[inline]
 fn l2_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut sum = 0.0f32;
@@ -122,9 +85,7 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let len = a.len();
-    let mut sum = _mm_setzero_ps(); // 4 x f32 = 0.0
-
-    // Process 4 elements at a time
+    let mut sum = _mm_setzero_ps();
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -134,11 +95,7 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
         let sq = _mm_mul_ps(diff, diff);
         sum = _mm_add_ps(sum, sq);
     }
-
-    // Horizontal sum of the 4 lanes
     let mut result = horizontal_sum_sse(sum);
-
-    // Handle remaining elements
     for i in (chunks * 4)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -152,13 +109,10 @@ unsafe fn l2_squared_sse(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 unsafe fn horizontal_sum_sse(v: std::arch::x86_64::__m128) -> f32 {
     use std::arch::x86_64::*;
-
-    // v = [a, b, c, d]
-    // Duplicate odd lanes using SSE. MOVSHDUP would require SSE3.
-    let shuf = _mm_shuffle_ps::<0b11_11_01_01>(v, v); // [b, b, d, d]
-    let sums = _mm_add_ps(v, shuf); // [a+b, b+b, c+d, d+d]
-    let shuf2 = _mm_movehl_ps(sums, sums); // [c+d, d+d, c+d, d+d]
-    let sums2 = _mm_add_ss(sums, shuf2); // [a+b+c+d, ...]
+    let shuf = _mm_shuffle_ps::<0b11_11_01_01>(v, v);
+    let sums = _mm_add_ps(v, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    let sums2 = _mm_add_ss(sums, shuf2);
     _mm_cvtss_f32(sums2)
 }
 
@@ -168,9 +122,7 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
 
     let len = a.len();
-    let mut sum = _mm256_setzero_ps(); // 8 x f32 = 0.0
-
-    // Process 8 elements at a time
+    let mut sum = _mm256_setzero_ps();
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -180,11 +132,7 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
         let sq = _mm256_mul_ps(diff, diff);
         sum = _mm256_add_ps(sum, sq);
     }
-
-    // Horizontal sum of the 8 lanes
     let mut result = horizontal_sum_avx(sum);
-
-    // Handle remaining elements (up to 7)
     for i in (chunks * 8)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -198,13 +146,9 @@ unsafe fn l2_squared_avx(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 unsafe fn horizontal_sum_avx(v: std::arch::x86_64::__m256) -> f32 {
     use std::arch::x86_64::*;
-
-    // Extract high and low 128-bit halves and add them
     let high = _mm256_extractf128_ps(v, 1);
     let low = _mm256_castps256_ps128(v);
     let sum128 = _mm_add_ps(high, low);
-
-    // Now do SSE horizontal sum
     horizontal_sum_sse(sum128)
 }
 
@@ -215,21 +159,15 @@ unsafe fn l2_squared_avx_fma(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
-    // Process 8 elements at a time using FMA
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
         let va = _mm256_loadu_ps(a.as_ptr().add(idx));
         let vb = _mm256_loadu_ps(b.as_ptr().add(idx));
         let diff = _mm256_sub_ps(va, vb);
-        // FMA: sum = diff * diff + sum (fused, more accurate)
         sum = _mm256_fmadd_ps(diff, diff, sum);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
-    // Handle remaining elements
     for i in (chunks * 8)..len {
         let d = a[i] - b[i];
         result += d * d;
@@ -261,11 +199,6 @@ unsafe fn l2_squared_neon(a: &[f32], b: &[f32]) -> f32 {
     result
 }
 
-// ============================================================================
-// Dot Product
-// ============================================================================
-
-/// Compute dot product using the best available SIMD
 #[inline]
 pub fn dot_product_simd(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
@@ -299,7 +232,6 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm_setzero_ps();
-
     let chunks = len / 4;
     for i in 0..chunks {
         let idx = i * 4;
@@ -308,9 +240,7 @@ unsafe fn dot_product_sse(a: &[f32], b: &[f32]) -> f32 {
         let prod = _mm_mul_ps(va, vb);
         sum = _mm_add_ps(sum, prod);
     }
-
     let mut result = horizontal_sum_sse(sum);
-
     for i in (chunks * 4)..len {
         result += a[i] * b[i];
     }
@@ -325,7 +255,6 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
@@ -334,9 +263,7 @@ unsafe fn dot_product_avx(a: &[f32], b: &[f32]) -> f32 {
         let prod = _mm256_mul_ps(va, vb);
         sum = _mm256_add_ps(sum, prod);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
@@ -351,18 +278,14 @@ unsafe fn dot_product_avx_fma(a: &[f32], b: &[f32]) -> f32 {
 
     let len = a.len();
     let mut sum = _mm256_setzero_ps();
-
     let chunks = len / 8;
     for i in 0..chunks {
         let idx = i * 8;
         let va = _mm256_loadu_ps(a.as_ptr().add(idx));
         let vb = _mm256_loadu_ps(b.as_ptr().add(idx));
-        // FMA: sum = va * vb + sum
         sum = _mm256_fmadd_ps(va, vb, sum);
     }
-
     let mut result = horizontal_sum_avx(sum);
-
     for i in (chunks * 8)..len {
         result += a[i] * b[i];
     }
@@ -391,21 +314,11 @@ unsafe fn dot_product_neon(a: &[f32], b: &[f32]) -> f32 {
     result
 }
 
-// ============================================================================
-// L2 Norm (magnitude)
-// ============================================================================
-
-/// Compute L2 norm using the best available SIMD
 #[inline]
 pub fn l2_norm_simd(v: &[f32]) -> f32 {
     dot_product_simd(v, v).sqrt()
 }
 
-// ============================================================================
-// Cosine Distance
-// ============================================================================
-
-/// Compute cosine distance using SIMD
 #[inline]
 pub fn cosine_distance_simd(a: &[f32], b: &[f32]) -> f32 {
     let dot = dot_product_simd(a, b);
@@ -422,7 +335,6 @@ fn cosine_from_parts(dot: f32, norm_a: f32, norm_b: f32) -> f32 {
     1.0 - similarity
 }
 
-/// A single query reused across a scan or all layers of an HNSW traversal.
 pub(crate) struct PreparedQuery<'a> {
     vector: &'a [f32],
     metric: DistanceMetric,
@@ -441,7 +353,6 @@ impl<'a> PreparedQuery<'a> {
             norm,
         }
     }
-
     #[inline]
     pub(crate) fn distance(&self, target: &[f32]) -> f32 {
         match self.metric {
@@ -458,13 +369,6 @@ impl<'a> PreparedQuery<'a> {
             }
         }
     }
-
-    /// Cache-tiled 4-way batched distance evaluation.
-    ///
-    /// Loads each query vector chunk once and computes 4 independent candidate
-    /// accumulators in lockstep, eliminating 4-cycle FMA dependency stalls and
-    /// cutting query L1 loads by 4× while keeping each candidate's exact SIMD
-    /// lane reduction order bit-identical to [`Self::distance`].
     #[inline]
     pub(crate) fn score_tile4(&self, targets: [&[f32]; 4]) -> [f32; 4] {
         for target in targets {
@@ -476,8 +380,6 @@ impl<'a> PreparedQuery<'a> {
         }
         #[cfg(target_arch = "x86_64")]
         if simd_level() == SimdLevel::AvxFma {
-            // SAFETY: runtime dispatch checked both AVX and FMA, and all 4
-            // target lengths were asserted equal to `self.vector.len()`.
             return unsafe {
                 match self.metric {
                     DistanceMetric::L2 => tile4_l2_squared_avx_fma(self.vector, targets),
@@ -496,7 +398,6 @@ impl<'a> PreparedQuery<'a> {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // SAFETY: NEON is mandatory on AArch64 and target lengths matched above.
             return unsafe {
                 match self.metric {
                     DistanceMetric::L2 => tile4_l2_squared_neon(self.vector, targets),
@@ -573,8 +474,6 @@ impl<'a> PreparedQuery<'a> {
         targets.map(|(id, v)| (id, self.distance(v))).collect()
     }
 
-    // Each lane owns one candidate. Splitting a single dot product across lanes
-    // would reorder the additions and can change the ranking of near ties.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     fn cosine_four(&self, targets: [&[f32]; 4]) -> [f32; 4] {
         use std::arch::wasm32::*;
@@ -612,15 +511,12 @@ impl<'a> PreparedQuery<'a> {
 fn dot_and_squared_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]
     match simd_level() {
-        // SAFETY: the runtime dispatch checks both AVX and FMA.
         SimdLevel::AvxFma => return unsafe { dot_and_squared_norm_avx_fma(a, b) },
-        // Preserve the existing reduction order on older CPUs.
         SimdLevel::Sse | SimdLevel::Avx => return (dot_product_simd(a, b), dot_product_simd(b, b)),
         SimdLevel::Scalar | SimdLevel::Neon => {}
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on AArch64.
         return unsafe { dot_and_squared_norm_neon(a, b) };
     }
 
@@ -639,14 +535,11 @@ fn dot_and_squared_norm(a: &[f32], b: &[f32]) -> (f32, f32) {
 #[target_feature(enable = "avx,fma")]
 unsafe fn dot_and_squared_norm_avx_fma(a: &[f32], b: &[f32]) -> (f32, f32) {
     use std::arch::x86_64::*;
-
-    // Keep the lane order, FMA and scalar tail of each original dot product.
     let (a_blocks, a_tail) = a.as_chunks::<8>();
     let (b_blocks, b_tail) = b.as_chunks::<8>();
     let mut ab = _mm256_setzero_ps();
     let mut bb = _mm256_setzero_ps();
     for (x, y) in a_blocks.iter().zip(b_blocks) {
-        // SAFETY: each block contains exactly eight f32 values. Loads are unaligned.
         let x = _mm256_loadu_ps(x.as_ptr());
         let y = _mm256_loadu_ps(y.as_ptr());
         ab = _mm256_fmadd_ps(x, y, ab);
@@ -989,17 +882,11 @@ unsafe fn tile4_dot_and_norm_sq_neon(q: &[f32], t: [&[f32]; 4]) -> ([f32; 4], [f
     (dots, norms_sq)
 }
 
-/// Compute inner product distance using SIMD
 #[inline]
 pub fn inner_product_distance_simd(a: &[f32], b: &[f32]) -> f32 {
     -dot_product_simd(a, b)
 }
 
-// ============================================================================
-// Unified Distance Function
-// ============================================================================
-
-/// Compute distance using SIMD with the specified metric
 #[inline]
 pub fn distance_simd(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
     match metric {
@@ -1009,12 +896,6 @@ pub fn distance_simd(a: &[f32], b: &[f32], metric: DistanceMetric) -> f32 {
     }
 }
 
-// ============================================================================
-// Batch Operations (for processing multiple vectors efficiently)
-// ============================================================================
-
-/// Compute distances from a query vector to multiple target vectors
-/// Returns (index, distance) pairs sorted by distance
 pub fn batch_distances(
     query: &[f32],
     targets: &[Vec<f32>],
@@ -1023,8 +904,6 @@ pub fn batch_distances(
 ) -> Vec<(usize, f32)> {
     let query = PreparedQuery::new(query, metric);
     let mut results = query.score_candidates(targets.iter().map(Vec::as_slice).enumerate());
-
-    // Partial sort for top-k (more efficient than full sort)
     if top_k < results.len() {
         results.select_nth_unstable_by(top_k, |a, b| {
             a.1.partial_cmp(&b.1)
@@ -1042,10 +921,6 @@ pub fn batch_distances(
     results
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1054,7 +929,6 @@ mod tests {
     fn test_simd_level_detection() {
         let level = simd_level();
         println!("Detected SIMD level: {:?}", level);
-        // Should detect at least scalar on any platform
         assert!(matches!(
             level,
             SimdLevel::Scalar
@@ -1136,7 +1010,7 @@ mod tests {
         let a = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let b = vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
         let result = dot_product_simd(&a, &b);
-        assert!((result - 36.0).abs() < 1e-6); // 1+2+3+4+5+6+7+8 = 36
+        assert!((result - 36.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1148,7 +1022,7 @@ mod tests {
         let scalar_result = dot_product_scalar(&a, &b);
 
         assert!(
-            (simd_result - scalar_result).abs() < 1.0, // Larger tolerance for accumulated FP
+            (simd_result - scalar_result).abs() < 1.0,
             "SIMD: {}, Scalar: {}",
             simd_result,
             scalar_result
@@ -1222,31 +1096,29 @@ mod tests {
     fn test_batch_distances() {
         let query = vec![0.0, 0.0, 0.0, 0.0];
         let targets = vec![
-            vec![1.0, 0.0, 0.0, 0.0], // distance = 1.0
-            vec![2.0, 0.0, 0.0, 0.0], // distance = 4.0
-            vec![0.5, 0.0, 0.0, 0.0], // distance = 0.25
+            vec![1.0, 0.0, 0.0, 0.0],
+            vec![2.0, 0.0, 0.0, 0.0],
+            vec![0.5, 0.0, 0.0, 0.0],
         ];
 
         let results = batch_distances(&query, &targets, DistanceMetric::L2, 2);
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].0, 2); // Closest is index 2 (distance 0.25)
-        assert_eq!(results[1].0, 0); // Second is index 0 (distance 1.0)
+        assert_eq!(results[0].0, 2);
+        assert_eq!(results[1].0, 0);
     }
 
     #[test]
     fn test_odd_length_vectors() {
-        // Test vectors that don't align to SIMD width
-        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0]; // 5 elements
+        let a = vec![1.0, 2.0, 3.0, 4.0, 5.0];
         let b = vec![5.0, 4.0, 3.0, 2.0, 1.0];
 
         let simd_result = l2_squared_simd(&a, &b);
-        let expected = 16.0 + 4.0 + 0.0 + 4.0 + 16.0; // = 40.0
+        let expected = 16.0 + 4.0 + 0.0 + 4.0 + 16.0;
         assert!((simd_result - expected).abs() < 1e-6);
     }
 
     #[test]
     fn test_large_vectors() {
-        // Test with large vectors (1536 dimensions like text-embedding-3-large)
         let a: Vec<f32> = (0..1536).map(|i| (i as f32).sin()).collect();
         let b: Vec<f32> = (0..1536).map(|i| (i as f32).cos()).collect();
 

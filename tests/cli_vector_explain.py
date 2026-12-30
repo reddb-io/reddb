@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import unittest
 
-
 class VectorExplain(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="reddb-vector-explain-")
@@ -29,7 +28,6 @@ class VectorExplain(unittest.TestCase):
         return json.loads(result.stdout)["data"]
 
     def test_filtered_turbo_execution_reports_observed_work(self):
-        # Search defaults to MODE EXACT; the turbo route is opt-in.
         sql = ("VECTOR SEARCH places SIMILAR TO [1.0,0.0] WHERE category = 'yes' "
                "MODE APPROXIMATE LIMIT 1")
         result = self.query("EXPLAIN ANALYZE " + sql)
@@ -51,7 +49,6 @@ class VectorExplain(unittest.TestCase):
         self.assertEqual(row["metadata_rejected"], 3)
         self.assertEqual(row["exact_distance_evaluations"], 0)
         self.assertEqual(row["actual_rows"], 0)
-
 
 if __name__ == "__main__":
     unittest.main()

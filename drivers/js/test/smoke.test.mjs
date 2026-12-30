@@ -1,13 +1,3 @@
-/**
- * Smoke test for the JS driver against a locally built `red` binary.
- *
- * Run: node test/smoke.test.mjs
- *
- * Picks the binary up from REDDB_BINARY_PATH or ../../target/debug/red
- * (relative to drivers/js), so this works in CI and on dev machines
- * after `cargo build`.
- */
-
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -53,10 +43,6 @@ function assertEqual(actual, expected, msg) {
 console.log(`reddb JS driver smoke test (binary: ${BINARY})`)
 console.log(`runtime: ${detectRuntime()}`)
 
-// -----------------------------------------------------------------------
-// uriToArgs unit tests (don't need the binary at all)
-// -----------------------------------------------------------------------
-
 await test('uriToArgs memory://', async () => {
   const args = uriToArgs('memory://')
   assert(JSON.stringify(args) === JSON.stringify(['rpc', '--stdio', '--memory']), `got ${args}`)
@@ -88,10 +74,6 @@ await test('uriToArgs unknown scheme throws', async () => {
     assert(err instanceof RedDBError, 'expected RedDBError')
   }
 })
-
-// -----------------------------------------------------------------------
-// Real binary tests
-// -----------------------------------------------------------------------
 
 await test('connect memory:// then version()', async () => {
   const db = await connect('memory://', { binary: BINARY })
@@ -323,16 +305,13 @@ await test('parameterized query: $N int + text + null bindings', async () => {
   await db.insert('u', { id: 1, name: 'Alice', nickname: 'al' })
   await db.insert('u', { id: 2, name: 'Bob', nickname: 'bo' })
 
-  // int + text
   const r1 = await db.query('SELECT * FROM u WHERE id = $1 AND name = $2', 1, 'Alice')
   assertEqual(r1.rows.length, 1, 'one row matches')
   assertEqual(r1.rows[0].name, 'Alice', 'name match')
 
-  // null binding
   const r2 = await db.query('SELECT * FROM u WHERE name = $1', [null])
   assertEqual(r2.rows.length, 0, 'no rows for null name')
 
-  // legacy single-arg form still works
   const r3 = await db.query('SELECT * FROM u')
   assertEqual(r3.rows.length, 2, 'legacy two rows')
 
@@ -391,7 +370,6 @@ await test('parameterized query: arity mismatch rejects with INVALID_PARAMS', as
 
 await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () => {
   const db = await connect('memory://', { binary: BINARY })
-  // Seed a tiny vector collection.
   await db.query(
     "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'gateway')",
   )
@@ -399,7 +377,6 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
     "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'database')",
   )
 
-  // number[] form.
   const r1 = await db.query(
     'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1',
     [[1.0, 0.0]],
@@ -407,7 +384,6 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
   assertEqual(r1.rows.length, 1, 'one row')
   assertEqual(r1.rows[0].score, 1, 'closest vector scores exactly')
 
-  // Float32Array form — driver coerces to plain array on the wire.
   const r2 = await db.query(
     'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1',
     [new Float32Array([0.0, 1.0])],
@@ -415,7 +391,6 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
   assertEqual(r2.rows.length, 1, 'one row')
   assertEqual(r2.rows[0].score, 1, 'closest vector scores exactly')
 
-  // Type mismatch rejects.
   try {
     await db.query('SEARCH SIMILAR $1 COLLECTION embeddings', [42])
     throw new Error('expected reject')
@@ -429,7 +404,6 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
 
 await test('parameterized INSERT VALUES with vector param (#355)', async () => {
   const db = await connect('memory://', { binary: BINARY })
-  // INSERT with vector + text params, then verify SEARCH finds it.
   const vec = [0.7, 0.7]
   const inserted = await db.query(
     'INSERT INTO embeddings VECTOR (dense, content) VALUES ($1, $2)',
@@ -493,7 +467,6 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
     assertEqual(metered.reasoning.max_plan_steps, 1, 'LOW caps the plan at one step')
     assertEqual(metered.reasoning.executed_steps, 1, 'one final query')
     assertEqual(metered.budget_usd, 0.01, 'per-turn USD limit')
-    // Default pricing is $1 per million tokens for both planning (7) and synthesis (14).
     assertEqual(metered.budget_used_usd, 0.000021, 'combined estimated spend')
   } finally {
     if (db) await db.close()
@@ -526,7 +499,6 @@ await test('pipelined calls keep order', async () => {
 await test('close() lets the binary exit', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.close()
-  // second close is a no-op
   await db.close()
 })
 
@@ -577,7 +549,6 @@ function startAskProvider() {
       return
     }
     if (req.method === 'POST' && req.url === '/v1/chat/completions') {
-      // The planner asks for a read-only query before synthesis requests the cited answer.
       if (!planned) {
         planned = true
         const content = JSON.stringify({ intent: 'factual', query: 'SELECT notes FROM travel WHERE id = 1' })
@@ -621,6 +592,5 @@ function startAskProvider() {
 
 async function drain(req) {
   for await (const _chunk of req) {
-    // consume the request body so the client can reuse the connection
   }
 }

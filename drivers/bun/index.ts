@@ -1,9 +1,3 @@
-/**
- * RedDB Wire Protocol Client for Bun.
- *
- * Uses Bun's native TCP socket and speaks the RedWire v1 frame protocol.
- */
-
 import {
   RoutingClient,
   resolveRoutingOptions,
@@ -179,7 +173,6 @@ export class RedDBConnection {
     let header = first
     let offset = this.chunkOffset
     if (first.length - offset < 5) {
-      // Only length and kind are needed; the rest of the 16-byte header is discarded later.
       header = Buffer.allocUnsafe(5)
       let written = 0
       for (let index = this.chunkIndex; written < header.length; index++) {
@@ -275,7 +268,6 @@ export class RedDBConnection {
     return (this.serverFeatures & FEATURE_PARAMS) === FEATURE_PARAMS
   }
 
-  /** Rich queue helpers, including managed async consumers. */
   queue(): QueueClient
   queue(name: string): ScopedQueueClient
   queue(name?: string): QueueClient | ScopedQueueClient {
@@ -383,8 +375,6 @@ export class RedDBConnection {
         'server did not advertise FEATURE_PARAMS; upgrade the server',
       )
     }
-    // Legacy Query returns a summary only. Capable servers return rows via
-    // QueryWithParams even when the parameter vector is empty.
     const resp = await this._send(
       fullResult ? MSG_QUERY_WITH_PARAMS : MSG_QUERY,
       fullResult
@@ -444,11 +434,6 @@ export class RedDBConnection {
   }
 }
 
-/**
- * True if a parameter asks for TLS: `proto=` with a TLS transport, `tls=true|1`, or
- * `sslmode=` except `disable`. TLS always checks the certificate and the host name.
- * An unknown value is an error.
- */
 function tlsParams(params: URLSearchParams): boolean {
   const asks = (name: string, yes: string[], no: string[]) => {
     const value = params.get(name)?.toLowerCase()
@@ -462,10 +447,6 @@ function tlsParams(params: URLSearchParams): boolean {
   return proto || tls || sslmode
 }
 
-/**
- * Keeps what the socket does not take yet. Bun drops writes made before the TLS
- * handshake has ended, and takes only a part when its buffer is full.
- */
 class SendQueue {
   private socket: any
   private waiting: Buffer[] = []
@@ -504,7 +485,6 @@ function parseBunTarget(addr: string, defaultProtocol: 'red' | 'reds') {
   return { hostPort, params: uri.searchParams, token, secure }
 }
 
-/** Connect to `host:port` or a URI. A `reds://` URI uses TLS, like `connectTls`. */
 export async function connect(addr: string, opts: ConnectTlsOptions = {}): Promise<RedDBConnection> {
   const { hostPort, params, token, secure } = parseBunTarget(addr, 'red')
   if (secure) return connectTls(addr, opts)
@@ -519,11 +499,6 @@ export async function connect(addr: string, opts: ConnectTlsOptions = {}): Promi
   return RedDBConnection.routed(hostPort, initial, undefined, effectiveToken, resolved)
 }
 
-/**
- * Connect via TLS-encrypted wire protocol.
- * @param addr - Host:port (e.g. "127.0.0.1:55555")
- * @param opts - TLS and routing options
- */
 export async function connectTls(
   addr: string,
   opts: ConnectTlsOptions = {},
@@ -742,11 +717,6 @@ function jsonOf(bytes: Buffer): any {
 
 const DECIMAL_DIGITS = /^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/
 
-/**
- * The numbers that the server writes as an object of one text, because a JSON
- * number can't hold them. It does so only when it has to: `{"$int":"5"}` is a
- * document of the user. A decimal comes as its digits.
- */
 function withExactNumbers(value: any): any {
   if (Array.isArray(value)) return value.map(withExactNumbers)
   if (value === null || typeof value !== 'object') return value

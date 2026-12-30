@@ -1,8 +1,3 @@
-/**
- * @reddb-io/client — TypeScript definitions for the thin remote-only
- * RedDB driver. Hand-written, kept in sync with src/index.js.
- */
-
 import type { Readable, Writable, Transform } from 'node:stream'
 
 export type AuthOptions =
@@ -22,21 +17,13 @@ export type ConnectionMode = 'read-write' | 'read-only'
 export type RoutingMode = 'auto' | 'direct' | 'single-endpoint'
 
 export interface ConnectOptions {
-  /** WebSocket constructor for runtimes without a global WebSocket. */
   WebSocketImpl?: new (url: string, protocols?: string | string[]) => object
-  /** Authentication credentials for remote transports. */
   auth?: AuthOptions
-  /** Use TLS, also when the address has no TLS scheme. An object sets the certificates. */
   tls?: TlsOptions | true
-  /** Connection access mode (`'read-only'` defaults `allowPrimaryFallback` to `false`). */
   mode?: ConnectionMode
-  /** Topology routing mode (`'auto'`, `'direct'`, or `'single-endpoint'`). */
   routing?: RoutingMode
-  /** Maximum acceptable replica lag in milliseconds for bounded-staleness reads. */
   maxLagMs?: number
-  /** Allow read-only connections to fall back to the primary when no replica is eligible. */
   allowPrimaryFallback?: boolean
-  /** Optional HTTP(S) seed URL for sharded `/cluster/topology` discovery. */
   clusterHttpSeed?: string
 }
 
@@ -45,11 +32,8 @@ export interface QueryResult {
   affected: number
   columns: string[]
   rows: Array<Record<string, unknown>>
-  /** Present when the server reports it. */
   ok?: boolean
-  /** Causal-consistency token returned by a write; pass it to a later read. */
   bookmark?: string
-  /** Execution statistics, when the server reports them. */
   stats?: Record<string, unknown>
 }
 
@@ -102,20 +86,10 @@ export class RedDBError extends Error {
   readonly name: 'RedDBError' | 'EmbeddedNotSupported'
   readonly code: string
   readonly data: unknown
-  /** HTTP status of a failed `login()` (e.g. `401`, `429`). */
   readonly status?: number
-  /**
-   * Set when `login()` was rate limited (`code: 'AUTH_LOGIN_RATE_LIMITED'`,
-   * `status: 429`): milliseconds to wait before logging in again, from the
-   * `Retry-After` header (clamped to 1 s..300 s, 5 s when absent).
-   */
   readonly retryAfterMs?: number
   constructor(code: string, message: string, data?: unknown)
 }
-
-// ---------------------------------------------------------------------------
-// Cache API
-// ---------------------------------------------------------------------------
 
 export interface CachePutOptions {
   ttl_ms?: number
@@ -214,7 +188,6 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
-  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
   incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
@@ -266,18 +239,11 @@ export class QueueClient {
   peek(queue: string, count?: number): Promise<unknown[]>
   len(queue: string): Promise<number>
   purge(queue: string): Promise<QueryResult>
-  /**
-   * Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-   * until a message is available, the wait budget elapses, or the
-   * server cancels. Timeout returns an empty array — same shape as
-   * an empty pop, never throws. `waitMs` is required.
-   */
   readWait(
     queue: string,
     consumer: string,
     options: { waitMs: number; group?: string; count?: number },
   ): Promise<unknown[]>
-  /** Like readWait(), but preserves delivery_id and the complete delivery metadata. */
   readWaitEntries<T = unknown>(
     queue: string,
     consumer: string,
@@ -305,7 +271,6 @@ export class ScopedQueueClient {
   ): Promise<Array<QueueWaitEntry<T>>>
   ack(deliveryId: string | number): Promise<QueryResult>
   nack(deliveryId: string | number, options?: { delay?: string }): Promise<QueryResult>
-  /** Refreshes the delivery visibility deadline using the queue's current lock policy. */
   extend(deliveryId: string | number): Promise<QueryResult>
   consumer<T = unknown>(options: QueueConsumerOptions<T>): QueueConsumer<T>
 }
@@ -331,7 +296,6 @@ export interface QueueConsumerOptions<T = unknown> {
   concurrency?: number
   receiveBackoff?: QueueReceiveBackoffOptions
   leaseHeartbeatMs?: number
-  /** Cooperative timeout: aborts `context.signal`, then waits for the handler to settle before NACK. */
   handlerTimeoutMs?: number
   handleMessage(message: QueueWaitEntry<T>, context: QueueConsumerContext): void | Promise<void>
   onError?(error: unknown, message: QueueWaitEntry<T> | null): void | Promise<void>
@@ -352,7 +316,6 @@ export class QueueConsumer<T = unknown> {
   readonly status: QueueConsumerStatus
   start(): this
   stop(): Promise<void>
-  /** Request graceful stop without awaiting completion; safe inside the handler. */
   requestStop(): this
   pause(): this
   resume(): this
@@ -368,10 +331,6 @@ export interface QueueWaitEntry<T = unknown> {
   [key: string]: unknown
 }
 
-/**
- * Caller-typed SELECT builder. RedDB does not infer `T`; provide it
- * explicitly with `db.from<T>('collection')`.
- */
 export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string, unknown>> {
   select(): TypedQueryBuilder<T>
   select(column: '*'): TypedQueryBuilder<T>
@@ -381,10 +340,6 @@ export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string
   where(condition: string, ...params: QueryParam[]): TypedQueryBuilder<T>
   run(): Promise<T[]>
 }
-
-// ---------------------------------------------------------------------------
-// Streaming API (PRD #759 / S11)
-// ---------------------------------------------------------------------------
 
 export type Row = Record<string, unknown>
 
@@ -413,58 +368,30 @@ export interface StreamEndEnvelope {
 }
 
 export interface StreamOptions {
-  /** Abort the stream when this signal fires. */
   signal?: AbortSignal
-  /** Resume a prior stream from an opaque cursor token (HTTP only). */
   cursor?: string
 }
 
 export interface InputStreamOptions {
   signal?: AbortSignal
-  /** Ingest column set; inferred from the first row's keys when omitted. */
   columns?: string[]
 }
 
-/**
- * A streaming read. A Node `Readable` in object mode that also conforms
- * to `AsyncIterable<Row>` — `for await (const row of stream)` yields rows
- * as they arrive. `'descriptor'` / `'cursor'` events fire when the
- * transport surfaces them.
- */
 export class RowReadable extends Readable implements AsyncIterable<Row> {
-  /** Schema descriptor (HTTP NDJSON) once seen, else null. */
   readonly descriptor: StreamDescriptor | null
-  /** Resumable cursor control frame once seen, else null. */
   readonly cursor: StreamCursor | null
-  /** Terminal `end` envelope once the stream completes, else null. */
   readonly endInfo: StreamEndEnvelope | null
-  /** Terminate the stream; rejects pending iterations with a cancellation error. */
   cancel(reason?: string): Promise<void>
   [Symbol.asyncIterator](): AsyncGenerator<Row, undefined, void>
 }
 
-/**
- * A streaming write. A Node `Writable` in object mode; `end()` signals
- * end-of-stream and the server's terminal envelope resolves
- * `.completion()`.
- */
 export class RowWritable extends Writable {
-  /** Resolves with the server's terminal envelope; rejects on error/cancel. */
   completion(): Promise<StreamEndEnvelope>
-  /** Abandon the ingest; rejects `.completion()` with a cancellation error. */
   cancel(reason?: string): Promise<void>
 }
 
-/**
- * A `Transform` that splits an NDJSON byte stream into row objects, ready
- * to pipe into `table.inputStream()`.
- */
 export function splitNdjson(): Transform
 
-/**
- * A streaming-capable collection/table handle. `query()` is a one-shot
- * Promise; `stream()` / `inputStream()` are the streaming surfaces.
- */
 export class Collection {
   readonly name: string
   query(sql: string): Promise<QueryResult>
@@ -499,11 +426,6 @@ export class VaultClient {
   unseal(key: string, options?: { collection?: string }): Promise<QueryResult>
 }
 
-/**
- * Specialised error thrown when an embedded URI is passed to the
- * thin client. Always has `code === 'EmbeddedNotSupported'`. Use
- * `@reddb-io/sdk` instead for in-memory or file-backed engines.
- */
 export class EmbeddedNotSupported extends RedDBError {
   readonly name: 'EmbeddedNotSupported'
   readonly code: 'EmbeddedNotSupported'
@@ -513,7 +435,6 @@ export class EmbeddedNotSupported extends RedDBError {
 
 export const EMBEDDED_REJECTION_MESSAGE: string
 
-/** Returns true when `uri` selects the embedded engine. */
 export function isEmbeddedUri(uri: string): boolean
 
 export interface RedDBTransaction {
@@ -568,25 +489,11 @@ export class RedDB {
   ): Promise<T>
   exists(collection: string): Promise<boolean>
   list(): Promise<CollectionMeta[]>
-  /**
-   * Caller-typed collection handle. Supply `T`; the SDK does not
-   * generate or validate row types at runtime.
-   */
   from<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
   ): TypedQueryBuilder<T>
-  /** Streaming-capable handle for a collection/table (PRD #759 S11). */
   collection(name: string): Collection
-  /**
-   * Stream a read-only SELECT as a `Readable` / `AsyncIterable<Row>`.
-   * Uses RedWire when the connection is RedWire, HTTP NDJSON when it is
-   * HTTP — identical surface either way.
-   */
   stream(sql: string, opts?: StreamOptions): RowReadable
-  /**
-   * Open a streaming write into `target`; `.completion()` resolves with
-   * the server's terminal envelope.
-   */
   inputStream(target: string, opts?: InputStreamOptions): RowWritable
   get(collection: string, id: string | number): Promise<GetResult>
   delete(collection: string, id: string | number): Promise<DeleteResult>
@@ -602,27 +509,8 @@ export class RedDB {
   close(): Promise<void>
 }
 
-/**
- * Connect to a remote RedDB instance.
- *
- * Accepted URI schemes:
- *   - `red://host:port`        — RedWire TCP (default)
- *   - `reds://host:port`       — RedWire over TLS
- *   - `grpc://host:port`       — gRPC
- *   - `grpcs://host:port`      — gRPC over TLS
- *   - `http://host:port`       — HTTP JSON
- *   - `https://host:port`      — HTTPS JSON
- *
- * Embedded URIs (`memory://`, `memory:`, `file:///path`, `red:///`,
- * `red://:memory[:]`) throw `EmbeddedNotSupported`.
- */
 export function connect(uri: string, options?: ConnectOptions): Promise<RedDB>
 
-/**
- * Exchange username + password for a bearer token via /auth/login.
- * HTTP 429 throws `RedDBError` with `code: 'AUTH_LOGIN_RATE_LIMITED'`,
- * `status: 429` and `retryAfterMs`; do not log in again before it elapses.
- */
 export function login(
   loginUrl: string,
   credentials: { username: string; password: string },

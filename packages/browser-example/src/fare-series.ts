@@ -24,8 +24,6 @@ function centsFromMoney(value: unknown) {
 export async function migrateFareSeries(db: Database, collections: Set<unknown>) {
   const money = collections.has('flight_prices')
   if (!money && !collections.has('flight_fare_quotes')) return
-  // The ledger is separate from flight_sample_import so restoring a fare-only
-  // file never opts it in to installing the complete airport directory.
   if (collections.has('flight_fare_migrations')
     && (await db.query("SELECT name FROM flight_fare_migrations WHERE name = 'native-series-v1'")).rows.length) return
   const source = await db.query(money
@@ -40,8 +38,6 @@ export async function migrateFareSeries(db: Database, collections: Set<unknown>)
   })
   await db.query('CREATE TABLE IF NOT EXISTS flight_fare_migrations (name TEXT PRIMARY KEY)')
   await db.query('CREATE TIMESERIES IF NOT EXISTS fare_ticks')
-  // Model DDL and point writes can survive a rolled-back SQL transaction.
-  // Under the file's exclusive lock, a retry resumes past committed points.
   for (let offset = 0; offset < points.length; offset += 100) {
     const params: unknown[] = [], values = []
     for (const { route, cents, ns } of points.slice(offset, offset + 100)) {

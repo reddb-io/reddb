@@ -60,9 +60,6 @@ fn incremental_manifest_limits_reads_and_rejects_a_replaced_generation() {
         .unwrap();
     assert_eq!(candidate.segment_id, entry.segment_id);
     assert!(reader.contains_append_only_segment(&candidate).unwrap());
-
-    // Atomic publication replaces the file while the reader still pins the
-    // previous generation. The stale snapshot may never authorize deletion.
     manifest.create_collection("other").unwrap();
     assert!(!reader.is_current().unwrap());
     assert!(reader

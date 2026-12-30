@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -40,18 +41,6 @@ struct Sample {
     value: f64,
     #[prost(int64, tag = "2")]
     timestamp: i64,
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
 }
 
 fn uint(row: &reddb::storage::query::UnifiedRecord, field: &str) -> u64 {
@@ -201,8 +190,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
             .len(),
         1
     );
-
-    // Identical bytes under a different tenant are a different write.
     let (status, error) = send(&primary, "org_b");
     assert_eq!(status, 504, "{error}");
     assert!(error.contains("commit_uncertain"), "{error}");
@@ -210,8 +197,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
     assert!(second_lsn > original_lsn);
     primary.checkpoint().expect("checkpoint primary");
     drop(primary);
-
-    // A primary repeats the rules of its collections in the log when it starts.
     let primary = open_primary();
     let head = primary.primary_logical_head_lsn();
     let replica_path = support::temp_db_file("metrics-ack-replica");
@@ -242,7 +227,6 @@ fn prometheus_remote_write_retries_original_replica_commit() {
             .apply(&replica.db(), &record, ApplyMode::Replica)
             .expect("replica replay");
         if lsn >= original_lsn {
-            // Only acknowledge after the real replica apply path has persisted the writes.
             replica.checkpoint().expect("durable replica apply");
             primary
                 .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)

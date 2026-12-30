@@ -12,7 +12,6 @@ import (
 	"time"
 )
 
-// fakeServer mounts a tiny mux that pretends to be the RedDB HTTP surface.
 func fakeServer(t *testing.T) (*httptest.Server, *recorder) {
 	t.Helper()
 	rec := &recorder{}
@@ -249,7 +248,6 @@ func TestClient_ServerErrorEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Use parseEnvelope directly so we observe the error path.
 	resp, _ := c.do(context.Background(), http.MethodGet, "/error", nil)
 	_, perr := parseEnvelope(resp)
 	if perr == nil {
@@ -263,7 +261,7 @@ func TestClient_ServerErrorEnvelope(t *testing.T) {
 func TestClient_Raw500(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
-	_, err := c.Query(context.Background(), "ok") // exercise unrelated path
+	_, err := c.Query(context.Background(), "ok")
 	if err != nil {
 		t.Fatal(err)
 	}

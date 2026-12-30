@@ -1,5 +1,3 @@
-//! Fixed-width candidates for the prepared collection's physical key index.
-//! SHA-256 fingerprints are only candidates: readers verify the decoded key.
 use crate::{RdbFileError, RdbFileResult};
 use sha2::{Digest, Sha256};
 

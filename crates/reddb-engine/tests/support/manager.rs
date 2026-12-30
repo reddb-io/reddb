@@ -1,5 +1,3 @@
-//! Canonical collection lifecycle on native hosts and in dedicated browser Workers.
-//! No application SQL or durable transaction publication is supplied by these fixtures.
 use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
 use reddb_engine::storage::manager::{ManagerConfig, SegmentManager};
 use reddb_engine::storage::segment::{GraphEntityKind, SCAN_BATCH_SIZE};
@@ -402,8 +400,6 @@ fn restored_identity_keeps_cursor_boundary() {
             .project_key_entity("old-600", None, true, |_| ())
             .is_none());
     }
-    // An older sealed copy can be authoritative while the growing copy has
-    // already been deleted. Its rewrite needs the same restoration boundary.
     let manager = SegmentManager::new("keys");
     manager.insert(row(1, "sealed", 0, 0)).expect("original");
     manager.force_seal().expect("seal original");

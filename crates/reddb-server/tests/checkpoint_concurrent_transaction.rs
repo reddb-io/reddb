@@ -1,4 +1,6 @@
-//! Checkpoint publication must fence row mutations as well as commit visibility.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +21,7 @@ fn open(path: &Path) -> RedDBRuntime {
 }
 
 fn sql(runtime: &RedDBRuntime, query: &str) {
-    runtime.execute_query(query).expect("fixture SQL");
+    runtime.exec(query);
 }
 
 fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
@@ -62,8 +64,6 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
     runtime.checkpoint().expect("seed checkpoint");
     for table in 0..8 {
         sql(&runtime, &format!("UPDATE pad_{table} SET n=1"));
-        // Exercise full checkpoint serialization rather than the sparse WAL
-        // projection, whose work can finish without any page allocation.
         let store = runtime.db().store();
         let manager = store
             .get_collection(&format!("pad_{table}"))
@@ -90,9 +90,6 @@ fn checkpoint_child(path: &Path, explicit: bool, insert_batch: bool) {
             finished.store(true, Ordering::SeqCst);
         })
     };
-    // Allocation precedes the final flush, including reuse from the free list.
-    // File length alone misses reused pages and changes too late to establish
-    // that a transaction begins during checkpoint serialization.
     let deadline = Instant::now() + Duration::from_secs(30);
     while pager.page_count().expect("checkpoint progress") <= pages
         && pager
@@ -166,9 +163,7 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
     let expected = if explicit { "0" } else { "9" };
     for table in 0..16 {
         if insert_batch {
-            let result = restored
-                .execute_query(&format!("SELECT id,n FROM target_{table} ORDER BY id"))
-                .expect("recovered inserted rows");
+            let result = restored.exec(&format!("SELECT id,n FROM target_{table} ORDER BY id"));
             let expected = if explicit {
                 vec![(1, 0)]
             } else {
@@ -185,9 +180,7 @@ fn crash_case(name: &str, explicit: bool, insert_batch: bool) {
             }
             continue;
         }
-        let result = restored
-            .execute_query(&format!("SELECT n FROM target_{table} WHERE id=1"))
-            .expect("recovered row");
+        let result = restored.exec(&format!("SELECT n FROM target_{table} WHERE id=1"));
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),

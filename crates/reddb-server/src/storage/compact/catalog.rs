@@ -99,8 +99,6 @@ impl Catalog {
         for _ in 0..count {
             references.push(f::decode_native_paged_cross_ref(&data, &mut position)?);
         }
-        // Offline ownership has no reader pins. Retired generations and deferred
-        // frees are physical garbage, not MVCC versions in the current trees.
         let retired_roots = f::decode_native_paged_retired_trees(&data, &mut position)?;
         let deferred_pages = f::decode_native_paged_deferred_pages(&data, &mut position)?;
         let epoch = f::native_store::decode_native_paged_ownership_epoch(&data, &mut position)?;
@@ -174,8 +172,6 @@ impl Catalog {
         })
     }
 
-    /// Offline readers have no pins, but retired pages still need an explicit
-    /// ownership proof. Never treat arbitrary unclassified pages as garbage.
     pub fn claim_retired(&self, source: &Arc<Source>) -> Result<()> {
         for root in &self.retired_roots {
             let tree = source.tree(*root)?;
@@ -281,31 +277,24 @@ mod b99_tests {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open fresh V14 db");
             assert_eq!(rt.db().store().format_version(), f::STORE_VERSION_CURRENT);
 
-            rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)")
-                .expect("create table");
-            rt.execute_query(
+            rt.exec("CREATE TABLE items (id INT PRIMARY KEY, label TEXT, amount INT)");
+            rt.exec(
                 "INSERT INTO items (id, label, amount) VALUES (1, 'alpha', 42), (2, 'beta', 84)",
-            )
-            .expect("insert items");
+            );
 
-            rt.execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            rt.execute_query(
+            rt.exec("CREATE TIMESERIES ticks");
+            rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                  VALUES ('cpu', 1.5, 1700000000000000000, 900001, 'us-east', 40)",
-            )
-            .expect("insert ts 1");
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                  VALUES ('cpu', 2.5, 1700000000000000001, 900002, 'eu-west', 41)",
-            )
-            .expect("insert ts 2");
+            );
 
             rt.checkpoint().expect("checkpoint v14 db");
             rt.graceful_shutdown(true).expect("shutdown v14 db");
         }
-
-        // 1. Offline scrub must accept STORE_VERSION_CURRENT (V14) cleanly.
         let scrub = scrub_paged(&src_path).expect("scrub fresh V14 db");
         assert!(
             scrub.trees.findings.is_empty(),
@@ -314,8 +303,6 @@ mod b99_tests {
         );
         assert!(scrub.assets_verified);
         assert_eq!(scrub.unclassified_pages, 0);
-
-        // 2. Offline compact must succeed and produce a clean V14 output.
         let compact_dir = dir.path().join("compacted");
         let report = compact_paged(&src_path, &compact_dir).expect("compact fresh V14 db");
         assert!(report.records > 0);
@@ -330,8 +317,6 @@ mod b99_tests {
         );
         assert!(scrub_out.assets_verified);
         assert_eq!(scrub_out.unclassified_pages, 0);
-
-        // 3. Reopen compacted DB and verify table rows + timeseries custom fields + V14 format.
         let reopened_opts = RedDBOptions::persistent(&compacted_path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
@@ -341,9 +326,7 @@ mod b99_tests {
             f::STORE_VERSION_CURRENT
         );
 
-        let item_sum = reopened
-            .execute_query("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items")
-            .expect("query compacted items");
+        let item_sum = reopened.exec("SELECT COUNT(*) AS c, SUM(amount) AS s FROM items");
         assert_eq!(
             item_sum.result.records[0].get("c"),
             Some(&Value::Integer(2))
@@ -353,9 +336,7 @@ mod b99_tests {
             Some(&Value::Integer(126))
         );
 
-        let ts_rows = reopened
-            .execute_query("SELECT id, region, units, value FROM ticks ORDER BY id")
-            .expect("query compacted timeseries custom fields");
+        let ts_rows = reopened.exec("SELECT id, region, units, value FROM ticks ORDER BY id");
         assert_eq!(ts_rows.result.records.len(), 2);
         assert_eq!(
             ts_rows.result.records[0].get("id"),
@@ -394,17 +375,11 @@ mod b99_tests {
                 .with_bounded_disk_residency(true);
             {
                 let rt = RedDBRuntime::with_options(options).expect("open db");
-                rt.execute_query("CREATE TABLE t (id INT PRIMARY KEY)")
-                    .expect("create table");
-                rt.execute_query("INSERT INTO t (id) VALUES (1)")
-                    .expect("insert row");
+                rt.exec("CREATE TABLE t (id INT PRIMARY KEY)");
+                rt.exec("INSERT INTO t (id) VALUES (1)");
                 rt.checkpoint().expect("checkpoint");
                 rt.graceful_shutdown(true).expect("shutdown");
             }
-
-            // Re-encode the catalog with an unsupported format_version while
-            // preserving a valid catalog digest proof so rejection MUST come
-            // from the format_version check itself.
             let mut catalog = {
                 let source = Source::open(&path).expect("open source");
                 Catalog::read(&source).expect("read valid v14 catalog")

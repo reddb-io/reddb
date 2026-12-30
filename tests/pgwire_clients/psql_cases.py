@@ -2,8 +2,6 @@
 
 from vocabulary_cases import CONDITIONAL_FORMS, FETCH_FIRST_FORM, STRING_SEARCH_FORMS
 
-# Each case has its own table names and runs in its own psql session.
-# The optional third tuple field is the expected SQLSTATE for an error case.
 CASES = [
     ("select_distinct_on_rows_and_pagination", """
         WITH items (account, score) AS (VALUES (1,10),(1,11),(2,7),(2,8),(NULL,4),(NULL,3))

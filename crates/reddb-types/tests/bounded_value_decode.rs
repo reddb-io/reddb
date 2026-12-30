@@ -56,7 +56,7 @@ fn impossible_lengths_and_nesting_fail_without_panicking_or_allocating_the_claim
     ] {
         let mut bytes = vec![kind.to_byte()];
         bytes.extend_from_slice(&[0xff; 9]);
-        bytes.push(1); // u64::MAX
+        bytes.push(1);
         assert!(
             Value::from_bytes_with_limit(&bytes, 4096).is_err(),
             "{kind:?}"
@@ -127,7 +127,6 @@ fn bounded_and_legacy_decoders_agree_for_every_registered_uncompressed_tag() {
             bytes[1] = 4;
         }
         if kind == DataType::Cron {
-            // An empty schedule is not a value, so the zero payload decodes to nothing.
             let schedule = reddb_types::CronSchedule::new("0 0 * * *", "UTC").expect("schedule");
             let encoded = Value::Cron(std::sync::Arc::new(schedule)).to_bytes();
             bytes[..encoded.len()].copy_from_slice(&encoded);
@@ -151,8 +150,6 @@ fn bounded_and_legacy_decoders_agree_for_every_registered_uncompressed_tag() {
 fn inconsistent_compressed_length_is_rejected_before_decoding() {
     let mut bytes = Value::text("x".repeat(32 * 1024)).to_bytes();
     assert_eq!(bytes[0], DataType::TextZstd.to_byte());
-    // 32768 is a multiple of 128: changing its low varint bit claims an
-    // extra output byte without changing any framing or compressed bytes.
     bytes[1] |= 1;
     assert!(matches!(
         Value::from_bytes_with_limit(&bytes, 1024 * 1024),

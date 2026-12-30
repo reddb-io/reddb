@@ -1,21 +1,3 @@
-//! Decides whether a stored statement may be used again with other values.
-//!
-//! The plan cache keeps one form for all statements that differ only in their
-//! values, and fills in the values it finds in the text. That is wrong when the
-//! form and the text disagree on which values there are, or on their order:
-//!
-//! - the parser adds values that are not in the text, such as the TRUE in
-//!   `(x IN (SELECT ...)) = TRUE`;
-//! - the form can keep a value of its first statement, as in a subquery;
-//! - the form can list its values in another order than the text.
-//!
-//! A value in the wrong place reads, changes or deletes the wrong rows without
-//! an error (B-353). Counting the values, or trying the form with the values it
-//! came from, does not find every case: a hidden TRUE looks right next to
-//! `active = true`, and so do two equal values that changed places. So the form
-//! is tried once with a different value in every place, and must then equal what
-//! the parser makes of that text.
-
 use reddb_rql::ast::{QueryExpr, TableSource};
 use reddb_rql::modes::parse_multi;
 use reddb_types::Value;
@@ -23,7 +5,6 @@ use reddb_types::Value;
 use super::cache_key::{normalize_and_extract, with_other_values};
 use super::shape::{bind_parameterized_query, ParameterizedQuery};
 
-/// Whether `form`, made from the statement `sql`, takes other values correctly.
 pub fn takes_other_values(sql: &str, form: &QueryExpr, parameter_count: usize) -> bool {
     let (text, values) = with_other_values(sql);
     let Some(bound) = bind_parameterized_query(form, &values, parameter_count) else {
@@ -32,11 +13,7 @@ pub fn takes_other_values(sql: &str, form: &QueryExpr, parameter_count: usize) -
     parse_multi(&text).is_ok_and(|parsed| content(bound) == content(parsed))
 }
 
-/// Whether a client that fills in the values of `sql` in the order of its text
-/// could put one in the wrong place, or lose its sign.
 pub fn mixes_up_values(sql: &str, form: &ParameterizedQuery) -> bool {
-    // The form of `n = -5` is `n = -(value)`. A client that sends -7 would
-    // look for 7.
     if format!("{:?}", form.shape).contains("op: Neg, operand: Parameter") {
         return true;
     }
@@ -44,9 +21,6 @@ pub fn mixes_up_values(sql: &str, form: &ParameterizedQuery) -> bool {
     if values.len() == form.parameter_count && !key.contains(['{', '[']) {
         return !takes_other_values(sql, &form.shape, form.parameter_count);
     }
-    // Here the two lists cannot be compared: a JSON document is one value of
-    // the form and several in the text, and the 1 of `ORDER BY 1` is only in
-    // the text. The order is the same, except in the cases below.
     let has_inner_select = key
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .skip(1)
@@ -61,10 +35,6 @@ pub fn mixes_up_values(sql: &str, form: &ParameterizedQuery) -> bool {
         }
 }
 
-/// Whether the parser treats both lists of values alike. It rejects some
-/// statements by the kind of a value (`LIKE 5`), and builds `NOT IN` in another
-/// way when a value is NULL. A plain INSERT takes any kind, and its values are
-/// often NULL, so it stays reusable.
 pub fn same_kinds(statement: &QueryExpr, first: &[Value], other: &[Value]) -> bool {
     let any_kind = matches!(statement, QueryExpr::Insert(_));
     first.len() == other.len()
@@ -74,7 +44,6 @@ pub fn same_kinds(statement: &QueryExpr, first: &[Value], other: &[Value]) -> bo
         })
 }
 
-/// The statement as text, without positions and repeated fields.
 fn content(mut statement: QueryExpr) -> String {
     drop_repeated_fields(&mut statement);
     let text = format!("{statement:?}");
@@ -91,8 +60,6 @@ fn content(mut statement: QueryExpr) -> String {
     content
 }
 
-/// The parser fills some clauses twice, in an older and a newer form. A stored
-/// statement keeps only the newer one, so compare only that one.
 fn drop_repeated_fields(statement: &mut QueryExpr) {
     match statement {
         QueryExpr::Table(query) => {
@@ -172,7 +139,6 @@ mod tests {
     #[test]
     fn a_form_that_mixes_up_values_is_refused() {
         for sql in [
-            // The subquery keeps its first value. TRUE equals the hidden one.
             "SELECT id FROM t WHERE who IN (SELECT id FROM u WHERE active = false)",
             "SELECT id FROM t WHERE who IN (SELECT id FROM u WHERE active = true)",
             "SELECT id FROM t WHERE who NOT IN (SELECT id FROM u WHERE n = 1)",
@@ -181,7 +147,6 @@ mod tests {
             "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE active = true)",
             "UPDATE t SET n = 1 WHERE who IN (SELECT id FROM u WHERE active = true)",
             "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) AND name IS NULL",
-            // Another order than in the text, also with equal values.
             "SELECT id, 7 AS v FROM (SELECT id FROM t WHERE n = 2) q",
             "SELECT id, 2 AS v FROM (SELECT id FROM t WHERE n = 2) q",
             "SELECT a.n, COUNT(*) FROM a JOIN b ON a.id = b.id WHERE a.n > 5 GROUP BY a.n HAVING COUNT(*) > 1",
@@ -208,10 +173,8 @@ mod tests {
             (2, "SELECT id FROM t WHERE n = 5 AND name IS NULL AND m = 6"),
             (2, "SELECT id FROM t WHERE tags = [1, 2] AND n = 5"),
             (2, r#"INSERT INTO t (id, body) VALUES (1, {"a": 2})"#),
-            // A minus belongs to the value that the client sends.
             (0, "SELECT id FROM t WHERE n = -5"),
             (0, "INSERT INTO t (id, n) VALUES (1, -5)"),
-            // The subquery keeps its first value, whatever else is in the text.
             (
                 0,
                 "DELETE FROM t WHERE who IN (SELECT id FROM u WHERE n = 1) AND name IS NULL",
@@ -228,7 +191,6 @@ mod tests {
                 0,
                 r#"DELETE FROM t WHERE who IN (SELECT id FROM u WHERE body = {"a": 1})"#,
             ),
-            // Another order than in the text.
             (
                 0,
                 "SELECT DISTINCT ON (n % 5) id FROM t WHERE tags = [1, 2] AND n > 5",

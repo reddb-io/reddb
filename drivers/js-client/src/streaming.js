@@ -1,47 +1,7 @@
-/**
- * Node-native streaming surface for the JS driver (PRD #759 / S11).
- *
- * Two transport-agnostic wrappers turn a low-level streaming *session*
- * — supplied by whichever transport the connection uses (HTTP NDJSON or
- * RedWire) — into idiomatic Node streams:
- *
- *   - `RowReadable`  — a `Readable` in object mode that also conforms to
- *     `AsyncIterable<Row>` (Readable already is one). Rows flow with
- *     natural backpressure via `read()` / `pause()` / `resume()`. The
- *     descriptor and the resumable cursor (when the transport surfaces
- *     them) arrive as `'descriptor'` / `'cursor'` events. A mid-stream
- *     `error` frame surfaces both as an `'error'` event and as a
- *     rejected `for await` iteration.
- *   - `RowWritable`  — a `Writable` in object mode. Backpressure flows
- *     through `write()`'s return value and `'drain'`. `end()` signals
- *     end-of-stream; the server's terminal envelope resolves the
- *     `.completion()` promise.
- *
- * Both expose a uniform `cancel(reason?)` that terminates the underlying
- * transport stream (a `StreamCancel` frame over RedWire, an
- * `AbortController.abort()` over HTTP) and rejects anything pending.
- *
- * The transport session contracts these wrappers consume:
- *
- *   read session (transport.streamSelect):
- *     { [Symbol.asyncIterator](): AsyncIterator<{type,value}>,
- *       cancel(reason): Promise<void> }
- *     where `type` is 'descriptor' | 'cursor' | 'row' | 'end'; the
- *     iterator throws a `RedDBError` when the server emits an error frame.
- *
- *   write session (transport.streamInput):
- *     { write(row): Promise<void>,      // resolves when accepted (backpressure)
- *       close(): Promise<EndEnvelope>,  // send terminal, await server end
- *       cancel(reason): Promise<void> }
- */
-
 import { Readable, Writable, Transform } from 'node:stream'
 import { RedDBError } from './protocol.js'
 import { classifyNdjsonFrame } from './core/ndjson.js'
 
-// `classifyNdjsonFrame` is a pure NDJSON helper that now lives in the
-// transport-agnostic core; re-exported here so the historical
-// `import { classifyNdjsonFrame } from './streaming.js'` path keeps working.
 export { classifyNdjsonFrame }
 
 function cancelError(reason) {
@@ -49,16 +9,7 @@ function cancelError(reason) {
   return new RedDBError('STREAM_CANCELLED', `stream cancelled${suffix}`)
 }
 
-/**
- * `Readable` (object mode) over a transport read session. Also an
- * `AsyncIterable<Row>` — `for await (const row of stream)` yields each
- * row and exits cleanly on stream end.
- */
 export class RowReadable extends Readable {
-  /**
-   * @param {Promise<object>} sessionPromise resolves to a read session.
-   * @param {{ signal?: AbortSignal }} [opts]
-   */
   constructor(sessionPromise, { signal } = {}) {
     super({ objectMode: true })
     this._sessionPromise = sessionPromise
@@ -67,11 +18,8 @@ export class RowReadable extends Readable {
     this._pumping = false
     this._ended = false
     this._cancelReason = undefined
-    /** Schema descriptor (HTTP NDJSON) once seen; null otherwise. */
     this.descriptor = null
-    /** Resumable cursor control frame (#807) once seen; null otherwise. */
     this.cursor = null
-    /** Terminal `end` envelope once the stream completes; null otherwise. */
     this.endInfo = null
     if (signal) {
       if (signal.aborted) {
@@ -105,9 +53,6 @@ export class RowReadable extends Readable {
 
   async _pump() {
     const iter = await this._resolveIter()
-    // Loop until backpressure (push returned false) or completion. Non-row
-    // control frames (descriptor/cursor) are surfaced as events and do not
-    // count against the readable buffer, so we keep pulling after them.
     for (;;) {
       const { value: frame, done } = await iter.next()
       if (done) {
@@ -131,7 +76,6 @@ export class RowReadable extends Readable {
         this.push(null)
         return
       }
-      // frame.type === 'row'
       if (!this.push(frame.value)) {
         return
       }
@@ -139,8 +83,6 @@ export class RowReadable extends Readable {
   }
 
   _destroy(err, callback) {
-    // A stream that ended on its own terminal frame needs no cancel — only
-    // an early teardown (error or explicit cancel) signals the transport.
     const session = this._ended ? null : this._session
     const reason = this._cancelReason
     Promise.resolve(session && session.cancel ? session.cancel(reason) : undefined)
@@ -148,12 +90,6 @@ export class RowReadable extends Readable {
       .finally(() => callback(err))
   }
 
-  /**
-   * Terminate the stream. Sends a transport-level cancel and rejects any
-   * pending `for await` iteration with a `STREAM_CANCELLED` error.
-   * @param {string} [reason]
-   * @returns {Promise<void>}
-   */
   cancel(reason) {
     if (this.destroyed) return Promise.resolve()
     this._cancelReason = reason
@@ -164,15 +100,7 @@ export class RowReadable extends Readable {
   }
 }
 
-/**
- * `Writable` (object mode) over a transport write session. End-of-stream
- * is `end()`; the server's terminal envelope resolves `.completion()`.
- */
 export class RowWritable extends Writable {
-  /**
-   * @param {Promise<object>} sessionPromise resolves to a write session.
-   * @param {{ signal?: AbortSignal }} [opts]
-   */
   constructor(sessionPromise, { signal } = {}) {
     super({ objectMode: true })
     this._sessionPromise = sessionPromise
@@ -183,8 +111,6 @@ export class RowWritable extends Writable {
     this._completionPromise = new Promise((resolve, reject) => {
       this._completion = { resolve, reject }
     })
-    // Don't crash the process if nobody attaches to completion() and the
-    // stream errors — the 'error' event already carries the failure.
     this._completionPromise.catch(() => {})
     if (signal) {
       if (signal.aborted) {
@@ -231,21 +157,10 @@ export class RowWritable extends Writable {
       .finally(() => callback(err))
   }
 
-  /**
-   * Resolves with the server's terminal `end` envelope once the stream
-   * finishes successfully; rejects if the stream errors or is cancelled.
-   * @returns {Promise<object>}
-   */
   completion() {
     return this._completionPromise
   }
 
-  /**
-   * Terminate the stream without flushing the remaining rows. Rejects
-   * `.completion()` with a `STREAM_CANCELLED` error.
-   * @param {string} [reason]
-   * @returns {Promise<void>}
-   */
   cancel(reason) {
     if (this.destroyed) return Promise.resolve()
     this._cancelReason = reason
@@ -263,17 +178,6 @@ function abortReason(signal) {
   return 'aborted'
 }
 
-/**
- * A `Transform` that splits an NDJSON byte/text stream into parsed row
- * objects, ready to pipe into `table.inputStream()`:
- *
- *   fs.createReadStream('rows.ndjson').pipe(splitNdjson()).pipe(table.inputStream())
- *
- * Each non-empty line is `JSON.parse`d; a `{ "row": {...} }` envelope is
- * unwrapped to its inner object so files written by the streaming reader
- * round-trip, while bare-object lines pass through untouched.
- * @returns {Transform}
- */
 export function splitNdjson() {
   let buffer = ''
   const parseLine = (line, push, callback) => {
@@ -309,13 +213,6 @@ export function splitNdjson() {
   })
 }
 
-/**
- * Build a `RowReadable` from a connection's transport client.
- * @param {object} client transport exposing `streamSelect`.
- * @param {string} sql read-only SELECT to stream.
- * @param {{ signal?: AbortSignal, cursor?: string }} [opts]
- * @returns {RowReadable}
- */
 export function createSelectStream(client, sql, opts = {}) {
   if (typeof client.streamSelect !== 'function') {
     throw new RedDBError(
@@ -332,15 +229,6 @@ export function createSelectStream(client, sql, opts = {}) {
   return new RowReadable(sessionPromise, { signal: opts.signal })
 }
 
-/**
- * Build a `RowWritable` from a connection's transport client.
- * @param {object} client transport exposing `streamInput`.
- * @param {string} target table to ingest into.
- * @param {{ signal?: AbortSignal, columns?: string[] }} [opts] `columns`
- *   fixes the ingest column set; when omitted it is inferred from the
- *   keys of the first row written.
- * @returns {RowWritable}
- */
 export function createInputStream(client, target, opts = {}) {
   if (typeof client.streamInput !== 'function') {
     throw new RedDBError(

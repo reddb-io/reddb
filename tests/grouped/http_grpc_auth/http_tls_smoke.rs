@@ -1,12 +1,3 @@
-//! HTTP TLS smoke test — exercises end-to-end rustls handshake against
-//! the embedded RedDBServer, plus bearer-token auth surviving over TLS.
-//!
-//! Coverage:
-//!   * Self-signed cert + key are loaded from PEM into `ServerConfig`.
-//!   * Plaintext HTTP and HTTPS bind side-by-side, both reach health.
-//!   * A rustls client completes the handshake and reads `/health`.
-//!   * Authorization: Bearer survives the TLS wrap and reaches handlers.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -23,7 +14,6 @@ use reddb::server::RedDBServer;
 use reddb::RedDBRuntime;
 use rustls::pki_types::{CertificateDer, ServerName};
 
-/// Generate a fresh self-signed cert + key pair using rcgen.
 fn write_self_signed(dir: &std::path::Path) -> (PathBuf, PathBuf, Vec<u8>) {
     use rcgen::{CertificateParams, KeyPair};
     let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
@@ -51,7 +41,7 @@ fn spawn_https_server(
 ) -> (support::TempDataDir, String, Vec<u8>) {
     let dir = support::temp_data_dir("http-tls-smoke-server");
     let (cert_path, key_path, der) = write_self_signed(&dir);
-    let _ = cert_der; // shadow path: caller passes empty; we use generated
+    let _ = cert_der;
     let cfg = HttpTlsConfig {
         cert_path,
         key_path,
@@ -67,8 +57,6 @@ fn spawn_https_server(
     thread::spawn(move || {
         let _ = server.serve_tls_on(listener, cfg_arc);
     });
-
-    // Give the listener a moment.
     thread::sleep(Duration::from_millis(100));
     (dir, format!("{}", addr), der)
 }
@@ -79,7 +67,6 @@ fn rustls_client_get(
     path: &str,
     bearer: Option<&str>,
 ) -> String {
-    // Install crypto provider once per process.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut roots = rustls::RootCertStore::empty();
@@ -115,10 +102,6 @@ fn rustls_client_get(
 fn https_handshake_and_health_probe() {
     let (_db, rt) = support::persistent_runtime("http-tls-health");
     let (_dir, addr, server_cert_der) = spawn_https_server(rt, vec![]);
-
-    // /health/live is the universal "process is running" probe — never
-    // gated by readiness or auth. Confirms the TLS handshake + HTTP
-    // request parse + handler dispatch all work end-to-end.
     let resp = rustls_client_get(&addr, &server_cert_der, "/health/live", None);
     assert!(
         resp.starts_with("HTTP/1.1 200"),
@@ -132,9 +115,6 @@ fn https_handshake_and_health_probe() {
 fn https_admin_token_over_tls() {
     let (_db, rt) = support::persistent_runtime("http-tls-admin");
     let (_dir, addr, server_cert_der) = spawn_https_server(rt, vec![]);
-
-    // Inject an admin token; expect non-bearer hits to 401, correct
-    // bearer to 200 on /admin/status (always-routed admin endpoint).
     let token = "test-admin-token-abcdef0123456789";
     unsafe {
         std::env::set_var("RED_ADMIN_TOKEN", token);
@@ -195,13 +175,10 @@ fn https_alpn_prefers_http2_and_retains_http11_compatibility() {
 
 #[test]
 fn https_refuses_with_unknown_root() {
-    // Client trusts a different cert: handshake must fail. Confirms we
-    // are NOT serving plaintext on the TLS port.
     let (_db, rt) = support::persistent_runtime("http-tls-unknown-root");
     let (_dir, addr, _server_cert_der) = spawn_https_server(rt, vec![]);
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // Use an unrelated freshly-generated cert as the client's only trust anchor.
     let rogue_dir = support::temp_data_dir("http-tls-smoke-rogue");
     let (_cp, _kp, rogue_der) = write_self_signed(&rogue_dir);
 
@@ -219,8 +196,6 @@ fn https_refuses_with_unknown_root() {
     let result = stream.write_all(req).and_then(|_| stream.flush());
     let mut buf = Vec::new();
     let read_result = stream.read_to_end(&mut buf);
-    // Either write or read should bubble up the cert-verify failure;
-    // body must NOT be a clean HTTP 200.
     let body = String::from_utf8_lossy(&buf).to_string();
     assert!(
         result.is_err() || read_result.is_err() || !body.starts_with("HTTP/1.1 200"),

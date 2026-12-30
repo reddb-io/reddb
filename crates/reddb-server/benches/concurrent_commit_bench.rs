@@ -1,20 +1,12 @@
-//! Concurrent commit throughput benchmark (issue #1650).
-//!
-//! Run:
-//!   cargo bench -p reddb-io-server --bench concurrent_commit_bench
-//!
-//! Scenarios cover 1/2/4/8 concurrent SQL transactions on one runtime at low
-//! conflict (one row per writer) and high conflict (all writers share one row).
-
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("in-memory runtime")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {

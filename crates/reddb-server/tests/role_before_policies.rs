@@ -1,6 +1,3 @@
-//! On a new server the role of a user decides until the first `GRANT` or
-//! access policy, over the columns of a table as over the table (B-869). A
-//! denied or masked column stays closed all the time.
 use reddb_server::auth::enforcement_mode::PolicyEnforcementMode;
 use reddb_server::auth::{policies::Policy, store::PrincipalRef};
 use reddb_server::auth::{AuthConfig, AuthStore, Role, UserId};
@@ -8,7 +5,7 @@ use reddb_server::grpc::proto::{red_db_client::RedDbClient, QueryRequest};
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::wire::postgres::{start_pg_wire_listener_on, PgWireConfig};
 use reddb_server::wire::redwire::start_redwire_listener_on;
-use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime, RedDBServer};
+use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime, RedDBServer};
 use reddb_wire::query_with_params::{encode_query_with_params, FEATURE_PARAMS};
 use reddb_wire::redwire::{
     build_auth_response_bearer_payload, build_auth_response_frame, build_client_hello_frame,
@@ -34,15 +31,12 @@ const SETUP: &[&str] = &[
     "CREATE TABLE shops (name TEXT)",
     "INSERT INTO shops (name) VALUES ('first')",
 ];
-/// Values that only a user who may read the column can get.
 const HIDDEN: &[&str] = &["4711", "1234", "9876", "5021", "7003", "6110", "18134"];
-/// They need the table only.
 const TABLE: &[&str] = &[
     "SELECT name FROM sales",
     "SELECT COUNT(*) AS n FROM sales",
     "SELECT name FROM sales WHERE name = 'first' ORDER BY name",
 ];
-/// They need the column `amount` too.
 const COLUMN: &[&str] = &[
     "SELECT amount FROM sales",
     "SELECT * FROM sales",
@@ -55,7 +49,6 @@ const COLUMN: &[&str] = &[
     "SELECT name FROM shops WHERE name IN (SELECT name FROM sales WHERE amount > 1)",
 ];
 
-/// The rows as text, or the error.
 type Answer = Result<String, String>;
 
 enum Way {
@@ -66,7 +59,6 @@ enum Way {
     RedWire(TcpStream),
 }
 
-/// The records of an answer in JSON.
 fn records(answer: &[u8]) -> String {
     let answer: serde_json::Value = serde_json::from_slice(answer).expect("JSON");
     let records = answer["result"]["records"].as_array();
@@ -202,7 +194,6 @@ impl Way {
                 }
             }
             Self::RedWire(stream) => {
-                // The answer to a `Query` frame has no rows.
                 let query = encode_query_with_params(sql, &[]).expect("query");
                 let query = build_query_with_params_frame(3, query).expect("query");
                 let answer = exchange(stream, query).await;
@@ -215,7 +206,6 @@ impl Way {
     }
 }
 
-/// The open connections of each user.
 type Ways = Vec<(&'static str, Role, Way)>;
 
 struct Server {
@@ -225,7 +215,7 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         for sql in SETUP {
             runtime.execute_query(sql).expect(sql);
         }
@@ -251,7 +241,6 @@ impl Server {
         root.ask(sql).await.expect(sql);
     }
 
-    /// Give all three users one policy.
     fn policy(&self, statements: &str) {
         let policy = format!(r#"{{"id":"all","version":1,"statements":[{statements}]}}"#);
         self.users
@@ -264,7 +253,6 @@ impl Server {
         }
     }
 
-    /// Every way in for every user.
     async fn ways(&self) -> Ways {
         let http = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
         let http_address = http.local_addr().expect("address");
@@ -318,7 +306,6 @@ fn assert_nothing_hidden(answer: &str, label: &str) {
     }
 }
 
-/// Who may read the table `sales`, and who its column `amount`.
 async fn check(
     ways: &mut Ways,
     phase: &str,
@@ -347,15 +334,12 @@ async fn check(
     }
 }
 
-/// The names of the cards in the order of an answer. The columns of a row come
-/// in any order.
 fn names(answer: &str) -> Vec<&'static str> {
     let mut names = ["first", "second", "third"].map(|name| (answer.find(name).expect(name), name));
     names.sort_unstable();
     names.map(|(_, name)| name).to_vec()
 }
 
-/// Only the administrator sees what a mask hides, in no clause anybody else.
 async fn check_masks(way: &mut Way, role: Role, label: &str) {
     let values = way.ask("SELECT pin, cap FROM cards").await;
     if role == Role::Admin {
@@ -379,7 +363,6 @@ async fn check_masks(way: &mut Way, role: Role, label: &str) {
             assert!(!rows.contains("first"), "{label}: {sql}: {rows}");
         }
     }
-    // The hidden values of the two columns have different orders.
     let by_pin = way.ask("SELECT name FROM cards ORDER BY pin").await;
     let by_cap = way.ask("SELECT name FROM cards ORDER BY cap").await;
     match (by_pin, by_cap) {
@@ -401,8 +384,6 @@ async fn the_role_decides_over_columns_until_the_first_policy() {
 
     server.as_root("GRANT UNMASK ON TABLE cards TO other").await;
     check(&mut ways, "UNMASK for another user", |_| true, |_| true).await;
-
-    // From the first right on, a new server asks everybody for a policy.
     server.as_root("GRANT SELECT ON TABLE shops TO other").await;
     let admin = |role| role == Role::Admin;
     check(&mut ways, "SELECT for another user", admin, admin).await;
@@ -424,8 +405,6 @@ async fn a_denied_column_stays_closed_for_every_role() {
     server.policy(&format!("{allow},{deny}"));
     let mut ways = server.ways().await;
     check(&mut ways, "allowed by a policy", |_| true, |_| false).await;
-
-    // Also on a server from before the access policies.
     let server = Server::new();
     server
         .users

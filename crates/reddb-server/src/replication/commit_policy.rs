@@ -1,25 +1,3 @@
-//! Primary commit policies (PLAN.md Phase 11.4).
-//!
-//! `Local` — commit returns after the local WAL is durable (default;
-//! current behaviour). No replica involvement at commit time.
-//!
-//! `RemoteWal` — commit returns after the WAL segment containing the
-//! transaction has been archived to the remote backend. Bounds
-//! durability to "survives a single-node loss as long as the remote
-//! is reachable".
-//!
-//! `AckN(n)` — commit returns after `n` replicas have ack'd the
-//! transaction's LSN via `ack_replica_lsn`. `n=0` is equivalent to
-//! `Local`. The primary blocks the commit response until the count
-//! is met or `RED_REPLICATION_ACK_TIMEOUT_MS` elapses.
-//!
-//! `Quorum` — commit returns after the configured `QuorumConfig`
-//! reaches its durable commit watermark.
-//!
-//! `RemoteWal` has no durable publication waiter yet and is rejected before
-//! mutation. Synchronous timeouts report an uncertain replica outcome after
-//! local commit; `RED_COMMIT_FAIL_ON_TIMEOUT` no longer weakens the policy.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CommitPolicy {
     #[default]
@@ -73,7 +51,6 @@ impl CommitPolicy {
     }
 }
 
-/// What the environment asks of commits. The server reads it once, when it starts.
 #[derive(Debug, Clone)]
 pub(crate) struct CommitSettings {
     pub(crate) policy: Result<CommitPolicy, String>,

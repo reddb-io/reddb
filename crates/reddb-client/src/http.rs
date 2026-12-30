@@ -1,21 +1,3 @@
-//! HTTP / HTTPS transport for the Rust client.
-//!
-//! Mirrors `drivers/js/src/http.js` so JS + Rust drivers agree on
-//! the same REST endpoints. Uses `reqwest` with `rustls-tls`
-//! to share the same crypto stack the redwire-tls feature
-//! already pulls in.
-//!
-//! Endpoint mapping (server-side at `src/server/routing.rs`):
-//!   query              → POST /query
-//!   insert             → POST /collections/:name/rows
-//!   bulk_insert        → POST /collections/:name/bulk/rows
-//!   get                → GET  /collections/:name/{id}
-//!   delete             → DELETE /collections/:name/{id}
-//!   health             → GET  /health
-//!   version            → GET  /admin/version
-//!   auth.login         → POST /auth/login
-//!   auth.whoami        → GET  /auth/whoami
-
 use reddb_types::encoding::base64_encode;
 use reddb_wire::auth::bearer_authorization_value;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
@@ -25,9 +7,6 @@ use serde_json::Value;
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::types::{BulkInsertResult, InsertResult, JsonValue, KvWatchEvent, QueryResult};
 
-/// HTTP/HTTPS client. Talks the REST surface at the configured
-/// `base_url`. `Authorization: Bearer <token>` set when the user
-/// supplied a session token (or completed `/auth/login`).
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     base_url: String,
@@ -36,14 +15,11 @@ pub struct HttpClient {
     read_only: bool,
 }
 
-/// Configuration accepted by `HttpClient::connect`.
 #[derive(Debug, Clone)]
 pub struct HttpOptions {
     pub base_url: String,
     pub token: Option<String>,
-    /// Skip TLS server-cert verification (dev only).
     pub dangerous_accept_invalid_certs: bool,
-    /// Send `X-RedDB-Read-Only: true` on every HTTP request (`B-118c`).
     pub read_only: bool,
 }
 
@@ -74,10 +50,6 @@ impl HttpOptions {
 }
 
 impl HttpClient {
-    /// Build a handle without touching the network.
-    ///
-    /// Callers that must not pay a round-trip up front (one-shot CLI
-    /// commands) use this and let the first real request report failure.
     pub fn new(opts: HttpOptions) -> Result<Self> {
         Self::new_with_pem(opts, None, None)
     }
@@ -118,14 +90,10 @@ impl HttpClient {
 
     pub async fn connect(opts: HttpOptions) -> Result<Self> {
         let handle = Self::new(opts)?;
-        // Sanity check before returning.
         handle.health().await?;
         Ok(handle)
     }
 
-    /// Exchange username + password at `POST /auth/login` for a
-    /// bearer token, then store it for subsequent calls. Returns
-    /// the full login envelope so callers can see role + expiry.
     pub async fn login(&mut self, username: &str, password: &str) -> Result<Value> {
         let body = serde_json::json!({
             "username": username,
@@ -156,9 +124,6 @@ impl HttpClient {
         decode_envelope(resp).await
     }
 
-    /// Fetch sharded cluster topology (`GET /cluster/topology`) if exposed by
-    /// this endpoint. Returns `Ok(None)` when the endpoint is not a sharded
-    /// cluster coordinator (HTTP 404).
     pub async fn cluster_topology_json(&self) -> Result<Option<Value>> {
         let url = format!("{}/cluster/topology", self.base_url);
         let response = self
@@ -174,17 +139,10 @@ impl HttpClient {
         decode_envelope(response).await.map(Some)
     }
 
-    /// Send a JSON request to an HTTP endpoint and return its response body.
-    ///
-    /// This is the driver-owned escape hatch used by operator CLI commands
-    /// whose endpoints do not yet have a transport-neutral method. Request
-    /// construction and bearer-header validation stay inside the driver.
     pub async fn post_json(&self, path: &str, body: &JsonValue) -> Result<String> {
         self.post_json_value(path, &json_value_to_serde(body)).await
     }
 
-    /// Fetch a non-streaming HTTP endpoint through the driver's authenticated
-    /// request path and return the response body unchanged.
     pub async fn get_text(&self, path: &str) -> Result<String> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -197,12 +155,6 @@ impl HttpClient {
         decode_text(response).await
     }
 
-    /// Fetch a non-streaming HTTP endpoint and return the raw status code
-    /// alongside the body.
-    ///
-    /// Operator probes (`red doctor`) diagnose on the status itself — a gated
-    /// `/metrics` answers 401 rather than failing to connect — so they need
-    /// the code instead of a mapped [`ClientError`].
     pub async fn get_text_with_status(&self, path: &str) -> Result<(u16, String)> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -220,8 +172,6 @@ impl HttpClient {
         Ok((status, text))
     }
 
-    /// Compare-and-set a blob-cache value without exposing the wire-level
-    /// base64 representation to callers.
     pub async fn blob_cache_compare_and_set(
         &self,
         namespace: &str,
@@ -249,9 +199,6 @@ impl HttpClient {
         Ok(QueryResult::from_envelope(value))
     }
 
-    /// Parameterized HTTP query — sends `{"query": sql, "params": [...]}`
-    /// to `POST /query`. The server-side binder (`#358`) accepts the
-    /// same JSON envelope shape `Value::into_json_param` emits.
     pub async fn query_with(
         &self,
         sql: &str,
@@ -422,7 +369,6 @@ impl HttpClient {
     }
 
     pub async fn close(&self) -> Result<()> {
-        // HTTP is stateless — nothing to close.
         Ok(())
     }
 
@@ -487,8 +433,6 @@ async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
     if !status.is_success() {
         return Err(http_err(status, body));
     }
-    // RedDB envelope is `{ ok, result, error? }` for most endpoints
-    // and bare JSON for some; unwrap when present.
     if let Some(Value::Object(map)) = &body {
         if let Some(Value::Bool(false)) = map.get("ok") {
             let msg = map
@@ -498,8 +442,6 @@ async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
                 .to_string();
             return Err(ClientError::new(ErrorCode::Engine, msg));
         }
-        // A canonical query keeps affected_rows and statement_type beside
-        // result. Unwrapping it loses DML feedback even though the write ran.
         let canonical_query =
             map.contains_key("query") && map.contains_key("mode") && map.contains_key("statement");
         if !canonical_query {
@@ -610,9 +552,6 @@ fn urlencoded(s: &str) -> String {
 }
 
 fn json_value_to_serde(v: &JsonValue) -> Value {
-    // Bridge our minimal JsonValue to serde_json::Value via the
-    // owned-string round-trip. The driver's JsonValue API is
-    // intentionally simple; this saves duplicating its match.
     match serde_json::from_str::<Value>(&v.to_json_string()) {
         Ok(v) => v,
         Err(_) => Value::Null,

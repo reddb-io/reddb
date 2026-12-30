@@ -1,4 +1,3 @@
-//! Operator-only observations. Neither voting nor placement reads these samples.
 use super::*;
 use crate::json::Value;
 use reddb_grpc_proto::supervisor::SupervisorStatusReply;
@@ -92,8 +91,6 @@ impl LiveClusterCoordinator {
         );
     }
 
-    /// Serve the last observation immediately and coalesce concurrent panel polls.
-    /// Only probe admitted members at addresses from the validated startup inventory.
     pub(crate) fn describe_members(self: &Arc<Self>, object: &mut Object) {
         object.insert("node_id".into(), Value::String(self.config.node_id.clone()));
         object.insert(

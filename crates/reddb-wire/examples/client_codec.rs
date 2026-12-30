@@ -1,4 +1,3 @@
-//! Measurement-only JS/WASM bridge. Not part of the published JS client.
 #[cfg(target_arch = "wasm32")]
 use reddb_wire::{
     query_with_params::{encode_query_with_params, ParamValue},

@@ -1,5 +1,3 @@
-//! Standalone docs search. The site builder and the worker use the same
-//! WordPiece encoder. Each Wasm instance owns one index and one input buffer.
 use std::{cell::RefCell, collections::BTreeMap};
 
 const DIM: usize = 256;
@@ -15,7 +13,6 @@ struct Model {
 }
 
 impl Model {
-    // Layout produced by pack-model.mjs. All offsets are byte offsets.
     fn load(mut data: Vec<u8>) -> Self {
         let mapping = TABLE + VOCAB * 4;
         let vocab = std::str::from_utf8(&data[mapping + VOCAB * 2..]).unwrap();
@@ -36,8 +33,6 @@ impl Model {
     fn encode(&self, text: &str) -> Vector {
         let mut vector = [0.0; DIM];
         let mut tokens = Vec::new();
-        // The English model uses greedy longest-match WordPiece, splitting
-        // punctuation before tokenization and ignoring unknown words.
         let mut rest = text;
         while !rest.is_empty() && tokens.len() < 512 {
             let first = rest.chars().next().unwrap();
@@ -141,7 +136,6 @@ impl Index {
             }
             words.push(word);
             if let Some(hits) = self.postings.get(word) {
-                // BM25 with extra weight on titles.
                 let idf = ((n as f32 + 1.0) / (hits.len() as f32 + 0.5)).ln();
                 for &(id, tf) in hits {
                     scores[id] +=
@@ -151,8 +145,6 @@ impl Index {
         }
         let mut ids: Vec<_> = (0..n).filter(|&i| scores[i] > 0.0).collect();
         ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-        // Preserve exact lookups. Unknown words can use Pagefind and the
-        // palette's typo matching instead of returning arbitrary neighbors.
         if let Some(model) = model.filter(|_| words.len() > 1 && !ids.is_empty()) {
             let v = model.encode(query);
             let cosine: Vec<f32> = self
@@ -163,7 +155,6 @@ impl Index {
             let mut nearest: Vec<_> = (0..n).collect();
             nearest.sort_by(|&a, &b| cosine[b].total_cmp(&cosine[a]));
             scores.fill(0.0);
-            // Weighted reciprocal rank fusion. Favor literal SQL names.
             for (order, weight) in [(&ids, 1.0), (&nearest, 0.5)] {
                 for (rank, &id) in order.iter().take(CANDIDATES).enumerate() {
                     scores[id] += weight / (11 + rank) as f32;
@@ -172,7 +163,6 @@ impl Index {
             ids = (0..n).filter(|&i| scores[i] > 0.0).collect();
             ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
         }
-        // A literal heading always beats a related example that mentions it.
         ids.sort_by_key(|&id| self.titles[id] != query);
         ids.into_iter().take(12).map(|id| id as u32).collect()
     }
@@ -185,8 +175,6 @@ thread_local! {
     static RESULTS: RefCell<Vec<u32>> = RefCell::default();
 }
 
-// The host writes exactly len bytes before invoking an operation. Returned
-// pointers remain valid until the next call on this instance.
 #[unsafe(no_mangle)]
 pub extern "C" fn input(len: usize) -> *mut u8 {
     INPUT.with_borrow_mut(|buf| {

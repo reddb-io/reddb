@@ -1,22 +1,3 @@
-//! Opt-in TimeSeries Adaptive Moving-Window Regions (`B-78a`) and separate
-//! opt-in dense HyperLogLog window acceleration (`B-78b`).
-//!
-//! Off by default (`AdaptiveRegionMode::Off`). Operators can opt in at runtime
-//! via `SET CONFIG runtime.timeseries.adaptive_regions.mode = 'shadow' | 'opt_in'`
-//! (aliases `'reference'` for `'off'` and `'candidate'` for `'opt_in'`).
-//!
-//! Design invariants:
-//! - Zero write-path hooks: incremental suffix-append and destructive revision
-//!   invalidation reuse `SegmentManager::checkpoint_revisions()` and
-//!   `checkpoint_mutations_since()`.
-//! - Zero mutexes held across source scans.
-//! - Exact parity on `CREATE TIMESERIES`, `CREATE HYPERTABLE`, and mutable
-//!   `CREATE TABLE` sources: falls back strictly to raw scan on uncertain
-//!   revisions, active transactions, SSI, branches, TTL, policies/masking,
-//!   non-integer/NULL numeric inputs, or sparse HLL below `hll_min_rows`.
-//! - Dense HLL never replaces exact `COUNT(DISTINCT)` and never subtracts
-//!   sketches.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
@@ -32,30 +13,18 @@ use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEnti
 use crate::storage::unified::store::UnifiedStore;
 use crate::RedDB;
 
-/// One-minute ring segment granularity in nanoseconds.
 pub const ADAPTIVE_SEGMENT_NS: u64 = 60_000_000_000;
-/// Number of 1-minute slots retained in each series circular ring (1 hour).
 pub const ADAPTIVE_RING_SLOTS: usize = 60;
-/// Default bounded slot count across series.
 pub const DEFAULT_ADAPTIVE_SLOTS: usize = 2;
-/// Default bounded resident memory budget across adaptive region state (4 MiB).
 pub const DEFAULT_ADAPTIVE_BYTES_CAP: usize = 4 * 1024 * 1024;
-/// Minimum full-minute rows required before admitting a dense HLL region.
 pub const DEFAULT_DENSE_HLL_MIN_ROWS: u64 = 8_192;
-/// Fixed storage HLL precision for opt-in dense HLL moving windows (`p14`).
 pub const DEFAULT_DENSE_HLL_PRECISION: u8 = 14;
-/// 3-of-8 tick admission threshold with recency-2 guard.
 pub const OBSERVATION_THRESHOLD: u32 = 3;
 pub const LOOKBACK_STEPS: u64 = 8;
 pub const PREVIOUS_RECENCY: u64 = 2;
-/// Hard bound on tracked candidate observer entries to prevent churn leaks.
 const MAX_OBSERVER_ENTRIES: usize = 256;
-/// Maximum EntityId span to probe directly before falling back to a single
-/// collection pass for a missing/dirty minute.
 const MAX_DIRECT_EID_SPAN: u64 = 32_768;
-/// Maximum exact integer magnitude representable without f64 precision loss.
 const MAX_EXACT_F64_INT: i128 = 1i128 << 53;
-/// Per-scan entity byte limit matching continuous aggregate scans.
 const SCAN_READ_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 pub const CONFIG_MODE_KEY: &str = "runtime.timeseries.adaptive_regions.mode";
@@ -64,16 +33,11 @@ pub const CONFIG_BYTES_CAP_KEY: &str = "runtime.timeseries.adaptive_regions.byte
 pub const CONFIG_HLL_ENABLED_KEY: &str = "runtime.timeseries.adaptive_regions.hll_enabled";
 pub const CONFIG_HLL_MIN_ROWS_KEY: &str = "runtime.timeseries.adaptive_regions.hll_min_rows";
 
-/// Execution mode for adaptive moving-window regions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdaptiveRegionMode {
-    /// Disabled (default / `reference` arm): completely bypassed.
     #[default]
     Off,
-    /// Observe + compare candidate against raw answer, always serving raw.
     Shadow,
-    /// Opt-in serving (`candidate` arm): serve admitted windows with strict
-    /// fail-closed fallback to raw scan on any uncertainty.
     OptIn,
 }
 
@@ -114,7 +78,6 @@ impl AdaptiveRegionMode {
     }
 }
 
-/// Runtime configuration resolved from `red.config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdaptiveRegionConfig {
     pub mode: AdaptiveRegionMode,
@@ -136,14 +99,12 @@ impl Default for AdaptiveRegionConfig {
     }
 }
 
-/// Kind of window aggregation requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AdaptiveWindowKind {
     Numeric,
     DenseHll { precision: u8 },
 }
 
-/// Canonical series predicate literal used in region identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SeriesFilterValue {
     Integer(i64),
@@ -175,7 +136,6 @@ impl SeriesFilterValue {
     }
 }
 
-/// Source column `Value` variant preserved for exact `MIN`/`MAX` parity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NumericValueKind {
     #[default]
@@ -202,7 +162,6 @@ impl NumericValueKind {
     }
 }
 
-/// Exact numeric summary over a moving window of integer values.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NumericWindowValue {
     pub n: u64,
@@ -281,7 +240,6 @@ impl NumericWindowValue {
     }
 }
 
-/// Opt-in storage HyperLogLog summary over a moving window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HllWindowValue {
     pub precision: u8,
@@ -307,7 +265,6 @@ impl HllWindowValue {
     }
 }
 
-/// Evaluated moving-window value.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdaptiveWindowValue {
     Numeric(NumericWindowValue),
@@ -323,7 +280,6 @@ impl AdaptiveWindowValue {
     }
 }
 
-/// Full outcome + telemetry returned by a moving-window evaluation.
 #[derive(Debug, Clone)]
 pub struct AdaptiveWindowOutcome {
     pub value: AdaptiveWindowValue,
@@ -351,7 +307,6 @@ impl AdaptiveWindowOutcome {
     }
 }
 
-/// Request specification for a moving-window query.
 #[derive(Debug, Clone)]
 pub struct AdaptiveWindowQuery {
     pub table: String,
@@ -365,7 +320,6 @@ pub struct AdaptiveWindowQuery {
     pub kind: AdaptiveWindowKind,
 }
 
-/// Logical identity of a cached adaptive moving-window region.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RegionKey {
     table: String,
@@ -563,17 +517,9 @@ struct CachedRegion {
     source_count: usize,
     next_eid_watermark: u64,
     max_entity_id: u64,
-    /// Highest minute index observed across all committed visible rows
-    /// matching this region's series filter. Any minute strictly greater than
-    /// `max_seen_minute` is proven empty in the source up to the region's
-    /// revision watermark, enabling O(Δ) forward minute creation without
-    /// rescanning the collection.
     max_seen_minute: Option<u64>,
     last_used_tick: u64,
     ring: Vec<RingSlot>,
-    /// Exact points cached ONLY for active boundary minutes (current left edge,
-    /// current right edge, and at most one upcoming tail minute receiving
-    /// concurrent appends).
     edge_minutes: BTreeMap<u64, EdgeMinute>,
 }
 
@@ -679,10 +625,8 @@ impl EngineCounters {
     }
 }
 
-/// Process-wide Prometheus metrics backing counters.
 static GLOBAL_COUNTERS: LazyLock<EngineCounters> = LazyLock::new(EngineCounters::default);
 
-/// Snapshot of runtime adaptive-region state and counters.
 #[derive(Debug, Clone)]
 pub struct AdaptiveRegionStatsSnapshot {
     pub config: AdaptiveRegionConfig,
@@ -830,8 +774,6 @@ fn engine_for_store(store: &Arc<UnifiedStore>) -> Arc<AdaptiveRegionEngine> {
     Arc::clone(&entry.engine)
 }
 
-/// Resolve the active `AdaptiveRegionConfig` for `db` with fast `red.config`
-/// revision caching so `Off` mode incurs negligible per-query overhead.
 pub fn current_config(db: &RedDB) -> AdaptiveRegionConfig {
     let store = db.store();
     let engine = engine_for_store(&store);
@@ -929,7 +871,6 @@ fn value_to_u64(v: &Value) -> Option<u64> {
     }
 }
 
-/// Reset all cached slots, observers, and per-runtime counters for `db`.
 pub fn reset_for_db(db: &RedDB) {
     let store = db.store();
     let engine = engine_for_store(&store);
@@ -939,7 +880,6 @@ pub fn reset_for_db(db: &RedDB) {
     engine.counters.reset();
 }
 
-/// Snapshot live runtime stats & config for `TS_ADAPTIVE_STATS()` and `/metrics`.
 pub fn stats_snapshot_for_db(db: &RedDB) -> AdaptiveRegionStatsSnapshot {
     let store = db.store();
     let engine = engine_for_store(&store);
@@ -964,7 +904,6 @@ pub fn stats_snapshot_for_db(db: &RedDB) -> AdaptiveRegionStatsSnapshot {
     }
 }
 
-/// Process-wide counters snapshot for Prometheus `/metrics` export.
 pub fn global_metrics_snapshot(db: &RedDB) -> AdaptiveRegionStatsSnapshot {
     let local = stats_snapshot_for_db(db);
     AdaptiveRegionStatsSnapshot {
@@ -1077,9 +1016,6 @@ fn extract_hll_u64_or_reject(val: &Value) -> Option<i64> {
     }
 }
 
-/// Extract timestamp and check optional series filter across BOTH relational
-/// `EntityData::Row` (`CREATE TABLE` / `CREATE HYPERTABLE`) and native
-/// `EntityData::TimeSeries` (`CREATE TIMESERIES`).
 #[inline]
 fn extract_entity_ts_if_matching(
     entity: &UnifiedEntity,
@@ -1105,8 +1041,6 @@ fn extract_entity_ts_if_matching(
             if let (Some(scol), Some(sval)) = (&req.series_column, &req.series_value) {
                 let matched = match (scol.as_str(), sval) {
                     ("metric", SeriesFilterValue::Text(expected)) => ts.metric == *expected,
-                    // Native TimeSeries `metric` is strictly TEXT; never fall through
-                    // into `ts.tags["metric"]` when an integer argument is supplied.
                     ("metric", SeriesFilterValue::Integer(_)) => false,
                     (tag_col, SeriesFilterValue::Text(expected)) => {
                         ts.tags.get(tag_col).is_some_and(|v| v == expected)
@@ -1235,21 +1169,17 @@ fn extract_entity_hll_edge_i64(
     }
 }
 
-/// Evaluate whether the current execution context is eligible for adaptive
-/// moving-window acceleration (strict fail-closed).
 fn eligibility_check(db: &RedDB, req: &AdaptiveWindowQuery, config: &AdaptiveRegionConfig) -> bool {
     if req.end_ns <= req.start_ns {
         return false;
     }
     let window_ns = req.end_ns - req.start_ns;
-    // Window must fit cleanly inside the 60-minute ring (<= 60 full minutes).
     if window_ns > ADAPTIVE_SEGMENT_NS * (ADAPTIVE_RING_SLOTS as u64) {
         return false;
     }
     if matches!(req.kind, AdaptiveWindowKind::DenseHll { .. }) && !config.hll_enabled {
         return false;
     }
-    // Reject if explicit transaction, SSI, branch, or active own XIDs exist.
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if let Some(ctx) = snapshot.as_ref() {
         if ctx.serializable_reader.is_some()
@@ -1271,8 +1201,6 @@ fn eligibility_check(db: &RedDB, req: &AdaptiveWindowQuery, config: &AdaptiveReg
     if crate::runtime::masking::active_table_has_masking(&req.table) {
         return false;
     }
-    // Reject collections with TTL or retention policies (rows can expire
-    // asynchronously without mutating SegmentManager revisions).
     if db.collection_default_ttl_ms(&req.table).is_some() {
         return false;
     }
@@ -1305,8 +1233,6 @@ fn entity_visible_under_current_snapshot_fast(entity: &UnifiedEntity) -> bool {
     crate::runtime::execution_context::entity_visible_under_current_snapshot(entity)
 }
 
-/// A shared region claims the whole source revision, including rows outside
-/// this window. A visible predecessor with a newer deletion is unsafe too.
 fn cacheable_version(
     entity: &UnifiedEntity,
     snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
@@ -1321,8 +1247,6 @@ fn cacheable_version(
     if entity.xmax == 0 {
         return entity_is_visible(entity, snapshot);
     }
-    // A committed tombstone is safe to omit only if the statement sees
-    // both the insertion and deletion. Otherwise it may still need the row.
     snapshot.is_some_and(|ctx| {
         ctx.snapshot.sees(entity.xmin, 0)
             && ctx.snapshot.sees(entity.xmax, 0)
@@ -1331,10 +1255,6 @@ fn cacheable_version(
     })
 }
 
-/// Raw oracle scan over `manager` for exact window `[start_ns, end_ns)`.
-/// Returns `Ok(None)` if a row fails exact numeric/HLL eligibility (e.g. float
-/// or NULL in numeric mode) so SQL callers can fall back seamlessly to the
-/// general aggregate executor.
 fn raw_window_scan(
     manager: &SegmentManager,
     req: &AdaptiveWindowQuery,
@@ -1440,8 +1360,6 @@ fn raw_window_scan(
     }
 }
 
-/// Window boundary decomposition into full 1-minute ring indices and optional
-/// partial left/right edge minutes.
 #[derive(Debug, Clone, Copy)]
 struct WindowDecomposition {
     first_full_min: u64,
@@ -1483,8 +1401,6 @@ struct BuildResult {
     full_minute_rows: u64,
 }
 
-/// Build a fresh `CachedRegion` covering all full minutes and edge minutes of
-/// `req` in a single scan with ZERO locks held on `EngineState`.
 #[allow(clippy::too_many_arguments)]
 fn build_region_from_source(
     store: &UnifiedStore,
@@ -1517,9 +1433,6 @@ fn build_region_from_source(
         .right_edge_min
         .map(|m| m.saturating_add(1))
         .unwrap_or(decomp.last_full_min);
-
-    // Pre-initialize ring slots for the full minutes in this window so even
-    // empty minutes are marked valid for this minute_idx.
     for m in decomp.first_full_min..decomp.last_full_min {
         region.slot_mut(m).reset_for_minute(m);
     }
@@ -1556,7 +1469,6 @@ fn build_region_from_source(
                 return false;
             }
             seen += 1;
-            // Skipping even one invisible row would mark its revision as consumed.
             if !cacheable_version(entity, snapshot, snapshot_mgr) {
                 abort_build = true;
                 return false;
@@ -1635,23 +1547,15 @@ fn build_region_from_source(
     if abort_build {
         return Ok(None);
     }
-    // Drop the speculative upcoming-tail entry if no rows landed in it yet so
-    // bytes accounting matches active edge minutes cleanly.
     region.retain_active_edges(
         decomp.left_edge_min,
         decomp.right_edge_min,
         upcoming_tail_min,
     );
-    // Confirm source revision did not undergo an unseen pre-cutoff change
-    // during our scan. If concurrent post-cutoff appends happened, verify all
-    // new entities are strictly >= end_ns or leave checkpoint_revisions at
-    // `ckpt_revs` so the next delta sync picks them up!
     if manager.backing_revision() != backing_rev {
         return Ok(None);
     }
     if manager.checkpoint_revisions() != ckpt_revs {
-        // Verify whether any concurrent mutation during the scan touched
-        // rows < end_ns; if so, do not cache this build!
         let Some(during) = manager.checkpoint_mutations_since(&ckpt_revs) else {
             return Ok(None);
         };
@@ -1674,8 +1578,6 @@ fn build_region_from_source(
     }))
 }
 
-/// Compute total segment revision delta between `before` and `after`.
-/// Returns `None` if any previously observed segment disappeared or regressed.
 fn segment_revision_delta(before: &[(u64, u64)], after: &[(u64, u64)]) -> Option<u64> {
     let prev: HashMap<u64, u64> = before.iter().copied().collect();
     if prev.len() != before.len() {
@@ -1697,8 +1599,6 @@ fn segment_revision_delta(before: &[(u64, u64)], after: &[(u64, u64)]) -> Option
     (retained == prev.len()).then_some(delta)
 }
 
-/// Promote a complete cached `EdgeMinute` directly into its ring slot in
-/// O(points in minute) without rescanning the source collection (`B-78c`).
 fn promote_edge_to_ring_slot(slot: &mut RingSlot, minute_idx: u64, edge: &EdgeMinute) -> bool {
     slot.reset_for_minute(minute_idx);
     slot.min_eid = edge.min_eid;
@@ -1727,13 +1627,6 @@ fn promote_edge_to_ring_slot(slot: &mut RingSlot, minute_idx: u64, edge: &EdgeMi
     true
 }
 
-/// Synchronize an existing `CachedRegion` against `manager` using
-/// `checkpoint_mutations_since` (or proven append-only `EntityId` watermark
-/// delta probing when segment mutation journals are off or after an
-/// append-only checkpoint advances `backing_revision`), applying O(Δ)
-/// suffix-appends for new rows, O(minute_points) edge-to-ring promotion on
-/// minute rollover, and targeted per-minute invalidation/rebuild for
-/// destructive mutations. Runs with ZERO lock held on `EngineState`.
 #[allow(clippy::too_many_arguments)]
 fn sync_and_evaluate_region(
     db: &RedDB,
@@ -1773,11 +1666,6 @@ fn sync_and_evaluate_region(
             if let Some(ids) = manager.checkpoint_mutations_since(&region.checkpoint_revisions) {
                 ids
             } else {
-                // Segment mutation journals are off (e.g. in-memory or
-                // pre-checkpoint standalone segments). Prove strictly whether
-                // every mutation since `region.checkpoint_revisions` was a
-                // pure append (`rev_delta == count_delta > 0`): any UPDATE or
-                // DELETE strictly forces `rev_delta > count_delta`.
                 let rev_delta =
                     segment_revision_delta(&region.checkpoint_revisions, &current_ckpts);
                 let count_delta = current_count as isize - region.source_count as isize;
@@ -1786,8 +1674,6 @@ fn sync_and_evaluate_region(
                     && current_next_eid > region.next_eid_watermark
                     && (current_next_eid - region.next_eid_watermark) <= MAX_DIRECT_EID_SPAN;
                 if !append_only_proven {
-                    // Destructive UPDATE/DELETE or large span: record rebuild
-                    // and fall back cleanly to `build_region_from_source`.
                     inc(
                         &counters.destructive_rebuilds,
                         &GLOBAL_COUNTERS.destructive_rebuilds,
@@ -1808,8 +1694,6 @@ fn sync_and_evaluate_region(
                     }
                 }
                 if found.len() != expected_new {
-                    // An EntityId was allocated before the watermark or a
-                    // concurrent race occurred; fail closed to clean rebuild.
                     inc(
                         &counters.destructive_rebuilds,
                         &GLOBAL_COUNTERS.destructive_rebuilds,
@@ -1820,15 +1704,6 @@ fn sync_and_evaluate_region(
                 found
             }
         } else {
-            // `backing_revision()` bumped (e.g. volume-delta checkpoint moved
-            // resident segments to paged B-tree storage). On strictly
-            // append-only collections (`CREATE HYPERTABLE` / `CREATE TIMESERIES`)
-            // with zero backing removals and non-shrinking count, prove via
-            // bounded EntityId watermark probing that EVERY delta entity is a
-            // newly appended row above `next_eid_watermark` (pigeonhole check:
-            // `found.len() == current_count - region.source_count`). Fail closed
-            // to a clean rebuild on mutable tables, deletes, chunk drops, or
-            // concurrent revision races (`B-78c`).
             let append_only_contract = db
                 .collection_contract(&req.table)
                 .is_some_and(|c| c.append_only);
@@ -1877,9 +1752,6 @@ fn sync_and_evaluate_region(
                 out
             }
         };
-
-        // Validate the entire suffix before mutating any slot or watermark.
-        // A writer may already have committed but still be hidden by this read.
         if items.iter().any(|(_, entity)| {
             entity
                 .as_ref()
@@ -1891,8 +1763,6 @@ fn sync_and_evaluate_region(
         for (eid, ent_opt) in items {
             let raw_id = eid.raw();
             let Some(entity) = ent_opt else {
-                // Entity physically gone: invalidate any ring slot or edge
-                // that might have contained it (conservative).
                 for slot in &mut region.ring {
                     if slot.valid && slot.contains_eid(raw_id) {
                         slot.invalidate();
@@ -1913,7 +1783,6 @@ fn sync_and_evaluate_region(
                 if raw_id > new_max_eid {
                     new_max_eid = raw_id;
                 }
-                // Fold into ring slot if that minute is currently valid in our ring.
                 let slot = region.slot_mut(m);
                 if slot.valid && slot.minute_idx == m {
                     slot.record_eid_extra(raw_id);
@@ -1937,14 +1806,8 @@ fn sync_and_evaluate_region(
                     }
                     suffix_applied = true;
                 } else if slot.minute_idx == m {
-                    // Already invalidated (dirty); record eid so targeted
-                    // rebuild still sees this new version.
                     slot.record_eid_extra(raw_id);
                 }
-
-                // Fold into active edge minute, OR create a proven-empty new
-                // forward edge minute when `m` is strictly beyond every
-                // previously observed minute (`B-78c`).
                 let can_create_forward_edge = !region.edge_minutes.contains_key(&m)
                     && m >= tail_edge_start
                     && m <= upcoming_tail_min
@@ -1976,8 +1839,6 @@ fn sync_and_evaluate_region(
                 }
                 region.record_seen_minute(m);
             } else {
-                // Destructive mutation (`UPDATE` / `DELETE` / tombstone) or
-                // modified existing entity: invalidate ONLY minute `m`!
                 if backing_changed {
                     return Ok(None);
                 }
@@ -2002,10 +1863,6 @@ fn sync_and_evaluate_region(
         region.next_eid_watermark = current_next_eid;
         region.max_entity_id = new_max_eid;
     }
-
-    // Determine which full minutes in `[first_full_min, last_full_min)` are
-    // missing or invalidated, promoting completed `edge_minutes` directly into
-    // ring slots in O(minute_points) instead of full-scanning (`B-78c`).
     let mut missing_full: HashSet<u64> = HashSet::new();
     for m in decomp.first_full_min..decomp.last_full_min {
         let slot = region.slot(m);
@@ -2015,7 +1872,6 @@ fn sync_and_evaluate_region(
                     return Ok(None);
                 }
             } else if region.max_seen_minute.is_none_or(|seen| m > seen) {
-                // Proven empty minute strictly past all observed data.
                 region.slot_mut(m).reset_for_minute(m);
             } else {
                 missing_full.insert(m);
@@ -2041,12 +1897,7 @@ fn sync_and_evaluate_region(
             }
         }
     }
-
     if !missing_full.is_empty() || !missing_edges.is_empty() {
-        // Fast path: if ONLY a single known clean minute needs edge loading
-        // (e.g. left_edge_min rolling from M0 -> M1 where M1 was already a
-        // valid ring slot with bounded min_eid..=max_eid!), probe ONLY that
-        // minute's EntityId range instead of scanning the whole collection!
         let mut probed_edges = HashSet::new();
         for &m in &missing_edges {
             if missing_full.contains(&m) {
@@ -2055,7 +1906,6 @@ fn sync_and_evaluate_region(
             let slot = region.slot(m);
             if slot.valid && slot.minute_idx == m {
                 if slot.min_eid == u64::MAX {
-                    // Proven empty minute!
                     region.edge_minutes.insert(m, EdgeMinute::new());
                     probed_edges.insert(m);
                 } else if slot.max_eid.saturating_sub(slot.min_eid) <= MAX_DIRECT_EID_SPAN {
@@ -2078,9 +1928,6 @@ fn sync_and_evaluate_region(
         for m in probed_edges {
             missing_edges.remove(&m);
         }
-
-        // If any full minutes or edge minutes are still missing, rebuild them
-        // in ONE pass over `manager`.
         if !missing_full.is_empty() || !missing_edges.is_empty() {
             if !missing_full.is_empty() {
                 inc(
@@ -2101,8 +1948,6 @@ fn sync_and_evaluate_region(
                 return Ok(None);
             }
         }
-        // An edge probe or refill may have raced a change after the suffix
-        // was validated. Do not combine data from two different revisions.
         if manager.backing_revision() != region.backing_revision
             || manager.checkpoint_revisions() != region.checkpoint_revisions
         {
@@ -2115,9 +1960,6 @@ fn sync_and_evaluate_region(
         decomp.right_edge_min,
         upcoming_tail_min,
     );
-
-    // Combine full minutes from the ring + filtered boundary points from
-    // `edge_minutes`.
     combine_window(region, req, decomp)
 }
 
@@ -2362,12 +2204,6 @@ fn combine_window(
     }
 }
 
-/// Evaluate a moving-window query under the active `AdaptiveRegionConfig`
-/// (`Off` / `Shadow` / `OptIn`).
-///
-/// Returns `Ok(None)` when the underlying rows contain unsupported values
-/// (e.g. floats/NULLs in numeric mode) so SQL callers can fall back seamlessly
-/// to the general aggregate executor.
 pub fn evaluate_window(
     db: &RedDB,
     req: &AdaptiveWindowQuery,
@@ -2386,9 +2222,6 @@ pub fn evaluate_window(
         .get()
         .and_then(|w| w.upgrade())
         .map(|rt| rt.snapshot_manager().clone());
-
-    // Reference / Off mode: completely bypass adaptive regions with 0 slots
-    // and 0 shadow checks.
     if config.mode == AdaptiveRegionMode::Off {
         let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
             return Ok(None);
@@ -2404,8 +2237,6 @@ pub fn evaluate_window(
             bytes: 0,
         }));
     }
-
-    // Strict fail-closed eligibility gate.
     if !eligibility_check(db, req, &config) {
         inc(&engine.counters.fallbacks, &GLOBAL_COUNTERS.fallbacks);
         let Some(raw) = raw_window_scan(&manager, req, snapshot.as_ref())? else {
@@ -2437,14 +2268,6 @@ pub fn evaluate_window(
         kind: req.kind,
     };
     let decomp = decompose_window(req.start_ns, req.end_ns);
-
-    // Step 1: Under short lock, observe tick + check whether a cached slot
-    // already exists or whether this observation satisfies 3-of-8 admission.
-    // All series visited within the same moving window `[start_ns, end_ns)`
-    // share the same step tick; advancing the window (or re-querying the same
-    // region within the same window) advances the step tick by 1.
-    // Remove the cached slot temporarily so we NEVER hold the mutex during
-    // source scans!
     inc(&engine.counters.observations, &GLOBAL_COUNTERS.observations);
     let (tick, existing_slot, admitted_now) = {
         let mut st = engine.state.lock();
@@ -2477,17 +2300,10 @@ pub fn evaluate_window(
             existing_is_none && qualified && config.slots > 0,
         )
     };
-
-    // Step 2: Outside any lock, evaluate candidate (sync existing OR build
-    // newly admitted region).
     let mut candidate_region: Option<CachedRegion> = None;
     let mut candidate_value: Option<AdaptiveWindowValue> = None;
     let mut used_fallback = false;
     let mut revision_confirmed = true;
-
-    // Another reader can publish a newer slot after our snapshot, leaving
-    // no suffix to inspect. Check after taking the slot, outside the engine
-    // lock. Reserved autocommit IDs can be issued below the snapshot's xid.
     let stale_snapshot = existing_slot.is_some()
         && snapshot.as_ref().is_some_and(|ctx| {
             ctx.manager.peek_next_xid().saturating_sub(1) > ctx.snapshot.xid
@@ -2515,8 +2331,6 @@ pub fn evaluate_window(
                 candidate_region = Some(region);
             }
             None => {
-                // Revision/journal uncertain or backing rotated: rebuild
-                // cleanly once before falling back.
                 if let Some(built) = build_region_from_source(
                     &store,
                     &manager,
@@ -2568,9 +2382,6 @@ pub fn evaluate_window(
             revision_confirmed = false;
         }
     }
-
-    // Step 3: Re-insert cached region under short lock and enforce strict
-    // slot + byte budgets.
     let (active_slots, bytes_used) = {
         let mut st = engine.state.lock();
         if let Some(region) = candidate_region {
@@ -2582,8 +2393,6 @@ pub fn evaluate_window(
         }
         (st.slots.len(), st.bytes_used)
     };
-
-    // Step 4: Finalize according to `Shadow` vs `OptIn`.
     let outcome = match config.mode {
         AdaptiveRegionMode::Off => unreachable!(),
         AdaptiveRegionMode::Shadow => {
@@ -2657,7 +2466,6 @@ pub fn evaluate_window(
     Ok(Some(outcome))
 }
 
-/// Encode a byte slice as lowercase hexadecimal without external crate dependencies.
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2668,9 +2476,6 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Evaluate a storage `HyperLogLog` merge + bit-trick finalizer probe across
-/// two unsigned integer streams (`B-78b`), returning precision, estimate,
-/// lowercase hex raw registers, and BLAKE3 register digest.
 pub fn evaluate_hll_merge_probe(
     a_items: &[u64],
     b_items: &[u64],
@@ -2703,8 +2508,7 @@ mod b78c_tests {
     use crate::RedDBRuntime;
 
     fn exec(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
-        rt.execute_query(sql)
-            .unwrap_or_else(|e| panic!("SQL failed: {sql}\nerr: {e}"))
+        rt.exec(sql)
     }
 
     fn canonical_json(v: crate::serde_json::Value) -> crate::serde_json::Value {
@@ -2756,7 +2560,6 @@ mod b78c_tests {
 
     fn race_window(mode: &str, kind: &str, warm: usize, mutation: &str) {
         let rt = RedDBRuntime::in_memory().expect("runtime");
-        // Repeated SQL must reach the adaptive engine on every observation.
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
         exec(
             &rt,
@@ -2777,9 +2580,6 @@ mod b78c_tests {
             before = query_adaptive_json(&rt, &sql);
         }
         assert_eq!(before["slots"].as_u64(), Some(u64::from(warm == 3)));
-
-        // A real SQL reader retains the old statement snapshot while the writer
-        // commits. No sleeps or process-wide hooks shared with unrelated tests.
         let paused = std::thread::scope(|scope| {
             let (ready, wait) = channel();
             let (resume, committed) = channel();
@@ -2886,11 +2686,9 @@ mod b78c_tests {
             "CREATE HYPERTABLE panel TIME_COLUMN ts CHUNK_INTERVAL '1m'",
         );
 
-        let t0: u64 = 1_797_721_200_000_000_000; // aligned to 60s
+        let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
-        // Seed 60 minutes (1 point every 5s per series = 720 pts/series, 12 pts/min).
         let mut id = 1i64;
         for series in 0..2i64 {
             let mut batch = Vec::new();
@@ -2915,21 +2713,16 @@ mod b78c_tests {
 
         let db = rt.db();
         let manager = db.store().get_collection("panel").unwrap();
-
-        // Test BOTH Numeric and DenseHll across 12 x 15s steps (3 full minute rollovers).
         for (kind_str, col, hll_on, hll_min) in [
             ("numeric", "val", false, 8192u64),
             ("hll", "user_id", true, 128u64),
         ] {
             configure_adaptive(&rt, "opt_in", hll_on, hll_min);
-            let mut next_ts_offset = 3600u64; // seconds after t0
+            let mut next_ts_offset = 3600u64;
 
             for step in 0..12u64 {
                 let hi = t0 + window_ns + step * step_ns;
                 let lo = hi - window_ns;
-
-                // Alternate inserting before vs after the step read to exercise
-                // both upcoming-tail capture and just-in-time forward-edge creation.
                 if step % 2 == 1 {
                     let mut vals = Vec::new();
                     for series in 0..2i64 {
@@ -2963,7 +2756,6 @@ mod b78c_tests {
                             "step={step} kind={kind_str}"
                         );
                     }
-                    // Compare directly against raw oracle scan.
                     let req = AdaptiveWindowQuery {
                         table: "panel".into(),
                         tenant: None,
@@ -3049,7 +2841,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let mut id = 1i64;
         let mut batch = Vec::new();
         for i in 0..360u64 {
@@ -3066,7 +2857,6 @@ mod b78c_tests {
                 batch.join(",")
             ),
         );
-        // Initial checkpoint to establish paged backing.
         rt.checkpoint().unwrap();
 
         let db = rt.db();
@@ -3077,8 +2867,6 @@ mod b78c_tests {
         );
 
         configure_adaptive(&rt, "opt_in", true, 100);
-
-        // Admit BOTH numeric and HLL slots over steps 0..3.
         for step in 0..3u64 {
             let hi = t0 + window_ns + step * step_ns;
             let lo = hi - window_ns;
@@ -3098,8 +2886,6 @@ mod b78c_tests {
 
         let backing_rev_before = manager.backing_revision();
         let admissions_before = stats_snapshot_for_db(&db).admissions;
-
-        // Append rows across the next minute AND force a checkpoint that bumps `backing_revision`.
         for step in 3..8u64 {
             let mut vals = Vec::new();
             for k in 0..3u64 {
@@ -3191,7 +2977,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
         let mut id = 1i64;
         let mut batch = Vec::new();
         for i in 0..360u64 {
@@ -3258,8 +3043,6 @@ mod b78c_tests {
             );
             out
         };
-
-        // Admit slot over 3 steps.
         for step in 0..3u64 {
             let hi = t0 + window_ns + step * step_ns;
             let out = assert_exact(hi - window_ns, hi, "admission");
@@ -3267,8 +3050,6 @@ mod b78c_tests {
                 assert_eq!(out["served"].as_str(), Some("candidate"));
             }
         }
-
-        // (a) Late arrival into a historical full minute + into left edge minute.
         let late_ts_full = t0 + 10 * ADAPTIVE_SEGMENT_NS + 5_000_000_000;
         let late_ts_edge = t0 + 35_000_000_000;
         exec(
@@ -3281,28 +3062,21 @@ mod b78c_tests {
         id += 2;
         let hi3 = t0 + window_ns + 3 * step_ns;
         assert_exact(hi3 - window_ns, hi3, "late_arrival_before_rollover");
-
-        // (b) Destructive UPDATE + DELETE on mutable table, then checkpoint (backing_revision bump).
         exec(&rt, "UPDATE mutable_ts SET val = 999 WHERE id = 150");
         exec(&rt, "DELETE FROM mutable_ts WHERE id = 151");
         let hi4 = t0 + window_ns + 4 * step_ns;
         assert_exact(hi4 - window_ns, hi4, "after_update_delete");
-
-        // Checkpoint on mutable table MUST NOT assume append-only survival; exact parity required.
         rt.checkpoint().unwrap();
         exec(&rt, "UPDATE mutable_ts SET val = 555 WHERE id = 160");
         rt.checkpoint().unwrap();
         let hi5 = t0 + window_ns + 5 * step_ns;
         assert_exact(hi5 - window_ns, hi5, "after_mutable_checkpoint_update");
-
-        // (c) Open explicit transaction with uncommitted INSERT + ROLLBACK.
         exec(&rt, "BEGIN");
         let tx_ts = t0 + 20 * ADAPTIVE_SEGMENT_NS + 1_000_000_000;
         exec(
             &rt,
             &format!("INSERT INTO mutable_ts (id,series,ts,val) VALUES ({id},0,{tx_ts},12345)"),
         );
-        // Inside open tx, eligibility_check fails closed to raw (seeing own tx write).
         let hi6 = t0 + window_ns + 6 * step_ns;
         let in_tx_out = query_adaptive_json(
             &rt,
@@ -3311,8 +3085,6 @@ mod b78c_tests {
         assert_eq!(in_tx_out["served"].as_str(), Some("raw"));
         assert_eq!(in_tx_out["fallback"].as_bool(), Some(true));
         exec(&rt, "ROLLBACK");
-
-        // After ROLLBACK, cached region must NOT contain the rolled-back row.
         assert_exact(hi6 - window_ns, hi6, "after_rollback");
     }
 
@@ -3329,8 +3101,6 @@ mod b78c_tests {
             .with_bounded_disk_residency(true);
         let rt = RedDBRuntime::with_options(opts).unwrap();
         exec(&rt, "SET CONFIG runtime.result_cache.enabled = false");
-
-        // 1. Native CREATE TIMESERIES + 2. TEXT TABLE + 3. INT control TABLE
         exec(&rt, "CREATE TIMESERIES b116_ts");
         exec(
             &rt,
@@ -3344,8 +3114,6 @@ mod b78c_tests {
         let t0: u64 = 1_797_721_200_000_000_000;
         let step_ns: u64 = 15_000_000_000;
         let window_ns: u64 = 60 * ADAPTIVE_SEGMENT_NS;
-
-        // Distinct per-key multipliers so any coercion ('0' vs '00' vs '01' vs '1') is immediately caught.
         let text_series: [(&str, i64); 5] =
             [("0", 11), ("00", 23), ("01", 37), ("1", 53), ("dev0", 71)];
 
@@ -3355,8 +3123,6 @@ mod b78c_tests {
             for i in 0..80u64 {
                 let ts = t0 + i * 45_000_000_000;
                 let val = mult + (i as i64 % 5);
-                // Seed native TIMESERIES (include a distracting tag metric='1' on key 'dev0'
-                // to verify an integer `1` on metric never accidentally matches ts.tags["metric"]!)
                 let ts_sql = if series == "dev0" {
                     format!(
                         "INSERT INTO b116_ts (metric, timestamp, value, tags) VALUES ('{series}', {ts}, {val}, {{\"metric\": \"1\"}})"
@@ -3456,8 +3222,6 @@ mod b78c_tests {
                     other => panic!("expected json text, got {other:?}"),
                 }
             };
-
-        // Verify parity across ALL THREE adaptive modes: off, shadow, opt_in!
         for mode in ["off", "shadow", "opt_in"] {
             exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
             configure_adaptive(&rt, mode, mode != "off", 100);
@@ -3469,15 +3233,11 @@ mod b78c_tests {
                 "SELECT TS_ADAPTIVE_WINDOW('b116_text_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
             let param_int_sql =
                 "SELECT TS_ADAPTIVE_WINDOW('b116_int_tbl', 'ts', 'series', $1, 'val', $2, $3, 'numeric', 14) AS j";
-
-            // Run 3 sliding steps so `opt_in` admits and serves from cached candidate regions!
             let mut saw_candidate_ts = false;
             let mut saw_candidate_text = false;
             for step in 0..3u64 {
                 let hi = t0 + window_ns + step * step_ns;
                 let lo = hi - window_ns;
-
-                // Literal & parameterized checks for every numeric-looking TEXT key
                 for &(key, _) in &text_series {
                     let (exp_ts_n, exp_ts_sum) =
                         sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
@@ -3528,8 +3288,6 @@ mod b78c_tests {
                         saw_candidate_text = true;
                     }
                 }
-
-                // Reused prepared plan alternating `'01'` -> `'1'` -> `1` -> `'0'` -> `'00'` -> `'dev0'`!
                 for key in ["01", "1", "0", "00", "dev0"] {
                     let (exp_n, exp_sum) =
                         sql_oracle_text("b116_ts", "timestamp", "metric", key, "value", lo, hi);
@@ -3576,8 +3334,6 @@ mod b78c_tests {
                         "param text_tbl sum '{key}' mode={mode}"
                     );
                 }
-
-                // Explicit integer `1` on TEXT table & native TIMESERIES `metric` MUST NOT coerce or fall into ts.tags["metric"]!
                 let p_ts_int = run_param_adaptive(
                     &reg,
                     param_ts_sql,
@@ -3614,8 +3370,6 @@ mod b78c_tests {
                     Some(0),
                     "integer 1 on TEXT column must not match '1' (mode={mode})"
                 );
-
-                // Control INT table: integer 0 and 1 MUST still match exact SQL oracle, while text '1' returns 0!
                 for int_key in [0i64, 1i64] {
                     let (exp_n, exp_sum) = sql_oracle_int(int_key, lo, hi);
                     assert!(exp_n > 0);
@@ -3657,9 +3411,6 @@ mod b78c_tests {
             }
 
             if mode == "opt_in" {
-                // Run 3 consecutive sliding steps per series so the 3-of-8 / recency-2
-                // observer admits BOTH native TIMESERIES and TEXT TABLE candidate regions
-                // for numeric-looking text keys (`'01'` and `'1'`) and serves exact parity!
                 exec(&rt, "SELECT TS_ADAPTIVE_RESET()");
                 exec(
                     &rt,

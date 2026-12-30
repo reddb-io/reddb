@@ -1,5 +1,3 @@
-//! Use the actual sources without compiling the rest of the database.
-//! Build without cfg(test) so this checks the same paths that ship.
 #[path = "../../crates/reddb-types/src/encoding/base64.rs"]
 pub mod b64;
 #[path = "../../crates/reddb-types/src/encoding/hex.rs"]

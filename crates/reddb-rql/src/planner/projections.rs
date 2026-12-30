@@ -1,24 +1,3 @@
-//! ClickHouse-style projections — query-specific pre-aggregated
-//! indexes the planner can transparently pick over the base table.
-//!
-//! A [`ProjectionSpec`] declares:
-//! * which columns are group keys,
-//! * which aggregates are stored,
-//! * which filter (optional) restricts the source rows.
-//!
-//! The planner picks a projection when the query's shape is a
-//! **subset** of the projection's shape: every group key mentioned
-//! in the query's `GROUP BY` must exist in the projection, every
-//! requested aggregate must be present, and the query's filter must
-//! be compatible (either the same or tighter via an additional
-//! predicate).
-//!
-//! This module models only the metadata + matcher. The actual
-//! storage maintenance (CDC hook, incremental refresh) lives in a
-//! follow-on sprint once SQL DDL wires `ALTER TABLE ... ADD
-//! PROJECTION`. Keeping the matcher standalone lets tests exercise
-//! the routing rules on synthetic specs.
-
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,17 +11,9 @@ pub enum ProjectionAggregate {
 #[derive(Debug, Clone)]
 pub struct ProjectionSpec {
     pub name: String,
-    /// Table the projection is attached to.
     pub table: String,
-    /// Columns (by index in the parent table schema) used as group
-    /// keys.
     pub group_keys: Vec<usize>,
-    /// Aggregates materialised in this projection.
     pub aggregates: Vec<ProjectionAggregate>,
-    /// Optional pre-applied filter — e.g.
-    /// `WHERE env = 'production'`. Represented as a canonical string
-    /// because the matcher only needs equality on the serialised
-    /// form; a richer AST comparison can plug in later.
     pub filter_signature: Option<String>,
 }
 
@@ -54,14 +25,9 @@ pub struct ProjectionQuery {
     pub filter_signature: Option<String>,
 }
 
-/// Result of matching a query against a set of projections. Callers
-/// use the lowest-cost hit; ties broken by declaration order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectionMatch {
     pub projection_name: String,
-    /// Relative cost hint. Smaller = better. Currently encodes
-    /// "extra group keys the query doesn't need" as cost — so the
-    /// narrowest-fit projection wins.
     pub cost: u32,
 }
 
@@ -108,9 +74,9 @@ pub fn pick_projection(
 
 fn is_filter_compatible(spec: &Option<String>, query: &Option<String>) -> bool {
     match (spec, query) {
-        (None, _) => true,            // projection covers all rows
-        (Some(_), None) => false,     // projection is narrower than query
-        (Some(s), Some(q)) => s == q, // only identical filters allowed for now
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(s), Some(q)) => s == q,
     }
 }
 
@@ -132,7 +98,7 @@ mod tests {
         ProjectionSpec {
             name: "daily_by_user".into(),
             table: "events".into(),
-            group_keys: vec![0, 1], // user_id, day
+            group_keys: vec![0, 1],
             aggregates: vec![ProjectionAggregate::Count, ProjectionAggregate::Sum(2)],
             filter_signature: None,
         }
@@ -142,7 +108,7 @@ mod tests {
         ProjectionSpec {
             name: "daily_total".into(),
             table: "events".into(),
-            group_keys: vec![1], // day only
+            group_keys: vec![1],
             aggregates: vec![ProjectionAggregate::Count],
             filter_signature: None,
         }
@@ -179,7 +145,6 @@ mod tests {
             filter_signature: None,
         };
         let pick = pick_projection(&query, &[base_spec(), narrower_spec()]).unwrap();
-        // narrower has fewer extra group keys ⇒ lower cost ⇒ wins.
         assert_eq!(pick.projection_name, "daily_total");
     }
 
@@ -198,7 +163,7 @@ mod tests {
     fn rejects_projection_when_query_key_not_in_projection() {
         let query = ProjectionQuery {
             table: "events".into(),
-            group_keys: vec![5], // never grouped by this in any spec
+            group_keys: vec![5],
             aggregates: vec![ProjectionAggregate::Count],
             filter_signature: None,
         };

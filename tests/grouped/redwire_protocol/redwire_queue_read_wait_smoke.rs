@@ -1,48 +1,9 @@
-//! Issue #731 / slice F of PRD #718 — RedWire transport smoke for
-//! `QUEUE READ … WAIT <duration>`.
-//!
-//! The runtime acceptance is pinned by `queue_read_wait_runtime.rs`
-//! and `queue_read_wait_cap_and_txn.rs` (both at the
-//! `RedDBRuntime::execute_query` level). This file re-verifies the
-//! four canonical cases when the WAIT is dispatched over RedWire,
-//! i.e. with the engine listener bound on an ephemeral port and
-//! the request shipped through the published
-//! `RedWireClient`.
-//!
-//! Cases pinned here:
-//!
-//!   1. Empty queue + `WAIT 1s` returns an empty projection after
-//!      ~the budget — the timeout path travels through RedWire as a
-//!      normal `Result` frame and the runtime accounts the outcome
-//!      as `wait_timed_out`.
-//!   2. A second client enqueues during the wait — the parked
-//!      waiter wakes well before the budget and the runtime accounts
-//!      the outcome as `wait_woken`.
-//!   3. `WAIT` above the server cap is rejected with a clear error
-//!      frame (no parking, no fake empty timeout).
-//!   4. Server-side cancellation (`QueueWaitRegistry::cancel_all`)
-//!      releases the parked waiter through the `wait_cancelled`
-//!      outcome rather than a timeout. This is the cancellation
-//!      surface that connection-close drives in transports where
-//!      the session can signal it; per-connection close detection
-//!      in the redwire session loop itself remains a follow-up. The
-//!      contract this slice pins is the wire-level cancellation
-//!      *outcome*: the runtime's parked WAIT terminates through the
-//!      `Cancelled` branch (counter increments by exactly one) and
-//!      not through `Timeout`, even when the request originated on
-//!      a RedWire `Query` frame.
-//!
-//! These run on a single Tokio thread so a synchronous WAIT in the
-//! session task cannot hide behind additional I/O workers. Both the
-//! legacy summary frame and the full result envelope must wake and
-//! surface cancellation without starving the producer or cancellation task.
-
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reddb::api::RedDBOptions;
 use reddb::health::HealthProvider;
 use reddb::wire::redwire::start_redwire_listener_on;
 use reddb::RedDBRuntime;
@@ -55,18 +16,13 @@ use reddb_wire::redwire::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-/// Bind the listener on :0, hand the chosen `addr` back so tests
-/// can connect, and return the runtime handle so the test can poke
-/// runtime-internal state (registry, telemetry) the wire path does
-/// not surface yet.
 async fn start_server() -> (SocketAddr, Arc<RedDBRuntime>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback listener");
     let addr = listener.local_addr().expect("ephemeral address");
 
-    let runtime =
-        Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
     let rt_for_listener = runtime.clone();
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, rt_for_listener)
@@ -84,9 +40,6 @@ async fn connect(addr: SocketAddr) -> RedWireClient {
     .expect("connect")
 }
 
-/// Snapshot one (scope, queue) row out of the per-queue wait
-/// counters. The runtime keys these by `(scope, queue)`; for
-/// in-memory anonymous sessions the scope is the empty string.
 fn wait_counts(runtime: &RedDBRuntime, queue: &str) -> (u64, u64, u64, u64) {
     let snap = runtime.queue_telemetry_snapshot();
     let pick = |rows: &Vec<((String, String), u64)>| -> u64 {
@@ -106,11 +59,6 @@ fn wait_counts(runtime: &RedDBRuntime, queue: &str) -> (u64, u64, u64, u64) {
     )
 }
 
-/// Poll `runtime`'s `wait_started` count for `queue` until it
-/// reaches at least `target`, or the deadline elapses. Returns
-/// `true` if the threshold was observed in time. The poll cadence
-/// is short (5 ms) so the cancel/notify follow-up still lands
-/// inside the WAIT budget under heavy test-parallel CPU load.
 async fn wait_for_started(
     runtime: &RedDBRuntime,
     queue: &str,
@@ -142,7 +90,6 @@ async fn wait_returns_empty_after_budget_over_redwire() {
         .query("QUEUE GROUP CREATE qrw_empty workers")
         .await
         .expect("create group");
-
     let started = Instant::now();
     let result = client
         .query("QUEUE READ qrw_empty GROUP workers CONSUMER c1 COUNT 1 WAIT 1s")
@@ -159,8 +106,6 @@ async fn wait_returns_empty_after_budget_over_redwire() {
         elapsed >= Duration::from_millis(900),
         "should park ~the WAIT budget, elapsed={elapsed:?}"
     );
-    // 3s gives slow CI plenty of slack while still rejecting any
-    // path that ignores the budget entirely.
     assert!(
         elapsed < Duration::from_secs(3),
         "should not stall past the budget, elapsed={elapsed:?}"
@@ -187,9 +132,6 @@ async fn enqueue_wakes_legacy_query_waiter_over_redwire() {
 
 async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
     let (addr, runtime, _server) = start_server().await;
-
-    // Setup over a throwaway client so the waiter's connection
-    // starts fresh and stays parked exclusively in QUEUE READ.
     let mut setup = connect(addr).await;
     setup
         .query("CREATE QUEUE qrw_wake")
@@ -203,11 +145,6 @@ async fn assert_enqueue_wakes_waiter(legacy_query: bool) {
 
     let mut waiter = connect(addr).await;
     let mut producer = connect(addr).await;
-
-    // Producer pushes only after telemetry confirms the waiter is
-    // parked. Polling on `wait_started` is more robust than a fixed
-    // sleep — under heavy `cargo test` parallelism the waiter may
-    // need >50 ms to reach the park loop on the server.
     let rt_for_producer = runtime.clone();
     let producer_task = tokio::spawn(async move {
         let parked =
@@ -261,8 +198,6 @@ async fn wait_above_server_cap_is_rejected_over_redwire() {
         .query("QUEUE GROUP CREATE qrw_cap workers")
         .await
         .expect("create group");
-
-    // Default cap is 60_000 ms. 999h is far above any sane cap.
     let started = Instant::now();
     let err = client
         .query("QUEUE READ qrw_cap GROUP workers CONSUMER c1 COUNT 1 WAIT 999h")
@@ -285,9 +220,6 @@ async fn wait_above_server_cap_is_rejected_over_redwire() {
         msg.contains("60000"),
         "error frame should name the active cap value, got: {msg:?}"
     );
-    // No parking — the cap check fires before the waiter is
-    // registered, so the round-trip stays trivially short even
-    // accounting for network overhead.
     assert!(
         elapsed < Duration::from_millis(500),
         "cap rejection must not park, elapsed={elapsed:?}"
@@ -313,7 +245,6 @@ async fn server_cancellation_reaches_legacy_query_waiter_over_redwire() {
 
 async fn assert_server_cancellation(legacy_query: bool) {
     let (addr, runtime, _server) = start_server().await;
-
     let mut setup = connect(addr).await;
     setup
         .query("CREATE QUEUE qrw_cancel")
@@ -326,16 +257,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
     setup.close().await.ok();
 
     let mut waiter = connect(addr).await;
-
-    // Drive the cancellation server-side once the waiter is parked.
-    // In transports that detect connection-close mid-WAIT this same
-    // path fires on disconnect; redwire today exposes the surface
-    // via the registry hook (per-connection close detection in the
-    // redwire session loop is a follow-up). The point of this smoke
-    // is that the *cancellation outcome* travels through the
-    // runtime distinctly from a timeout — even when the request
-    // originated on the wire, the parked WAIT terminates through
-    // `wait_cancelled`, not `wait_timed_out`.
     let cancel_rt = runtime.clone();
     let cancel_task = tokio::spawn(async move {
         let parked = wait_for_started(&cancel_rt, "qrw_cancel", 1, Duration::from_secs(3)).await;
@@ -376,12 +297,6 @@ async fn assert_server_cancellation(legacy_query: bool) {
         "cancellation must not be misclassified as Timeout"
     );
     assert_eq!(woken, 0, "cancellation must not be misclassified as Woken");
-
-    // Per-test isolation: reset the registry flag so any test
-    // running after this one in the same process does not inherit
-    // a sticky cancellation. The runtime is per-test so the slot
-    // map and telemetry are already isolated; only the flag is
-    // process-visible.
     runtime.queue_wait_registry().reset_cancelled();
 }
 
@@ -452,8 +367,6 @@ async fn assert_binary_enqueue_wakes_waiter(prepared: bool) {
         let reply = read_frame_async(&mut waiter).await.expect("prepared ack");
         assert_eq!(reply.kind, MessageKind::PreparedOk, "{reply:?}");
         assert_eq!(u16::from_le_bytes([reply.payload[4], reply.payload[5]]), 0);
-        // Run an intervening query through the worker before executing the
-        // prepared ID: its connection-owned registry must survive the handoff.
         let query = Frame::new(MessageKind::Query, 4, b"SELECT 1".to_vec());
         waiter
             .write_all(&encode_frame(&query))
@@ -500,12 +413,8 @@ async fn assert_binary_enqueue_wakes_waiter(prepared: bool) {
 async fn cancelled_session_retains_lease_until_blocking_query_finishes() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
-        runtime
-            .execute_query("CREATE QUEUE qrw_lease")
-            .expect("queue");
-        runtime
-            .execute_query("QUEUE GROUP CREATE qrw_lease workers")
-            .expect("group");
+        runtime.exec("CREATE QUEUE qrw_lease");
+        runtime.exec("QUEUE GROUP CREATE qrw_lease workers");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let addr = listener.local_addr().expect("address");
         let rt_for_session = Arc::clone(&runtime);

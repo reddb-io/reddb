@@ -1,30 +1,12 @@
-//! Binary / multi-class logistic regression trained with SGD.
-//!
-//! One-vs-rest for the multi-class case: `K` independent binary
-//! classifiers, one per class. Each classifier stores `num_features`
-//! weights + 1 bias. Training passes one example at a time so
-//! [`Self::partial_fit`] reuses the same inner loop as `fit` — the
-//! only difference is whether weights are reset first.
-//!
-//! Features support L2 regularisation and a constant learning rate
-//! schedule. The implementation is deliberately minimal; production
-//! tuning (Adam, momentum, schedules, warm restarts) is follow-on
-//! work and lives behind the same `partial_fit` surface.
-
 use crate::json::{Map, Value as JsonValue};
 
 use super::{IncrementalClassifier, TrainingExample};
 
-/// Hyperparameters for [`LogisticRegression`].
 #[derive(Debug, Clone)]
 pub struct LogisticRegressionConfig {
     pub learning_rate: f32,
     pub l2_penalty: f32,
-    /// Training epochs per `fit` call. `partial_fit` always runs
-    /// exactly one epoch over the incoming mini-batch.
     pub epochs: usize,
-    /// Random seed for shuffling. `0` disables shuffle (tests rely on
-    /// deterministic order).
     pub shuffle_seed: u64,
 }
 
@@ -42,7 +24,6 @@ impl Default for LogisticRegressionConfig {
 #[derive(Debug, Clone)]
 pub struct LogisticRegression {
     config: LogisticRegressionConfig,
-    /// `weights[class][feature]`.
     weights: Vec<Vec<f32>>,
     biases: Vec<f32>,
     num_features: usize,
@@ -67,9 +48,6 @@ impl LogisticRegression {
             self.num_features = num_features;
         }
         if num_classes > self.num_classes {
-            // Extend class count without discarding existing weights —
-            // vital for partial_fit on a stream that sees new classes
-            // over time.
             self.weights
                 .resize(num_classes, vec![0.0; self.num_features]);
             self.biases.resize(num_classes, 0.0);
@@ -85,14 +63,12 @@ impl LogisticRegression {
         let l2 = self.config.l2_penalty;
         for c in 0..self.num_classes {
             let target = if ex.label as usize == c { 1.0 } else { 0.0 };
-            // dot(weights, features) + bias
             let mut z = self.biases[c];
             for (w, x) in self.weights[c].iter().zip(ex.features.iter()) {
                 z += w * x;
             }
             let p = sigmoid(z);
             let error = p - target;
-            // Gradient descent on binary cross-entropy.
             for i in 0..self.num_features {
                 let grad = error * ex.features[i] + l2 * self.weights[c][i];
                 self.weights[c][i] -= lr * grad;
@@ -107,7 +83,6 @@ impl LogisticRegression {
         Some((num_features, num_classes))
     }
 
-    /// Serialise to JSON for `ModelRegistry` storage.
     pub fn to_json(&self) -> String {
         let mut obj = Map::new();
         obj.insert(
@@ -215,7 +190,6 @@ impl IncrementalClassifier for LogisticRegression {
         let Some((num_features, num_classes)) = Self::infer_shape(examples) else {
             return;
         };
-        // fresh model
         self.weights = vec![vec![0.0; num_features]; num_classes];
         self.biases = vec![0.0; num_classes];
         self.num_features = num_features;
@@ -276,7 +250,6 @@ impl IncrementalClassifier for LogisticRegression {
             }
             out.push(sigmoid(z));
         }
-        // Normalise so probs sum to 1 (one-vs-rest outputs often don't).
         let sum: f32 = out.iter().sum();
         if sum > 0.0 {
             for p in out.iter_mut() {
@@ -303,8 +276,6 @@ fn sigmoid(z: f32) -> f32 {
     1.0 / (1.0 + (-z).exp())
 }
 
-/// xorshift64*, deterministic, tiny. We only need reproducible
-/// shuffles in tests — no cryptographic properties required.
 fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
     if items.len() < 2 {
         return;
@@ -324,7 +295,6 @@ mod tests {
     use super::*;
 
     fn linearly_separable(n: usize) -> Vec<TrainingExample> {
-        // Two clusters: class 0 around (-1,0), class 1 around (1,0).
         let mut out = Vec::with_capacity(n * 2);
         for i in 0..n {
             let jitter = (i as f32) * 0.01;
@@ -364,8 +334,6 @@ mod tests {
 
     #[test]
     fn partial_fit_moves_loss_in_the_right_direction() {
-        // Noisy overlapping clusters so one pass can't converge —
-        // weights must grow across partial_fit calls.
         let mut data = Vec::new();
         for i in 0..200 {
             let f = i as f32 * 0.01;
@@ -408,7 +376,6 @@ mod tests {
             w_late > w_early,
             "partial_fit should keep updating weights: early={w_early} late={w_late}"
         );
-        // Sanity: samples_seen reflects additive calls.
         assert_eq!(model.samples_seen(), data.len() as u64);
     }
 
@@ -422,8 +389,6 @@ mod tests {
         model.partial_fit(&batch);
         let weights_after_first = model.weights.clone();
         model.partial_fit(&batch);
-        // Weights moved further; they should not have been reset to 0
-        // (that's the `fit` contract, not `partial_fit`).
         let mut all_zero = true;
         for row in &weights_after_first {
             for w in row {
@@ -433,7 +398,6 @@ mod tests {
             }
         }
         assert!(!all_zero, "weights should be non-zero after partial_fit");
-        // And second call must have moved them again.
         assert_ne!(model.weights, weights_after_first);
     }
 
@@ -464,7 +428,6 @@ mod tests {
         assert_eq!(model.samples_seen(), batch.len() as u64);
         model.partial_fit(&batch);
         assert_eq!(model.samples_seen(), 2 * batch.len() as u64);
-        // fit resets to the freshly-fitted count.
         model.fit(&batch);
         assert_eq!(model.samples_seen(), batch.len() as u64);
     }

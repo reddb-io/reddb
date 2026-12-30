@@ -1,45 +1,3 @@
-//! Query Engine for RedDB
-//!
-//! Provides query execution, filtering, sorting, and similarity search
-//! capabilities for the RedDB storage engine.
-//!
-//! # Components
-//!
-//! - **filter**: Filter predicates (Eq, Lt, Gt, Between, Like, etc.)
-//! - **sort**: Sorting and ordering operations
-//! - **executor**: Query plan execution
-//! - **similarity**: Vector similarity search integration
-//! - **modes**: Multi-mode query parsing (SQL, Gremlin, Cypher, SPARQL, Natural Language)
-//!
-//! # Multi-Mode Parsing
-//!
-//! The query engine supports multiple query languages with automatic mode detection:
-//!
-//! ```ignore
-//! use reddb_rql::modes::{parse_multi, detect_mode, QueryMode};
-//!
-//! // Gremlin
-//! let gremlin = parse_multi("g.V().hasLabel('host').out('connects')").unwrap();
-//!
-//! // SPARQL
-//! let sparql = parse_multi("SELECT ?host WHERE { ?host :hasIP ?ip }").unwrap();
-//!
-//! // Natural language
-//! let natural = parse_multi("find all hosts with ssh open").unwrap();
-//! ```
-//!
-//! # Example
-//!
-//! ```rust
-//! use reddb_server::storage::query::{Filter, OrderBy};
-//! use reddb_types::Value;
-//!
-//! let status = Filter::eq("status", Value::text("active"));
-//! let age = Filter::gt("age", Value::Integer(18));
-//! let filter = Filter::and(vec![status, age]);
-//! let order = OrderBy::new().desc("created_at");
-//! ```
-
 pub mod analyze_cmd;
 pub mod batch;
 pub mod binary;
@@ -56,8 +14,6 @@ pub mod unified;
 pub mod user_params;
 pub(crate) mod value_compare;
 
-// Re-export common types
-// Native public paths alias the same portable modules and types (ADR 0077).
 pub use reddb_engine::query::{evaluator, executor, filter, filter_compiled, sort};
 
 pub use engine::{
@@ -100,6 +56,4 @@ pub use unified::{
     UnifiedRecord, UnifiedResult,
 };
 
-/// Returns true when the table source should be interpreted as the universal entity
-/// space (table, document, graph, vector mixed mode).
 pub use reddb_engine::query::runtime::is_universal_entity_source;

@@ -1,11 +1,3 @@
-/**
- * Unit tests for the cache client wrapper.
- *
- * @reddb-io/sdk is embedded-only at connect() time; these tests use a
- * direct fake client so cache encoding/dispatch remains covered without
- * reintroducing a remote HTTP connect path.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 

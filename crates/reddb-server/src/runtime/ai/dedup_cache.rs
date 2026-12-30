@@ -1,14 +1,7 @@
-//! Embedding dedup cache — issue #277.
-//!
-//! Optional LRU cache keyed by SHA-256(scope, text) → Vec<f32>.
-//! Off by default; opt-in via `runtime.ai.embedding_dedup_enabled = true`.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Global process-wide dedup hit counter (for /metrics).
 pub static DEDUP_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Global process-wide dedup miss counter (for /metrics).
 pub static DEDUP_MISSES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 use lru::LruCache;
@@ -47,12 +40,10 @@ impl EmbeddingDedupCache {
         }
     }
 
-    /// Look up `text` in the cache. Returns `Some(embedding)` on hit.
     pub fn get(&self, text: &str) -> Option<Vec<f32>> {
         self.get_scoped(&[], text)
     }
 
-    /// Partition entries by connection/model identity; only the digest is stored.
     pub fn get_scoped(&self, scope: &[&str], text: &str) -> Option<Vec<f32>> {
         let key = hash(scope, text);
         let mut guard = self.inner.lock();
@@ -63,7 +54,6 @@ impl EmbeddingDedupCache {
                 Some(entry.embedding.clone())
             }
             Some(_expired) => {
-                // TTL expired — remove and treat as miss
                 guard.pop(&key);
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 DEDUP_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -77,7 +67,6 @@ impl EmbeddingDedupCache {
         }
     }
 
-    /// Insert `embedding` for `text`.
     pub fn insert(&self, text: &str, embedding: Vec<f32>) {
         self.insert_scoped(&[], text, embedding);
     }
@@ -135,9 +124,8 @@ mod tests {
         let c = cache(2, 60_000);
         c.insert("a", vec![1.0]);
         c.insert("b", vec![2.0]);
-        // access "a" to make "b" the LRU
         c.get("a");
-        c.insert("c", vec![3.0]); // evicts "b"
+        c.insert("c", vec![3.0]);
         assert!(c.get("b").is_none());
         assert!(c.get("a").is_some());
         assert!(c.get("c").is_some());
@@ -145,7 +133,7 @@ mod tests {
 
     #[test]
     fn ttl_expired_treated_as_miss() {
-        let c = cache(16, 1); // 1ms TTL
+        let c = cache(16, 1);
         c.insert("x", vec![9.9]);
         std::thread::sleep(Duration::from_millis(5));
         assert!(c.get("x").is_none());
@@ -153,7 +141,6 @@ mod tests {
 
     #[test]
     fn dedup_1000_inputs_10_unique() {
-        // simulate: 1000 inputs with 10 unique texts → only 10 misses
         let c = cache(1024, 60_000);
         let unique: Vec<String> = (0..10).map(|i| format!("text {i}")).collect();
         let inputs: Vec<String> = (0..1000).map(|i| unique[i % 10].clone()).collect();

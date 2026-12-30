@@ -1,3 +1,5 @@
+use crate::runtime_ext::rt;
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{CreateRowInput, EntityUseCases, ExecuteQueryInput};
 use reddb::json::{from_str, to_string, Map, Value as JsonValue};
 use reddb::server::RedDBServer;
@@ -67,10 +69,6 @@ struct ClusterAssignment {
     cluster_id: i32,
     linked_row_id: u64,
     content: String,
-}
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
 }
 
 fn required_env(key: &str) -> String {
@@ -147,9 +145,7 @@ fn seed_comments(rt: &RedDBRuntime) {
                         ("author".into(), Value::text(format!("user-{index}"))),
                         ("category_id".into(), Value::Null),
                     ],
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 })
                 .expect("comment insert should succeed");
             inserted += 1;
@@ -379,10 +375,7 @@ fn live_comment_clustering_calls_real_models() {
     }
 
     let grouped = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC".into(),
-        })
-        .expect("grouped category query should succeed");
+        .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
 
     let total_rows: i64 = grouped
         .result

@@ -1,5 +1,3 @@
-// Fase 3: verificação de convergência de replicação de ponta a ponta.
-// Escreve um marker único no primary e lê de volta na replica.
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 
 const marker = 'phase3-' + Date.now()

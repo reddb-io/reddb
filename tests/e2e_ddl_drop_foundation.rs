@@ -1,8 +1,9 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reddb::application::ExecuteQueryInput;
 use reddb::auth::{AuthConfig, AuthStore};
 use reddb::catalog::{CollectionModel, SchemaMode};
 use reddb::physical::{CollectionContract, ContractOrigin};
@@ -17,10 +18,6 @@ use reddb_types::Value;
 mod support;
 
 const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
 
 fn ddl_drop_test_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -67,17 +64,8 @@ fn text_field(row: &UnifiedRecord, field: &str) -> String {
     }
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    })
-    .unwrap_or_else(|err| panic!("{sql}: {err}"));
-}
-
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> String {
-    match rt.execute(ExecuteQueryInput {
-        query: sql.to_string(),
-    }) {
+    match rt.execute_query(sql) {
         Ok(_) => panic!("expected error for {sql}"),
         Err(err) => err.to_string(),
     }
@@ -90,40 +78,13 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
         .unwrap_or_else(|err| panic!("create {name}: {err}"));
     rt.db()
         .save_collection_contract(CollectionContract {
-            graph_contract: None,
             name: name.to_string(),
-            description: None,
-            description_generated: false,
             declared_model: model,
             schema_mode: SchemaMode::Dynamic,
             origin: ContractOrigin::Explicit,
             version: 1,
-            created_at_unix_ms: 0,
-            updated_at_unix_ms: 0,
-            default_ttl_ms: None,
-            vector_dimension: None,
-            vector_metric: None,
             vector_index_strategy: reddb::catalog::VectorIndexStrategy::Standard,
-            context_index_fields: Vec::new(),
-            declared_columns: Vec::new(),
-            table_def: None,
-            timestamps_enabled: false,
-            context_index_enabled: false,
-            metrics_raw_retention_ms: None,
-            pg_publications: Vec::new(),
-            metrics_rollup_policies: Vec::new(),
-            metrics_tenant_identity: None,
-            metrics_namespace: None,
-            analytics_config: Vec::new(),
-            append_only: false,
-            subscriptions: Vec::new(),
-            session_key: None,
-            session_gap_ms: None,
-            retention_duration_ms: None,
-            retention_column: None,
-            analytical_storage: None,
-            ai_policy: None,
-            stream_config: None,
+            ..Default::default()
         })
         .unwrap_or_else(|err| panic!("contract {name}: {err}"));
 }
@@ -221,9 +182,7 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
         ("SHOW CONFIGS", app_settings.as_str(), "kv", "config"),
         ("SHOW VAULTS", secrets.as_str(), "kv", "vault"),
     ] {
-        let result = rt
-            .execute_query(sql)
-            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let result = rt.exec(sql);
         assert!(
             result.result.records.iter().any(|row| {
                 text_field(row, "name") == expected_name

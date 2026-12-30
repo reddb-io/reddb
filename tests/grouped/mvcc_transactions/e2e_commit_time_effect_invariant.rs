@@ -1,32 +1,14 @@
-//! Commit-time observable-effect invariant.
-//!
-//! ADR 0071 depends on every side channel firing only at COMMIT. These
-//! e2e checks pin the public effects that can otherwise leak from an
-//! execute-and-abort transaction: event subscriptions, queue messages,
-//! and queue-wait notifications.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
+use reddb::RedDBRuntime;
 
 fn read_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 #[test]
@@ -149,9 +131,7 @@ fn queue_wait_notifications_fire_only_after_commit() {
 
     set_current_connection_id(179022);
     let started = Instant::now();
-    let rolled_back = rt
-        .execute_query("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms")
-        .expect("rollback wait");
+    let rolled_back = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 350ms");
     let elapsed = started.elapsed();
     producer.join().expect("rollback producer joined");
 
@@ -175,9 +155,7 @@ fn queue_wait_notifications_fire_only_after_commit() {
     });
 
     let started = Instant::now();
-    let committed = rt
-        .execute_query("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s")
-        .expect("commit wait");
+    let committed = rt.exec("QUEUE READ wakeups GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
     producer.join().expect("commit producer joined");
 

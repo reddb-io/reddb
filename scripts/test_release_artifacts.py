@@ -7,12 +7,21 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 import release_artifacts as release
 import release_time
+
+
+class NativePackage(unittest.TestCase):
+    def test_node_addon_uses_size_optimized_release_profile(self):
+        manifest = Path(__file__).resolve().parents[1] / "drivers/node/Cargo.toml"
+        profile = tomllib.loads(manifest.read_text(encoding="utf-8"))["profile"]["release"]
+        self.assertEqual(profile["opt-level"], "z",
+                         "Recheck the 95 MiB CLI + addon budget on every native platform before changing this profile")
 
 
 class ReleaseTime(unittest.TestCase):

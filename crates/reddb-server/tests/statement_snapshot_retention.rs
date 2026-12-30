@@ -1,11 +1,10 @@
-//! VACUUM must retain the snapshot of an ordinary query waiting for a lock.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reddb_server::runtime::lock_manager::LockMode;
 use reddb_server::runtime::locking::{LockerGuard, Resource};
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult};
+use reddb_server::{RedDBRuntime, RuntimeQueryResult};
 
 fn execute(runtime: &RedDBRuntime, connection: u64, query: &str) -> RuntimeQueryResult {
     set_current_connection_id(connection);
@@ -15,9 +14,7 @@ fn execute(runtime: &RedDBRuntime, connection: u64, query: &str) -> RuntimeQuery
 }
 
 fn verify_waiting_statement_retains_history(delete: bool) {
-    let runtime = Arc::new(
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime opens"),
-    );
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime opens"));
     execute(&runtime, 1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
     execute(&runtime, 1, "CREATE TABLE frame_gate (id TEXT)");
     execute(
@@ -42,8 +39,6 @@ fn verify_waiting_statement_retains_history(delete: bool) {
         "SELECT frame_rows.id AS id, frame_rows.n AS n FROM frame_rows JOIN frame_gate ON frame_rows.id = frame_gate.id",
     )
     });
-    // Waiting on the real dispatch lock proves the query has already built
-    // and installed its frame. No timing assumption about scan progress.
     let deadline = Instant::now() + Duration::from_secs(5);
     while locks.stats().waiting == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));

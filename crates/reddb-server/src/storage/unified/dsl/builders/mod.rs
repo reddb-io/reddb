@@ -1,7 +1,3 @@
-//! Query builders
-//!
-//! All query builder types for the DSL.
-
 mod crossmodal;
 mod graph;
 mod hybrid;

@@ -1,12 +1,9 @@
 use super::*;
 
 impl BellmanFord {
-    /// Find shortest path, handling negative weights
     pub fn shortest_path(graph: &GraphStore, source: &str, target: &str) -> BellmanFordResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let n = nodes.len();
-
-        // Initialize distances
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut predecessor: HashMap<String, (String, String)> = HashMap::new();
 
@@ -16,8 +13,6 @@ impl BellmanFord {
         dist.insert(source.to_string(), 0.0);
 
         let mut nodes_visited = 0;
-
-        // Relax edges V-1 times
         for _ in 0..n - 1 {
             let mut changed = false;
             for node in &nodes {
@@ -37,11 +32,9 @@ impl BellmanFord {
                 }
             }
             if !changed {
-                break; // Early termination if no changes
+                break;
             }
         }
-
-        // Check for negative cycles
         let mut has_negative_cycle = false;
         for node in &nodes {
             let d = *dist.get(node).unwrap_or(&f64::INFINITY);
@@ -60,8 +53,6 @@ impl BellmanFord {
                 break;
             }
         }
-
-        // Reconstruct path to target
         let path = if has_negative_cycle {
             None
         } else if dist.get(target).map(|d| d.is_finite()).unwrap_or(false) {

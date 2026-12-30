@@ -1,21 +1,6 @@
-//! Capability discovery HTTP endpoints.
-
 use super::*;
 
 impl RedDBServer {
-    /// `GET /capabilities` — Red UI feature & capability discovery (#752),
-    /// static / system level.
-    ///
-    /// One documented contract so the UI can adapt to enabled models,
-    /// API contracts, auth mode, replication mode, vector/SIMD support,
-    /// AI provider availability, and preview feature flags without a
-    /// cascade of probes against a dozen status endpoints.
-    ///
-    /// This view is principal-independent — it answers "what can this
-    /// server, as deployed, do?". The complementary effective view
-    /// ("what can *I* do here?") is `GET /auth/capabilities`. Per the
-    /// #752 decision, build support and authorization are kept apart so
-    /// they never collapse into one ambiguous flag.
     pub(crate) fn handle_capabilities(&self) -> HttpResponse {
         use crate::api::Capability;
         use crate::presentation::capabilities_json::{
@@ -26,10 +11,6 @@ impl RedDBServer {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-
-        // Build feature gates — supported (compiled-in + enabled) vs
-        // disabled. Reads through the same `has_capability` gate the
-        // engine consults.
         let db = self.runtime.db();
         let opts = db.options();
         let build = [
@@ -43,18 +24,11 @@ impl RedDBServer {
         .into_iter()
         .map(|c| (c.as_str().to_string(), opts.has_capability(c)))
         .collect();
-
-        // Vector / SIMD. The probe always returns a level on supported
-        // platforms; `scalar` is a real (no-acceleration) level, not an
-        // absence of measurement, so it is still `supported`.
         let simd_level = Some(
             crate::storage::engine::simd_distance::simd_level()
                 .as_str()
                 .to_string(),
         );
-
-        // AI providers this build can talk to + locally registered
-        // models.
         let ai_providers = [
             crate::ai::AiProvider::OpenAi,
             crate::ai::AiProvider::Anthropic,
@@ -77,9 +51,6 @@ impl RedDBServer {
             .map(|(name, _)| name)
             .collect();
         ai_model_names.sort();
-
-        // Auth mechanisms that are configured on this listener. This is
-        // *which methods exist*, not *what any caller may do*.
         let auth_enabled = self.runtime.oauth_validator().is_some()
             || self
                 .auth_store
@@ -112,8 +83,6 @@ impl RedDBServer {
             ("mtls".to_string(), on(mtls_configured)),
             ("admin_token".to_string(), on(admin_token_configured)),
         ];
-
-        // Replication mode.
         let replication_role = match self.runtime.write_gate().role() {
             crate::replication::ReplicationRole::Standalone => "standalone",
             crate::replication::ReplicationRole::Primary => "primary",
@@ -122,9 +91,6 @@ impl RedDBServer {
         .to_string();
         let commit_policy = self.runtime.commit_policy().label().to_string();
         let read_only = self.runtime.write_gate().is_read_only();
-
-        // API contracts / transports — active listeners are supported;
-        // listeners that failed to bind are unavailable with a reason.
         let transports_active = self
             .options
             .transport_readiness
@@ -139,11 +105,6 @@ impl RedDBServer {
             .iter()
             .map(|l| (l.transport.clone(), l.reason.clone()))
             .collect();
-
-        // Preview feature flags. This build ships no preview-gated
-        // features today; the section is present and empty so renderers
-        // know the contract carries it. The `preview` state is exercised
-        // by the presentation-layer tests.
         let preview_features = Vec::new();
 
         let inputs = SystemCapabilitiesInputs {
@@ -166,14 +127,6 @@ impl RedDBServer {
         json_response(200, system_capabilities_json(&inputs))
     }
 
-    /// `GET /auth/capabilities` — Red UI effective-capability discovery
-    /// (#752), principal level.
-    ///
-    /// Resolves the calling principal/tenant from the request and
-    /// reports what *they* can actually do here: read / write / admin,
-    /// each gated by both their role and the node's write gate. This is
-    /// deliberately separate from `GET /capabilities` so build support
-    /// and authorization never collapse into one flag.
     pub(crate) fn handle_auth_capabilities(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
@@ -207,16 +160,11 @@ impl RedDBServer {
                 principal = caller.id.to_string();
             }
         }
-
-        // Effective permissions.
         let (can_read, can_write, can_admin) = if !auth_enabled {
-            // Auth disabled -> the server bypasses authorization entirely.
             (true, true, true)
         } else if let Some(r) = role {
             (r.can_read(), r.can_write(), r.can_admin())
         } else {
-            // Auth enabled, caller unauthenticated. Reads are open only
-            // when the deployment does not require auth for reads.
             let require_auth = self.runtime.oauth_validator().is_some()
                 || self
                     .auth_store

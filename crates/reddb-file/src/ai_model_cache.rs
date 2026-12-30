@@ -1,9 +1,3 @@
-//! Local AI model cache file contracts.
-//!
-//! The server owns registry policy, HTTP handlers, fixture acquisition, and
-//! process locks. This module owns the persisted cache layout and manifest
-//! JSON shape.
-
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

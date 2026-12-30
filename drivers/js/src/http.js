@@ -1,49 +1,6 @@
-/**
- * HTTP transport for the JS driver.
- *
- * Mirrors the public surface of `RpcClient` (call, close) but talks
- * straight to the RedDB HTTP server via fetch() — no binary spawn.
- * Each `RedDB` method is mapped to a REST endpoint; method names
- * stay identical to the JSON-RPC ones so `RedDB` doesn't need to
- * know which transport it's using.
- *
- * Endpoint mapping (server-side defined in src/server/routing.rs):
- *
- *   query / explain     → POST /query, POST /query/explain
- *   insert              → POST /collections/:name/rows
- *   bulk_insert         → POST /collections/:name/bulk/rows
- *   get                 → GET  /collections/:name/{id}      (entity scan + filter)
- *   delete              → DELETE /collections/:name/{id}
- *   health              → GET  /health
- *   version             → GET  /admin/version
- *   auth.login          → POST /auth/login
- *   auth.whoami         → GET  /auth/whoami
- *   auth.create_api_key → POST /auth/api-keys
- *   auth.revoke_api_key → DELETE /auth/api-keys/:key
- *   auth.change_password→ POST /auth/change-password
- *
- *   cache.get               → GET    /cache/ns/:ns/:key
- *   cache.put               → PUT    /cache/ns/:ns/:key
- *   cache.exists            → GET    /cache/ns/:ns/:key/exists
- *   cache.invalidate        → DELETE /cache/ns/:ns/:key
- *   cache.invalidate_prefix → DELETE /cache/ns/:ns?prefix=...
- *   cache.invalidate_tags   → POST   /cache/ns/:ns/invalidate-tags (body: {tags})
- *   cache.flush_namespace   → POST   /cache/ns/:ns/flush
- *
- * Auth: every request after construction carries `Authorization:
- * Bearer <token>` (when set). `setToken(token)` updates it in
- * place — used by the login flow that exchanges credentials for
- * a fresh bearer.
- */
-
 import { RedDBError } from './protocol.js'
 
 export class HttpRpcClient {
-  /**
-   * @param {object} opts
-   * @param {string} opts.baseUrl   Server origin, e.g. 'https://reddb.example.com:55555'
-   * @param {string} [opts.token]   Bearer token / API key
-   */
   constructor({ baseUrl, token }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
       throw new TypeError('HttpRpcClient: baseUrl required')
@@ -57,13 +14,8 @@ export class HttpRpcClient {
   }
 
   async close() {
-    // HTTP is stateless — nothing to close.
   }
 
-  /**
-   * Generic RPC entry point. Routes the named method to the
-   * corresponding HTTP endpoint and returns the parsed JSON body.
-   */
   async call(method, params = {}) {
     const route = ROUTES[method]
     if (!route) {
@@ -104,8 +56,6 @@ async function parseResponse(response) {
     const message = body?.error || body?.message || `request failed with status ${response.status}`
     throw new RedDBError(code, message, body)
   }
-  // RedDB envelope is `{ ok, result, error? }` for some endpoints
-  // and bare JSON for others. Unwrap the envelope when present.
   if (body && typeof body === 'object' && 'ok' in body) {
     if (body.ok === false) {
       const code = body.error_code || 'RPC_ERROR'
@@ -115,10 +65,6 @@ async function parseResponse(response) {
   }
   return body
 }
-
-// ---------------------------------------------------------------------------
-// Method → HTTP route mapping
-// ---------------------------------------------------------------------------
 
 const ROUTES = {
   health: (base) => ({ url: `${base}/health`, init: { method: 'GET' } }),

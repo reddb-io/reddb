@@ -4,7 +4,6 @@ use super::l2::BlobCacheL2;
 use crate::storage::cache::compressor::Compressed;
 
 pub(super) trait BlobCacheL2Backend: Send + Sync {
-    // The standalone backend has no owning store publication fence.
     fn publication_epoch(&self) -> u64 {
         0
     }
@@ -126,9 +125,6 @@ impl BlobCacheL2Backend for BlobCacheL2 {
         _entries_limit: usize,
         _millis_limit: Option<u32>,
     ) -> BlobCacheSweepOutcome {
-        // The standalone pager is a compatibility backend. The server uses
-        // StoreBlobCacheL2, whose persisted deadline projection provides the
-        // automatic no-scan sweep.
         BlobCacheSweepOutcome {
             completed: true,
             ..BlobCacheSweepOutcome::default()

@@ -25,7 +25,6 @@ TEST_ATTRIBUTES = {
 SKIP_DIRS = {"tests", "benches", "examples", "fuzz", "bench"}
 DECORATORS = {"attribute_item", "line_comment", "block_comment"}
 
-
 def sources(ref):
     tree = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{tree}"]
@@ -45,14 +44,11 @@ def sources(ref):
         files[path] = oid
     return files
 
-
 def analyze(source, parser):
     lines = source.split(b"\n")
     keep = {
         i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith(b"//")
     }
-    # rustfmt validates every blob. Parse only when exclusions need syntax,
-    # since tree-sitter need not understand FFI extensions like wasm_bindgen.
     if b"test" not in source and b"bench" not in source and b"/*" not in source:
         return len(keep), set()
     root = parser.parse(source.replace(b"\0", b" ")).root_node
@@ -84,7 +80,6 @@ def analyze(source, parser):
             external.add(item.child_by_field_name("name").text.decode())
     return len(keep), external
 
-
 def normalized(blobs):
     """Read and format each distinct blob once, in bounded batches of safe filenames."""
     parser = ts.Parser(LANGUAGE)
@@ -114,9 +109,7 @@ def normalized(blobs):
                     raise ValueError(f"{oid.decode()}: {error}") from error
     return counts
 
-
 def total(files, counts):
-    # A production file can become test-only even when its own blob never changes.
     external = set()
     for path, oid in files.items():
         parent = path.parent if path.stem in {"lib", "main", "mod"} else path.with_suffix("")
@@ -126,7 +119,6 @@ def total(files, counts):
         counts[oid][0] for path, oid in files.items()
         if path.with_suffix("") not in external and external.isdisjoint(path.parents)
     )
-
 
 def main():
     args = argparse.ArgumentParser(description=__doc__)
@@ -141,7 +133,6 @@ def main():
     removed = base - candidate
     print(json.dumps(dict(base=base, candidate=candidate, removed=removed,
                           reduction_pct=round(100 * removed / base, 4))))
-
 
 if __name__ == "__main__":
     main()

@@ -1,5 +1,3 @@
-//! Safe refusal of a real synthetic 1.17.0 paged store.
-
 use std::fs;
 use std::path::Path;
 

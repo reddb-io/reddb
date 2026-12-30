@@ -1,39 +1,3 @@
-//! RedWire input-stream dispatch (issue #764, PRD #759 S5).
-//!
-//! Brings the S4 HTTP NDJSON input-stream behaviour
-//! ([`crate::server::handlers_query::handle_query_ndjson_input_stream`])
-//! to the RedWire protocol, reusing the S3 envelope vocabulary:
-//!
-//!   - `OpenStream` (client→server) — carries `direction: "in"` plus a
-//!     `target` table and `columns`. The output-stream variant
-//!     (`direction: "out"`, the default) keeps using `sql` and is
-//!     handled by [`super::output_stream`]; the two never collide
-//!     because the dispatch loop branches on `direction` first.
-//!   - `OpenAck`    (server→client) — input stream accepted; carries
-//!     the lease handle + snapshot LSN, identical to the output ack.
-//!   - `StreamChunk`(client→server) — one chunk of rows. Each chunk
-//!     is committed atomically (one multi-row `INSERT`) before the
-//!     next frame is read, so rows from chunk K are durable and
-//!     visible before chunk K+1 arrives (auto-commit per chunk). A
-//!     chunk with `terminal: true` closes the input phase.
-//!   - `StreamEnd`  (server→client) — success terminal carrying the
-//!     committed RID range (`snapshot_lsn` .. `committed_rid`) and
-//!     stats (`row_count`, `chunk_count`).
-//!   - `StreamError`(server→client) — a chunk failed to commit. Rows
-//!     from earlier chunks remain durable; the error carries
-//!     `recoverable_rid` (the CDC LSN at the last good commit) and
-//!     the failing `chunk_seq`. No further frames are emitted for the
-//!     `stream_id` (AC #3).
-//!   - `StreamCancel`(client→server) — discard the in-flight (not yet
-//!     committed) chunk; prior committed chunks stay durable (AC #4).
-//!
-//! Input streams are driven *inline* from the per-connection reader
-//! loop (each `StreamChunk` commits synchronously) and tracked in an
-//! [`InputStreamRegistry`] keyed by `stream_id`, kept separate from
-//! the spawned-worker [`super::output_stream::StreamRegistry`]. Both
-//! kinds of stream therefore coexist on one connection, dispatched by
-//! `stream_id` (AC #2).
-
 use std::collections::HashMap;
 
 use crate::runtime::RedDBRuntime;
@@ -44,10 +8,6 @@ use reddb_wire::redwire::Frame;
 use super::output_stream::RegisterError;
 use crate::server::output_stream::{Clock, OpenStreamError, StreamConfig, StreamLease};
 
-/// `true` when an `OpenStream` payload requests the input direction
-/// (`{"direction":"in", ...}`). Any other value — including a missing
-/// field or a malformed payload — is treated as the output direction
-/// so the existing S3 path keeps owning the default.
 pub fn open_stream_is_input(payload: &[u8]) -> bool {
     reddb_wire::redwire::stream::open_stream_is_input(payload)
 }
@@ -56,10 +16,6 @@ pub fn parse_open_input(payload: &[u8]) -> Result<OpenInputRequest, OpenInputPar
     reddb_wire::redwire::stream::parse_open_input(payload)
 }
 
-/// Runtime-local projection of the `reddb-wire` RedWire `StreamChunk`
-/// payload into the server's internal JSON value type.
-// No `Eq`: `serde_json::Value` rows may carry floats, which are only
-// `PartialEq`.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RuntimeInputChunk {
     pub seq: u64,
@@ -81,16 +37,11 @@ pub(super) fn parse_input_chunk(payload: &[u8]) -> Result<RuntimeInputChunk, Chu
     })
 }
 
-/// Per-stream state for an in-flight input stream. Lives in the
-/// session loop's [`InputStreamRegistry`] and is mutated synchronously
-/// as each `StreamChunk` is committed.
 #[derive(Debug)]
 pub struct InputStreamState {
     pub lease: StreamLease,
     pub target: String,
     pub columns: Vec<String>,
-    /// CDC LSN at the last successful per-chunk commit; the start of
-    /// the committed RID range is the lease's `snapshot_lsn`.
     pub committed_rid: u64,
     pub row_count: u64,
     pub chunk_count: u64,
@@ -111,14 +62,6 @@ impl InputStreamState {
         }
     }
 
-    /// Commit one chunk of rows as a single atomic multi-row `INSERT`.
-    /// On success the rows are durable and `committed_rid` advances to
-    /// the post-commit CDC LSN. On failure nothing in this chunk
-    /// commits — `committed_rid` (and therefore `recoverable_rid`)
-    /// stays at the last good commit, so chunks `1..N-1` remain
-    /// durable (AC #3). When the commit policy asks for replicas that have
-    /// not confirmed the chunk, it is an error too, but the chunk is stored
-    /// and `committed_rid` includes it.
     pub fn commit_chunk(
         &mut self,
         runtime: &RedDBRuntime,
@@ -127,8 +70,6 @@ impl InputStreamState {
         if rows.is_empty() {
             return Ok(());
         }
-        // Project each row object onto the declared columns (missing
-        // keys become NULL), matching the S4 `parse_row_frame` shape.
         let mut positional: Vec<Vec<JsonValue>> = Vec::with_capacity(rows.len());
         for row in rows {
             let obj = row.as_object().ok_or_else(|| {
@@ -149,11 +90,9 @@ impl InputStreamState {
             &positional,
         )
         .map_err(|message| ("invalid_row".to_string(), message))?;
-        // Refuse a policy that this server cannot meet before anything is stored.
         runtime
             .validated_request_commit_policy(None)
             .map_err(|err| ("chunk_commit_failed".to_string(), err.to_string()))?;
-        // A transaction that the client opened after this stream waits at COMMIT.
         let policy = match runtime.current_xid() {
             Some(_) => None,
             None => runtime.policy_to_wait_for(),
@@ -177,10 +116,6 @@ impl InputStreamState {
     }
 }
 
-/// Per-connection registry of in-flight input streams. Keyed by
-/// `stream_id`, separate from the output-stream worker registry so an
-/// input and an output stream may share one connection without
-/// colliding (AC #2).
 #[derive(Default)]
 pub struct InputStreamRegistry {
     inner: HashMap<u16, InputStreamState>,
@@ -191,9 +126,6 @@ impl InputStreamRegistry {
         Self::default()
     }
 
-    /// Register a freshly-opened input stream. Mirrors the output
-    /// registry's reserved-id / duplicate guards and reuses its
-    /// [`RegisterError`] codes so clients see one taxonomy.
     pub fn register(
         &mut self,
         stream_id: u16,
@@ -217,9 +149,6 @@ impl InputStreamRegistry {
         self.inner.contains_key(&stream_id)
     }
 
-    /// Drop the stream from the registry, returning its state so the
-    /// caller can read final stats for a terminal frame. Idempotent —
-    /// a second remove returns `None`.
     pub fn remove(&mut self, stream_id: u16) -> Option<InputStreamState> {
         self.inner.remove(&stream_id)
     }
@@ -229,8 +158,6 @@ impl InputStreamRegistry {
     }
 }
 
-/// Build an input-stream `StreamError` frame addressed to `stream_id`,
-/// echoing `correlation_id` so the client can pair it to the request.
 pub fn build_input_stream_error_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -250,7 +177,6 @@ pub fn build_input_stream_error_frame(
     .map_err(|e| std::io::Error::other(format!("build input StreamError: {e}")))
 }
 
-/// Build the input-stream `StreamEnd` frame.
 pub fn build_input_stream_end_frame(
     correlation_id: u64,
     stream_id: u16,
@@ -272,9 +198,6 @@ pub fn build_input_stream_end_frame(
     .map_err(|e| std::io::Error::other(format!("build input StreamEnd: {e}")))
 }
 
-/// Open an input-stream lease, reusing the output-stream lease
-/// primitive so HTTP, output, and input streams agree on TTL and the
-/// in-transaction refusal (AC mirrors S4 #4).
 pub fn open_input_lease(
     config: StreamConfig,
     snapshot_lsn: u64,
@@ -294,7 +217,6 @@ mod tests {
             br#"{"direction":"in","target":"t","columns":["a"]}"#
         ));
         assert!(open_stream_is_input(br#"{"direction":"IN"}"#));
-        // Default / output direction.
         assert!(!open_stream_is_input(br#"{"sql":"SELECT 1"}"#));
         assert!(!open_stream_is_input(br#"{"direction":"out"}"#));
         assert!(!open_stream_is_input(b"not json"));

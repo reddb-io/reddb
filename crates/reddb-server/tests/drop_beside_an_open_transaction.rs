@@ -1,7 +1,3 @@
-//! A transaction has changed a table when another client drops it, empties it or
-//! makes a new table with its name. After a stop without a checkpoint the
-//! database must be as it was before the stop. A new table must not have rows
-//! that the transaction gave to the old one.
 use std::path::Path;
 
 use reddb_server::replication::ReplicationConfig;
@@ -49,7 +45,6 @@ fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> String {
     }
 }
 
-/// The rows of `t`, or the error of the read.
 fn rows(runtime: &RedDBRuntime) -> String {
     set_current_connection_id(3);
     match runtime.execute_query("SELECT id, n FROM t ORDER BY id") {
@@ -72,8 +67,6 @@ fn rows(runtime: &RedDBRuntime) -> String {
     }
 }
 
-/// Opens a copy of the files as they are now: the end of the process, without
-/// another checkpoint.
 fn stopped_and_opened(
     runtime: RedDBRuntime,
     directory: &Path,
@@ -132,7 +125,6 @@ fn a_stop_after_a_drop_beside_an_open_transaction_changes_nothing() {
                     Ok(runtime) => rows(&runtime),
                     Err(error) => format!("the start failed: {error}"),
                 };
-                // The transaction wrote to the old table, before the change.
                 let moved = !reads_first && change.len() == 2 && before != "[]";
                 let line = format!(
                     "primary {primary}, reads first {reads_first}, {write_name}, {change_name}: {answers:?}; before the stop {before}, after the start {after}"

@@ -1,20 +1,8 @@
-//! Runtime index registry persistence.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 9/10, issue #1630).
-//! Houses `rebuild_runtime_indexes_for_table`, `persist_runtime_index_descriptor`,
-//! `persist_runtime_index_drop`, and `rehydrate_runtime_index_registry`.
-//!
-//! The private `named_*` / `index_method_kind_*` free helpers and the
-//! `RUNTIME_INDEX_REGISTRY_COLLECTION` const moved here alongside their only
-//! callers.
 use super::*;
 
 const RUNTIME_INDEX_REGISTRY_COLLECTION: &str = "red.index.registry";
-/// Workspace to read rows that are in memory: one row's indexed fields at a time.
 const RESIDENT_SCAN_BYTES: usize = 64 * 1024;
 
-/// Borrow one source row, projecting only indexed fields and document bodies.
-/// Neither callback may re-enter storage: the visitor holds publication locks.
 fn for_each_index_row(
     manager: &crate::storage::unified::SegmentManager,
     columns: &std::collections::HashSet<String>,
@@ -157,14 +145,10 @@ fn index_method_kind_as_str(method: super::index_store::IndexMethodKind) -> &'st
         super::index_store::IndexMethodKind::Bitmap => "bitmap",
         super::index_store::IndexMethodKind::BTree => "btree",
         super::index_store::IndexMethodKind::Cron => "cron",
-        // The H3 resolution rides in a sibling `resolution` column of the
-        // persisted descriptor; the method tag itself is just "h3".
         super::index_store::IndexMethodKind::H3 { .. } => "h3",
     }
 }
 
-/// The H3 resolution to persist for an index. Non-H3 kinds persist `0`,
-/// which the rehydrate path ignores.
 fn index_method_kind_resolution(method: super::index_store::IndexMethodKind) -> u8 {
     match method {
         super::index_store::IndexMethodKind::H3 { resolution } => resolution,
@@ -204,8 +188,6 @@ impl RedDBRuntime {
             .index_store
             .replace_non_queryable_collections(non_queryable);
         self.invalidate_plan_cache();
-        // On reopen the durable result cache is already protected by the data
-        // epoch. Flush it when restoring a gate actually changes visibility.
         if changed {
             self.invalidate_result_cache();
         }
@@ -290,7 +272,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         (
@@ -324,7 +305,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         store
@@ -348,7 +329,6 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         (
@@ -364,7 +344,7 @@ impl RedDBRuntime {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         );
         store
@@ -406,10 +386,6 @@ impl RedDBRuntime {
         manager: &crate::storage::unified::SegmentManager,
         read_bytes_max: usize,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
-        // Decode, indexed projection and descriptor reduction share this owned
-        // scratch. Resident-only visitors borrow rows already charged to the
-        // arena. Disk-backed visitors also retain overlay identities; reserve
-        // for bounded stores even before a checkpoint installs their backing.
         let overlay_bytes = if manager.has_backing()
             || self
                 .inner
@@ -427,19 +403,11 @@ impl RedDBRuntime {
         self.reserve_index_workspace_with_limit(read_bytes_max, overlay_bytes)
     }
 
-    /// A point/range probe returns only admitted entity IDs and does not retain
-    /// the source overlay. Its resident rows are already charged to the segment
-    /// arena, so charging them again can prevent decoding one otherwise bounded
-    /// cold row after sustained writes.
     pub(super) fn reserve_index_probe_with_limit(
         &self,
         read_bytes_max: usize,
         workspace_factor: usize,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
-        // The decode allowance covers encoded input plus the decoded entity.
-        // Direct table columns are borrowed while their canonical key is built,
-        // so they need one additional allowance. Document paths can also own an
-        // extracted value while encoding the key and therefore need two.
         let scratch = read_bytes_max.saturating_mul(workspace_factor);
         let mut reservation = self.try_reserve_query_buffer(scratch);
         if reservation.is_none() {
@@ -472,9 +440,6 @@ impl RedDBRuntime {
         {
             return Ok(());
         }
-        // Probe admission runs before publication and source locks. Avoid
-        // waiting on a concurrent publisher; if we can acquire the fence,
-        // checkpointing releases committed overlay memory before one retry.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return Ok(());
         };
@@ -486,10 +451,6 @@ impl RedDBRuntime {
         mut read_bytes_max: usize,
         overlay_bytes: usize,
     ) -> RedDBResult<(super::memory_admission::QueryBufferReservation, usize)> {
-        // The configured allowance is a ceiling, not a minimum allocation.
-        // Reduce owned scratch under pressure, but reserve it before scanning
-        // and pass the effective limit to every reader and projection. Keep a
-        // 64 KiB floor (or the smaller configured ceiling) to bound retries.
         let read_bytes_min = read_bytes_max.min(64 * 1024);
         loop {
             let scratch = read_bytes_max
@@ -509,7 +470,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Stream the same physical versions and compact rows that restoration will see.
     pub(super) fn build_cron_index(
         &self,
         query: &CreateIndexQuery,
@@ -565,10 +525,6 @@ impl RedDBRuntime {
         Ok(count)
     }
 
-    /// Install paged HASH and BTREE descriptors without hydrating
-    /// postings. Remaining
-    /// resident providers use two bounded passes: estimate/admit, then build
-    /// privately. Failure never publishes an incomplete runtime collection.
     fn restore_index_collection(
         &self,
         collection: &str,
@@ -580,9 +536,6 @@ impl RedDBRuntime {
             if manager.has_backing() || store.config().resident_memory_bytes_max.is_some() {
                 self.reserve_index_scan(manager)?
             } else {
-                // Every row is in memory and counted already, and the scan borrows
-                // it. A quarter of the budget for reading would only take the room
-                // of the index, and the server wouldn't start again.
                 let limit = self.index_read_bytes_max();
                 let (scratch, _) =
                     self.reserve_index_workspace_with_limit(limit.min(RESIDENT_SCAN_BYTES), 0)?;
@@ -631,9 +584,6 @@ impl RedDBRuntime {
                     collection,
                     &index.columns,
                     index.method,
-                    // HASH postings include superseded committed versions.
-                    // Snapshot-aware runtime admission enforces logical UNIQUE,
-                    // as it does for BTREE's multi-valued equality pocket.
                     index.unique
                         && !matches!(index.method, super::index_store::IndexMethodKind::Hash),
                     &[],
@@ -665,7 +615,6 @@ impl RedDBRuntime {
         let _entries = match self.try_reserve_memory_growth(growth) {
             Some(reservation) => reservation,
             None => {
-                // The page cache holds copies of the file only.
                 store.empty_page_cache();
                 self.admit_non_evictable_growth(
                     crate::storage::memory_pools::MemoryPool::IndexMemory,
@@ -700,8 +649,6 @@ impl RedDBRuntime {
             self.refresh_runtime_index_queryability();
             return Ok(());
         };
-        // A cold registry is physical data too. Reduce by durable entity ID,
-        // without copying or sorting its append-only descriptor history.
         let (mut registry_workspace, read_bytes_max) = self.reserve_index_scan(&manager)?;
         let mut latest = std::collections::HashMap::<
             _,
@@ -716,8 +663,6 @@ impl RedDBRuntime {
                 ));
                 return false;
             }
-            // A short delimited string can expand to many owned column names.
-            // Bound that expansion before collecting the descriptor's Vec.
             if let crate::storage::EntityData::Row(row) = &entity.data {
                 if let Some(reddb_types::Value::Text(columns)) = row.get_field("columns") {
                     let expanded = columns
@@ -794,9 +739,6 @@ impl RedDBRuntime {
                 );
             }
         }
-        // The visitor, decoder and overlay identities are gone. Keep the
-        // conservative descriptor/grouping allowance, but return unused scan
-        // scratch before admitting each collection's replacement indexes.
         registry_workspace.shrink_to(retained_bytes.saturating_mul(4));
         for (collection, indices) in collections {
             let topology_lock = self.inner.index_store.collection_topology_lock(&collection);
@@ -825,19 +767,13 @@ mod tests {
     fn runtime_index_registry_uses_canonical_control_collection_name() {
         assert_eq!(RUNTIME_INDEX_REGISTRY_COLLECTION, "red.index.registry");
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE registry_name_probe (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX registry_name_idx ON registry_name_probe (id)")
-            .expect("index");
+        runtime.exec("CREATE TABLE registry_name_probe (id INTEGER)");
+        runtime.exec("CREATE INDEX registry_name_idx ON registry_name_probe (id)");
         let collections = runtime.db().store().list_collections();
         assert!(collections.iter().any(|name| name == "red.index.registry"));
         assert!(!collections.iter().any(|name| name == "red_index_registry"));
     }
 
-    /// A restart of a server whose rows are all in memory: the scan must not
-    /// take the room of the index it is made for.
     #[test]
     fn the_scan_leaves_room_for_the_index_of_rows_in_memory() {
         const MIB: u64 = 1024 * 1024;
@@ -845,20 +781,14 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(256 * MIB),
         )
         .unwrap();
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .unwrap();
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         for part in 0..50 {
             let rows: Vec<_> = (0..1000)
                 .map(|i| format!("({})", part * 1000 + i))
                 .collect();
-            runtime
-                .execute_query(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")))
-                .unwrap();
+            runtime.exec(&format!("INSERT INTO t (id) VALUES {}", rows.join(",")));
         }
-        runtime
-            .execute_query("CREATE INDEX t_id ON t (id) USING BTREE")
-            .unwrap();
+        runtime.exec("CREATE INDEX t_id ON t (id) USING BTREE");
         let manager = runtime.db().store().get_collection("t").unwrap();
         let (growth, rows) = runtime
             .inner
@@ -874,9 +804,7 @@ mod tests {
             .unwrap();
         runtime.rehydrate_runtime_index_registry().unwrap();
         drop(held);
-        let found = runtime
-            .execute_query("SELECT id FROM t WHERE id = 49999")
-            .unwrap();
+        let found = runtime.exec("SELECT id FROM t WHERE id = 49999");
         assert_eq!(found.result.records.len(), 1);
     }
 
@@ -887,12 +815,8 @@ mod tests {
             crate::api::RedDBOptions::in_memory().with_memory_budget(64 * MIB),
         )
         .expect("resident runtime");
-        runtime
-            .execute_query("CREATE TABLE eager_scan_payloads (id INTEGER, payload BLOB)")
-            .expect("table");
-        runtime
-            .execute_query("CREATE INDEX eager_scan_id ON eager_scan_payloads (id) USING BTREE")
-            .expect("index");
+        runtime.exec("CREATE TABLE eager_scan_payloads (id INTEGER, payload BLOB)");
+        runtime.exec("CREATE INDEX eager_scan_id ON eager_scan_payloads (id) USING BTREE");
         let manager = runtime
             .db()
             .store()
@@ -941,10 +865,6 @@ mod tests {
         );
         let available = runtime.memory_accounting().budget().resolved_bytes
             - runtime.memory_accounting().total_used_bytes();
-        // The registry's preferred decode scratch plus one minimum backfill
-        // scratch fits, but retaining both leaves no room for index metadata.
-        // Once decoding finishes, only the owned descriptors need to stay
-        // charged while the collection's complete replacement is built.
         let registry_headroom = 16 * MIB + 256 * 1024 + 1;
         assert!(available > registry_headroom);
         let held = runtime
@@ -970,9 +890,7 @@ mod tests {
             .expect_err("minimum scan scratch still competes with retained query workspace");
         assert!(error.to_string().contains("workspace exceeds"), "{error}");
         drop(held);
-        let result = runtime
-            .execute_query("SELECT id FROM eager_scan_payloads WHERE id = 17")
-            .expect("prior complete index survives denied rebuild");
+        let result = runtime.exec("SELECT id FROM eager_scan_payloads WHERE id = 17");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),

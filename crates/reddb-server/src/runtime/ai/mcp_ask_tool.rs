@@ -1,68 +1,9 @@
-//! `McpAskTool` — pure descriptor + arg parser for exposing
-//! `ASK '...'` as an MCP tool (issue #409, PRD #391).
-//!
-//! Deep module: no I/O, no transport. The MCP server wiring owns
-//! tool-registration plumbing, the per-call dispatch into
-//! `execute_ask`, and any progressive-response framing. This module
-//! owns "what's the tool's JSON-Schema?" and "given an MCP `arguments`
-//! payload, are the inputs well-formed, and what did the caller
-//! ask for?".
-//!
-//! Two halves:
-//!
-//! 1. [`descriptor`] returns the full tool record — `name`,
-//!    `description`, `inputSchema` (JSON Schema draft-07 compatible).
-//!    Pinned by tests so the wire shape can't silently drift when a
-//!    field is renamed.
-//! 2. [`parse`] takes the MCP `arguments` object and returns either a
-//!    fully-typed [`AskInvocation`] or a typed [`ParseError`] naming
-//!    the offending field and the contract that failed. Mapping
-//!    errors → MCP error frames is the wiring layer's job.
-//!
-//! ## Why a deep module
-//!
-//! MCP clients call this tool with arbitrary JSON — wrong types,
-//! out-of-range numbers, both `cache` and `nocache` set, missing
-//! `question`. Drifting the validation rules between the SQL surface
-//! (`ASK '...' LIMIT N STRICT OFF`) and the MCP surface would let a
-//! tool call set a value that the SQL parser rejects, surfacing
-//! confusing errors deep in the pipeline. Pinning the parser here
-//! keeps the two surfaces aligned by construction: every option this
-//! module accepts MUST also be a recognised SQL clause; tests pin
-//! that 1:1 mapping.
-//!
-//! ## Option parity with SQL
-//!
-//! `ASK '...'` SQL options accepted, per #395/#396/#398/#400/#401/#403:
-//!
-//! | SQL                       | MCP option key   | Type           |
-//! |---------------------------|------------------|----------------|
-//! | `STRICT ON|OFF`           | `strict`         | `bool`         |
-//! | `USING <provider>`        | `using`          | `string`       |
-//! | `MODEL <name>`            | `model`          | `string`       |
-//! | `LIMIT <n>`               | `limit`          | `u32` 1..=200  |
-//! | `MIN_SCORE <f>`           | `min_score`      | `f64` 0..=1    |
-//! | `DEPTH <n>`               | `depth`          | `u32` 0..=10   |
-//! | `TEMPERATURE <f>`         | `temperature`    | `f64` 0..=2    |
-//! | `SEED <n>`                | `seed`           | `u64`          |
-//! | `CACHE TTL '5m'`          | `cache.ttl`      | duration str   |
-//! | `NOCACHE`                 | `nocache`        | `bool` (true)  |
-//!
-//! `cache` and `nocache` are mutually exclusive (a single ASK call
-//! either caches with a TTL or skips the cache; both is nonsensical
-//! and the SQL parser already rejects it, so the MCP parser must too).
-
 use crate::serde_json::{Map, Value};
 
-/// MCP tool name. Pinned — clients hard-code this.
 pub const TOOL_NAME: &str = "reddb.ask";
 
-/// JSON-Schema draft used in `inputSchema.$schema`. Draft-07 is what
-/// the MCP spec assumes and what every MCP client validates against.
 pub const SCHEMA_DRAFT: &str = "http://json-schema.org/draft-07/schema#";
 
-/// Caller-facing limits. Pinned at module level so a future change is
-/// visible in one place and asserted by tests.
 pub const LIMIT_MIN: u32 = 1;
 pub const LIMIT_MAX: u32 = 200;
 pub const LIMIT_DEFAULT: u32 = 20;
@@ -74,10 +15,6 @@ pub const MIN_SCORE_MAX: f64 = 1.0;
 pub const TEMPERATURE_MIN: f64 = 0.0;
 pub const TEMPERATURE_MAX: f64 = 2.0;
 
-/// One MCP tool call's parsed, validated arguments. Every field bar
-/// `question` is optional — the engine applies defaults downstream
-/// (DeterminismDecider, RrfFuser, etc.), and `None` here means "no
-/// override, use the engine default" rather than "use zero".
 #[derive(Debug, Clone, PartialEq)]
 pub struct AskInvocation {
     pub question: String,
@@ -94,10 +31,6 @@ pub struct AskInvocation {
 }
 
 impl AskInvocation {
-    /// Render this validated MCP invocation as canonical RQL for a remote
-    /// RedDB endpoint. The remote server parses and executes the statement
-    /// under the credential carried by the connector, so MCP never creates a
-    /// second authorization path for ASK.
     pub fn to_rql(&self) -> String {
         let mut rql = format!("ASK {}", quote_rql_string(&self.question));
         if let Some(provider) = self.using.as_deref() {
@@ -140,41 +73,25 @@ fn quote_rql_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// Typed parse failures. Each variant names the offending JSON path
-/// (e.g. `options.limit`) so the wiring layer can echo it back in
-/// the MCP error frame without rebuilding the string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParseError {
-    /// `arguments` is not a JSON object.
     NotAnObject,
-    /// `question` missing or empty after trim.
     MissingQuestion,
-    /// `question` is present but not a string.
     QuestionWrongType,
-    /// An option carries the wrong JSON type.
     WrongType {
         path: String,
         expected: &'static str,
     },
-    /// A numeric option is outside its declared range.
-    OutOfRange { path: String, detail: String },
-    /// Both `cache` and `nocache` were set.
+    OutOfRange {
+        path: String,
+        detail: String,
+    },
     CacheAndNocache,
-    /// An unknown key was sent under `options`. Strict to catch
-    /// typos like `tempurature` early.
-    UnknownOption { path: String },
+    UnknownOption {
+        path: String,
+    },
 }
 
-/// Build the MCP tool descriptor. Stable JSON; safe to cache.
-///
-/// Shape:
-/// ```json
-/// {
-///   "name": "reddb.ask",
-///   "description": "...",
-///   "inputSchema": { "$schema": "...", "type": "object", ... }
-/// }
-/// ```
 pub fn descriptor() -> Value {
     let mut top = Map::new();
     top.insert("name".into(), Value::String(TOOL_NAME.into()));
@@ -184,8 +101,6 @@ pub fn descriptor() -> Value {
 }
 
 fn description_text() -> String {
-    // Pinned by `description_emphasises_grounding`. Touching it must
-    // also touch that test so the user-visible promise stays loud.
     "Grounded question-answering against the RedDB engine. \
      Runs `ASK '<question>'` with hybrid retrieval (BM25 + vector + graph), \
      returns an answer with inline `[^N]` citations and a `sources_flat` list \
@@ -374,10 +289,6 @@ fn ranged_num(min: f64, max: f64, desc: &str) -> Value {
     ])
 }
 
-/// Validate and convert MCP `arguments` into a typed
-/// [`AskInvocation`]. The function is total: every input either
-/// becomes an `AskInvocation` or a typed `ParseError`. No panics, no
-/// silent coercion, no defaulting (defaulting is the engine's job).
 pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
     let obj = match args {
         Value::Object(m) => m,
@@ -390,9 +301,6 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
             if trimmed.is_empty() {
                 return Err(ParseError::MissingQuestion);
             }
-            // Preserve original (untrimmed) so downstream pipelines
-            // see exactly what the caller sent. Trim is a non-empty
-            // check, not a normalization.
             s.clone()
         }
         Some(_) => return Err(ParseError::QuestionWrongType),
@@ -413,7 +321,7 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         nocache: None,
     };
 
-    for (key, _) in obj.iter() {
+    for key in obj.keys() {
         if key != "question" && key != "options" {
             return Err(ParseError::UnknownOption { path: key.clone() });
         }
@@ -505,7 +413,7 @@ fn parse_options(opts: &Map<String, Value>, inv: &mut AskInvocation) -> Result<(
                         });
                     }
                 };
-                for (k, _) in m.iter() {
+                for k in m.keys() {
                     if k != "ttl" {
                         return Err(ParseError::UnknownOption {
                             path: format!("options.cache.{}", k),
@@ -614,8 +522,6 @@ mod tests {
             .expect("valid test json")
             .into()
     }
-
-    // ---- descriptor ----
 
     #[test]
     fn descriptor_top_level_keys_pinned() {
@@ -734,8 +640,6 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    // ---- parse: happy path ----
-
     #[test]
     fn parse_minimal_question_only() {
         let inv = parse(&json(r#"{"question":"hi"}"#)).unwrap();
@@ -783,15 +687,12 @@ mod tests {
 
     #[test]
     fn parse_preserves_untrimmed_question() {
-        // Question is non-empty after trim; original (with whitespace) preserved.
         let inv = parse(&json(r#"{"question":"  hi  "}"#)).unwrap();
         assert_eq!(inv.question, "  hi  ");
     }
 
     #[test]
     fn parse_seed_zero_preserved() {
-        // Guard against `unwrap_or(0)` regressions — same property
-        // #400/#403 pin elsewhere.
         let inv = parse(&json(r#"{"question":"q","options":{"seed":0}}"#)).unwrap();
         assert_eq!(inv.seed, Some(0));
     }
@@ -801,8 +702,6 @@ mod tests {
         let inv = parse(&json(r#"{"question":"q","options":{"temperature":0}}"#)).unwrap();
         assert_eq!(inv.temperature, Some(0.0));
     }
-
-    // ---- parse: error paths ----
 
     #[test]
     fn parse_rejects_non_object_args() {
@@ -957,8 +856,6 @@ mod tests {
 
     #[test]
     fn parse_allows_nocache_false_with_cache() {
-        // `nocache: false` is the implicit default — pairing it with
-        // `cache` is benign, not a conflict.
         let inv = parse(&json(
             r#"{"question":"q","options":{"cache":{"ttl":"5m"},"nocache":false}}"#,
         ))

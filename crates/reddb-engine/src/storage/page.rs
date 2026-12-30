@@ -1,31 +1,3 @@
-//! Page structure for RedDB storage engine
-//!
-//! A page is the fundamental unit of storage (16KB aligned for efficient I/O).
-//! Each page has a fixed header followed by type-specific content.
-//!
-//! # Page Layout (16384 bytes)
-//!
-//! ```text
-//! ┌───────────────────────────────────────────────────────────┐
-//! │ PageHeader (32 bytes)                                     │
-//! ├───────────────────────────────────────────────────────────┤
-//! │ Cell Pointer Array (grows downward from header)           │
-//! │ [u16, u16, u16, ...]                                      │
-//! ├───────────────────────────────────────────────────────────┤
-//! │ Free Space (unallocated)                                  │
-//! │                                                           │
-//! ├───────────────────────────────────────────────────────────┤
-//! │ Cell Content Area (grows upward from bottom)              │
-//! │ [Cell N] [Cell N-1] ... [Cell 1]                          │
-//! └───────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! # References
-//!
-//! - Turso `core/storage/pager.rs:136-152` - PageInner struct
-//! - Turso `core/storage/btree.rs:54-102` - B-tree page header offsets
-//! - Turso `core/storage/sqlite3_ondisk.rs` - PageType definitions
-
 #[cfg(test)]
 use super::crc32::crc32;
 #[cfg(not(target_os = "espidf"))]
@@ -33,10 +5,6 @@ use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 #[cfg(not(target_os = "espidf"))]
 use std::sync::OnceLock;
 
-/// Independent rollback switch (`M-14` published point-read scaling) disabling
-/// the per-`Page` lazy BLAKE3 digest cache (`Page::image_digest`). Defaults to
-/// enabled (`false`); setting `REDDB_DISABLE_PAGE_DIGEST_CACHE=1|true|yes|on`
-/// forces full 16 KiB BLAKE3 hashing on every page proof verification.
 pub const DISABLE_PAGE_DIGEST_CACHE_ENV: &str = "REDDB_DISABLE_PAGE_DIGEST_CACHE";
 
 #[cfg(not(target_os = "espidf"))]
@@ -57,8 +25,6 @@ fn parse_page_digest_cache_disabled_flag(raw: &str) -> bool {
     )
 }
 
-/// Returns `true` when `REDDB_DISABLE_PAGE_DIGEST_CACHE` is set to a truthy
-/// value (`1`, `true`, `yes`, `on`).
 pub fn page_digest_cache_disabled_by_env() -> bool {
     #[cfg(target_os = "espidf")]
     {
@@ -72,8 +38,6 @@ pub fn page_digest_cache_disabled_by_env() -> bool {
     }
 }
 
-/// Returns `true` when per-`Page` lazy BLAKE3 image-digest caching is active
-/// (hot-path safe: cached `OnceLock` + relaxed atomic load, zero env syscalls).
 #[inline]
 pub fn page_digest_cache_enabled() -> bool {
     #[cfg(target_os = "espidf")]
@@ -97,7 +61,6 @@ pub fn page_digest_cache_enabled() -> bool {
     }
 }
 
-/// Runtime override for `REDDB_DISABLE_PAGE_DIGEST_CACHE`.
 pub fn set_page_digest_cache_disabled_override(disabled: Option<bool>) {
     #[cfg(target_os = "espidf")]
     let _ = disabled;
@@ -112,62 +75,36 @@ pub fn set_page_digest_cache_disabled_override(disabled: Option<bool>) {
     }
 }
 
-/// Page size in bytes (16KB, matching InnoDB's default for higher B-tree fanout)
 pub use reddb_file::PAGED_PAGE_SIZE as PAGE_SIZE;
 
-/// Header size in bytes
 pub use reddb_file::PAGED_PAGE_HEADER_SIZE as HEADER_SIZE;
 
-/// Content area size (page minus header)
 pub const CONTENT_SIZE: usize = PAGE_SIZE - HEADER_SIZE;
 
-/// Maximum number of cells per page (limited by cell pointer array)
-pub const MAX_CELLS: usize = (CONTENT_SIZE - 4) / 6; // ~2724 cells
+pub const MAX_CELLS: usize = (CONTENT_SIZE - 4) / 6;
 
 pub use reddb_file::{PAGE_FILE_MAGIC as MAGIC_BYTES, PAGE_FILE_VERSION as DB_VERSION};
 
-/// Page type enumeration
-///
-/// Based on Turso `core/storage/sqlite3_ondisk.rs` PageType definitions.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageType {
-    /// Free page (available for allocation)
     Free = 0,
-    /// B-tree leaf page (contains key-value pairs)
     BTreeLeaf = 1,
-    /// B-tree interior page (contains keys and child pointers)
     BTreeInterior = 2,
-    /// Overflow page (continuation of large values)
     Overflow = 3,
-    /// Vector data page (dense vector storage)
     Vector = 4,
-    /// Freelist trunk page (tracks free pages)
     FreelistTrunk = 5,
-    /// Database header page (page 0)
     Header = 6,
-    /// Graph node page (packed node records)
     GraphNode = 7,
-    /// Graph edge page (packed edge records)
     GraphEdge = 8,
-    /// Graph adjacency list page (outgoing edges per node)
     GraphAdjacency = 9,
-    /// Graph metadata page (statistics, index roots)
     GraphMeta = 10,
-    /// Native physical metadata page (engine-published auxiliary state)
     NativeMeta = 11,
-    /// Encrypted auth vault page (users, API keys, bootstrap state)
     Vault = 12,
-    /// Sealed hypertable chunk in columnar form — carries one `RDCC`
-    /// column block (header + per-column ZSTD streams + footer). Written
-    /// by the columnar chunk-seal path (PRD #850, Phase 1). A trailing
-    /// variant: old engines never wrote 13, so its presence is itself a
-    /// columnar discriminant gated by the page `format_version`.
     ColumnBlock = 13,
 }
 
 impl PageType {
-    /// Convert from u8
     pub fn from_u8(value: u8) -> Option<Self> {
         match value {
             0 => Some(Self::Free),
@@ -189,20 +126,10 @@ impl PageType {
     }
 }
 
-/// Coordinate of a stored block within the page file — the page that
-/// holds it plus the `[offset, offset + length)` byte window inside that
-/// page's content area. Introduced for `ChunkMeta.columnar_page` (the
-/// columnar-vs-row migration discriminant, PRD #850 Phase 1): a sealed
-/// chunk records where its `RDCC` [`PageType::ColumnBlock`] block lives so
-/// reads decode the columnar form, while `None` means a legacy row-stored
-/// chunk served by the entity path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageLocation {
-    /// Page id holding the block.
     pub page_id: u32,
-    /// Byte offset of the block within that page's content area.
     pub offset: u32,
-    /// Byte length of the block.
     pub length: u32,
 }
 
@@ -216,65 +143,31 @@ impl PageLocation {
     }
 }
 
-/// Page flags (bitfield)
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageFlag {
-    /// Page has been modified
     Dirty = 0x01,
-    /// Page is locked for writing
     Locked = 0x02,
-    /// Page data is loaded in memory
     Loaded = 0x04,
-    /// Page is pinned in cache (cannot be evicted)
     Pinned = 0x08,
-    /// Page content is encrypted
     Encrypted = 0x10,
 }
 
-/// Page header structure (32 bytes)
-///
-/// Layout:
-/// ```text
-/// Offset  Size  Field
-/// ------  ----  -----
-///   0      1    page_type
-///   1      1    flags
-///   2      2    cell_count
-///   4      2    free_start (offset to first free byte in cell pointer array)
-///   6      2    free_end (offset to first free byte before cell content)
-///   8      4    page_id
-///  12      4    parent_id (0 for root)
-///  16      4    right_child (for interior nodes, 0 otherwise)
-///  20      8    lsn (Log Sequence Number for WAL)
-///  28      4    checksum (CRC32 of content)
-/// ```
 #[derive(Debug, Clone, Copy)]
 pub struct PageHeader {
-    /// Type of this page
     pub page_type: PageType,
-    /// Page flags (dirty, locked, etc.)
     pub flags: u8,
-    /// Number of cells on this page
     pub cell_count: u16,
-    /// Offset to start of free space (cell pointer array end)
     pub free_start: u16,
-    /// Offset to end of free space (cell content start)
     pub free_end: u16,
-    /// Unique page identifier
     pub page_id: u32,
-    /// Parent page ID (0 for root or orphan)
     pub parent_id: u32,
-    /// Right-most child page (interior nodes only)
     pub right_child: u32,
-    /// Log Sequence Number (for WAL ordering)
     pub lsn: u64,
-    /// CRC32 checksum of page content
     pub checksum: u32,
 }
 
 impl PageHeader {
-    /// Create a new header for an empty page
     pub fn new(page_type: PageType, page_id: u32) -> Self {
         Self {
             page_type,
@@ -290,7 +183,6 @@ impl PageHeader {
         }
     }
 
-    /// Serialize header to bytes
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         reddb_file::encode_paged_page_header(&reddb_file::PagedPageHeader {
             page_type: self.page_type as u8,
@@ -306,7 +198,6 @@ impl PageHeader {
         })
     }
 
-    /// Deserialize header from bytes
     pub fn from_bytes(buf: &[u8; HEADER_SIZE]) -> Result<Self, PageError> {
         let raw = reddb_file::decode_paged_page_header(buf);
         let page_type =
@@ -325,26 +216,18 @@ impl PageHeader {
             checksum: raw.checksum,
         })
     }
-
-    /// Check if page has specific flag
     #[inline]
     pub fn has_flag(&self, flag: PageFlag) -> bool {
         self.flags & (flag as u8) != 0
     }
-
-    /// Set a flag
     #[inline]
     pub fn set_flag(&mut self, flag: PageFlag) {
         self.flags |= flag as u8;
     }
-
-    /// Clear a flag
     #[inline]
     pub fn clear_flag(&mut self, flag: PageFlag) {
         self.flags &= !(flag as u8);
     }
-
-    /// Calculate free space available for new cells
     #[inline]
     pub fn free_space(&self) -> usize {
         if self.free_end <= self.free_start {
@@ -355,22 +238,14 @@ impl PageHeader {
     }
 }
 
-/// Page error types
 #[derive(Debug, Clone)]
 pub enum PageError {
-    /// Invalid page type byte
     InvalidPageType(u8),
-    /// Page checksum mismatch (corruption detected)
     ChecksumMismatch { expected: u32, actual: u32 },
-    /// Invalid page size
     InvalidSize(usize),
-    /// Page is full
     PageFull,
-    /// Cell index out of bounds
     CellOutOfBounds(usize),
-    /// Invalid cell pointer
     InvalidCellPointer(u16),
-    /// Overflow required for large value
     OverflowRequired,
 }
 
@@ -396,18 +271,9 @@ impl std::fmt::Display for PageError {
 
 impl std::error::Error for PageError {}
 
-/// A 16 KiB page with header and content
-///
-/// This is the core data structure for the storage engine.
 #[derive(Clone)]
 pub struct Page {
-    // Behind a pointer: a page passes through many calls and results on its
-    // way between file, cache and tree, and each could copy all of it. The
-    // buffers of nested B-tree calls would also exhaust an ESP-IDF task stack.
     data: Box<[u8; PAGE_SIZE]>,
-    /// Cached full-image BLAKE3 digest of `data`, populated lazily on first
-    /// verified read and unconditionally invalidated by every `&mut self`
-    /// mutator. Omitted on `espidf` to keep embedded page footprint minimal.
     #[cfg(not(target_os = "espidf"))]
     cached_digest: OnceLock<[u8; 32]>,
 }
@@ -489,8 +355,6 @@ mod tests {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
         page.update_checksum();
         assert!(page.verify_checksum().is_ok());
-
-        // Corrupt the page
         page.data[100] ^= 0xFF;
         assert!(page.verify_checksum().is_err());
     }
@@ -533,18 +397,12 @@ mod tests {
     #[test]
     fn test_page_search_key() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Insert sorted keys
         for i in [10, 20, 30, 40, 50] {
             let key = format!("{:03}", i);
             page.insert_cell(key.as_bytes(), b"v").unwrap();
         }
-
-        // Search existing
         assert_eq!(page.search_key(b"020"), Ok(1));
         assert_eq!(page.search_key(b"040"), Ok(3));
-
-        // Search non-existing
         assert_eq!(page.search_key(b"015"), Err(1));
         assert_eq!(page.search_key(b"000"), Err(0));
         assert_eq!(page.search_key(b"060"), Err(5));
@@ -553,8 +411,6 @@ mod tests {
     #[test]
     fn test_page_full() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Fill the page
         let large_value = vec![0xAB; 500];
         let mut count = 0;
 
@@ -568,7 +424,7 @@ mod tests {
         }
 
         assert!(count > 0);
-        assert!(count < 40); // With 500 byte values in a 16KB page, should fit ~28 cells
+        assert!(count < 40);
     }
 
     #[test]
@@ -604,18 +460,11 @@ mod tests {
     fn test_free_space_calculation() {
         let page = Page::new(PageType::BTreeLeaf, 1);
         let header = page.header().unwrap();
-
-        // New page should have max free space
         assert_eq!(header.free_space(), PAGE_SIZE - HEADER_SIZE);
     }
 
-    // ============================================================================
-    // Additional comprehensive tests for page operations
-    // ============================================================================
-
     #[test]
     fn test_all_page_types() {
-        // Verify all page types can be created and round-tripped
         let page_types = [
             PageType::Free,
             PageType::BTreeLeaf,
@@ -683,8 +532,6 @@ mod tests {
 
         assert_eq!(page.parent_id(), 5);
         assert_eq!(page.right_child(), 15);
-
-        // Verify through header
         let header = page.header().unwrap();
         assert_eq!(header.parent_id, 5);
         assert_eq!(header.right_child, 15);
@@ -693,8 +540,6 @@ mod tests {
     #[test]
     fn test_cell_pointer_bounds() {
         let page = Page::new(PageType::BTreeLeaf, 1);
-
-        // No cells, so index 0 is out of bounds
         let result = page.get_cell_pointer(0);
         assert!(matches!(result, Err(PageError::CellOutOfBounds(0))));
 
@@ -705,12 +550,8 @@ mod tests {
     #[test]
     fn test_cell_pointer_invalid_value() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Pointer too low (inside header)
         let result = page.set_cell_pointer(0, 10);
         assert!(matches!(result, Err(PageError::InvalidCellPointer(10))));
-
-        // Pointer too high (past page)
         let result = page.set_cell_pointer(0, PAGE_SIZE as u16 + 1);
         assert!(matches!(result, Err(PageError::InvalidCellPointer(_))));
     }
@@ -718,20 +559,14 @@ mod tests {
     #[test]
     fn test_empty_key_value() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Empty key
         page.insert_cell(b"", b"value").unwrap();
         let (key, value) = page.read_cell(0).unwrap();
         assert!(key.is_empty());
         assert_eq!(value, b"value");
-
-        // Empty value
         page.insert_cell(b"key", b"").unwrap();
         let (key, value) = page.read_cell(1).unwrap();
         assert_eq!(key, b"key");
         assert!(value.is_empty());
-
-        // Both empty
         page.insert_cell(b"", b"").unwrap();
         let (key, value) = page.read_cell(2).unwrap();
         assert!(key.is_empty());
@@ -741,8 +576,6 @@ mod tests {
     #[test]
     fn test_large_value_overflow() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Value larger than content area should require overflow
         let huge_value = vec![0xAB; CONTENT_SIZE];
         let result = page.insert_cell(b"key", &huge_value);
         assert!(matches!(result, Err(PageError::OverflowRequired)));
@@ -755,8 +588,6 @@ mod tests {
 
         page.update_checksum();
         let checksum1 = page.header().unwrap().checksum;
-
-        // Same content should produce same checksum
         page.update_checksum();
         let checksum2 = page.header().unwrap().checksum;
 
@@ -798,8 +629,6 @@ mod tests {
     #[test]
     fn test_search_empty_page() {
         let page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Search on empty page
         assert_eq!(page.search_key(b"anything"), Err(0));
     }
 
@@ -807,22 +636,14 @@ mod tests {
     fn test_search_single_cell() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
         page.insert_cell(b"middle", b"v").unwrap();
-
-        // Exact match
         assert_eq!(page.search_key(b"middle"), Ok(0));
-
-        // Before
         assert_eq!(page.search_key(b"aaa"), Err(0));
-
-        // After
         assert_eq!(page.search_key(b"zzz"), Err(1));
     }
 
     #[test]
     fn test_binary_data() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Binary key and value with null bytes
         let binary_key = [0x00, 0x01, 0x02, 0xFF, 0xFE];
         let binary_value = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00];
 
@@ -836,8 +657,6 @@ mod tests {
     #[test]
     fn test_max_cells_stress() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Insert many small cells
         let mut inserted = 0;
         for i in 0..MAX_CELLS {
             let key = format!("{:04}", i);
@@ -847,8 +666,6 @@ mod tests {
                 break;
             }
         }
-
-        // Verify all inserted cells are readable
         for i in 0..inserted {
             let (key, _) = page.read_cell(i).unwrap();
             assert_eq!(key, format!("{:04}", i).as_bytes());
@@ -858,13 +675,9 @@ mod tests {
     #[test]
     fn test_content_mut() {
         let mut page = Page::new(PageType::BTreeLeaf, 1);
-
-        // Get mutable content and modify
         let content = page.content_mut();
         content[0] = 0xAB;
         content[1] = 0xCD;
-
-        // Verify modification persisted
         let content = page.content();
         assert_eq!(content[0], 0xAB);
         assert_eq!(content[1], 0xCD);
@@ -875,8 +688,6 @@ mod tests {
         let mut page = Page::new(PageType::BTreeLeaf, 999);
         page.insert_cell(b"key", b"value").unwrap();
         page.update_checksum();
-
-        // Get bytes and recreate
         let bytes = *page.as_bytes();
         let restored = Page::from_bytes(bytes);
 
@@ -895,12 +706,8 @@ mod tests {
         assert!(page.verify_header_page().is_ok());
         assert_eq!(page.read_page_count(), 1000);
         assert_eq!(page.read_freelist_head(), 0);
-
-        // Update page count
         page.write_page_count(2000);
         assert_eq!(page.read_page_count(), 2000);
-
-        // Update freelist head
         page.write_freelist_head(42);
         assert_eq!(page.read_freelist_head(), 42);
     }
@@ -908,8 +715,6 @@ mod tests {
     #[test]
     fn test_page_flags_multiple() {
         let mut header = PageHeader::new(PageType::BTreeLeaf, 1);
-
-        // Set multiple flags
         header.set_flag(PageFlag::Dirty);
         header.set_flag(PageFlag::Locked);
         header.set_flag(PageFlag::Encrypted);
@@ -918,8 +723,6 @@ mod tests {
         assert!(header.has_flag(PageFlag::Locked));
         assert!(header.has_flag(PageFlag::Encrypted));
         assert!(!header.has_flag(PageFlag::Pinned));
-
-        // Clear one flag
         header.clear_flag(PageFlag::Locked);
         assert!(header.has_flag(PageFlag::Dirty));
         assert!(!header.has_flag(PageFlag::Locked));
@@ -942,7 +745,6 @@ mod tests {
         ];
 
         for error in &errors {
-            // Just verify Display doesn't panic
             let _msg = format!("{}", error);
         }
     }
@@ -961,8 +763,6 @@ mod tests {
 
         page.insert_cell(b"c", b"3").unwrap();
         assert_eq!(page.cell_count(), 3);
-
-        // Set cell count manually (for testing)
         page.set_cell_count(0);
         assert_eq!(page.cell_count(), 0);
     }
@@ -981,10 +781,7 @@ mod tests {
 
         let after_start = page.free_start();
         let after_end = page.free_end();
-
-        // free_start should increase (cell pointer added)
         assert!(after_start > initial_start);
-        // free_end should decrease (cell content added)
         assert!(after_end < initial_end);
     }
 
@@ -997,8 +794,6 @@ mod tests {
             state ^= state << 17;
             (state >> 24) as u8
         };
-
-        // Check parity with full-copy CRC across 64 populated pages.
         for page_id in 1..=64u32 {
             let mut page = Page::new(PageType::BTreeLeaf, page_id);
             page.set_lsn(u64::from(page_id) * 97 + 13);
@@ -1017,9 +812,6 @@ mod tests {
             );
             page.verify_checksum().expect("valid populated page");
         }
-
-        // Flip one bit at EVERY single byte offset (0..PAGE_SIZE = 16,384) —
-        // covering header fields, the 4 checksum bytes themselves, and the tail.
         let mut page = Page::new(PageType::BTreeLeaf, 42);
         page.set_lsn(0x0123_4567_89ab_cdef);
         for slot in 0..32u32 {
@@ -1046,8 +838,6 @@ mod tests {
             .expect("restored page must pass verify_checksum");
     }
 
-    /// Every call that takes or returns a page would copy a larger one, and a
-    /// few nested ones would fill the stack of a thread.
     #[test]
     fn a_page_keeps_its_bytes_off_the_stack() {
         assert!(std::mem::size_of::<Page>() <= 64);
@@ -1088,41 +878,27 @@ mod tests {
         };
 
         let d0 = assert_exact(&page, "initial");
-
-        // `as_bytes_mut` single-bit flip
         page.as_bytes_mut()[128] ^= 0x01;
         let d1 = assert_exact(&page, "as_bytes_mut");
         assert_ne!(d0, d1);
-
-        // `content_mut` single-bit flip
         page.content_mut()[64] ^= 0x80;
         let d2 = assert_exact(&page, "content_mut");
         assert_ne!(d1, d2);
-
-        // `set_lsn`
         page.set_lsn(0xDEAD_BEEF_1234_5678);
         let d3 = assert_exact(&page, "set_lsn");
         assert_ne!(d2, d3);
-
-        // `set_parent_id`
         page.set_parent_id(123);
         let d4 = assert_exact(&page, "set_parent_id");
         assert_ne!(d3, d4);
-
-        // `set_right_child`
         page.set_right_child(456);
         let d5 = assert_exact(&page, "set_right_child");
         assert_ne!(d4, d5);
-
-        // `set_free_start` & `set_free_end`
         page.set_free_start(HEADER_SIZE as u16 + 8);
         let d6 = assert_exact(&page, "set_free_start");
         assert_ne!(d5, d6);
         page.set_free_end(PAGE_SIZE as u16 - 32);
         let d7 = assert_exact(&page, "set_free_end");
         assert_ne!(d6, d7);
-
-        // `set_cell_count` + `set_cell_pointer`
         page.set_cell_count(1);
         let d8 = assert_exact(&page, "set_cell_count");
         assert_ne!(d7, d8);
@@ -1130,31 +906,22 @@ mod tests {
             .expect("cell pointer");
         let d9 = assert_exact(&page, "set_cell_pointer");
         assert_ne!(d8, d9);
-
-        // `set_header`
         let fresh_hdr = PageHeader::new(PageType::BTreeLeaf, 7);
         page.set_header(&fresh_hdr);
         let d10 = assert_exact(&page, "set_header");
         assert_ne!(d9, d10);
-
-        // `insert_cell` + `update_checksum`
         page.insert_cell(b"k1", b"v1").expect("insert_cell");
         let d11 = assert_exact(&page, "insert_cell");
         assert_ne!(d10, d11);
         page.update_checksum();
         let d12 = assert_exact(&page, "update_checksum");
         assert_ne!(d11, d12);
-
-        // `clone()` preserves cached digest, and mutating the clone invalidates
-        // ONLY the clone while leaving the original untouched.
         let mut cloned = page.clone();
         assert_eq!(cloned.image_digest(), d12);
         cloned.as_bytes_mut()[PAGE_SIZE - 1] ^= 0x01;
         let d_clone = assert_exact(&cloned, "clone mutation");
         assert_ne!(d_clone, d12);
         assert_eq!(page.image_digest(), d12);
-
-        // Header-page mutators (`write_page_count` and `write_freelist_head`)
         let mut hdr = Page::new_header_page(10);
         let h0 = assert_exact(&hdr, "new_header_page");
         hdr.write_page_count(42);
@@ -1164,7 +931,6 @@ mod tests {
         let h2 = assert_exact(&hdr, "write_freelist_head");
         assert_ne!(h1, h2);
 
-        // Rollback switch (`REDDB_DISABLE_PAGE_DIGEST_CACHE`) still returns exact digest.
         #[cfg(not(target_os = "espidf"))]
         {
             TEST_PAGE_DIGEST_CACHE_DISABLED.with(|cell| cell.set(Some(true)));

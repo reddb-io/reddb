@@ -1,4 +1,3 @@
-//! Shared native projection traversal, including host policy boundaries.
 use reddb_engine::catalog::CollectionContract;
 use reddb_engine::query::{
     evaluator::{self, EvalError},
@@ -242,8 +241,6 @@ impl FilterHost for ConditionHost<'_, '_> {
     }
 }
 
-// Test-only host: shared argument/scalar/filter execution, with explicit
-// fallback sentinels for effects not implemented by this fixture.
 impl ProjectionValueHost for Host<'_> {
     fn try_expression(&self, expression: &Expr, source: &UnifiedRecord) -> Option<Value> {
         if self.forced_error.is_some() {
@@ -1122,7 +1119,6 @@ fn legacy_literals() {
         ("LIT:@RL:V[", Value::text("@RL:V[")),
         ("LIT:@RL:[[0]", Value::text("@RL:[[0]")),
         ("LIT:@RL:[1,]", Value::text("@RL:[1,]")),
-        // Preserve the legacy splitter's quoted-comma behavior.
         ("LIT:@RL:[\"a,b\"]", Value::text("@RL:[\"a,b\"]")),
         (r#"LIT:@RL:"a\"b\\c""#, Value::text("a\"b\\c")),
     ] {
@@ -1356,7 +1352,6 @@ fn star_and_column_layout() {
         collect_visible_columns(&[projected.clone(), sparse]),
         ["extra", "nickname", "quantity"]
     );
-    // One record of many is enough, wherever it stands.
     for at in 0..30 {
         let mut records = vec![projected.clone(); 30];
         records[at].set("rare", Value::Integer(7));

@@ -1,11 +1,3 @@
-//! Conformance test runner for the RQL parser.
-//!
-//! Reads every `*.toml` file under `tests/conformance/`, parses each as a
-//! `ConformanceCase`, and verifies the parser output matches `expected_kind`.
-//!
-//! To add a case: copy any existing `.toml` file, edit `input` / `expected_kind`
-//! / `source`. No code changes required. See `tests/conformance/README.md`.
-
 mod support {
     #[path = "../support/parser_hardening/mod.rs"]
     pub mod parser_hardening;

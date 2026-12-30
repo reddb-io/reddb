@@ -1,5 +1,3 @@
-//! Store-fork lifecycle power-cut campaign (#1784).
-
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)]
 

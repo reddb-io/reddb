@@ -1,11 +1,3 @@
-//! Durable Stream DDL and operational command execution (ADR 0090 / issue #2344).
-//!
-//! Unifies `CollectionModel::Stream` with WAL-persisted monotonic per-partition
-//! offsets, Kafka `read_committed` Last Stable Offset (LSO) visibility-order
-//! guarantees, durable consumer group offsets & cooperative partition assignment,
-//! live tailing (`WAIT`), producer idempotency (`DEDUP`), retention/compaction,
-//! and atomic CDC (`WITH EVENTS ... TARGET STREAM`).
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -44,7 +36,6 @@ pub(crate) fn stream_wait_scope() -> String {
     current_tenant().unwrap_or_else(|| "global".to_string())
 }
 
-/// Output of one durable stream append (shared by SQL, CDC, and RedWire binary).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StreamAppendReceipt {
     pub(crate) partition: u32,
@@ -53,15 +44,12 @@ pub(crate) struct StreamAppendReceipt {
     pub(crate) deduplicated: bool,
 }
 
-/// Output of a durable stream fetch (shared by SQL and RedWire binary).
 #[derive(Debug, Clone)]
 pub(crate) struct StreamFetchOutput {
     pub(crate) events: Vec<StreamEventRow>,
     pub(crate) high_watermarks: BTreeMap<u32, u64>,
 }
 
-/// Per-`(stream, group, partition)` consumer lag snapshot for `red.stream_groups`
-/// and Prometheus `reddb_stream_consumer_lag`.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamGroupLagRow {
     pub(crate) stream: String,
@@ -134,11 +122,6 @@ fn build_stream_entity(
     payload: Value,
     xid: Option<crate::storage::transaction::snapshot::Xid>,
 ) -> UnifiedEntity {
-    // Alphabetical canonical column layout matching `stream_storage_index`:
-    // [created_at, headers, key, offset, partition, payload, timestamp_ms]
-    // Eliminates per-event HashMap + 7 String allocations, avoids payload
-    // cloning inside `SegmentManager::bulk_insert`, and hits `entity_codec`'s
-    // zero-allocation stack-sorted <= 16 column WAL serialization fast path.
     let columns = vec![
         Value::UnsignedInteger(timestamp_ms),
         headers.unwrap_or(Value::Null),
@@ -178,14 +161,10 @@ fn make_records(columns: &[&str], rows: Vec<Vec<Value>>) -> UnifiedResult {
     res
 }
 
-/// Resolved row-level security gate for read-side stream operations.
 enum StreamRlsGate {
-    /// RLS/tenancy is not restricting the caller on this stream (fast path).
     Unrestricted,
-    /// RLS is enabled on the stream and no policy admits this caller.
     DenyAll,
-    /// RLS is enabled with a concrete row filter predicate.
-    Filter(reddb_rql::ast::Filter),
+    Filter(Box<reddb_rql::ast::Filter>),
 }
 
 fn stream_query_result(
@@ -221,8 +200,6 @@ impl RedDBRuntime {
         self.inner.stream_coordinator.discard_tx(conn_id);
     }
 
-    /// Maximum allowed `STREAM READ ... WAIT <duration>` configured via
-    /// `red.config` (`stream.max_wait_ms`, default 60 s).
     pub(crate) fn stream_max_wait_ms(&self) -> u64 {
         let store = self.inner.db.snapshot().store();
         match store.get_config(STREAM_MAX_WAIT_MS_CONFIG_KEY) {
@@ -245,7 +222,7 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyAction::Select,
             reddb_rql::ast::PolicyTargetKind::Table,
         )? {
-            Some(filter) => Ok(StreamRlsGate::Filter(filter)),
+            Some(filter) => Ok(StreamRlsGate::Filter(Box::new(filter))),
             None => Ok(StreamRlsGate::DenyAll),
         }
     }
@@ -270,7 +247,6 @@ impl RedDBRuntime {
         Ok(contract)
     }
 
-    /// Execute `CREATE STREAM [IF NOT EXISTS] name ...`.
     pub fn execute_create_stream(
         &self,
         raw_query: &str,
@@ -339,7 +315,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Execute `ALTER STREAM name SET ... | UNSET ...`.
     pub fn execute_alter_stream(
         &self,
         raw_query: &str,
@@ -401,7 +376,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Execute `DROP STREAM [IF EXISTS] name`.
     pub fn execute_drop_stream(
         &self,
         raw_query: &str,
@@ -420,15 +394,12 @@ impl RedDBRuntime {
         Ok(res)
     }
 
-    /// Clean up stream metadata & coordinator caches when a stream is dropped
-    /// via polymorphic `DROP COLLECTION <name>`.
     pub(crate) fn cleanup_dropped_stream_state(&self, stream: &str) {
         let store = self.inner.db.snapshot().store();
         let _ = stream_storage_index::meta_delete_all_for_stream(store.as_ref(), stream);
         self.inner.stream_coordinator.drop_stream(stream);
     }
 
-    /// Execute a `STREAM <verb> ...` command.
     pub fn execute_stream_command(
         &self,
         raw_query: &str,
@@ -982,9 +953,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// High-speed direct append used by SQL `STREAM APPEND` / `APPEND BATCH`,
-    /// atomic CDC (`WITH EVENTS ... TARGET STREAM`), and RedWire binary
-    /// `MessageKind::StreamAppend`.
     pub(crate) fn stream_append_direct(
         &self,
         stream: &str,
@@ -1005,9 +973,6 @@ impl RedDBRuntime {
         let dedup_window_ms = cfg
             .dedup_window_ms
             .unwrap_or(STREAM_DEDUP_WINDOW_MS_DEFAULT);
-
-        // Step 1: validate explicit partitions, resolve target partitions, and
-        // check producer idempotency dedup hits before allocating offsets.
         let mut receipts: Vec<Option<StreamAppendReceipt>> = vec![None; entries.len()];
         let mut by_partition: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
 
@@ -1052,11 +1017,6 @@ impl RedDBRuntime {
                 .map(|r| r.expect("invariant: all entries deduplicated"))
                 .collect());
         }
-
-        // Step 2: reserve contiguous monotonic offsets per partition under LSO
-        // fences, insert entities into UnifiedStore, record dedup markers and
-        // O(log N) offset-index mappings, and commit autocommit LSO guards (or
-        // leave transactional guards fenced until COMMIT/ROLLBACK).
         let mut autocommit_guards = Vec::new();
         let mut entities_to_insert = Vec::with_capacity(entries.len());
         let mut entity_coords: Vec<(u32, u64)> = Vec::with_capacity(entries.len());
@@ -1128,10 +1088,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
-        // Persist all stream records in one atomic store batch and register
-        // exact `(partition, offset, EntityId)` entries in the resident index
-        // BEFORE releasing LSO fences and waking live subscribers.
         if entities_to_insert.len() == 1 {
             let entity = entities_to_insert
                 .pop()
@@ -1174,8 +1130,6 @@ impl RedDBRuntime {
                 dedup_expires,
             )?;
         }
-
-        // Advance autocommit LSO fences ONLY AFTER records are committed in store.
         for guard in autocommit_guards {
             guard.commit(&scope);
         }
@@ -1190,9 +1144,6 @@ impl RedDBRuntime {
             .telemetry
             .append_bytes_total
             .fetch_add(total_bytes, Ordering::Relaxed);
-
-        // Enforce inline count / byte retention on autocommit appends so caps
-        // hold immediately without waiting for the background sweeper.
         if xid.is_none() && (cfg.max_events.is_some() || cfg.max_bytes.is_some()) {
             for &partition in by_partition.keys() {
                 if let Some(max_events) = cfg.max_events {
@@ -1219,10 +1170,6 @@ impl RedDBRuntime {
             .map(|r| r.expect("invariant: receipt populated for every entry"))
             .collect())
     }
-
-    /// Synchronous stream read with optional Kafka-style `WAIT <duration>` live
-    /// tailing, consumer group offset tracking, cooperative partition leasing,
-    /// and `AUTO_COMMIT`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_read_sync(
         &self,
@@ -1255,9 +1202,6 @@ impl RedDBRuntime {
                 )));
             }
         }
-
-        // Resolve initial `FROM LATEST` once before waiting so WAIT wakes on
-        // events appended AFTER the read started.
         let resolved_latest_starts: Option<BTreeMap<u32, u64>> =
             if from == Some(StreamOffsetSpec::Latest) {
                 let store = self.inner.db.snapshot().store();
@@ -1310,10 +1254,6 @@ impl RedDBRuntime {
 
         loop {
             let (slot, generation) = registry.snapshot_generation(&scope, stream);
-            // WAIT is an autocommit live subscription: refresh the MVCC read
-            // snapshot on each probe so concurrent SQL INSERTs and committed
-            // transactions that arrived after WAIT began are immediately
-            // visible on wakeup (matching `impl_queue::group_read_arbitrated`).
             let probe = self.stream_read_once(
                 stream,
                 cfg.partitions,
@@ -1373,7 +1313,6 @@ impl RedDBRuntime {
             },
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_read_once(
         &self,
@@ -1509,7 +1448,6 @@ impl RedDBRuntime {
             high_watermarks,
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     fn resolve_read_start_offset(
         &self,
@@ -1550,8 +1488,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Monotonically commit a consumer group's offset for `(stream, group, partition)`.
-    /// Returns `(effective_committed_offset, advanced)`.
     pub(crate) fn stream_commit_offset_direct(
         &self,
         stream: &str,
@@ -1584,8 +1520,6 @@ impl RedDBRuntime {
         Ok((offset, true))
     }
 
-    /// Trim or log-compact one stream partition without renumbering surviving
-    /// offsets. Returns the number of records removed.
     pub(crate) fn trim_stream_partition(
         &self,
         stream: &str,
@@ -1628,7 +1562,6 @@ impl RedDBRuntime {
             StreamTrimMode::MaxBytes(max_bytes) => {
                 let mut total: u64 = events.iter().map(|e| e.estimated_bytes).sum();
                 let mut drop_ids = Vec::new();
-                // Keep at least the newest event even if it alone exceeds max_bytes.
                 for ev in events.iter().take(events.len().saturating_sub(1)) {
                     if total <= max_bytes {
                         break;
@@ -1639,8 +1572,6 @@ impl RedDBRuntime {
                 drop_ids
             }
             StreamTrimMode::Compact => {
-                // Kafka log compaction: keep the latest offset for each distinct
-                // non-null key; keyless records stay intact.
                 let mut latest_by_key: HashMap<&str, u64> = HashMap::new();
                 for ev in &events {
                     if let Some(k) = ev.key.as_deref() {
@@ -1688,9 +1619,6 @@ impl RedDBRuntime {
         Ok(removed)
     }
 
-    /// Periodic maintenance hook called during retention sweep ticks: enforces
-    /// `max_events`, `max_bytes`, and `CLEANUP COMPACT` / `COMPACT_DELETE` on
-    /// every durable stream collection.
     pub(crate) fn sweep_stream_policies(&self, stream: &str, cfg: &StreamConfig) {
         for p in 0..cfg.partitions {
             if let Some(max_events) = cfg.max_events {
@@ -1709,8 +1637,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Append one CDC event from `WITH EVENTS ... TARGET STREAM <name>` inside
-    /// the caller's active transaction / deferred WAL batch (ADR 0015 / ADR 0090).
     pub(crate) fn append_cdc_event_to_stream(
         &self,
         stream: &str,
@@ -1720,8 +1646,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<StreamAppendReceipt> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(stream).is_none() {
-            // Auto-create the target durable stream on first CDC emission,
-            // mirroring how `WITH EVENTS ... TO <queue>` auto-creates queues.
             let create = CreateStreamQuery {
                 name: stream.to_string(),
                 partitions: STREAM_PARTITIONS_DEFAULT,
@@ -1750,8 +1674,6 @@ impl RedDBRuntime {
             .expect("invariant: 1 entry produces 1 receipt"))
     }
 
-    /// Snapshot live per-`(stream, group, partition)` lag across all durable
-    /// streams for `red.stream_groups` and Prometheus `/metrics`.
     pub(crate) fn stream_group_lag_snapshot(
         &self,
         visible_collections: Option<&HashSet<String>>,
@@ -1816,9 +1738,6 @@ impl RedDBRuntime {
                         .copied()
                         .unwrap_or((0, 0));
                     let lag = lso.saturating_sub(committed);
-                    // When retention trims past a slow consumer's committed
-                    // offset, surface the exact number of skipped events so
-                    // billing/audit operators can alert (issue #2344 #4).
                     let expired_gap = if b.head_offset > 1 && committed + 1 < b.head_offset {
                         b.head_offset - (committed + 1)
                     } else {
@@ -1847,7 +1766,6 @@ impl RedDBRuntime {
         out
     }
 
-    /// Snapshot per-`(stream, partition)` bounds + LSO for `red.stream_partitions`.
     pub(crate) fn stream_partition_rows(
         &self,
         stream: &str,
@@ -1868,11 +1786,6 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// Stamp monotonic per-partition stream offsets, partitions, timestamps, and
-    /// `read_committed` LSO fences onto rows inserted into a `CollectionModel::Stream`
-    /// collection via plain SQL `INSERT INTO <stream> (...) VALUES (...)`, so
-    /// streams of structured table rows work seamlessly with live `STREAM READ`
-    /// and RedWire `StreamSubscribe` consumers.
     pub(crate) fn prepare_stream_sql_insert_rows(
         &self,
         stream: &str,
@@ -1893,13 +1806,6 @@ impl RedDBRuntime {
         let scope = stream_wait_scope();
         let xid = self.write_xid(stream);
         let conn_id = current_connection_id();
-
-        // Unquoted SQL keywords such as `key`, `partition`, and `offset` arrive
-        // from the RQL parser in uppercase keyword spelling (`KEY`, `PARTITION`,
-        // `OFFSET`) when a stream has a dynamic schema (see `keyword_columns.rs`).
-        // Canonicalize reserved stream metadata columns to lowercase so SQL
-        // `INSERT INTO <stream> (key, ...)` routes deterministically by key and
-        // stays consistent with `STREAM APPEND` and `STREAM READ`.
         const CANONICAL_STREAM_FIELDS: &[&str] = &[
             "key",
             "partition",
@@ -1991,8 +1897,6 @@ impl RedDBRuntime {
                 let offset = first_offset.saturating_add(pos as u64);
                 row_coords[idx] = (partition, offset);
                 let fields = &mut rows[idx].fields;
-                // Preserve any caller-provided `created_at` (used by retention tests),
-                // otherwise stamp `now`; keep `timestamp_ms` aligned with it.
                 let explicit_ts = fields.iter().find_map(|(k, v)| {
                     if k == "timestamp_ms" || k == "created_at" {
                         match v {
@@ -2023,8 +1927,6 @@ impl RedDBRuntime {
         Ok((autocommit_guards, row_coords))
     }
 
-    /// Record persisted `EntityId`s for plain SQL `INSERT INTO <stream>` rows
-    /// into the O(log N) resident offset index before releasing LSO fences.
     pub(crate) fn register_stream_sql_insert_ids(
         &self,
         stream: &str,
@@ -2045,8 +1947,6 @@ impl RedDBRuntime {
             .record_appended_entities(store.as_ref(), stream, &records);
     }
 
-    /// Resolve initial per-partition read cursors for a persistent RedWire
-    /// `StreamSubscribe` task (`(wait_scope, map<partition, next_offset>)`).
     pub(crate) fn stream_subscribe_initial_cursors(
         &self,
         stream: &str,
@@ -2110,10 +2010,6 @@ impl RedDBRuntime {
 
         Ok((stream_wait_scope(), cursors))
     }
-
-    /// Non-blocking single batch poll for an active RedWire `StreamSubscribe`
-    /// push task. Advances `cursors` past delivered records (and persists
-    /// committed offsets when `auto_commit` is enabled).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stream_subscribe_poll_batch(
         &self,
@@ -2144,8 +2040,6 @@ impl RedDBRuntime {
         } else {
             (0..cfg.partitions).collect()
         };
-
-        // Ensure any newly rebalanced/expanded partition gets an initialized cursor.
         for &p in &active_partitions {
             cursors.entry(p).or_insert_with(|| {
                 if let Some(g) = group {
@@ -2265,8 +2159,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Release autocommit stream LSO fences and wake live stream consumers after
-    /// SQL `INSERT INTO <stream>` commits to storage.
     pub(crate) fn commit_stream_sql_insert_guards(
         &self,
         stream: &str,
@@ -2317,7 +2209,6 @@ fn validate_partition(stream: &str, partition: u32, total_partitions: u32) -> Re
     Ok(())
 }
 
-/// Reserved internal name check helper (`red.stream.meta`).
 pub(crate) fn is_stream_meta_collection(name: &str) -> bool {
     name.eq_ignore_ascii_case(STREAM_META_COLLECTION)
 }

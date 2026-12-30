@@ -1,24 +1,3 @@
-//! Ephemeral store materialization (PRD #1785, issue #1786).
-//!
-//! The `red` binary can take a local CSV/TSV file plus an RQL query,
-//! materialize the file as a row table inside a throwaway in-memory
-//! embedded store, run the query, and discard the store — no server, no
-//! pre-existing store, nothing durable created.
-//!
-//! This module is the CSV/TSV tracer: the skeleton every other ephemeral
-//! slice (JSON/documents, multi-file, writes/`--save`) extends. It rides
-//! the existing CSV import path (the shared [`CsvImporter`]) so the file
-//! becomes a real row table with header-derived columns and inferred
-//! types.
-//!
-//! Loaded collections are named by their sanitized file stems and by
-//! positional file aliases. A single loaded file also gets the legacy
-//! alias [`POSITIONAL_ALIAS`] (`t`). Multi-file loads get `t1`, `t2`, …
-//! in argument order. When multiple stems sanitize to the same name, the
-//! first keeps the base name and later collisions receive `_2`, `_3`, …
-//! suffixes in argument order; the positional aliases are therefore the
-//! guaranteed-unambiguous handles.
-
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -28,17 +7,12 @@ use crate::application::CreateDocumentInput;
 use crate::runtime::RedDBRuntime;
 use crate::storage::import::{CsvConfig, CsvImporter};
 
-/// Positional alias for the single loaded file: `SELECT … FROM t`.
 pub const POSITIONAL_ALIAS: &str = "t";
 
-/// Outcome of materializing a data file into the ephemeral store.
 #[derive(Debug, Clone)]
 pub struct EphemeralTable {
-    /// Collection name derived from the sanitized file stem.
     pub collection: String,
-    /// Positional alias (`t`) also addressing the collection.
     pub alias: String,
-    /// Number of data rows imported (header excluded).
     pub rows_imported: usize,
 }
 
@@ -48,24 +22,13 @@ struct DataFileSpec {
     format: EphemeralFormat,
 }
 
-/// A didactic error explaining why a file could not be materialized.
-///
-/// Every variant renders to a human-readable, non-panicking message: a
-/// missing, unreadable, unsupported, or malformed file never aborts the
-/// process abnormally.
 #[derive(Debug)]
 pub enum EphemeralError {
-    /// The path does not point at a readable regular file.
     NotAFile { path: String },
-    /// The extension is not one of the ephemeral data formats.
     UnsupportedExtension { path: String, ext: String },
-    /// The file stem sanitized to an empty identifier.
     EmptyStem { path: String },
-    /// The CSV import path rejected the file (I/O or parse failure).
     Import { path: String, source: String },
-    /// The JSON or NDJSON document parser rejected the file.
     Json { path: String, source: String },
-    /// A JSON file parsed successfully but was not an array of objects.
     JsonShape { path: String, source: String },
 }
 
@@ -99,12 +62,6 @@ impl std::fmt::Display for EphemeralError {
 
 impl std::error::Error for EphemeralError {}
 
-/// Sanitize a file stem into a safe collection identifier.
-///
-/// Non-alphanumeric characters collapse to a single `_`; leading/trailing
-/// underscores are trimmed; a leading digit is prefixed with `_` so the
-/// result is always a valid identifier. Returns `None` when nothing
-/// usable survives (e.g. a stem of only punctuation).
 #[must_use]
 pub fn sanitize_stem(stem: &str) -> Option<String> {
     let mut out = String::with_capacity(stem.len());
@@ -122,7 +79,6 @@ pub fn sanitize_stem(stem: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // Identifiers cannot start with a digit.
     if trimmed.starts_with(|c: char| c.is_ascii_digit()) {
         Some(format!("_{trimmed}"))
     } else {
@@ -137,7 +93,6 @@ enum EphemeralFormat {
     Ndjson,
 }
 
-/// Data format inferred from a data file's extension.
 fn format_for_extension(ext: &str) -> Option<EphemeralFormat> {
     match ext {
         "csv" => Some(EphemeralFormat::Delimited(b',')),
@@ -149,26 +104,11 @@ fn format_for_extension(ext: &str) -> Option<EphemeralFormat> {
 }
 
 impl RedDBRuntime {
-    /// Materialize a local CSV/TSV file as a row table in this runtime.
-    ///
-    /// The collection is auto-created from the sanitized file stem, and —
-    /// as the single loaded file — is also materialized under the
-    /// positional alias `t` ([`POSITIONAL_ALIAS`]) so it is addressable
-    /// both ways. Intended for the in-memory ephemeral store — nothing
-    /// durable is written beyond what this runtime already persists.
     pub fn materialize_data_file(&self, path: &Path) -> Result<EphemeralTable, EphemeralError> {
         let mut tables = self.materialize_data_files(&[path])?;
         Ok(tables.remove(0))
     }
 
-    /// Materialize local CSV/TSV files as row tables in this runtime.
-    ///
-    /// Each file is auto-created from its sanitized file stem and from
-    /// its positional alias. In the single-file case the alias is `t`.
-    /// In the multi-file case aliases are `t1`, `t2`, … in argument
-    /// order. Stem collisions are deterministic: the first file keeps
-    /// the sanitized base name, later collisions get `_2`, `_3`, …
-    /// suffixes in argument order.
     pub fn materialize_data_files(
         &self,
         paths: &[&Path],
@@ -184,12 +124,6 @@ impl RedDBRuntime {
             let collection = unique_collection_name(&spec.base_collection, &mut used_collections);
             let alias = positional_alias(index, specs.len());
             let rows_imported = self.import_data_file(paths[index], &collection, spec)?;
-
-            // Positional aliases are materialized as their own real
-            // collections rather than rewrite views — views leak on
-            // aggregates and other non-trivial shapes, so every query
-            // resolves identically through either name. Skipped when the
-            // stem already sanitized to the alias, which would collide.
             if alias != collection {
                 self.import_data_file(paths[index], &alias, spec)?;
             }
@@ -204,8 +138,6 @@ impl RedDBRuntime {
         Ok(tables)
     }
 
-    /// Import `path` into `collection` using the importer for the spec's
-    /// inferred format.
     fn import_data_file(
         &self,
         path: &Path,
@@ -223,8 +155,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Import `path` into `collection` via the shared [`CsvImporter`],
-    /// returning the number of data rows written.
     fn import_csv_into(
         &self,
         path: &Path,
@@ -241,10 +171,6 @@ impl RedDBRuntime {
         });
 
         let store = self.inner.db.snapshot().store();
-        // The shared CsvImporter writes straight through `store.insert`,
-        // which does not auto-create the collection — provision it up
-        // front the same way the runtime's INSERT path does on first
-        // write.
         let _ = store.get_or_create_collection(collection);
         let stats =
             importer
@@ -253,9 +179,6 @@ impl RedDBRuntime {
                     path: display.to_string(),
                     source: e.to_string(),
                 })?;
-
-        // The rows were written straight through the store, so nudge the
-        // planner/result cache exactly as the COPY path does.
         self.note_table_write(collection);
 
         Ok(stats.records_imported)
@@ -350,9 +273,7 @@ impl RedDBRuntime {
             self.create_document(CreateDocumentInput {
                 collection: collection.to_string(),
                 body: value,
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             })
             .map_err(|e| EphemeralError::Import {
                 path: display.to_string(),

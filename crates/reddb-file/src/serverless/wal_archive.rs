@@ -1,21 +1,3 @@
-//! Remote WAL archive and physical generation codecs for serverless writers.
-//!
-//! A serverless writer keeps data and WAL on its local disk. The bucket holds
-//! recovery copies only:
-//!
-//! * immutable, numbered **WAL segments** — batches of logical WAL frames
-//!   copied from the local commit WAL, numbered by a monotonic *stream LSN*
-//!   that survives local checkpoints;
-//! * immutable **generations** — checkpoint-consistent copies of every file
-//!   needed to reopen the store, plus the stream LSN they include;
-//! * the CAS-guarded `HEAD.json` naming the current generation and the
-//!   epochs (writer claims) that own each stream LSN range.
-//!
-//! Restore downloads a generation, then replays only the segments after the
-//! generation's stream LSN. Every segment carries a SHA-256 trailer and the
-//! digest of the previous segment so a corrupted, missing, or foreign segment
-//! is detected before the store opens.
-
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
 
@@ -27,28 +9,20 @@ pub const SERVERLESS_GENERATION_MANIFEST_FORMAT_VERSION: u64 = 1;
 const SEGMENT_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 8 + 8 + 1 + 32 + 8;
 const SEGMENT_TRAILER_BYTES: usize = 32;
 
-/// One writer claim's ownership of the archive stream. A claim owns every
-/// stream LSN from `start_lsn` up to the next claim's `start_lsn`. Segments a
-/// stale writer uploads after a successor claimed the head are therefore never
-/// selected by restore, even though their object keys are distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerlessWalEpoch {
     pub epoch: u64,
     pub start_lsn: u64,
 }
 
-/// Generation pointer carried by a format-2 `HEAD.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationRef {
     pub manifest_key: String,
-    /// Last stream LSN whose effects the generation's files contain.
     pub wal_lsn: u64,
-    /// Ordered claim history, oldest first.
     pub wal_epochs: Vec<ServerlessWalEpoch>,
 }
 
 impl ServerlessGenerationRef {
-    /// Owner epoch for one stream LSN, or `None` when no claim covers it.
     pub fn owner_of(&self, lsn: u64) -> Option<u64> {
         self.wal_epochs
             .iter()
@@ -57,19 +31,14 @@ impl ServerlessGenerationRef {
             .map(|claim| claim.epoch)
     }
 
-    /// First LSN past the range owned by `epoch`, or `None` when it is the
-    /// current (open-ended) owner.
     pub fn owned_end(&self, epoch: u64) -> Option<u64> {
         let index = self.wal_epochs.iter().position(|e| e.epoch == epoch)?;
         self.wal_epochs.get(index + 1).map(|next| next.start_lsn)
     }
 }
 
-/// Decoded header of one archived WAL segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessWalSegmentHeader {
-    /// Version byte of the local WAL file the frames were copied from. Frames
-    /// are only replayable into a WAL file with the same version.
     pub wal_format_version: u8,
     pub epoch: u64,
     pub first_lsn: u64,
@@ -77,8 +46,6 @@ pub struct ServerlessWalSegmentHeader {
     pub prev_sha256: Option<[u8; 32]>,
 }
 
-/// A verified segment: header, raw WAL frames in stream order, and the
-/// segment's own SHA-256 (the value the next segment links to).
 #[derive(Debug, Clone)]
 pub struct ServerlessWalSegment {
     pub header: ServerlessWalSegmentHeader,
@@ -86,10 +53,6 @@ pub struct ServerlessWalSegment {
     pub sha256: [u8; 32],
 }
 
-/// Encode an archived segment. `payload` is the concatenation of
-/// `u32 little-endian length || frame bytes` entries, exactly as the
-/// archive tap accumulates them; `frame_count` must equal the number of
-/// entries and `last_lsn - first_lsn + 1`.
 pub fn encode_serverless_wal_segment(
     header: &ServerlessWalSegmentHeader,
     frame_count: u64,
@@ -128,8 +91,6 @@ pub fn encode_serverless_wal_segment(
     Ok((out, digest))
 }
 
-/// Decode and verify one archived segment. Fails closed on a bad magic,
-/// version, trailer digest, frame count, or truncated frame.
 pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWalSegment> {
     if bytes.len() < SEGMENT_HEADER_BYTES + SEGMENT_TRAILER_BYTES {
         return Err(invalid("archived WAL segment is truncated"));
@@ -205,7 +166,6 @@ pub fn decode_serverless_wal_segment(bytes: &[u8]) -> RdbFileResult<ServerlessWa
     })
 }
 
-/// Append one frame to an archive payload buffer.
 pub fn push_serverless_wal_segment_frame(payload: &mut Vec<u8>, frame: &[u8]) {
     payload.extend_from_slice(&(frame.len() as u32).to_le_bytes());
     payload.extend_from_slice(frame);
@@ -235,9 +195,6 @@ pub fn serverless_wal_segment_key(
     )
 }
 
-/// Parse `(epoch, first_lsn, last_lsn)` from a segment key produced by
-/// [`serverless_wal_segment_key`]. Any other object under the prefix returns
-/// `None` and is ignored by restore.
 pub fn parse_serverless_wal_segment_key(key: &str) -> Option<(u64, u64, u64)> {
     let rest = &key[key.rfind(".serverless/wal/")? + ".serverless/wal/".len()..];
     let (epoch, file) = rest.split_once('/')?;
@@ -249,8 +206,6 @@ pub fn parse_serverless_wal_segment_key(key: &str) -> Option<(u64, u64, u64)> {
     Some((epoch.parse().ok()?, first.parse().ok()?, last.parse().ok()?))
 }
 
-/// Prefix for one generation's objects. `nonce` keeps a retry after a crash
-/// between upload and head claim from colliding with its own leftovers.
 pub fn serverless_generation_prefix(
     database_key: &str,
     epoch: u64,
@@ -268,21 +223,13 @@ pub fn serverless_generation_manifest_key(generation_prefix: &str) -> String {
     format!("{generation_prefix}MANIFEST.json")
 }
 
-/// What a generation file is, so restore can place it next to a data path
-/// whose file name differs from the writer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerlessGenerationFileRole {
-    /// The paged main data file.
     Data,
-    /// The local commit WAL as of the generation cut (logical frames only).
     Wal,
-    /// A file below the `<data>.red/` support directory.
     Support,
-    /// A file below the `<data>.ops/` operational directory.
     Operational,
-    /// The physical metadata JSON sidecar.
     MetadataJson,
-    /// The physical metadata binary sidecar.
     MetadataBinary,
 }
 
@@ -314,14 +261,12 @@ impl ServerlessGenerationFileRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationFile {
     pub role: ServerlessGenerationFileRole,
-    /// Path relative to the role's directory; empty for single-file roles.
     pub relative_path: String,
     pub key: String,
     pub size: u64,
     pub sha256: String,
 }
 
-/// Immutable description of one physical generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessGenerationManifest {
     pub database_key: String,
@@ -339,7 +284,6 @@ impl ServerlessGenerationManifest {
     }
 }
 
-/// Reject relative paths that could escape the restore directory.
 pub fn validate_serverless_generation_relative_path(path: &str) -> RdbFileResult<()> {
     if path.is_empty() {
         return Ok(());

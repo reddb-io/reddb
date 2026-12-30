@@ -1,4 +1,3 @@
-//! End-to-end timing and incremental peak live Rust heap for a single SQL call.
 use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 use std::alloc::{GlobalAlloc, Layout, System};

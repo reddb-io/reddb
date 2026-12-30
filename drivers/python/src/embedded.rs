@@ -1,7 +1,3 @@
-//! Embedded backend — wraps `reddb::runtime::RedDBRuntime` in-process.
-//!
-//! Compiled only when the `embedded` Cargo feature is on (default).
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,8 +18,6 @@ pub struct QueryRows {
     pub statement: String,
     pub affected: u64,
     pub columns: Vec<String>,
-    /// Each row: list of (column, value-as-Python-friendly-string-or-number).
-    /// Real Python objects are built later by `high_level.rs` from these.
     pub rows: Vec<Vec<(String, ScalarOut)>>,
 }
 
@@ -59,8 +53,7 @@ impl EmbeddedRuntime {
     }
 
     pub fn temporary() -> Result<Self, String> {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::temporary()).map_err(|e| e.to_string())?;
+        let rt = RedDBRuntime::in_memory().map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })
@@ -71,11 +64,6 @@ impl EmbeddedRuntime {
         Ok(map_query_result(&qr))
     }
 
-    /// Parameterized query: bind the `$N` slots of `sql` with `params`.
-    ///
-    /// Runs through the runtime's parameterized entry so the statement keeps
-    /// the same frame as textual SQL — snapshot isolation, `AS OF`
-    /// resolution, intent locks, and slow-query logging (#2183).
     pub fn query_with_params(&self, sql: &str, params: &[ParamValue]) -> Result<QueryRows, String> {
         let qr = self
             .runtime

@@ -1,3 +1,5 @@
+use crate::runtime_ext::rt as runtime;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -10,10 +12,6 @@ use reddb::application::{
 };
 use reddb::json::json;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
     support::temp_db_file(prefix)
@@ -46,9 +44,7 @@ fn assert_reserved_error(message: &str, field: &str, context: &str) {
 fn create_table_rejects_reserved_system_columns() {
     let rt = runtime();
 
-    let err = rt
-        .execute_query("CREATE TABLE reserved_rows (rid INT, name TEXT)")
-        .expect_err("reserved table column should fail");
+    let err = rt.exec_err("CREATE TABLE reserved_rows (rid INT, name TEXT)");
 
     assert_reserved_error(&err.to_string(), "rid", "table 'reserved_rows'");
 }
@@ -56,29 +52,22 @@ fn create_table_rejects_reserved_system_columns() {
 #[test]
 fn create_document_rejects_reserved_top_level_body_fields() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT reserved_docs")
-        .expect("document collection should be created");
+    rt.exec("CREATE DOCUMENT reserved_docs");
 
     let err = EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
             body: json!({"rtenant": "acme", "title": "runbook"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect_err("reserved document field should fail");
 
     assert_reserved_error(&err.to_string(), "rtenant", "document 'reserved_docs'");
-
-    // Unprefixed domain fields (`kind`, `collection`, `tenant`) are now free for user data.
     EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "reserved_docs".to_string(),
             body: json!({"tenant": "acme", "kind": "runbook", "collection": "ops", "title": "ok"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect("unprefixed user fields should succeed in documents");
 }
@@ -86,12 +75,9 @@ fn create_document_rejects_reserved_top_level_body_fields() {
 #[test]
 fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT sql_reserved_docs")
-        .expect("document collection should be created");
+    rt.exec("CREATE DOCUMENT sql_reserved_docs");
 
-    let err = rt
-        .execute_query(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#)
-        .expect_err("reserved document field should fail");
+    let err = rt.exec_err(r#"INSERT INTO sql_reserved_docs DOCUMENT VALUES ({"rkind":"runbook"})"#);
 
     assert_eq!(
         err.to_string(),
@@ -102,16 +88,13 @@ fn sql_document_insert_reserved_error_names_full_envelope_and_recourse() {
 #[test]
 fn document_patch_rejects_reserved_top_level_body_fields() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT patch_reserved_docs")
-        .expect("document collection should be created");
+    rt.exec("CREATE DOCUMENT patch_reserved_docs");
 
     let created = EntityUseCases::new(&rt)
         .create_document(CreateDocumentInput {
             collection: "patch_reserved_docs".to_string(),
             body: json!({"title": "runbook"}),
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .expect("document should be created");
 
@@ -139,24 +122,15 @@ fn document_patch_rejects_reserved_top_level_body_fields() {
 fn graph_payloads_reject_reserved_top_level_properties() {
     let rt = runtime();
 
-    let node_err = rt
-        .execute_query("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')")
-        .expect_err("reserved node property should fail");
+    let node_err =
+        rt.exec_err("INSERT INTO reserved_graph NODE (label, rkind) VALUES ('host-a', 'host')");
     assert_reserved_error(&node_err.to_string(), "rkind", "node 'reserved_graph'");
-
-    // Unprefixed `kind` is now free as a user node property.
-    rt.execute_query(
-        "INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')",
-    )
-    .expect("source node with user kind property should be created");
-    rt.execute_query("INSERT INTO reserved_graph NODE (label, name) VALUES ('b', 'B')")
-        .expect("target node should be created");
-    let edge_err = rt
-        .execute_query(
-            "INSERT INTO reserved_graph EDGE (label, from, to, rupdated_at) \
+    rt.exec("INSERT INTO reserved_graph NODE (label, kind, name) VALUES ('a', 'host', 'A')");
+    rt.exec("INSERT INTO reserved_graph NODE (label, name) VALUES ('b', 'B')");
+    let edge_err = rt.exec_err(
+        "INSERT INTO reserved_graph EDGE (label, from, to, rupdated_at) \
              VALUES ('connects', 'a', 'b', 123)",
-        )
-        .expect_err("reserved edge property should fail");
+    );
     assert_reserved_error(
         &edge_err.to_string(),
         "rupdated_at",
@@ -171,8 +145,7 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
     let mut metadata = {
         let rt = RedDBRuntime::with_options(physical_metadata_options(path.path()))
             .expect("persistent runtime should open");
-        rt.execute_query("CREATE TABLE persisted_rows (name TEXT)")
-            .expect("table should be created");
+        rt.exec("CREATE TABLE persisted_rows (name TEXT)");
         rt.checkpoint().expect("runtime should flush metadata");
         rt.db().physical_metadata().expect("internal metadata")
     };
@@ -185,21 +158,9 @@ fn startup_rejects_persisted_table_contract_reserved_columns() {
         .declared_columns
         .push(reddb::physical::DeclaredColumnContract {
             name: "rcollection".to_string(),
-            description: None,
-            description_generated: false,
             data_type: "TEXT".to_string(),
             sql_type: Some(reddb_types::SqlTypeName::simple("TEXT")),
-            not_null: false,
-            default: None,
-            generated: None,
-            check: None,
-            masking: None,
-            compress: None,
-            unique: false,
-            primary_key: false,
-            enum_variants: Vec::new(),
-            array_element: None,
-            decimal_precision: None,
+            ..Default::default()
         });
     let fixture_dir = tempfile::tempdir().expect("contract fixture");
     let fixture = fixture_dir.path().join("invalid.json");
@@ -232,27 +193,18 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
     let path = persistent_path("sql_timestamp_columns");
     {
         let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("open");
-        rt.execute_query(
-            "CREATE TABLE recorded (id INT PRIMARY KEY, created_at BIGINT, updated_at BIGINT)",
-        )
-        .expect("declare timestamps");
-        rt.execute_query("INSERT INTO recorded (id, created_at) VALUES (1, 11)")
-            .expect("write application timestamp");
-        let row = rt
-            .execute_query("SELECT updated_at FROM recorded WHERE id = 1")
-            .expect("read null");
+        rt.exec("CREATE TABLE recorded (id INT PRIMARY KEY, created_at BIGINT, updated_at BIGINT)");
+        rt.exec("INSERT INTO recorded (id, created_at) VALUES (1, 11)");
+        let row = rt.exec("SELECT updated_at FROM recorded WHERE id = 1");
         assert_eq!(
             row.result.records[0].get("updated_at"),
             Some(&reddb_types::Value::Null)
         );
-        rt.execute_query("UPDATE recorded SET updated_at = 22 WHERE id = 1")
-            .expect("set application update time");
+        rt.exec("UPDATE recorded SET updated_at = 22 WHERE id = 1");
         rt.checkpoint().expect("flush");
     }
     let rt = RedDBRuntime::with_options(physical_metadata_options(path.path())).expect("reopen");
-    let rows = rt
-        .execute_query("SELECT created_at, updated_at FROM recorded WHERE updated_at = 22")
-        .expect("read after reopen");
+    let rows = rt.exec("SELECT created_at, updated_at FROM recorded WHERE updated_at = 22");
     assert_eq!(rows.result.records.len(), 1);
     let row = &rows.result.records[0];
     assert_eq!(
@@ -263,9 +215,7 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
         row.get("updated_at").expect("update time").to_string(),
         "22"
     );
-    let wildcard = rt
-        .execute_query("SELECT * FROM recorded WHERE id = 1 LIMIT 1")
-        .expect("read wildcard after reopen");
+    let wildcard = rt.exec("SELECT * FROM recorded WHERE id = 1 LIMIT 1");
     assert_eq!(wildcard.result.records.len(), 1);
     let wildcard_row = &wildcard.result.records[0];
     assert_eq!(wildcard_row.get("created_at"), row.get("created_at"));
@@ -297,12 +247,8 @@ fn declared_sql_timestamps_survive_reopen_independently_of_the_envelope() {
 #[test]
 fn metadata_only_alter_cannot_expose_envelope_times_as_application_data() {
     let rt = runtime();
-    rt.execute_query("CREATE TABLE existing (id INT PRIMARY KEY)")
-        .expect("ordinary table");
-    rt.execute_query("INSERT INTO existing (id) VALUES (1)")
-        .expect("legacy row");
-    let error = rt
-        .execute_query("ALTER TABLE existing ADD COLUMN created_at BIGINT")
-        .expect_err("changing timestamp interpretation requires migrating existing rows");
+    rt.exec("CREATE TABLE existing (id INT PRIMARY KEY)");
+    rt.exec("INSERT INTO existing (id) VALUES (1)");
+    let error = rt.exec_err("ALTER TABLE existing ADD COLUMN created_at BIGINT");
     assert!(error.to_string().contains("requires a row migration"));
 }

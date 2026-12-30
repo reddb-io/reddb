@@ -1,9 +1,3 @@
-//! Backup, snapshot, and archived WAL manifest contracts.
-//!
-//! `reddb-server` owns when artifacts are uploaded or restored. This module
-//! owns the persisted manifest structs, JSON field names, sidecar key names,
-//! checksum formatting, and snapshot hash computation.
-
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -198,9 +192,6 @@ pub fn snapshot_manifest_artifact(manifest: &SnapshotManifest) -> io::Result<Bac
     })
 }
 
-/// Marks a backup that the server made by its schedule. Only those may be
-/// removed when there are more of them than wanted. Readers of the manifest
-/// ignore the entry.
 const SCHEDULED_BACKUP: &str = "scheduled";
 
 pub fn scheduled_snapshot_manifest_artifact(
@@ -259,12 +250,6 @@ pub fn remote_database_key(root_prefix: &str) -> String {
     }
 }
 
-/// The folder part of a remote key, with its `/` at the end.
-///
-/// An object store has no root folder, so a `/` in front of its keys has no
-/// meaning and is left out. A store on a file system (`keys_are_paths`) uses
-/// the key as a path: without the first `/`, `/mnt/backups` would name a
-/// folder below the one where the process was started.
 pub fn remote_key_folder(key: &str, keys_are_paths: bool) -> &str {
     if keys_are_paths {
         let key = key.trim_end_matches(std::path::is_separator);
@@ -323,7 +308,6 @@ pub fn is_archived_wal_segment_key(key: &str) -> bool {
 }
 
 fn normalize_backup_root_prefix(prefix: &str) -> String {
-    // Keep a `/` in front: on a file system it makes the prefix absolute.
     let trimmed = prefix.trim_end_matches('/');
     if trimmed.is_empty() {
         prefix.chars().take(1).collect()
@@ -972,11 +956,6 @@ mod tests {
             backup_wal_dir(Path::new("/tmp/reddb")).as_path(),
             Path::new("/tmp/reddb/wal")
         );
-        // These are *local filesystem* prefixes (the remote-key builders
-        // above are the string-joined ones), so the expectation has to be
-        // built with the same platform separator `Path::join` uses — hard
-        // coding `/` for the join while using MAIN_SEPARATOR for the trailing
-        // byte only matched on POSIX.
         assert_eq!(
             backup_snapshot_dir_prefix(Path::new("/tmp/reddb")),
             format!(

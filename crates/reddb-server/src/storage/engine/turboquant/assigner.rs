@@ -1,11 +1,3 @@
-//! Block placement for the TurboQuant blocked-by-32 layout.
-//!
-//! Trivial deep module: callers ask "where does the next vector go?"
-//! and the assigner answers without exposing block bookkeeping. Split
-//! out from [`super::storage::BlockedCodeStorage`] so the placement
-//! policy can be reasoned about and unit-tested independently of the
-//! aligned-buffer machinery.
-
 use super::storage::BLOCK_LANES;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -22,12 +14,6 @@ impl BlockAssigner {
         Self
     }
 
-    /// Decide where the next vector should be written.
-    ///
-    /// - `n_blocks == 0` ⇒ open block 0 at lane 0.
-    /// - trailing block has `< BLOCK_LANES` lanes filled ⇒ append at the
-    ///   next free lane in that block.
-    /// - trailing block is full ⇒ open a new block at lane 0.
     pub fn next_placement(&self, n_blocks: usize, trailing_lanes_filled: usize) -> BlockPlacement {
         if n_blocks == 0 {
             return BlockPlacement {

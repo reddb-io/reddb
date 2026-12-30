@@ -1,9 +1,5 @@
-//! Comprehensive integration tests for RedDB — Entity CRUD operations and query features.
-//!
-//! Covers row/document/KV/node/edge/vector creation, patching, deletion, SELECT queries
-//! with filtering/ordering/pagination, universal queries, EXPLAIN, scan, similarity search,
-//! text search, and cross-model entity scenarios.
-
+use crate::runtime_ext::rt;
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -16,18 +12,9 @@ use reddb::application::{
 };
 use reddb::json::Value as JsonValue;
 use reddb::MetadataValue;
-use reddb::{EntityUseCases, NativeUseCases, RedDBRuntime};
+use reddb::{EntityUseCases, NativeUseCases};
 use reddb_types::Value;
 
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
-}
-
-// ===========================================================================
-// Entity CRUD Tests
-// ===========================================================================
-
-// 1. test_row_create_and_query
 #[test]
 fn test_row_create_and_query() {
     let rt = rt();
@@ -45,9 +32,7 @@ fn test_row_create_and_query() {
                 ("name".into(), Value::text(name.to_string())),
                 ("age".into(), Value::Integer(*age)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         });
         assert!(
             out.is_ok(),
@@ -57,8 +42,6 @@ fn test_row_create_and_query() {
         );
         ids.push(out.unwrap().id);
     }
-
-    // Verify all IDs are unique
     let unique_count = {
         let mut set = std::collections::HashSet::new();
         ids.iter().for_each(|id| {
@@ -67,11 +50,7 @@ fn test_row_create_and_query() {
         set.len()
     };
     assert_eq!(unique_count, 5, "all IDs should be unique");
-
-    // Query with SELECT and verify count
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM users_create".into(),
-    });
+    let result = query.execute_query("SELECT * FROM users_create");
     assert!(result.is_ok(), "SELECT should succeed: {:?}", result.err());
     let result = result.unwrap();
     assert_eq!(
@@ -79,8 +58,6 @@ fn test_row_create_and_query() {
         5,
         "SELECT should return all 5 rows"
     );
-
-    // Verify columns contain expected fields
     assert!(
         result.result.columns.contains(&"name".to_string()),
         "columns should include 'name', got {:?}",
@@ -93,7 +70,6 @@ fn test_row_create_and_query() {
     );
 }
 
-// 2. test_row_patch_set
 #[test]
 fn test_row_patch_set() {
     let rt = rt();
@@ -107,13 +83,9 @@ fn test_row_patch_set() {
                 ("name".into(), Value::text("Alice")),
                 ("role".into(), Value::text("developer")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
-
-    // Patch with Set operation to change the role
     let patched = entity.patch(PatchEntityInput {
         collection: "patch_set".into(),
         id: out.id,
@@ -125,13 +97,7 @@ fn test_row_patch_set() {
         }],
     });
     assert!(patched.is_ok(), "patch should succeed: {:?}", patched.err());
-
-    // Verify the field changed by querying
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM patch_set".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_set");
 
     assert_eq!(result.result.records.len(), 1, "should have exactly 1 row");
 
@@ -148,7 +114,6 @@ fn test_row_patch_set() {
     }
 }
 
-// 3. test_row_patch_unset
 #[test]
 fn test_row_patch_unset() {
     let rt = rt();
@@ -163,13 +128,9 @@ fn test_row_patch_unset() {
                 ("email".into(), Value::text("bob@example.com")),
                 ("phone".into(), Value::text("+1234567890")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
-
-    // Unset the phone field
     let patched = entity.patch(PatchEntityInput {
         collection: "patch_unset".into(),
         id: out.id,
@@ -185,25 +146,16 @@ fn test_row_patch_unset() {
         "unset patch should succeed: {:?}",
         patched.err()
     );
-
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM patch_unset".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_unset");
 
     assert_eq!(result.result.records.len(), 1);
     let record = &result.result.records[0];
-
-    // phone should be absent or null
     let phone_val = record.get("phone");
     assert!(
         phone_val.is_none() || matches!(phone_val, Some(Value::Null)),
         "phone should be unset, got {:?}",
         phone_val
     );
-
-    // name and email should still exist
     assert!(record.contains_column("name"), "name should still exist");
     assert!(record.contains_column("email"), "email should still exist");
 }
@@ -221,9 +173,7 @@ fn test_select_by_entity_id_sees_latest_updated_row_image() {
                 ("name".into(), Value::text("Alice")),
                 ("role".into(), Value::text("developer")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
 
@@ -235,7 +185,6 @@ fn test_select_by_entity_id_sees_latest_updated_row_image() {
             ),
         })
         .expect("UPDATE by rid should succeed");
-
     let result = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -265,12 +214,7 @@ fn test_table_row_logical_identity_compatibility() {
 
     let rt = rt();
     let query = &rt;
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE logical_identity_rows (name TEXT, seen INT)".into(),
-        })
-        .expect("CREATE TABLE should succeed");
+    query.exec("CREATE TABLE logical_identity_rows (name TEXT, seen INT)");
 
     let legacy = UnifiedEntity::new(
         EntityId::new(50),
@@ -279,12 +223,11 @@ fn test_table_row_logical_identity_compatibility() {
             row_id: 1,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("legacy")),
                 ("seen".to_string(), Value::Integer(1)),
             ]))),
-            schema: None,
+            ..Default::default()
         }),
     );
     assert!(!legacy.has_explicit_logical_id());
@@ -297,12 +240,11 @@ fn test_table_row_logical_identity_compatibility() {
             row_id: 2,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(HashMap::from([
                 ("name".to_string(), Value::text("versioned")),
                 ("seen".to_string(), Value::Integer(1)),
             ]))),
-            schema: None,
+            ..Default::default()
         }),
     );
     versioned.set_logical_id(EntityId::new(100));
@@ -332,11 +274,7 @@ fn test_table_row_logical_identity_compatibility() {
     assert!(stored_new.has_explicit_logical_id());
     assert_eq!(stored_new.logical_id(), new_id);
 
-    let selected = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT rid, name FROM logical_identity_rows WHERE rid = 100".into(),
-        })
-        .expect("SELECT by logical id should succeed");
+    let selected = query.exec("SELECT rid, name FROM logical_identity_rows WHERE rid = 100");
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(
         selected.result.records[0].get("rid"),
@@ -346,36 +284,17 @@ fn test_table_row_logical_identity_compatibility() {
         selected.result.records[0].get("name"),
         Some(&Value::text("versioned"))
     );
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "UPDATE logical_identity_rows SET seen = 2 WHERE rid = 100".into(),
-        })
-        .expect("UPDATE by logical id should succeed");
-    let updated = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT seen FROM logical_identity_rows WHERE rid = 100".into(),
-        })
-        .expect("SELECT after logical-id update should succeed");
+    query.exec("UPDATE logical_identity_rows SET seen = 2 WHERE rid = 100");
+    let updated = query.exec("SELECT seen FROM logical_identity_rows WHERE rid = 100");
     assert_eq!(
         updated.result.records[0].get("seen"),
         Some(&Value::Integer(2))
     );
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "DELETE FROM logical_identity_rows WHERE rid = 100".into(),
-        })
-        .expect("DELETE by logical id should succeed");
-    let deleted = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name FROM logical_identity_rows WHERE rid = 100".into(),
-        })
-        .expect("SELECT after logical-id delete should succeed");
+    query.exec("DELETE FROM logical_identity_rows WHERE rid = 100");
+    let deleted = query.exec("SELECT name FROM logical_identity_rows WHERE rid = 100");
     assert!(deleted.result.records.is_empty());
 }
 
-// 4. test_row_delete
 #[test]
 fn test_row_patch_top_level_ttl_payload_expires_entity() {
     let rt = rt();
@@ -387,9 +306,7 @@ fn test_row_patch_top_level_ttl_payload_expires_entity() {
         .create_row(CreateRowInput {
             collection: "patch_ttl_payload".into(),
             fields: vec![("name".into(), Value::text("ttl-payload"))],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
 
@@ -409,12 +326,7 @@ fn test_row_patch_top_level_ttl_payload_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM patch_ttl_payload".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_ttl_payload");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -433,9 +345,7 @@ fn test_row_patch_public_ttl_operation_expires_entity() {
         .create_row(CreateRowInput {
             collection: "patch_ttl_operation".into(),
             fields: vec![("name".into(), Value::text("ttl-op"))],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
 
@@ -455,12 +365,7 @@ fn test_row_patch_public_ttl_operation_expires_entity() {
     native
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
-
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM patch_ttl_operation".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM patch_ttl_operation");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -468,7 +373,6 @@ fn test_row_patch_public_ttl_operation_expires_entity() {
     );
 }
 
-// 4. test_row_delete
 #[test]
 fn test_row_delete() {
     let rt = rt();
@@ -479,25 +383,15 @@ fn test_row_delete() {
         .create_row(CreateRowInput {
             collection: "delete_test".into(),
             fields: vec![("name".into(), Value::text("ToBeDeleted"))],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
-
-    // Verify it exists
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM delete_test".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM delete_test");
     assert_eq!(
         result.result.records.len(),
         1,
         "row should exist before delete"
     );
-
-    // Delete it
     let deleted = entity.delete(DeleteEntityInput {
         collection: "delete_test".into(),
         id: out.id,
@@ -511,13 +405,7 @@ fn test_row_delete() {
         deleted.unwrap().deleted,
         "delete should report deleted=true"
     );
-
-    // Verify query returns nothing
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM delete_test".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM delete_test");
     assert_eq!(
         result.result.records.len(),
         0,
@@ -525,7 +413,6 @@ fn test_row_delete() {
     );
 }
 
-// 5. test_document_create_and_flatten
 #[test]
 fn test_document_create_and_flatten() {
     let rt = rt();
@@ -545,9 +432,7 @@ fn test_document_create_and_flatten() {
     let out = entity.create_document(CreateDocumentInput {
         collection: "doc_flatten".into(),
         body: JsonValue::Object(body),
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(
         out.is_ok(),
@@ -555,9 +440,7 @@ fn test_document_create_and_flatten() {
         out.err()
     );
 
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM doc_flatten".into(),
-    });
+    let result = query.execute_query("SELECT * FROM doc_flatten");
     assert!(
         result.is_ok(),
         "query documents should succeed: {:?}",
@@ -579,7 +462,6 @@ fn test_document_create_and_flatten() {
     );
 }
 
-// 6. test_document_multiple
 #[test]
 fn test_document_multiple() {
     let rt = rt();
@@ -595,18 +477,12 @@ fn test_document_multiple() {
             .create_document(CreateDocumentInput {
                 collection: "doc_multi".into(),
                 body: JsonValue::Object(body),
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap_or_else(|e| panic!("create_document {} failed: {:?}", i, e));
     }
 
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM doc_multi".into(),
-        })
-        .expect("SELECT should succeed");
+    let result = query.exec("SELECT * FROM doc_multi");
 
     assert_eq!(
         result.result.records.len(),
@@ -615,13 +491,10 @@ fn test_document_multiple() {
     );
 }
 
-// 7. test_kv_set_get_delete (thorough version with overwrite)
 #[test]
 fn test_kv_set_get_delete() {
     let rt = rt();
     let uc = EntityUseCases::new(&rt);
-
-    // Set multiple keys
     for i in 0..5 {
         let out = uc.create_kv(CreateKvInput {
             collection: "kv_crud".into(),
@@ -636,8 +509,6 @@ fn test_kv_set_get_delete() {
             out.err()
         );
     }
-
-    // Get each key
     for i in 0..5 {
         let val = uc
             .get_kv("kv_crud", &format!("key_{}", i))
@@ -648,8 +519,6 @@ fn test_kv_set_get_delete() {
             other => panic!("expected Text, got {:?}", other),
         }
     }
-
-    // Overwrite key_0: delete first, then re-create with new value
     let deleted = uc
         .delete_kv("kv_crud", "key_0")
         .expect("delete_kv for overwrite should succeed");
@@ -661,8 +530,6 @@ fn test_kv_set_get_delete() {
         metadata: vec![],
     })
     .expect("re-create with new value should succeed");
-
-    // Verify overwritten value
     let val = uc
         .get_kv("kv_crud", "key_0")
         .expect("get_kv should succeed")
@@ -671,42 +538,31 @@ fn test_kv_set_get_delete() {
         Value::Text(s) => assert_eq!(s.as_ref(), "overwritten", "value should be overwritten"),
         other => panic!("expected Text('overwritten'), got {:?}", other),
     }
-
-    // Delete key_0 again
     let deleted = uc
         .delete_kv("kv_crud", "key_0")
         .expect("delete_kv should succeed");
     assert!(deleted, "should have deleted key_0");
-
-    // Confirm deleted
     let val = uc
         .get_kv("kv_crud", "key_0")
         .expect("get_kv should succeed");
     assert!(val.is_none(), "key_0 should be gone after delete");
-
-    // Other keys should still be present
     for i in 1..5 {
         let val = uc
             .get_kv("kv_crud", &format!("key_{}", i))
             .expect("get_kv should succeed");
         assert!(val.is_some(), "key_{} should still exist", i);
     }
-
-    // Delete a non-existent key
     let deleted = uc
         .delete_kv("kv_crud", "nonexistent")
         .expect("delete_kv should succeed");
     assert!(!deleted, "deleting non-existent key should return false");
 }
 
-// 8. test_kv_list_all
 #[test]
 fn test_kv_list_all() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    // Create 10 KV pairs
     for i in 0..10 {
         entity
             .create_kv(CreateKvInput {
@@ -717,8 +573,6 @@ fn test_kv_list_all() {
             })
             .expect("create_kv should succeed");
     }
-
-    // Scan the collection
     let page = query.scan(ScanCollectionInput {
         collection: "kv_list".into(),
         offset: 0,
@@ -730,7 +584,6 @@ fn test_kv_list_all() {
     assert_eq!(page.total, 10, "total should be 10");
 }
 
-// 9. test_node_create_with_properties
 #[test]
 fn test_node_create_with_properties() {
     let rt = rt();
@@ -747,10 +600,7 @@ fn test_node_create_with_properties() {
             ("memory_gb".into(), Value::Float(64.0)),
             ("active".into(), Value::Boolean(true)),
         ],
-        metadata: vec![],
-        embeddings: vec![],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     });
     assert!(out.is_ok(), "create_node should succeed: {:?}", out.err());
 
@@ -772,7 +622,6 @@ fn test_node_create_with_properties() {
     );
 }
 
-// 10. test_edge_create_bidirectional
 #[test]
 fn test_edge_create_bidirectional() {
     let rt = rt();
@@ -784,10 +633,7 @@ fn test_edge_create_bidirectional() {
             label: "server_a".into(),
             node_type: Some("Server".into()),
             properties: vec![("ip".into(), Value::text("10.0.0.1"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("create node_a should succeed");
 
@@ -797,14 +643,9 @@ fn test_edge_create_bidirectional() {
             label: "server_b".into(),
             node_type: Some("Server".into()),
             properties: vec![("ip".into(), Value::text("10.0.0.2"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("create node_b should succeed");
-
-    // Create edge A -> B
     let edge_ab = entity.create_edge(CreateEdgeInput {
         collection: "edge_net".into(),
         label: "connects".into(),
@@ -819,8 +660,6 @@ fn test_edge_create_bidirectional() {
         "edge A->B should succeed: {:?}",
         edge_ab.err()
     );
-
-    // Create edge B -> A (bidirectional)
     let edge_ba = entity.create_edge(CreateEdgeInput {
         collection: "edge_net".into(),
         label: "connects".into(),
@@ -835,8 +674,6 @@ fn test_edge_create_bidirectional() {
         "edge B->A should succeed: {:?}",
         edge_ba.err()
     );
-
-    // Scan — should contain 2 nodes + 2 edges = 4 entities
     let query = &rt;
     let page = query
         .scan(ScanCollectionInput {
@@ -859,7 +696,6 @@ fn test_edge_create_bidirectional() {
     assert_eq!(node_count, 2, "should have exactly 2 nodes");
 }
 
-// 11. test_vector_create_with_metadata
 #[test]
 fn test_vector_create_with_metadata() {
     let rt = rt();
@@ -881,8 +717,7 @@ fn test_vector_create_with_metadata() {
                 ]),
             ),
         ],
-        link_row: None,
-        link_node: None,
+        ..Default::default()
     });
     assert!(
         out.is_ok(),
@@ -906,14 +741,11 @@ fn test_vector_create_with_metadata() {
     assert_eq!(vec_data.content.as_deref(), Some("test vector"));
 }
 
-// 12. test_vector_create_and_search
 #[test]
 fn test_vector_create_and_search() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    // Create 50 vectors spread across directions
     for i in 0..50 {
         let angle = (i as f32) * std::f32::consts::PI * 2.0 / 50.0;
         entity
@@ -921,14 +753,10 @@ fn test_vector_create_and_search() {
                 collection: "vec_search".into(),
                 dense: vec![angle.cos(), angle.sin(), 0.0],
                 content: Some(format!("vector_{}", i)),
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .unwrap_or_else(|e| panic!("create_vector {} failed: {:?}", i, e));
     }
-
-    // Search for vectors similar to [1, 0, 0]
     let results = query.search_similar_input(SearchSimilarInput {
         collection: "vec_search".into(),
         vector: vec![1.0, 0.0, 0.0],
@@ -946,8 +774,6 @@ fn test_vector_create_and_search() {
 
     assert!(!results.is_empty(), "should find similar vectors");
     assert!(results.len() <= 5, "should return at most k=5 results");
-
-    // Verify results are sorted by score (descending)
     for window in results.windows(2) {
         assert!(
             window[0].score >= window[1].score,
@@ -956,8 +782,6 @@ fn test_vector_create_and_search() {
             window[1].score
         );
     }
-
-    // The closest vector to [1,0,0] should have a high score
     assert!(
         results[0].score > 0.9,
         "closest vector should have score > 0.9, got {}",
@@ -965,11 +789,6 @@ fn test_vector_create_and_search() {
     );
 }
 
-// ===========================================================================
-// Query Tests
-// ===========================================================================
-
-// 13. test_select_with_filter
 #[test]
 fn test_select_with_filter() {
     let rt = rt();
@@ -993,16 +812,11 @@ fn test_select_with_filter() {
                     ("dept".into(), Value::text(dept.to_string())),
                     ("age".into(), Value::Integer(*age)),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
-
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM filter_test WHERE dept = 'engineering'".into(),
-    });
+    let result = query.execute_query("SELECT * FROM filter_test WHERE dept = 'engineering'");
     assert!(
         result.is_ok(),
         "filtered SELECT should succeed: {:?}",
@@ -1025,7 +839,6 @@ fn test_select_with_filter() {
     }
 }
 
-// 14. test_select_with_order_by
 #[test]
 fn test_select_with_order_by() {
     let rt = rt();
@@ -1041,16 +854,11 @@ fn test_select_with_order_by() {
                     ("name".into(), Value::text(format!("user_{}", i))),
                     ("age".into(), Value::Integer(*age)),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
-
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM order_test ORDER BY age ASC".into(),
-    });
+    let result = query.execute_query("SELECT * FROM order_test ORDER BY age ASC");
     assert!(
         result.is_ok(),
         "ordered SELECT should succeed: {:?}",
@@ -1080,7 +888,6 @@ fn test_select_with_order_by() {
     }
 }
 
-// 15. test_select_with_limit_offset
 #[test]
 fn test_select_with_limit_offset() {
     let rt = rt();
@@ -1095,16 +902,11 @@ fn test_select_with_limit_offset() {
                     ("index".into(), Value::Integer(i)),
                     ("name".into(), Value::text(format!("item_{}", i))),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
-
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM paginate LIMIT 5 OFFSET 3".into(),
-    });
+    let result = query.execute_query("SELECT * FROM paginate LIMIT 5 OFFSET 3");
     assert!(
         result.is_ok(),
         "paginated SELECT should succeed: {:?}",
@@ -1117,13 +919,7 @@ fn test_select_with_limit_offset() {
         "LIMIT 5 should return at most 5 rows, got {}",
         result.result.records.len()
     );
-
-    // Verify LIMIT alone
-    let result_limit = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM paginate LIMIT 3".into(),
-        })
-        .expect("SELECT with LIMIT should succeed");
+    let result_limit = query.exec("SELECT * FROM paginate LIMIT 3");
     assert_eq!(
         result_limit.result.records.len(),
         3,
@@ -1131,21 +927,16 @@ fn test_select_with_limit_offset() {
     );
 }
 
-// 16. test_select_universal_from_any
 #[test]
 fn test_select_universal_from_any() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    // Create a mix of rows, nodes, and vectors
     entity
         .create_row(CreateRowInput {
             collection: "universal_mix".into(),
             fields: vec![("category".into(), Value::text("row"))],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create row");
 
@@ -1155,10 +946,7 @@ fn test_select_universal_from_any() {
             label: "node_one".into(),
             node_type: Some("Type".into()),
             properties: vec![("category".into(), Value::text("node"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("create node");
 
@@ -1167,15 +955,11 @@ fn test_select_universal_from_any() {
             collection: "universal_mix".into(),
             dense: vec![1.0, 0.0, 0.0],
             content: Some("a vector".into()),
-            metadata: vec![],
-            link_row: None,
-            link_node: None,
+            ..Default::default()
         })
         .expect("create vector");
 
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM any".into(),
-    });
+    let result = query.execute_query("SELECT * FROM any");
     assert!(
         result.is_ok(),
         "SELECT * FROM any should succeed: {:?}",
@@ -1194,11 +978,7 @@ fn test_scalar_length_without_from_returns_single_row() {
     let rt = rt();
     let query = &rt;
 
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT LENGTH('josé') AS chars".into(),
-        })
-        .expect("scalar SELECT without FROM should succeed");
+    let result = query.exec("SELECT LENGTH('josé') AS chars");
 
     assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get("chars") {
@@ -1208,7 +988,6 @@ fn test_scalar_length_without_from_returns_single_row() {
     }
 }
 
-// 17. test_select_universal_with_filter
 #[test]
 fn test_select_universal_with_filter() {
     let rt = rt();
@@ -1220,9 +999,7 @@ fn test_select_universal_with_filter() {
             .create_row(CreateRowInput {
                 collection: "univ_a".into(),
                 fields: vec![("val".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create row in univ_a");
     }
@@ -1231,17 +1008,11 @@ fn test_select_universal_with_filter() {
             .create_row(CreateRowInput {
                 collection: "univ_b".into(),
                 fields: vec![("val".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create row in univ_b");
     }
-
-    // In universal queries, the collection field is stored as "red_collection"
-    let result = query.execute(ExecuteQueryInput {
-        query: "SELECT * FROM any WHERE red_collection = 'univ_a'".into(),
-    });
+    let result = query.execute_query("SELECT * FROM any WHERE red_collection = 'univ_a'");
     assert!(
         result.is_ok(),
         "universal filtered SELECT should succeed: {:?}",
@@ -1256,7 +1027,6 @@ fn test_select_universal_with_filter() {
     );
 }
 
-// 18. test_explain_query
 #[test]
 fn test_explain_query() {
     let rt = rt();
@@ -1273,14 +1043,11 @@ fn test_explain_query() {
     let explain = explain.unwrap();
 
     assert!(explain.is_universal, "FROM any should be universal");
-    // statement reflects the parsed expression type (e.g. "table", "graph", "vector")
     assert_eq!(
         explain.statement, "table",
         "statement should be 'table' for SELECT queries"
     );
     assert!(!explain.query.is_empty(), "query field should be populated");
-
-    // Explain a non-universal query
     let explain2 = query.explain(ExplainQueryInput {
         query: "SELECT * FROM some_table".into(),
     });
@@ -1300,7 +1067,6 @@ fn test_explain_query() {
     );
 }
 
-// 19. test_scan_collection
 #[test]
 fn test_scan_collection() {
     let rt = rt();
@@ -1312,14 +1078,10 @@ fn test_scan_collection() {
             .create_row(CreateRowInput {
                 collection: "scan_test".into(),
                 fields: vec![("idx".into(), Value::Integer(i))],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
-
-    // Scan with offset=0, limit=5
     let page1 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1330,8 +1092,6 @@ fn test_scan_collection() {
     assert_eq!(page1.items.len(), 5, "first page should have 5 items");
     assert_eq!(page1.total, 15, "total should be 15");
     assert!(page1.next.is_some(), "should have a next cursor");
-
-    // Scan with offset=5, limit=5
     let page2 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1340,8 +1100,6 @@ fn test_scan_collection() {
         })
         .expect("scan page 2 should succeed");
     assert_eq!(page2.items.len(), 5, "second page should have 5 items");
-
-    // Scan with offset=10, limit=5
     let page3 = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1350,8 +1108,6 @@ fn test_scan_collection() {
         })
         .expect("scan page 3 should succeed");
     assert_eq!(page3.items.len(), 5, "third page should have 5 items");
-
-    // Scan with offset=14, limit=5
     let page_last = query
         .scan(ScanCollectionInput {
             collection: "scan_test".into(),
@@ -1360,13 +1116,10 @@ fn test_scan_collection() {
         })
         .expect("scan last page should succeed");
     assert_eq!(page_last.items.len(), 1, "last page should have 1 item");
-
-    // All pages together should cover all entities
     let total_scanned = page1.items.len() + page2.items.len() + page3.items.len();
     assert_eq!(total_scanned, 15, "all pages should sum to 15 items");
 }
 
-// 20. test_search_similar
 #[test]
 fn test_search_similar() {
     let rt = rt();
@@ -1389,9 +1142,7 @@ fn test_search_similar() {
                 collection: "sim_search".into(),
                 dense: v.clone(),
                 content: Some(format!("vec_{}", i)),
-                metadata: vec![],
-                link_row: None,
-                link_node: None,
+                ..Default::default()
             })
             .expect("create_vector should succeed");
     }
@@ -1414,8 +1165,6 @@ fn test_search_similar() {
         "exact match should have score ~1.0, got {}",
         results[0].score
     );
-
-    // Test with min_score filtering
     let results_filtered = query
         .search_similar_input(SearchSimilarInput {
             collection: "sim_search".into(),
@@ -1436,7 +1185,6 @@ fn test_search_similar() {
     }
 }
 
-// 21. test_search_text
 #[test]
 fn test_search_text() {
     let rt = rt();
@@ -1471,9 +1219,7 @@ fn test_search_text() {
                     ("title".into(), Value::text(title.to_string())),
                     ("description".into(), Value::text(description.to_string())),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
@@ -1502,8 +1248,6 @@ fn test_search_text() {
         "should find at least 2 database-related entries, got {}",
         result.matches.len()
     );
-
-    // Fuzzy search should also work
     let fuzzy_result = query.search_text_input(SearchTextInput {
         query: "databse".into(),
         collections: Some(vec!["text_search".into()]),
@@ -1521,11 +1265,6 @@ fn test_search_text() {
     );
 }
 
-// ===========================================================================
-// Cross-model Tests
-// ===========================================================================
-
-// 22. test_node_with_embedding
 #[test]
 fn test_node_with_embedding() {
     let rt = rt();
@@ -1542,14 +1281,12 @@ fn test_node_with_embedding() {
             ("name".into(), Value::text("Artificial Intelligence")),
             ("field".into(), Value::text("computer_science")),
         ],
-        metadata: vec![],
         embeddings: vec![CreateNodeEmbeddingInput {
             name: "semantic".into(),
             vector: vec![0.5, 0.3, 0.8, 0.1],
             model: Some("test-model".into()),
         }],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     });
     assert!(
         out.is_ok(),
@@ -1575,7 +1312,6 @@ fn test_node_with_embedding() {
     );
 }
 
-// 23. test_row_linked_to_node
 #[test]
 fn test_row_linked_to_node() {
     let rt = rt();
@@ -1588,10 +1324,7 @@ fn test_row_linked_to_node() {
             label: "product_alpha".into(),
             node_type: Some("Product".into()),
             properties: vec![("sku".into(), Value::text("SKU-001"))],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("create_node should succeed");
 
@@ -1602,13 +1335,9 @@ fn test_row_linked_to_node() {
                 ("description".into(), Value::text("Alpha product review")),
                 ("rating".into(), Value::Integer(5)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("create_row should succeed");
-
-    // Both entities should be in the same collection
     let page = query
         .scan(ScanCollectionInput {
             collection: "linked".into(),
@@ -1635,19 +1364,14 @@ fn test_row_linked_to_node() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 24. SQL TTL in Row Insert
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_sql_insert_row_ttl_ms_expiration() {
     let rt = rt();
     let query = &rt;
     let native = NativeUseCases::new(&rt);
 
-    let inserted = query.execute(ExecuteQueryInput {
-        query: "INSERT INTO ttl_rows (name, _ttl_ms) VALUES ('row-with-ttl-ms', 1)".into(),
-    });
+    let inserted =
+        query.execute_query("INSERT INTO ttl_rows (name, _ttl_ms) VALUES ('row-with-ttl-ms', 1)");
     assert!(
         inserted.is_ok(),
         "row INSERT with _ttl_ms should succeed: {:?}",
@@ -1655,11 +1379,7 @@ fn test_sql_insert_row_ttl_ms_expiration() {
     );
     std::thread::sleep(std::time::Duration::from_millis(10));
 
-    let before = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM ttl_rows".into(),
-        })
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM ttl_rows");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -1670,21 +1390,13 @@ fn test_sql_insert_row_ttl_ms_expiration() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM ttl_rows".into(),
-        })
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM ttl_rows");
     assert_eq!(
         after.result.records.len(),
         0,
         "row should be deleted after _ttl_ms expiration"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 25. SQL TTL in Node Insert
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_sql_insert_node_ttl_expiration() {
@@ -1740,10 +1452,6 @@ fn test_sql_insert_node_ttl_expiration() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 26. SQL TTL in Edge Insert
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_sql_insert_edge_ttl_expiration() {
     let rt = rt();
@@ -1756,10 +1464,7 @@ fn test_sql_insert_edge_ttl_expiration() {
         label: "edge-node-a".into(),
         node_type: Some("Host".into()),
         properties: vec![("name".into(), Value::text("node-a"))],
-        metadata: vec![],
-        embeddings: vec![],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     });
     assert!(
         from.is_ok(),
@@ -1771,10 +1476,7 @@ fn test_sql_insert_edge_ttl_expiration() {
         label: "edge-node-b".into(),
         node_type: Some("Host".into()),
         properties: vec![("name".into(), Value::text("node-b"))],
-        metadata: vec![],
-        embeddings: vec![],
-        table_links: vec![],
-        node_links: vec![],
+        ..Default::default()
     });
     assert!(to.is_ok(), "to node should be created: {:?}", to.err());
     let from = from.unwrap();
@@ -1831,39 +1533,28 @@ fn test_sql_insert_edge_ttl_expiration() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 27. SQL TTL Update to Any Resource
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_sql_update_ttl_after_insert() {
     let rt = rt();
     let query = &rt;
     let native = NativeUseCases::new(&rt);
 
-    let inserted = query.execute(ExecuteQueryInput {
-        query: "INSERT INTO ttl_updates (name, status) VALUES ('target-row', 'alive')".into(),
-    });
+    let inserted = query
+        .execute_query("INSERT INTO ttl_updates (name, status) VALUES ('target-row', 'alive')");
     assert!(
         inserted.is_ok(),
         "initial INSERT without ttl should succeed: {:?}",
         inserted.err()
     );
 
-    let updated = query.execute(ExecuteQueryInput {
-        query: "UPDATE ttl_updates SET _ttl = 0 WHERE name = 'target-row'".into(),
-    });
+    let updated = query.execute_query("UPDATE ttl_updates SET _ttl = 0 WHERE name = 'target-row'");
     assert!(
         updated.is_ok(),
         "UPDATE with _ttl should succeed: {:?}",
         updated.err()
     );
 
-    let before = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM ttl_updates".into(),
-        })
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM ttl_updates");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -1874,21 +1565,13 @@ fn test_sql_update_ttl_after_insert() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM ttl_updates".into(),
-        })
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM ttl_updates");
     assert_eq!(
         after.result.records.len(),
         0,
         "row should be removed after SQL UPDATE _ttl=0"
     );
 }
-
-// ---------------------------------------------------------------------------
-// 28. SQL TTL Update on Node
-// ---------------------------------------------------------------------------
 
 #[test]
 fn test_sql_update_ttl_on_node_after_insert() {
@@ -1955,10 +1638,6 @@ fn test_sql_update_ttl_on_node_after_insert() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 29. SQL DELETE on Node
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_sql_delete_node_with_where_clause() {
     let rt = rt();
@@ -1974,9 +1653,7 @@ fn test_sql_delete_node_with_where_clause() {
         inserted.err()
     );
 
-    let deleted = query.execute(ExecuteQueryInput {
-        query: "DELETE FROM delete_nodes WHERE label = 'delete-me'".into(),
-    });
+    let deleted = query.execute_query("DELETE FROM delete_nodes WHERE label = 'delete-me'");
     assert!(
         deleted.is_ok(),
         "node DELETE should succeed: {:?}",
@@ -2006,10 +1683,6 @@ fn test_sql_delete_node_with_where_clause() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 30. CREATE TABLE WITH TTL applies default retention to inserts
-// ---------------------------------------------------------------------------
-
 #[test]
 fn test_create_table_with_ttl_applies_default_to_api_insert() {
     let rt = rt();
@@ -2017,9 +1690,8 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
     let query = &rt;
     let native = NativeUseCases::new(&rt);
 
-    let created = query.execute(ExecuteQueryInput {
-        query: "CREATE TABLE sessions (token TEXT, user_id TEXT) WITH TTL 0s".into(),
-    });
+    let created =
+        query.execute_query("CREATE TABLE sessions (token TEXT, user_id TEXT) WITH TTL 0s");
     assert!(
         created.is_ok(),
         "CREATE TABLE ... WITH TTL should succeed: {:?}",
@@ -2032,9 +1704,7 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
             ("token".into(), Value::text("t-1")),
             ("user_id".into(), Value::text("u-1")),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(
         inserted.is_ok(),
@@ -2042,11 +1712,7 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
         inserted.err()
     );
 
-    let before = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM sessions".into(),
-        })
-        .expect("SELECT before retention should succeed");
+    let before = query.exec("SELECT * FROM sessions");
     assert_eq!(
         before.result.records.len(),
         0,
@@ -2057,11 +1723,7 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
         .apply_retention_policy()
         .expect("apply_retention_policy should succeed");
 
-    let after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM sessions".into(),
-        })
-        .expect("SELECT after retention should succeed");
+    let after = query.exec("SELECT * FROM sessions");
     assert_eq!(
         after.result.records.len(),
         0,
@@ -2073,25 +1735,15 @@ fn test_create_table_with_ttl_applies_default_to_api_insert() {
 fn test_password_hash_and_verify() {
     let rt = rt();
     let query = &rt;
-
-    // INSERT with PASSWORD('plaintext') literal should store an
-    // argon2id hash, not the plaintext.
-    let insert = query.execute(ExecuteQueryInput {
-        query: "INSERT INTO accounts (username, pw) VALUES ('alice', PASSWORD('MyP@ss123'))".into(),
-    });
+    let insert = query.execute_query(
+        "INSERT INTO accounts (username, pw) VALUES ('alice', PASSWORD('MyP@ss123'))",
+    );
     assert!(
         insert.is_ok(),
         "INSERT with PASSWORD() literal should succeed: {:?}",
         insert.err()
     );
-
-    // VERIFY_PASSWORD is exposed as a projection (scalar function).
-    // Correct candidate → true; wrong candidate → false.
-    let matching = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts".into(),
-        })
-        .expect("VERIFY_PASSWORD SELECT should succeed");
+    let matching = query.exec("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts");
     let row = matching
         .result
         .records
@@ -2104,11 +1756,7 @@ fn test_password_hash_and_verify() {
         "correct password must return Boolean(true), got {ok:?}"
     );
 
-    let non_matching = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT VERIFY_PASSWORD(pw, 'wrong') AS ok FROM accounts".into(),
-        })
-        .expect("VERIFY_PASSWORD SELECT (wrong candidate) should succeed");
+    let non_matching = query.exec("SELECT VERIFY_PASSWORD(pw, 'wrong') AS ok FROM accounts");
     let row = non_matching
         .result
         .records
@@ -2120,26 +1768,11 @@ fn test_password_hash_and_verify() {
         Value::Boolean(false),
         "wrong password must return Boolean(false), got {ok:?}"
     );
-
-    // Raw SELECT of the password column must never surface the
-    // plaintext — the stored hash is wrapped in Value::Password and
-    // the Display impl masks it. The hash itself still lives in the
-    // record so VERIFY_PASSWORD can compare against it internally.
-    let raw = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT pw FROM accounts".into(),
-        })
-        .expect("raw SELECT of password should succeed");
+    let raw = query.exec("SELECT pw FROM accounts");
     let row = raw.result.records.first().expect("at least one row");
     if let Some(pw_value) = row.get("pw") {
-        // The value must be wrapped in Value::Password (not raw Text
-        // that would leak the hash or plaintext through formatters).
         match pw_value {
             Value::Password(h) => {
-                // PHC string: `$argon2id$v=19$m=...,t=...,p=...$salt$hash`.
-                // The previous in-tree KDF stored a bare
-                // `argon2id$<salt>$<hash>` with no parameters, which is why
-                // its cost could never be raised without a format change.
                 assert!(
                     h.starts_with("$argon2id$v=19$"),
                     "stored password must be a PHC-encoded argon2id hash, got: {h}"
@@ -2151,7 +1784,6 @@ fn test_password_hash_and_verify() {
             }
             other => panic!("expected Value::Password, got {other:?}"),
         }
-        // Display must mask the value.
         assert_eq!(format!("{pw_value}"), "***");
     }
 
@@ -2162,33 +1794,23 @@ fn test_password_hash_and_verify() {
         })
         .expect("UPDATE with PASSWORD() should succeed");
 
-    let old_after_update = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts".into(),
-        })
-        .expect("VERIFY_PASSWORD old candidate after update should succeed");
+    let old_after_update =
+        query.exec("SELECT VERIFY_PASSWORD(pw, 'MyP@ss123') AS ok FROM accounts");
     assert_eq!(
         old_after_update.result.records[0].get("ok"),
         Some(&Value::Boolean(false)),
         "old password must stop matching after UPDATE"
     );
 
-    let new_after_update = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT VERIFY_PASSWORD(pw, 'NewP@ss456') AS ok FROM accounts".into(),
-        })
-        .expect("VERIFY_PASSWORD new candidate after update should succeed");
+    let new_after_update =
+        query.exec("SELECT VERIFY_PASSWORD(pw, 'NewP@ss456') AS ok FROM accounts");
     assert_eq!(
         new_after_update.result.records[0].get("ok"),
         Some(&Value::Boolean(true)),
         "new password must match after UPDATE"
     );
 
-    let raw_after_update = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT pw FROM accounts".into(),
-        })
-        .expect("raw SELECT of updated password should succeed");
+    let raw_after_update = query.exec("SELECT pw FROM accounts");
     match raw_after_update.result.records[0].get("pw") {
         Some(Value::Password(h)) => {
             assert!(h.starts_with("$argon2id$v=19$"), "{h}");
@@ -2203,16 +1825,9 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
     use std::sync::Arc;
 
     let rt = rt();
-
-    // Without an AuthStore wired into the runtime, `SECRET('...')`
-    // in INSERT must fail with a clear error — the AES key lives in
-    // the vault and is inaccessible here.
-    let without_vault = &rt.execute(ExecuteQueryInput {
-        query: "INSERT INTO creds (name, token) VALUES ('stripe', SECRET('sk_live_abc'))".into(),
-    });
+    let without_vault = &rt
+        .execute_query("INSERT INTO creds (name, token) VALUES ('stripe', SECRET('sk_live_abc'))");
     assert!(without_vault.is_err(), "SECRET() without a vault must fail");
-
-    // Wire a bootstrapped AuthStore with an auto-generated AES key.
     let auth = Arc::new(reddb::prelude::AuthStore::new(
         reddb::prelude::AuthConfig::default(),
     ));
@@ -2220,8 +1835,6 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
     rt.set_auth_store(Arc::clone(&auth));
 
     let query = &rt;
-
-    // INSERT encrypts and ordinary SELECT keeps the secret masked.
     query
         .execute(ExecuteQueryInput {
             query: "INSERT INTO creds (name, token) VALUES ('stripe', SECRET('sk_live_abc'))"
@@ -2229,31 +1842,16 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         })
         .expect("INSERT with SECRET() must succeed once the vault is wired");
 
-    let decrypted = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, token FROM creds".into(),
-        })
-        .expect("SELECT should succeed");
+    let decrypted = query.exec("SELECT name, token FROM creds");
     let row = decrypted.result.records.first().expect("at least one row");
     let tok_val = row.get("token").expect("token column present");
     assert!(
         matches!(tok_val, Value::Secret(_)),
         "SELECT keeps secrets masked: {tok_val:?}"
     );
+    query.exec("SET CONFIG secret.auto_decrypt = false");
 
-    // Flip auto_decrypt off: SELECT should return the raw Value::Secret
-    // (bytes) which formatters mask.
-    query
-        .execute(ExecuteQueryInput {
-            query: "SET CONFIG secret.auto_decrypt = false".into(),
-        })
-        .expect("SET CONFIG should succeed");
-
-    let masked = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, token FROM creds".into(),
-        })
-        .expect("SELECT with auto_decrypt=false should succeed");
+    let masked = query.exec("SELECT name, token FROM creds");
     let row = masked.result.records.first().expect("at least one row");
     let tok_val = row.get("token").expect("token column present");
     match tok_val {
@@ -2266,11 +1864,7 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         other => panic!("expected Value::Secret when auto_decrypt is off, got {other:?}"),
     }
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "SET CONFIG secret.auto_decrypt = true".into(),
-        })
-        .expect("SET CONFIG auto_decrypt=true should succeed");
+    query.exec("SET CONFIG secret.auto_decrypt = true");
     query
         .execute(ExecuteQueryInput {
             query: "UPDATE creds SET token = SECRET('sk_live_updated') WHERE name = 'stripe'"
@@ -2278,37 +1872,21 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
         })
         .expect("UPDATE with SECRET() should succeed once the vault is wired");
 
-    let updated_decrypted = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, token FROM creds".into(),
-        })
-        .expect("SELECT updated secret should succeed");
+    let updated_decrypted = query.exec("SELECT name, token FROM creds");
     assert!(matches!(
         updated_decrypted.result.records[0].get("token"),
         Some(Value::Secret(_))
     ));
     assert_eq!(
         query
-            .execute(ExecuteQueryInput {
-                query: "SELECT name FROM creds WHERE token = 'sk_live_updated'".into()
-            })
-            .expect("queries compute with real secret values")
+            .exec("SELECT name FROM creds WHERE token = 'sk_live_updated'")
             .result
             .records
             .len(),
         1
     );
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "SET CONFIG secret.auto_decrypt = false".into(),
-        })
-        .expect("SET CONFIG auto_decrypt=false should succeed");
-    let updated_masked = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, token FROM creds".into(),
-        })
-        .expect("SELECT updated secret with auto_decrypt=false should succeed");
+    query.exec("SET CONFIG secret.auto_decrypt = false");
+    let updated_masked = query.exec("SELECT name, token FROM creds");
     match updated_masked.result.records[0].get("token") {
         Some(Value::Secret(bytes)) => {
             assert!(
@@ -2322,9 +1900,6 @@ fn test_secret_encrypt_and_compute_without_implicit_reveal() {
 
 #[test]
 fn test_fast_entity_id_lookup_persistent() {
-    // Regression: WHERE _entity_id = N on a persistent collection
-    // used to return 0 rows because the fast path hit the B-tree
-    // index with a stale snapshot.
     let _tmp_dir = support::temp_data_dir("entity-fast-id");
     let tmp = _tmp_dir.join("data.rdb");
     let path_str = tmp.to_string_lossy().to_string();
@@ -2333,16 +1908,9 @@ fn test_fast_entity_id_lookup_persistent() {
         .expect("open persistent runtime");
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "INSERT INTO fastid (name) VALUES ('alice')".into(),
-    })
-    .expect("insert should succeed");
+    q.exec("INSERT INTO fastid (name) VALUES ('alice')");
 
-    let all = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM fastid".into(),
-        })
-        .expect("select all should succeed");
+    let all = q.exec("SELECT * FROM fastid");
     let eid = match all
         .result
         .records
@@ -2370,7 +1938,6 @@ fn test_fast_entity_id_lookup_persistent() {
 fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
     let rt = rt();
     let query = &rt;
-
     query
         .execute(ExecuteQueryInput {
             query: "INSERT INTO rid_bloom_probe (name, dept) VALUES ('alice', 'engineering')"
@@ -2378,21 +1945,13 @@ fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
         })
         .expect("insert should succeed");
 
-    let all = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM rid_bloom_probe".into(),
-        })
-        .expect("select all should succeed");
+    let all = query.exec("SELECT * FROM rid_bloom_probe");
     let rid = match all.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(n)) => *n,
         other => panic!("rid was not UnsignedInteger: {other:?}"),
     };
 
-    let by_rid = query
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT * FROM rid_bloom_probe WHERE rid = {rid}"),
-        })
-        .expect("select by present rid should succeed");
+    let by_rid = query.exec(&format!("SELECT * FROM rid_bloom_probe WHERE rid = {rid}"));
     let by_rid_and_dept = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -2412,11 +1971,9 @@ fn test_rid_filter_with_bloom_probe_keeps_row_sets() {
     );
 
     let absent_rid = rid + 1000;
-    let absent_by_rid = query
-        .execute(ExecuteQueryInput {
-            query: format!("SELECT * FROM rid_bloom_probe WHERE rid = {absent_rid}"),
-        })
-        .expect("select by absent rid should succeed");
+    let absent_by_rid = query.exec(&format!(
+        "SELECT * FROM rid_bloom_probe WHERE rid = {absent_rid}"
+    ));
     let absent_by_rid_and_dept = query
         .execute(ExecuteQueryInput {
             query: format!(
@@ -2435,17 +1992,9 @@ fn test_drop_table_cleans_contract_and_indices() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE drop_cleanup (id TEXT PRIMARY KEY, name TEXT)".into(),
-        })
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE drop_cleanup (id TEXT PRIMARY KEY, name TEXT)");
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE INDEX idx_name ON drop_cleanup (name) USING HASH".into(),
-        })
-        .expect("CREATE INDEX must succeed");
+    query.exec("CREATE INDEX idx_name ON drop_cleanup (name) USING HASH");
 
     entity
         .create_row(CreateRowInput {
@@ -2454,23 +2003,13 @@ fn test_drop_table_cleans_contract_and_indices() {
                 ("id".into(), Value::text("u-1")),
                 ("name".into(), Value::text("alice")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("insert must succeed");
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "DROP TABLE drop_cleanup".into(),
-        })
-        .expect("DROP TABLE must succeed");
+    query.exec("DROP TABLE drop_cleanup");
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE drop_cleanup (id TEXT, email TEXT UNIQUE)".into(),
-        })
-        .expect("re-creating same-named table after drop must succeed");
+    query.exec("CREATE TABLE drop_cleanup (id TEXT, email TEXT UNIQUE)");
 
     entity
         .create_row(CreateRowInput {
@@ -2479,9 +2018,7 @@ fn test_drop_table_cleans_contract_and_indices() {
                 ("id".into(), Value::text("u-1")),
                 ("email".into(), Value::text("a@x.com")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect(
             "insert on fresh table must succeed — PK constraint from old schema must not apply",
@@ -2493,9 +2030,7 @@ fn test_drop_table_cleans_contract_and_indices() {
             ("id".into(), Value::text("u-2")),
             ("email".into(), Value::text("a@x.com")),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     assert!(
         dup.is_err(),
@@ -2508,12 +2043,7 @@ fn test_primary_key_enforcement_rejects_duplicates() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE pk_users (id TEXT PRIMARY KEY, name TEXT)".into(),
-        })
-        .expect("CREATE TABLE with PRIMARY KEY must succeed");
+    query.exec("CREATE TABLE pk_users (id TEXT PRIMARY KEY, name TEXT)");
 
     entity
         .create_row(CreateRowInput {
@@ -2522,9 +2052,7 @@ fn test_primary_key_enforcement_rejects_duplicates() {
                 ("id".into(), Value::text("u-1")),
                 ("name".into(), Value::text("alice")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("first insert with unique PK must succeed");
 
@@ -2534,9 +2062,7 @@ fn test_primary_key_enforcement_rejects_duplicates() {
             ("id".into(), Value::text("u-1")),
             ("name".into(), Value::text("alice-again")),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     let err = dup.expect_err("duplicate PK must be rejected");
     let msg = format!("{err:?}");
@@ -2551,12 +2077,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE uq_users (id TEXT, email TEXT UNIQUE)".into(),
-        })
-        .expect("CREATE TABLE with UNIQUE must succeed");
+    query.exec("CREATE TABLE uq_users (id TEXT, email TEXT UNIQUE)");
 
     entity
         .create_row(CreateRowInput {
@@ -2565,9 +2086,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
                 ("id".into(), Value::text("u-1")),
                 ("email".into(), Value::text("a@x.com")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("first insert must succeed");
 
@@ -2577,9 +2096,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
             ("id".into(), Value::text("u-2")),
             ("email".into(), Value::text("a@x.com")),
         ],
-        metadata: vec![],
-        node_links: vec![],
-        vector_links: vec![],
+        ..Default::default()
     });
     let err = dup.expect_err("duplicate UNIQUE value must be rejected");
     let msg = format!("{err:?}");
@@ -2595,9 +2112,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
                 ("id".into(), Value::text("u-3")),
                 ("email".into(), Value::Null),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("NULL values must not collide with UNIQUE (SQL semantics)");
     entity
@@ -2607,9 +2122,7 @@ fn test_unique_constraint_rejects_duplicates_allows_null() {
                 ("id".into(), Value::text("u-4")),
                 ("email".into(), Value::Null),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("second NULL in UNIQUE column must be accepted");
 }
@@ -2619,12 +2132,7 @@ fn test_patch_respects_unique_but_allows_self_update() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE patch_uq (id TEXT, email TEXT UNIQUE)".into(),
-        })
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE patch_uq (id TEXT, email TEXT UNIQUE)");
 
     let first = entity
         .create_row(CreateRowInput {
@@ -2633,9 +2141,7 @@ fn test_patch_respects_unique_but_allows_self_update() {
                 ("id".into(), Value::text("u-1")),
                 ("email".into(), Value::text("a@x.com")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("first insert must succeed");
 
@@ -2646,9 +2152,7 @@ fn test_patch_respects_unique_but_allows_self_update() {
                 ("id".into(), Value::text("u-2")),
                 ("email".into(), Value::text("b@x.com")),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("second insert must succeed");
 
@@ -2685,10 +2189,6 @@ fn test_patch_respects_unique_but_allows_self_update() {
         "error should mention unique violation, got: {msg}"
     );
 }
-
-// ===========================================================================
-// WITH timestamps = true — auto-managed created_at / updated_at columns
-// ===========================================================================
 
 fn read_ts_fields(entity: &reddb::storage::UnifiedEntity) -> (u64, u64) {
     match &entity.data {
@@ -2728,19 +2228,13 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE ts_auto (name TEXT) WITH timestamps = true".into(),
-        })
-        .expect("CREATE TABLE ... WITH timestamps = true must succeed");
+    query.exec("CREATE TABLE ts_auto (name TEXT) WITH timestamps = true");
 
     let out = entity
         .create_row(CreateRowInput {
             collection: "ts_auto".into(),
             fields: vec![("name".into(), Value::text("alice"))],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect("insert must succeed without a user-provided created_at/updated_at");
 
@@ -2750,8 +2244,6 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
         created_ms > 0 && (created_ms as i128 - updated_ms as i128).abs() <= 1,
         "created_at/updated_at should be equal within 1 ms on insert (got {created_ms} vs {updated_ms})"
     );
-
-    // Sleep long enough that the bump is unambiguous in ms resolution.
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     let _patched = entity
@@ -2766,14 +2258,7 @@ fn test_with_timestamps_auto_populates_on_insert_and_update() {
             }],
         })
         .expect("patch must succeed");
-
-    // Re-fetch via SELECT so the assert reads from the authoritative
-    // column state, not the in-memory entity the patch path echoes back.
-    let select_after = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM ts_auto".into(),
-        })
-        .expect("SELECT after patch must succeed");
+    let select_after = query.exec("SELECT * FROM ts_auto");
     let rec_after = select_after
         .result
         .records
@@ -2805,11 +2290,7 @@ fn test_with_timestamps_rejects_user_set_created_at_on_insert() {
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE ts_guard (name TEXT) WITH timestamps = true".into(),
-        })
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE ts_guard (name TEXT) WITH timestamps = true");
 
     let err = entity
         .create_row(CreateRowInput {
@@ -2818,9 +2299,7 @@ fn test_with_timestamps_rejects_user_set_created_at_on_insert() {
                 ("name".into(), Value::text("bob")),
                 ("created_at".into(), Value::UnsignedInteger(0)),
             ],
-            metadata: vec![],
-            node_links: vec![],
-            vector_links: vec![],
+            ..Default::default()
         })
         .expect_err("insert with explicit created_at must fail");
     let msg = format!("{err:?}");
@@ -2830,32 +2309,13 @@ fn test_with_timestamps_rejects_user_set_created_at_on_insert() {
     );
 }
 
-// ===========================================================================
-// Finding #1 regression suite — query engine must see freshly-inserted data
-//
-// BASELINE.md Finding #1 in the sibling reddb-benchmark repo documents that
-// RedDB's query path is disconnected from the write path: inserts succeed
-// and show up in the segment manager, but SELECT returns zero rows. Two
-// flavours of the bug are reproduced here:
-//
-//   A) in-process: CREATE TABLE + inserts + SELECT in ONE RedDBRuntime
-//   B) cross-process: CREATE TABLE + inserts + checkpoint + REOPEN + SELECT
-//
-// Both tests MUST pass once the fix lands. They are the canonical regression
-// guards for anything that touches the catalog / bootstrap / read path.
-// ===========================================================================
-
 #[test]
 fn finding_1_select_after_bulk_insert_same_process_in_memory() {
     let rt = rt();
     let query = &rt;
     let entity = EntityUseCases::new(&rt);
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "CREATE TABLE f1_mem (id BIGINT PRIMARY KEY, name TEXT, age INT)".into(),
-        })
-        .expect("CREATE TABLE must succeed");
+    query.exec("CREATE TABLE f1_mem (id BIGINT PRIMARY KEY, name TEXT, age INT)");
 
     const N: usize = 50;
     for i in 0..N {
@@ -2867,33 +2327,18 @@ fn finding_1_select_after_bulk_insert_same_process_in_memory() {
                     ("name".into(), Value::text(format!("User_{i}"))),
                     ("age".into(), Value::Integer(20 + (i as i64 % 50))),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .unwrap_or_else(|e| panic!("insert {i} must succeed: {e:?}"));
     }
 
-    let all = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM f1_mem".into(),
-        })
-        .expect("SELECT must succeed");
+    let all = query.exec("SELECT * FROM f1_mem");
     assert_eq!(
         all.result.records.len(),
         N,
         "SELECT * must return all {N} inserted rows in the same process"
     );
-
-    // Spot-check: a ranged filter must also produce matching rows. This
-    // catches the second half of Finding #1 where the scan path can
-    // return rows via SELECT * but silently drops them under a WHERE
-    // predicate because the filter runs against a different view.
-    let ranged = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM f1_mem WHERE age BETWEEN 20 AND 40".into(),
-        })
-        .expect("SELECT WHERE must succeed");
+    let ranged = query.exec("SELECT * FROM f1_mem WHERE age BETWEEN 20 AND 40");
     assert!(
         !ranged.result.records.is_empty(),
         "SELECT … WHERE age BETWEEN … must return at least one of the {N} inserted rows"
@@ -2902,10 +2347,6 @@ fn finding_1_select_after_bulk_insert_same_process_in_memory() {
 
 #[test]
 fn finding_1_select_after_bulk_insert_persistent_reopen() {
-    // Persistent flavour: closes and reopens the runtime between the
-    // writes and the read. This catches the case where data lives
-    // in a process-local in-memory segment manager that is never
-    // rehydrated from the persisted B-tree on open.
     let _tmp_dir = support::temp_data_dir("entity-f1-reopen");
     let tmp = _tmp_dir.join("data.rdb");
     let path_str = tmp.to_string_lossy().to_string();
@@ -2917,11 +2358,7 @@ fn finding_1_select_after_bulk_insert_persistent_reopen() {
         {
             let query = &rt;
             let entity = EntityUseCases::new(&rt);
-            query
-                .execute(ExecuteQueryInput {
-                    query: "CREATE TABLE f1_disk (id BIGINT PRIMARY KEY, name TEXT)".into(),
-                })
-                .expect("CREATE TABLE must succeed");
+            query.exec("CREATE TABLE f1_disk (id BIGINT PRIMARY KEY, name TEXT)");
             for i in 0..N {
                 entity
                     .create_row(CreateRowInput {
@@ -2930,29 +2367,19 @@ fn finding_1_select_after_bulk_insert_persistent_reopen() {
                             ("id".into(), Value::Integer((i as i64) + 1)),
                             ("name".into(), Value::text(format!("Row_{i}"))),
                         ],
-                        metadata: vec![],
-                        node_links: vec![],
-                        vector_links: vec![],
+                        ..Default::default()
                     })
                     .unwrap_or_else(|e| panic!("insert {i} must succeed: {e:?}"));
             }
         }
         rt.checkpoint().expect("checkpoint before drop");
     }
-
-    // Small settle — some background tasks (backup_scheduler, ec_worker)
-    // can hold clones of the store Arc and need a tick to notice the
-    // drop. 50 ms is generous without slowing the suite.
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     let rt2 = reddb::RedDBRuntime::with_options(reddb::api::RedDBOptions::persistent(&path_str))
         .expect("reopen persistent runtime");
     let query2 = &rt2;
-    let all = query2
-        .execute(ExecuteQueryInput {
-            query: "SELECT * FROM f1_disk".into(),
-        })
-        .expect("SELECT after reopen must succeed");
+    let all = query2.exec("SELECT * FROM f1_disk");
     assert_eq!(
         all.result.records.len(),
         N,
@@ -2972,11 +2399,8 @@ fn test_direct_node_create_rejects_reserved_tree_metadata() {
             collection: "tree_guard_nodes".into(),
             label: "bad-node".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
             metadata: vec![("red.tree.name".into(), MetadataValue::String("org".into()))],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect_err("generic node create must reject reserved tree metadata");
 
@@ -2996,11 +2420,7 @@ fn test_direct_edge_create_rejects_reserved_tree_label() {
             collection: "tree_guard_edges".into(),
             label: "left".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("left node should be created");
     let right = entity
@@ -3008,11 +2428,7 @@ fn test_direct_edge_create_rejects_reserved_tree_label() {
             collection: "tree_guard_edges".into(),
             label: "right".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("right node should be created");
 
@@ -3044,11 +2460,7 @@ fn test_direct_edge_create_rejects_reserved_tree_metadata() {
             collection: "tree_guard_edge_metadata".into(),
             label: "left".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("left node should be created");
     let right = entity
@@ -3056,11 +2468,7 @@ fn test_direct_edge_create_rejects_reserved_tree_metadata() {
             collection: "tree_guard_edge_metadata".into(),
             label: "right".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("right node should be created");
 
@@ -3092,11 +2500,7 @@ fn test_direct_patch_rejects_reserved_tree_metadata() {
             collection: "tree_guard_patch".into(),
             label: "safe".into(),
             node_type: Some("Host".into()),
-            properties: vec![],
-            metadata: vec![],
-            embeddings: vec![],
-            table_links: vec![],
-            node_links: vec![],
+            ..Default::default()
         })
         .expect("safe node should be created");
 
@@ -3123,18 +2527,9 @@ fn test_direct_patch_rejects_reserved_tree_metadata() {
 fn test_select_config_function_accepts_bare_path_and_default() {
     let rt = rt();
     let query = &rt;
+    query.exec("SET CONFIG ai.default.provider = 'groq'");
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "SET CONFIG ai.default.provider = 'groq'".into(),
-        })
-        .expect("SET CONFIG should succeed");
-
-    let configured = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT CONFIG(ai.default.provider, openai) AS provider".into(),
-        })
-        .expect("scalar CONFIG() select should succeed");
+    let configured = query.exec("SELECT CONFIG(ai.default.provider, openai) AS provider");
 
     assert_eq!(configured.result.records.len(), 1);
     match configured.result.records[0].get("provider") {
@@ -3142,11 +2537,7 @@ fn test_select_config_function_accepts_bare_path_and_default() {
         other => panic!("expected configured provider text, got {:?}", other),
     }
 
-    let fallback = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT CONFIG(ai.default.missing, openai) AS provider".into(),
-        })
-        .expect("CONFIG() fallback select should succeed");
+    let fallback = query.exec("SELECT CONFIG(ai.default.missing, openai) AS provider");
 
     assert_eq!(fallback.result.records.len(), 1);
     match fallback.result.records[0].get("provider") {
@@ -3160,7 +2551,6 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     entity
         .create_kv(CreateKvInput {
             collection: "cfg_lookup".into(),
@@ -3179,18 +2569,13 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
                     ("role".into(), Value::text(role)),
                     ("tier".into(), Value::text("basic")),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
 
     let admins = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, default.role, guest) ORDER BY name ASC".into(),
-        })
-        .expect("SELECT with KV() should succeed");
+        .exec("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, default.role, guest) ORDER BY name ASC");
 
     let admin_names = admins
         .result
@@ -3204,10 +2589,7 @@ fn test_kv_function_filters_rows_and_uses_bare_default() {
     assert_eq!(admin_names, vec!["Alice".to_string(), "Cara".to_string()]);
 
     let guests = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, missing.role, guest) ORDER BY name ASC".into(),
-        })
-        .expect("SELECT with KV() fallback should succeed");
+        .exec("SELECT name FROM kv_fn_users WHERE role = KV(cfg_lookup, missing.role, guest) ORDER BY name ASC");
 
     let guest_names = guests
         .result
@@ -3226,7 +2608,6 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
     let query = &rt;
-
     entity
         .create_kv(CreateKvInput {
             collection: "cfg_update".into(),
@@ -3236,11 +2617,7 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
         })
         .expect("create_kv should succeed");
 
-    query
-        .execute(ExecuteQueryInput {
-            query: "SET CONFIG app.users.default.tier = 'premium'".into(),
-        })
-        .expect("SET CONFIG should succeed");
+    query.exec("SET CONFIG app.users.default.tier = 'premium'");
 
     for (name, role) in [("Alice", "admin"), ("Bob", "guest"), ("Cara", "admin")] {
         entity
@@ -3251,24 +2628,14 @@ fn test_update_accepts_config_assignment_and_kv_filter() {
                     ("role".into(), Value::text(role)),
                     ("tier".into(), Value::text("basic")),
                 ],
-                metadata: vec![],
-                node_links: vec![],
-                vector_links: vec![],
+                ..Default::default()
             })
             .expect("create_row should succeed");
     }
 
     query
-        .execute(ExecuteQueryInput {
-            query: "UPDATE kv_update_users SET tier = CONFIG(app.users.default.tier, free) WHERE role = KV(cfg_update, default.role, guest)".into(),
-        })
-        .expect("UPDATE with CONFIG()/KV() should succeed");
-
-    let result = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT name, tier FROM kv_update_users ORDER BY name ASC".into(),
-        })
-        .expect("SELECT after UPDATE should succeed");
+        .exec("UPDATE kv_update_users SET tier = CONFIG(app.users.default.tier, free) WHERE role = KV(cfg_update, default.role, guest)");
+    let result = query.exec("SELECT name, tier FROM kv_update_users ORDER BY name ASC");
 
     let tiers = result
         .result

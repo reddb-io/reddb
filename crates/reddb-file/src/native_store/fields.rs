@@ -1,4 +1,3 @@
-//! Field encodings shared by the native store page formats.
 use super::{RdbFileError, RdbFileResult};
 
 pub(super) fn push_native_string(data: &mut Vec<u8>, value: &str) {

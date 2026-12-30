@@ -10,7 +10,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Persist a compact native snapshot/export summary into a dedicated page.
     pub fn write_native_recovery_summary(
         &self,
         summary: &NativeRecoverySummary,
@@ -20,7 +19,6 @@ impl UnifiedStore {
         self.write_native_meta_page(existing_page, &data)
     }
 
-    /// Read a compact native snapshot/export summary from a dedicated page.
     pub fn read_native_recovery_summary(
         &self,
         page_id: u32,
@@ -30,7 +28,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Persist a compact native catalog summary into a dedicated page.
     pub fn write_native_catalog_summary(
         &self,
         summary: &NativeCatalogSummary,
@@ -40,7 +37,6 @@ impl UnifiedStore {
         self.write_native_meta_page(existing_page, &data)
     }
 
-    /// Read a compact native catalog summary from a dedicated page.
     pub fn read_native_catalog_summary(
         &self,
         page_id: u32,
@@ -50,7 +46,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
 
-    /// Persist a compact native metadata state summary into a dedicated page.
     pub fn write_native_metadata_state_summary(
         &self,
         summary: &NativeMetadataStateSummary,
@@ -60,7 +55,6 @@ impl UnifiedStore {
         self.write_native_meta_page(existing_page, &data)
     }
 
-    /// Read a compact native metadata state summary from a dedicated page.
     pub fn read_native_metadata_state_summary(
         &self,
         page_id: u32,

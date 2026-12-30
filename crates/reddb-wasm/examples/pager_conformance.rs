@@ -1,5 +1,3 @@
-//! Test-only OPFS fixture; never linked into the application WASM artifact.
-
 #[cfg(target_arch = "wasm32")]
 #[allow(dead_code)]
 #[path = "../../reddb-engine/tests/support/aggregation.rs"]

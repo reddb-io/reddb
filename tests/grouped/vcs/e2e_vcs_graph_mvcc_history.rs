@@ -1,23 +1,9 @@
-//! Versioned GRAPH collections retain MVCC history (Phase 3 of the
-//! multi-model versioning rollout; KV was Phase 1, documents Phase 2).
-//!
-//! A graph collection that has opted into versioning
-//! (`vcs.set_versioned(collection, true)`) must keep prior node
-//! versions physically alive so time-travel (`AS OF`) reads resolve the
-//! snapshot-visible version per logical node — exactly like a versioned
-//! table row / document. Graph nodes are stored as their own
-//! `EntityKind::GraphNode`, but they carry the same `logical_id` /
-//! `xmin` / `xmax` MVCC fields a table row does, so the table-row
-//! versioning machinery applies once the node carries an explicit
-//! logical id.
-//!
-//! A non-versioned graph collection keeps last-writer-wins semantics
-//! (in-place mutation, no history accumulation).
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{author, commit};
 use std::sync::Arc;
 
 use reddb::application::{
-    Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateEdgeInput,
+    CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateEdgeInput,
     CreateNodeInput, CreateTagInput, DiffChange, DiffInput, MergeInput, MergeOpts, StatusInput,
     VcsUseCases,
 };
@@ -26,43 +12,19 @@ use reddb::{EntityUseCases, RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime"))
-}
-
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
 }
 
 fn vcs(rt: &RedDBRuntime) -> VcsUseCases<'_, RedDBRuntime> {
     VcsUseCases::new(rt)
 }
 
-fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
-    vcs(rt)
-        .commit(CreateCommitInput {
-            connection_id: conn,
-            message: msg.to_string(),
-            author: author(),
-            committer: None,
-            amend: false,
-            allow_empty: true,
-        })
-        .expect("commit")
-        .hash
-}
-
-/// Insert a node `(label, node_type, score)` and return its stable `rid`.
 fn insert_node(rt: &RedDBRuntime, collection: &str, label: &str, score: i64) -> u64 {
     let sql = format!(
         "INSERT INTO {collection} NODE (label, node_type, score) \
          VALUES ('{label}', 'person', {score}) RETURNING rid"
     );
-    let result = rt
-        .execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(&sql);
     assert_eq!(result.result.records.len(), 1, "{sql}");
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(rid)) => *rid,
@@ -73,12 +35,10 @@ fn insert_node(rt: &RedDBRuntime, collection: &str, label: &str, score: i64) -> 
 }
 
 fn insert_edge(rt: &RedDBRuntime, collection: &str, from: u64, to: u64) -> u64 {
-    let result = rt
-        .execute_query(&format!(
-            "INSERT INTO {collection} EDGE (label, from_rid, to_rid, weight) \
+    let result = rt.exec(&format!(
+        "INSERT INTO {collection} EDGE (label, from_rid, to_rid, weight) \
              VALUES ('knows', {from}, {to}, 1.0) RETURNING rid"
-        ))
-        .expect("insert edge");
+    ));
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(rid)) => *rid,
         Some(Value::Integer(rid)) => *rid as u64,
@@ -86,15 +46,11 @@ fn insert_edge(rt: &RedDBRuntime, collection: &str, from: u64, to: u64) -> u64 {
     }
 }
 
-/// UPDATE the node's `score` to `value`.
 fn update_score(rt: &RedDBRuntime, collection: &str, label: &str, value: i64) {
     let sql = format!("UPDATE {collection} NODES SET score = {value} WHERE label = '{label}'");
-    rt.execute_query(&sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    rt.exec(&sql);
 }
 
-/// Read `score` for the node with `label` at a historical commit via
-/// SQL `AS OF`. Returns `None` when not visible.
 fn as_of_score(rt: &RedDBRuntime, collection: &str, label: &str, commit_hash: &str) -> Option<i64> {
     let sql = format!(
         "SELECT score FROM {collection} AS OF COMMIT '{commit_hash}' WHERE label = '{label}'"
@@ -102,16 +58,13 @@ fn as_of_score(rt: &RedDBRuntime, collection: &str, label: &str, commit_hash: &s
     read_single_score(rt, &sql)
 }
 
-/// Read `score` for the node with `label` against the live snapshot.
 fn live_score(rt: &RedDBRuntime, collection: &str, label: &str) -> Option<i64> {
     let sql = format!("SELECT score FROM {collection} WHERE label = '{label}'");
     read_single_score(rt, &sql)
 }
 
 fn read_single_score(rt: &RedDBRuntime, sql: &str) -> Option<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     assert!(
         result.result.records.len() <= 1,
         "read must resolve at most one visible version, got {} for `{sql}`",
@@ -150,8 +103,7 @@ fn graph_branch_checkout_isolates_writes_from_main() {
     let rt = rt();
     let conn = 70008;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_branch_isolation")
-        .expect("create graph");
+    rt.exec("CREATE GRAPH graph_branch_isolation");
     vcs(&rt)
         .set_versioned("graph_branch_isolation", true)
         .unwrap();
@@ -227,9 +179,7 @@ fn check_graph_branch_recovery(paged: bool) {
     {
         let runtime = RedDBRuntime::with_options(options()).expect("runtime");
         set_current_connection_id(70101);
-        runtime
-            .execute_query("CREATE GRAPH branch_graph")
-            .expect("graph");
+        runtime.exec("CREATE GRAPH branch_graph");
         runtime
             .vcs_set_versioned(collection, true)
             .expect("versioned");
@@ -244,18 +194,14 @@ fn check_graph_branch_recovery(paged: bool) {
             })
             .expect("branch");
         update_score(&runtime, collection, "alice", 20);
-        runtime
-            .execute_query(&format!("DELETE FROM {collection} WHERE rid = {bob}"))
-            .expect("main delete");
+        runtime.exec(&format!("DELETE FROM {collection} WHERE rid = {bob}"));
         main = commit(&runtime, 70101, "main update and delete");
 
         checkout(&runtime, 70102, "agent");
         assert_eq!(live_score(&runtime, collection, "alice"), Some(10));
         assert_eq!(live_score(&runtime, collection, "bob"), Some(10));
         update_score(&runtime, collection, "bob", 30);
-        runtime
-            .execute_query(&format!("DELETE FROM {collection} WHERE rid = {alice}"))
-            .expect("agent delete");
+        runtime.exec(&format!("DELETE FROM {collection} WHERE rid = {alice}"));
         assert_eq!(live_score(&runtime, collection, "alice"), None);
         assert_eq!(live_score(&runtime, collection, "bob"), Some(30));
         assert!(runtime
@@ -263,13 +209,13 @@ fn check_graph_branch_recovery(paged: bool) {
             .expect("native delete")
             .is_none());
 
-        runtime.execute_query("BEGIN").expect("begin");
+        runtime.exec("BEGIN");
         update_score(&runtime, collection, "bob", 40);
         assert_eq!(live_score(&runtime, collection, "bob"), Some(40));
         checkout(&runtime, 70103, "agent");
         assert_eq!(live_score(&runtime, collection, "bob"), Some(30));
         set_current_connection_id(70102);
-        runtime.execute_query("ROLLBACK").expect("rollback");
+        runtime.exec("ROLLBACK");
         assert_eq!(live_score(&runtime, collection, "bob"), Some(30));
         agent = commit(&runtime, 70102, "agent update and delete");
 
@@ -305,12 +251,11 @@ fn check_graph_branch_recovery(paged: bool) {
 fn graph_native_entity_reads_hide_pending_writes() {
     let rt = rt();
     set_current_connection_id(70028);
-    rt.execute_query("CREATE GRAPH graph_native_visibility")
-        .unwrap();
+    rt.exec("CREATE GRAPH graph_native_visibility");
     vcs(&rt)
         .set_versioned("graph_native_visibility", true)
         .unwrap();
-    rt.execute_query("BEGIN").unwrap();
+    rt.exec("BEGIN");
     let pending = insert_node(&rt, "graph_native_visibility", "pending", 2);
     assert!(rt
         .get_collection_entity(
@@ -344,7 +289,7 @@ fn graph_native_entity_reads_hide_pending_writes() {
     assert_eq!(page.total, 0);
     assert!(page.next.is_none());
     set_current_connection_id(70028);
-    rt.execute_query("ROLLBACK").unwrap();
+    rt.exec("ROLLBACK");
     assert!(rt
         .get_collection_entity(
             "graph_native_visibility",
@@ -362,8 +307,7 @@ fn graph_native_reads_resolve_logical_versions_and_transaction_snapshots() {
     let reader = 70031;
     let collection = "graph_native_versions";
     set_current_connection_id(writer);
-    rt.execute_query(&format!("CREATE GRAPH {collection}"))
-        .expect("create graph");
+    rt.exec(&format!("CREATE GRAPH {collection}"));
     vcs(&rt).set_versioned(collection, true).expect("versioned");
     let id = insert_node(&rt, collection, "alice", 1);
     let read = || {
@@ -381,24 +325,22 @@ fn graph_native_reads_resolve_logical_versions_and_transaction_snapshots() {
         node.properties.get("score").cloned()
     };
     set_current_connection_id(reader);
-    rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        .expect("reader snapshot");
+    rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
     assert_eq!(read(), Some(Value::Integer(1)));
     set_current_connection_id(writer);
     update_score(&rt, collection, "alice", 2);
     assert_eq!(read(), Some(Value::Integer(2)));
     set_current_connection_id(reader);
     assert_eq!(read(), Some(Value::Integer(1)));
-    rt.execute_query("COMMIT").expect("finish reader");
+    rt.exec("COMMIT");
     assert_eq!(read(), Some(Value::Integer(2)));
     set_current_connection_id(writer);
-    rt.execute_query("BEGIN").expect("delete transaction");
-    rt.execute_query(&format!("DELETE FROM {collection} WHERE rid = {id}"))
-        .expect("delete current node");
+    rt.exec("BEGIN");
+    rt.exec(&format!("DELETE FROM {collection} WHERE rid = {id}"));
     set_current_connection_id(reader);
     assert_eq!(read(), Some(Value::Integer(2)));
     set_current_connection_id(writer);
-    rt.execute_query("ROLLBACK").expect("rollback delete");
+    rt.exec("ROLLBACK");
     assert_eq!(read(), Some(Value::Integer(2)));
     clear_current_connection_id();
 }
@@ -422,9 +364,7 @@ fn graph_fast_forward_applies_data_and_preserves_independent_writers() {
     {
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
         set_current_connection_id(connection);
-        runtime
-            .execute_query("CREATE GRAPH graph_ff")
-            .expect("graph");
+        runtime.exec("CREATE GRAPH graph_ff");
         runtime
             .vcs_set_versioned(collection, true)
             .expect("versioned");
@@ -480,7 +420,7 @@ fn graph_clean_divergent_merge_applies_source_and_preserves_target() {
     let rt = rt();
     let conn = 70019;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_merge_guard").unwrap();
+    rt.exec("CREATE GRAPH graph_merge_guard");
     vcs(&rt).set_versioned("graph_merge_guard", true).unwrap();
     insert_node(&rt, "graph_merge_guard", "base", 1);
     commit(&rt, conn, "base");
@@ -546,8 +486,7 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
     let checkpoint_conn = 70011;
     let writer_conn = 70012;
     set_current_connection_id(checkpoint_conn);
-    rt.execute_query("CREATE GRAPH graph_checkpoint_snapshot")
-        .expect("create graph");
+    rt.exec("CREATE GRAPH graph_checkpoint_snapshot");
     vcs(&rt)
         .set_versioned("graph_checkpoint_snapshot", true)
         .unwrap();
@@ -555,7 +494,7 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
     commit(&rt, checkpoint_conn, "base");
 
     set_current_connection_id(writer_conn);
-    rt.execute_query("BEGIN").expect("begin writer");
+    rt.exec("BEGIN");
     insert_node(&rt, "graph_checkpoint_snapshot", "pending", 1);
     update_score(&rt, "graph_checkpoint_snapshot", "existing", 2);
     set_current_connection_id(checkpoint_conn);
@@ -568,7 +507,7 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
         })
         .expect("tag checkpoint");
     set_current_connection_id(writer_conn);
-    rt.execute_query("COMMIT").expect("commit writer");
+    rt.exec("COMMIT");
     set_current_connection_id(checkpoint_conn);
 
     assert_eq!(
@@ -605,14 +544,13 @@ fn graph_commit_excludes_transactions_still_open_at_checkpoint() {
         .expect("diff after writer commit");
     assert_eq!((diff.added, diff.removed, diff.modified), (1, 0, 1));
     set_current_connection_id(writer_conn);
-    rt.execute_query("BEGIN").expect("begin second writer");
+    rt.exec("BEGIN");
     update_score(&rt, "graph_checkpoint_snapshot", "existing", 3);
     assert_eq!(
         as_of_score(&rt, "graph_checkpoint_snapshot", "existing", &checkpoint),
         Some(1)
     );
-    rt.execute_query("ROLLBACK")
-        .expect("rollback second writer");
+    rt.exec("ROLLBACK");
     clear_current_connection_id();
 }
 
@@ -621,8 +559,7 @@ fn graph_autocommit_insert_is_absent_from_earlier_checkpoint() {
     let rt = rt();
     let conn = 70020;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_insert_history")
-        .unwrap();
+    rt.exec("CREATE GRAPH graph_insert_history");
     vcs(&rt)
         .set_versioned("graph_insert_history", true)
         .unwrap();
@@ -640,9 +577,8 @@ fn graph_autocommit_insert_is_absent_from_earlier_checkpoint() {
 fn graph_autocommit_insert_invalidates_cached_reads() {
     let rt = rt();
     set_current_connection_id(70030);
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
-        .unwrap();
-    rt.execute_query("CREATE GRAPH graph_insert_cache").unwrap();
+    rt.exec("SET CONFIG runtime.result_cache.enabled = true");
+    rt.exec("CREATE GRAPH graph_insert_cache");
     vcs(&rt).set_versioned("graph_insert_cache", true).unwrap();
     assert_eq!(live_score(&rt, "graph_insert_cache", "later"), None);
     assert_eq!(live_score(&rt, "graph_insert_cache", "later"), None);
@@ -661,8 +597,7 @@ fn graph_autocommit_node_and_edge_history_survives_reopen() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
         set_current_connection_id(conn);
-        rt.execute_query("CREATE GRAPH graph_insert_reopen")
-            .unwrap();
+        rt.exec("CREATE GRAPH graph_insert_reopen");
         vcs(&rt).set_versioned("graph_insert_reopen", true).unwrap();
         let first = insert_node(&rt, "graph_insert_reopen", "first", 1);
         before = commit(&rt, conn, "before insert");
@@ -682,10 +617,9 @@ fn graph_autocommit_node_and_edge_history_survives_reopen() {
         Some(2)
     );
     let edge_at = |commit: &str| {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "SELECT weight FROM graph_insert_reopen AS OF COMMIT '{commit}' WHERE label = 'knows'"
         ))
-        .expect("edge history")
         .result
         .records
         .len()
@@ -715,8 +649,7 @@ fn graph_native_node_and_edge_history_survives_reopen() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         set_current_connection_id(conn);
-        rt.execute_query("CREATE GRAPH graph_native_history")
-            .unwrap();
+        rt.exec("CREATE GRAPH graph_native_history");
         vcs(&rt)
             .set_versioned("graph_native_history", true)
             .unwrap();
@@ -728,10 +661,7 @@ fn graph_native_node_and_edge_history_survives_reopen() {
                     label: label.into(),
                     node_type: Some("person".into()),
                     properties: vec![("score".into(), Value::Integer(score))],
-                    metadata: vec![],
-                    embeddings: vec![],
-                    table_links: vec![],
-                    node_links: vec![],
+                    ..Default::default()
                 })
                 .unwrap()
                 .id
@@ -751,9 +681,9 @@ fn graph_native_node_and_edge_history_survives_reopen() {
             })
             .unwrap();
         after = commit(&rt, conn, "after native insert");
-        rt.execute_query("BEGIN").unwrap();
+        rt.exec("BEGIN");
         node("third", 3);
-        rt.execute_query("COMMIT").unwrap();
+        rt.exec("COMMIT");
         after_transaction = commit(&rt, conn, "after native transaction");
         clear_current_connection_id();
     }
@@ -797,17 +727,16 @@ fn graph_transaction_inserts_keep_history_after_reopen() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
         set_current_connection_id(conn);
-        rt.execute_query("CREATE GRAPH graph_transaction_history")
-            .unwrap();
+        rt.exec("CREATE GRAPH graph_transaction_history");
         vcs(&rt)
             .set_versioned("graph_transaction_history", true)
             .unwrap();
         let first = insert_node(&rt, "graph_transaction_history", "first", 1);
         before = commit(&rt, conn, "before transaction");
-        rt.execute_query("BEGIN").unwrap();
+        rt.exec("BEGIN");
         let second = insert_node(&rt, "graph_transaction_history", "second", 2);
         insert_edge(&rt, "graph_transaction_history", first, second);
-        rt.execute_query("COMMIT").unwrap();
+        rt.exec("COMMIT");
         after = commit(&rt, conn, "after transaction");
         clear_current_connection_id();
     }
@@ -843,23 +772,19 @@ fn graph_checkpoint_excludes_uncommitted_insert_and_update_after_recovery() {
     )
     .expect("runtime");
     set_current_connection_id(70022);
-    rt.execute_query("CREATE GRAPH graph_checkpoint_pending")
-        .unwrap();
+    rt.exec("CREATE GRAPH graph_checkpoint_pending");
     vcs(&rt)
         .set_versioned("graph_checkpoint_pending", true)
         .unwrap();
     let existing = insert_node(&rt, "graph_checkpoint_pending", "existing", 1);
     let other = insert_node(&rt, "graph_checkpoint_pending", "other", 1);
     let existing_edge = insert_edge(&rt, "graph_checkpoint_pending", existing, other);
-    rt.execute_query("BEGIN").unwrap();
+    rt.exec("BEGIN");
     let pending = insert_node(&rt, "graph_checkpoint_pending", "pending", 2);
     let edge = insert_edge(&rt, "graph_checkpoint_pending", existing, pending);
     update_score(&rt, "graph_checkpoint_pending", "existing", 3);
-    rt.execute_query("UPDATE graph_checkpoint_pending EDGES SET weight = 3 WHERE label = 'knows'")
-        .unwrap();
-    let changed = rt
-        .execute_query("SELECT weight FROM graph_checkpoint_pending WHERE label = 'knows'")
-        .unwrap();
+    rt.exec("UPDATE graph_checkpoint_pending EDGES SET weight = 3 WHERE label = 'knows'");
+    let changed = rt.exec("SELECT weight FROM graph_checkpoint_pending WHERE label = 'knows'");
     assert_eq!(changed.result.records.len(), 2);
     assert!(changed
         .result
@@ -893,16 +818,15 @@ fn graph_checkpoint_excludes_uncommitted_insert_and_update_after_recovery() {
             .xmax,
         0
     );
-    let result = recovered
-        .execute_query("SELECT weight FROM graph_checkpoint_pending WHERE label = 'knows'")
-        .expect("read recovered existing edge");
+    let result =
+        recovered.exec("SELECT weight FROM graph_checkpoint_pending WHERE label = 'knows'");
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("weight"),
         Some(&Value::Float(1.0))
     );
     set_current_connection_id(70022);
-    rt.execute_query("ROLLBACK").unwrap();
+    rt.exec("ROLLBACK");
     clear_current_connection_id();
 }
 
@@ -916,11 +840,11 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
     )
     .unwrap();
     set_current_connection_id(70026);
-    rt.execute_query("CREATE GRAPH graph_pending_refs").unwrap();
+    rt.exec("CREATE GRAPH graph_pending_refs");
     vcs(&rt).set_versioned("graph_pending_refs", true).unwrap();
     let first = insert_node(&rt, "graph_pending_refs", "first", 1);
     let second = insert_node(&rt, "graph_pending_refs", "second", 2);
-    rt.execute_query("BEGIN").unwrap();
+    rt.exec("BEGIN");
     let edge = EntityUseCases::new(&rt)
         .create_edge(CreateEdgeInput {
             collection: "graph_pending_refs".into(),
@@ -943,8 +867,7 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
         .iter()
         .any(|reference| reference.target == edge));
     assert_eq!(
-        rt.execute_query("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .unwrap()
+        rt.exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
             .result
             .records
             .len(),
@@ -971,14 +894,13 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
         .any(|(target, _, _)| *target == edge));
     assert_eq!(
         recovered
-            .execute_query("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .unwrap()
+            .exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
             .result
             .records
             .len(),
         1
     );
-    rt.execute_query("ROLLBACK").unwrap();
+    rt.exec("ROLLBACK");
     clear_current_connection_id();
 }
 
@@ -992,7 +914,7 @@ fn graph_native_autocommit_edge_recovers_from_wal_before_checkpoint() {
     )
     .unwrap();
     set_current_connection_id(70027);
-    rt.execute_query("CREATE GRAPH graph_wal_edge").unwrap();
+    rt.exec("CREATE GRAPH graph_wal_edge");
     vcs(&rt).set_versioned("graph_wal_edge", true).unwrap();
     let first = insert_node(&rt, "graph_wal_edge", "first", 1);
     let second = insert_node(&rt, "graph_wal_edge", "second", 2);
@@ -1030,8 +952,7 @@ fn graph_native_autocommit_edge_recovers_from_wal_before_checkpoint() {
         .any(|(target, _, _)| *target == source));
     assert_eq!(
         recovered
-            .execute_query("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
-            .unwrap()
+            .exec("GRAPH NEIGHBORHOOD 'first' DEPTH 1")
             .result
             .records
             .len(),
@@ -1049,15 +970,14 @@ fn graph_checkpoint_snapshot_survives_reopen() {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
         set_current_connection_id(70014);
-        rt.execute_query("CREATE GRAPH graph_reopen_snapshot")
-            .expect("create graph");
+        rt.exec("CREATE GRAPH graph_reopen_snapshot");
         vcs(&rt)
             .set_versioned("graph_reopen_snapshot", true)
             .unwrap();
         insert_node(&rt, "graph_reopen_snapshot", "existing", 1);
         commit(&rt, 70014, "base");
         set_current_connection_id(70015);
-        rt.execute_query("BEGIN").expect("begin writer");
+        rt.exec("BEGIN");
         writer_xid = rt
             .snapshot_manager()
             .oldest_active_xid()
@@ -1066,7 +986,7 @@ fn graph_checkpoint_snapshot_survives_reopen() {
         set_current_connection_id(70014);
         checkpoint = commit(&rt, 70014, "checkpoint");
         set_current_connection_id(70015);
-        rt.execute_query("COMMIT").expect("commit writer");
+        rt.exec("COMMIT");
         clear_current_connection_id();
     }
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
@@ -1088,10 +1008,8 @@ fn graph_as_of_branch_observes_ref_changes_with_result_cache_enabled() {
     let rt = rt();
     let conn = 70016;
     set_current_connection_id(conn);
-    rt.execute_query("SET CONFIG runtime.result_cache.enabled = true")
-        .expect("enable result cache");
-    rt.execute_query("CREATE GRAPH graph_branch_cache")
-        .expect("create graph");
+    rt.exec("SET CONFIG runtime.result_cache.enabled = true");
+    rt.exec("CREATE GRAPH graph_branch_cache");
     vcs(&rt).set_versioned("graph_branch_cache", true).unwrap();
     insert_node(&rt, "graph_branch_cache", "alice", 1);
     commit(&rt, conn, "base");
@@ -1110,8 +1028,7 @@ fn graph_diff_reports_node_update_as_one_modified_item() {
     let rt = rt();
     let conn = 70009;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_diff_update")
-        .expect("create graph");
+    rt.exec("CREATE GRAPH graph_diff_update");
     vcs(&rt).set_versioned("graph_diff_update", true).unwrap();
     let rid = insert_node(&rt, "graph_diff_update", "alice", 1);
     let before = commit(&rt, conn, "before");
@@ -1145,15 +1062,13 @@ fn graph_diff_reports_edge_update_as_one_modified_item() {
     let rt = rt();
     let conn = 70010;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_edge_diff")
-        .expect("create graph");
+    rt.exec("CREATE GRAPH graph_edge_diff");
     vcs(&rt).set_versioned("graph_edge_diff", true).unwrap();
     let alice = insert_node(&rt, "graph_edge_diff", "alice", 1);
     let bob = insert_node(&rt, "graph_edge_diff", "bob", 1);
     let rid = insert_edge(&rt, "graph_edge_diff", alice, bob);
     let before = commit(&rt, conn, "before");
-    rt.execute_query("UPDATE graph_edge_diff EDGES SET weight = 2.0 WHERE label = 'knows'")
-        .expect("update edge");
+    rt.exec("UPDATE graph_edge_diff EDGES SET weight = 2.0 WHERE label = 'knows'");
     let after = commit(&rt, conn, "after");
 
     let diff = vcs(&rt)
@@ -1187,8 +1102,7 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
     let rt = rt();
     let conn = 70013;
     set_current_connection_id(conn);
-    rt.execute_query("CREATE GRAPH graph_merge_conflict")
-        .expect("create graph");
+    rt.exec("CREATE GRAPH graph_merge_conflict");
     vcs(&rt)
         .set_versioned("graph_merge_conflict", true)
         .unwrap();
@@ -1211,12 +1125,8 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
         })
         .unwrap();
     update_score(&rt, "graph_merge_conflict", "alice", 2);
-    rt.execute_query(
-        "UPDATE graph_merge_conflict NODES SET node_type = 'engineer' WHERE label = 'alice'",
-    )
-    .expect("agent updates node type");
-    rt.execute_query("UPDATE graph_merge_conflict EDGES SET weight = 2.0 WHERE label = 'knows'")
-        .expect("agent updates edge");
+    rt.exec("UPDATE graph_merge_conflict NODES SET node_type = 'engineer' WHERE label = 'alice'");
+    rt.exec("UPDATE graph_merge_conflict EDGES SET weight = 2.0 WHERE label = 'knows'");
     commit(&rt, conn, "agent update");
     vcs(&rt)
         .checkout(CheckoutInput {
@@ -1226,12 +1136,8 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
         })
         .unwrap();
     update_score(&rt, "graph_merge_conflict", "alice", 3);
-    rt.execute_query(
-        "UPDATE graph_merge_conflict NODES SET node_type = 'manager' WHERE label = 'alice'",
-    )
-    .expect("main updates node type");
-    rt.execute_query("UPDATE graph_merge_conflict EDGES SET weight = 3.0 WHERE label = 'knows'")
-        .expect("main updates edge");
+    rt.exec("UPDATE graph_merge_conflict NODES SET node_type = 'manager' WHERE label = 'alice'");
+    rt.exec("UPDATE graph_merge_conflict EDGES SET weight = 3.0 WHERE label = 'knows'");
     let main_head = commit(&rt, conn, "main update");
 
     let outcome = vcs(&rt)
@@ -1296,9 +1202,8 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
             connection_id: conn,
             message: "must not advance".to_string(),
             author: author(),
-            committer: None,
-            amend: false,
             allow_empty: true,
+            ..Default::default()
         })
         .expect_err("commit must not bypass the pending merge");
     assert!(error.to_string().contains("pending"), "{error}");
@@ -1348,7 +1253,6 @@ fn graph_merge_detects_conflicting_updates_to_nodes_and_edges() {
 
 #[test]
 fn pending_graph_merge_status_survives_reopen() {
-    // The shared workset survives a restart, including its unresolved merge.
     check_pending_graph_merge_after_reopen(0);
 }
 
@@ -1365,8 +1269,7 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
         set_current_connection_id(conn);
-        rt.execute_query("CREATE GRAPH graph_pending_merge")
-            .expect("create graph");
+        rt.exec("CREATE GRAPH graph_pending_merge");
         vcs(&rt).set_versioned("graph_pending_merge", true).unwrap();
         insert_node(&rt, "graph_pending_merge", "alice", 1);
         commit(&rt, conn, "base");
@@ -1427,7 +1330,6 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
         .unwrap();
     assert_eq!(status.head_commit.as_deref(), Some(main_head.as_str()));
     if conn != 0 {
-        // A new connection can have the old number but has its own workset.
         assert!(status.merge_state_id.is_none());
         assert_eq!(status.unresolved_conflicts, 0);
         clear_current_connection_id();
@@ -1465,14 +1367,11 @@ fn check_pending_graph_merge_after_reopen(conn: u64) {
     clear_current_connection_id();
 }
 
-/// Time-travel: versioned graph node, insert score=1 @P1, UPDATE to 2,
-/// AS OF P1 must still see score=1.
 #[test]
 fn versioned_graph_node_update_retains_prior_version_for_as_of() {
     let rt = rt();
     set_current_connection_id(70001);
-    rt.execute_query("CREATE GRAPH vgraph_hist")
-        .expect("CREATE GRAPH");
+    rt.exec("CREATE GRAPH vgraph_hist");
     vcs(&rt).set_versioned("vgraph_hist", true).unwrap();
 
     let _rid = insert_node(&rt, "vgraph_hist", "alice", 1);
@@ -1494,21 +1393,17 @@ fn versioned_graph_node_update_retains_prior_version_for_as_of() {
     clear_current_connection_id();
 }
 
-/// Delete-tombstone: versioned graph node, insert score=1 @P1, DELETE,
-/// current read absent, AS OF P1 still resolves the node.
 #[test]
 fn versioned_graph_node_delete_keeps_history_for_as_of() {
     let rt = rt();
     set_current_connection_id(70002);
-    rt.execute_query("CREATE GRAPH vgraph_del")
-        .expect("CREATE GRAPH");
+    rt.exec("CREATE GRAPH vgraph_del");
     vcs(&rt).set_versioned("vgraph_del", true).unwrap();
 
     let _rid = insert_node(&rt, "vgraph_del", "alice", 1);
     let p1 = commit(&rt, 70002, "p1");
 
-    rt.execute_query("DELETE FROM vgraph_del WHERE label = 'alice'")
-        .expect("DELETE node");
+    rt.exec("DELETE FROM vgraph_del WHERE label = 'alice'");
     let _p2 = commit(&rt, 70002, "p2");
 
     assert_eq!(
@@ -1524,22 +1419,19 @@ fn versioned_graph_node_delete_keeps_history_for_as_of() {
     clear_current_connection_id();
 }
 
-/// First-committer-wins: two txns both snapshot score=1, both UPDATE,
-/// T1 commits, T2 commit must fail with a serialization conflict.
 #[test]
 fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     let rt = rt();
     set_current_connection_id(70003);
-    rt.execute_query("CREATE GRAPH vgraph_wc")
-        .expect("CREATE GRAPH");
+    rt.exec("CREATE GRAPH vgraph_wc");
     vcs(&rt).set_versioned("vgraph_wc", true).unwrap();
     let _rid = insert_node(&rt, "vgraph_wc", "alice", 1);
     commit(&rt, 70003, "seed");
 
     set_current_connection_id(70004);
-    rt.execute_query("BEGIN").expect("T1 begin");
+    rt.exec("BEGIN");
     set_current_connection_id(70005);
-    rt.execute_query("BEGIN").expect("T2 begin");
+    rt.exec("BEGIN");
 
     set_current_connection_id(70004);
     update_score(&rt, "vgraph_wc", "alice", 2);
@@ -1547,11 +1439,9 @@ fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     update_score(&rt, "vgraph_wc", "alice", 3);
 
     set_current_connection_id(70004);
-    rt.execute_query("COMMIT").expect("T1 commit");
+    rt.exec("COMMIT");
     set_current_connection_id(70005);
-    let err = rt
-        .execute_query("COMMIT")
-        .expect_err("T2 commit must conflict");
+    let err = rt.exec_err("COMMIT");
     assert_conflict(&err);
 
     set_current_connection_id(70006);
@@ -1563,15 +1453,11 @@ fn concurrent_versioned_graph_node_update_conflicts_on_second_commit() {
     clear_current_connection_id();
 }
 
-/// Regression: a NON-versioned graph collection keeps last-writer-wins —
-/// sequential UPDATEs do not conflict, the live read sees the latest
-/// value, and no prior versions accumulate.
 #[test]
 fn non_versioned_graph_node_is_last_writer_wins() {
     let rt = rt();
     set_current_connection_id(70007);
-    rt.execute_query("CREATE GRAPH plain_graph")
-        .expect("CREATE GRAPH");
+    rt.exec("CREATE GRAPH plain_graph");
 
     let _rid = insert_node(&rt, "plain_graph", "alice", 1);
     commit(&rt, 70007, "p1");
@@ -1586,8 +1472,7 @@ fn non_versioned_graph_node_is_last_writer_wins() {
         "last writer wins"
     );
     let count = rt
-        .execute_query("SELECT score FROM plain_graph WHERE label = 'alice'")
-        .expect("scan plain_graph")
+        .exec("SELECT score FROM plain_graph WHERE label = 'alice'")
         .result
         .records
         .len();

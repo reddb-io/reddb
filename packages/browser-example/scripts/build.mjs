@@ -16,7 +16,6 @@ async function files(directory, prefix = './') {
   }
   return names.sort()
 }
-// The SQL playground never opens the documentation's airport sample.
 const filesToServe = (await files(output)).filter(path =>
   !path.startsWith('./assets/flight-sample.rdb-') && !path.startsWith('./assets/flight-directory-'))
 const assets = filesToServe.filter(path => !path.startsWith('./assets/syntax/'))

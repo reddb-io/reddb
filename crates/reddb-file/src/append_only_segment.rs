@@ -140,7 +140,6 @@ pub fn decode_append_only_segment(bytes: &[u8]) -> RdbFileResult<AppendOnlySegme
     decode_append_only_segment_with_limit(bytes, usize::MAX)
 }
 
-/// Decode a segment only when its declared uncompressed body fits the limit.
 pub fn decode_append_only_segment_with_limit(
     bytes: &[u8],
     max_uncompressed_bytes: usize,

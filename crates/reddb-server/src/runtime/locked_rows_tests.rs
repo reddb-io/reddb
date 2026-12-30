@@ -1,26 +1,18 @@
-//! A row that a client has locked with `SELECT … FOR UPDATE` stops who wants to
-//! change it, and nobody else: least of all the client that has it.
-
 use crate::application::entity::{DeleteEntityInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::runtime::mvcc::set_current_connection_id;
-use crate::{RedDBOptions, RedDBRuntime};
+use crate::RedDBRuntime;
 use reddb_types::Value;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(30);
-/// Long enough for a statement that doesn't wait for a locked row. Such a wait
-/// ends after five seconds.
 const SHORT: Duration = Duration::from_secs(2);
-/// Time for a statement of another thread to arrive at the locked row.
 const ARRIVAL: Duration = Duration::from_millis(300);
 const LAST: i64 = 2_400;
 
-/// `t` with the rows 1 to [`LAST`], `n` equal to `id`; two parents `p` with a
-/// child `c` each; `u` with one row for a joined `UPDATE`.
 fn tables() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let rows: Vec<String> = (1..=LAST).map(|id| format!("({id}, {id}, 'a')")).collect();
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT, v TEXT)",
@@ -37,7 +29,6 @@ fn tables() -> RedDBRuntime {
     runtime
 }
 
-/// Runs `sql` as the client `client`. Returns the number of rows, or the error.
 fn run(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
     set_current_connection_id(client);
     let answer = runtime
@@ -54,7 +45,6 @@ fn ok(runtime: &RedDBRuntime, client: u64, sql: &str) -> u64 {
     run(runtime, client, sql).unwrap_or_else(|error| panic!("client {client}: {sql}: {error}"))
 }
 
-/// `SELECT … FOR UPDATE`, which comes over the PostgreSQL protocol only.
 fn lock(runtime: &RedDBRuntime, client: u64, sql: &str, nowait: bool) -> Result<usize, String> {
     set_current_connection_id(client);
     let query = reddb_rql::modes::parse_multi(sql).expect("query");
@@ -64,15 +54,11 @@ fn lock(runtime: &RedDBRuntime, client: u64, sql: &str, nowait: bool) -> Result<
         .map_err(|error| error.to_string())
 }
 
-/// What the waiting client does.
 #[derive(Clone, Copy, Debug)]
 enum Write {
     Sql(&'static str),
-    /// An `UPDATE` with the key as a parameter.
     Bound(&'static str),
-    /// A statement in a transaction of its own.
     InTransaction(&'static str),
-    /// The same as an HTTP or gRPC client sends for a row by its id.
     Patch,
     Remove,
 }
@@ -120,9 +106,6 @@ fn write(runtime: &RedDBRuntime, client: u64, what: Write) -> Result<(), String>
     }
 }
 
-/// Client 2 locks a row, client 3 wants to change it. Client 2 then changes
-/// other rows of the table and the row itself, in ways that need the locks of
-/// the whole table, while client 4 changes many rows at once.
 #[test]
 fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
     let row = "SELECT * FROM t WHERE id = 1";
@@ -189,8 +172,6 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
             assert!(took < SHORT, "{what:?}: client 4 took {took:?}");
             ok(runtime, 2, "COMMIT");
             let answer = is_done.recv_timeout(LONG).expect("the row is free");
-            // `COMMIT` still refuses a change of a row that somebody else has
-            // changed since `BEGIN`, also with READ COMMITTED (B-1025).
             let refused = matches!(what, Write::InTransaction(_))
                 && matches!(&answer, Err(error) if error.contains("serialization conflict"));
             if !refused {
@@ -198,14 +179,11 @@ fn the_owner_of_a_locked_row_does_not_wait_for_who_wants_it() {
                 assert_eq!(ok(runtime, 1, after), rows, "{what:?}: {after}");
             }
         });
-        // Nobody holds a row any more.
         let all = lock(&runtime, 1, "SELECT * FROM t WHERE id < 10", true);
         assert!(all.is_ok(), "{what:?}: {all:?}");
     }
 }
 
-/// A `DELETE` of more rows than one batch, in a transaction. The locked row is
-/// in the second batch, so the first must not be gone already.
 #[test]
 fn a_delete_in_batches_waits_before_its_first_batch() {
     let runtime = tables();
@@ -217,7 +195,6 @@ fn a_delete_in_batches_waits_before_its_first_batch() {
         let delete = scope.spawn(move || {
             ok(runtime, 3, "BEGIN ISOLATION LEVEL READ COMMITTED");
             let rows = ok(runtime, 3, "DELETE FROM t WHERE id > 0");
-            // As above: the other client has changed one of them.
             let committed = run(runtime, 3, "COMMIT");
             (rows, committed.is_ok())
         });
@@ -234,8 +211,6 @@ fn a_delete_in_batches_waits_before_its_first_batch() {
     });
 }
 
-/// Every `UPDATE` in a transaction keeps its rows from a locking read, also one
-/// with constants only.
 #[test]
 fn an_open_update_keeps_its_row_from_a_locking_read() {
     let runtime = tables();
@@ -259,7 +234,6 @@ fn an_open_update_keeps_its_row_from_a_locking_read() {
     }
 }
 
-/// A row that stays locked: the wait ends after five seconds.
 #[test]
 fn a_wait_ends_with_an_error() {
     let runtime = tables();
@@ -282,9 +256,6 @@ fn a_wait_ends_with_an_error() {
     assert_eq!(ok(&runtime, 3, "UPDATE t SET n = 0 WHERE id < 10"), 9);
 }
 
-/// 48 clients add to one row. Half of them lock it first, the others change it
-/// at once, by its key or after a search. Nobody waits in a circle, and every
-/// confirmed change counts.
 #[test]
 fn forty_eight_clients_change_one_row_in_both_orders() {
     const CLIENTS: u64 = 48;
@@ -330,11 +301,9 @@ fn forty_eight_clients_change_one_row_in_both_orders() {
     assert_eq!(ok(&runtime, 1, &sum), 1, "{added} changes are confirmed");
 }
 
-/// A statement that waits and runs again does its work once: one new version,
-/// one event and one line for `RETURNING` for each row.
 #[test]
 fn a_statement_that_runs_again_counts_once() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, n INT) WITH EVENTS TO heard",
         "INSERT INTO t (id, n) VALUES (1, 0), (2, 0)",
@@ -398,8 +367,6 @@ fn a_statement_that_runs_again_counts_once() {
     }
 }
 
-/// Twelve clients each lock one row of a table for a moment, again and again,
-/// so that one is locked at any time. A large `UPDATE` still gets its turn.
 #[test]
 fn a_large_update_does_not_starve_beside_many_locks() {
     let runtime = tables();
@@ -424,8 +391,6 @@ fn a_large_update_does_not_starve_beside_many_locks() {
             })
             .collect();
         std::thread::sleep(ARRIVAL);
-        // The threshold for one entry per table instead of one per row lies
-        // between the two.
         let updates: Vec<_> = ["id < 230", "id > 0"]
             .iter()
             .map(|rows| {
@@ -447,8 +412,6 @@ fn a_large_update_does_not_starve_beside_many_locks() {
     });
 }
 
-/// Who has locked a row can lock it again, also while an `UPDATE` waits for it
-/// and keeps the other rows it wants.
 #[test]
 fn a_locked_row_can_be_locked_again_beside_a_waiting_update() {
     let runtime = tables();
@@ -458,12 +421,10 @@ fn a_locked_row_can_be_locked_again_beside_a_waiting_update() {
     std::thread::scope(|scope| {
         let runtime = &runtime;
         let update = scope.spawn(move || run(runtime, 3, "UPDATE t SET n = 0 WHERE id < 10"));
-        // Longer than the part of the wait without rows in hand.
         std::thread::sleep(Duration::from_millis(1500));
         let started = Instant::now();
         assert_eq!(lock(runtime, 2, row, false), Ok(1));
         assert!(started.elapsed() < SHORT);
-        // The other rows belong to the `UPDATE` now.
         let other = lock(runtime, 4, "SELECT * FROM t WHERE id = 2", true);
         assert!(other.is_err(), "{other:?}");
         ok(runtime, 2, "COMMIT");

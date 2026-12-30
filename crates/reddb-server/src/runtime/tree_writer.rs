@@ -1,8 +1,3 @@
-//! One command that changes a tree, with all of its rows in one write.
-//!
-//! A node and the edge to its parent are rows of their own. Written one after
-//! the other, a crash between the two left a node without a place, and after
-//! that every command on the tree was refused (B-996).
 use super::*;
 use crate::storage::unified::store::publication_fence::PublicationFenceGuard;
 use crate::storage::unified::{Metadata, UnifiedStore};
@@ -10,7 +5,6 @@ use std::cell::RefCell;
 
 #[cfg(test)]
 thread_local! {
-    /// Runs after each step of a tree command of this thread.
     pub(super) static AFTER_STEP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
@@ -18,24 +12,17 @@ pub(super) struct TreeWriter<'a> {
     pub(super) collection: &'a str,
     pub(super) tree_name: &'a str,
     store: &'a UnifiedStore,
-    /// Taken with the first change in place and kept until that change is in
-    /// the log. A checkpoint in between would save only a part of the command.
     fence: RefCell<Option<PublicationFenceGuard<'a>>>,
-    /// The edges that were changed in place, as they were before.
     before: RefCell<Vec<(EntityId, Metadata)>>,
 }
 
 impl TreeWriter<'_> {
-    /// Commands on the same tree wait for each other, so that each of them
-    /// starts from the tree that the one before left.
     pub(super) fn wait_for_turn(&self, runtime: &RedDBRuntime) -> OwnedRmwRowLockGuard {
         let key = format!("tree:{}", self.tree_name);
         let locks = &runtime.inner.rmw_locks;
         locks.lock_for(self.collection, &key).lock_owned()
     }
 
-    /// Changes the metadata of a stored edge without a new version of it. Only
-    /// for the last steps of a command outside of a transaction.
     pub(super) fn change_in_place(
         &self,
         edge_id: EntityId,
@@ -51,7 +38,6 @@ impl TreeWriter<'_> {
             .map_err(|error| RedDBError::Internal(error.to_string()))
     }
 
-    /// The command is in the log, or it failed and nothing of it stays.
     pub(super) fn finish(&self, stored: bool) {
         let before = std::mem::take(&mut *self.before.borrow_mut());
         if !stored {
@@ -67,7 +53,6 @@ impl TreeWriter<'_> {
     }
 }
 
-/// The end of one step of a tree command.
 pub(super) fn step() {
     #[cfg(test)]
     AFTER_STEP.with(|hook| {
@@ -78,9 +63,6 @@ pub(super) fn step() {
 }
 
 impl RedDBRuntime {
-    /// Runs a command that changes the tree. Outside of a transaction `f` sees
-    /// everything that is stored when its turn comes, and all that it writes
-    /// is stored together or not at all, on the replicas too.
     pub(super) fn change_tree<T>(
         &self,
         collection: &str,

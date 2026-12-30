@@ -57,11 +57,9 @@ async function finished(page, { createSample = true } = {}) {
   const ready = dialog.locator('[data-table-explorer], [data-graph-explorer], .json-document, .tool-error').first()
   if (createSample) {
     const create = dialog.getByRole('button', { name: 'Create local database' })
-    // A restored sample can be scanning the full graph before the first result appears.
     await ready.or(create).first().waitFor({ timeout: 120000 })
     if (await create.isVisible()) await create.click()
   }
-  // The first open restores the sample into the browser's private filesystem.
   await ready.waitFor({ timeout: 120000 })
   assert.deepEqual(await dialog.locator('.tool-error').allTextContents(), [])
   if (await dialog.locator('[data-graph-explorer], .json-document').count()) await dialog.getByRole('button', { name: 'Table view', exact: true }).click()
@@ -152,7 +150,6 @@ test('WebMCP reads a published contract and runs the linked private graph', asyn
       return page.evaluate(async ([name, input]) => {
         const context = document.modelContext ?? navigator.modelContext
         const tool = (await context.getTools()).find(t => t.name === name)
-        // Chromium's original navigator API takes serialized arguments.
         return JSON.parse(await context.executeTool(tool, document.modelContext ? input : JSON.stringify(input)))
       }, [name, input])
     }
@@ -423,7 +420,6 @@ test('hybrid search loads on open, reuses the model and resolves indirect questi
     await input.fill('Which machine owns a write in a distributed installation?')
     await palette.getByRole('option').filter({ hasText: 'How a write finds its owner' }).first().waitFor()
     assert.ok(!assets.some(path => path.includes('/pagefind/')))
-    // Simulate a docs-only update. The other two entries must be reusable.
     await page.evaluate(async path => (await caches.open('reddb-docs-search-v1')).delete(path), binary('index'))
     const requests = []
     await context.route('**/search/*', route => {
@@ -531,7 +527,6 @@ test('Nano installer verifies firmware, target and readback before reporting suc
     ] }))
     await page.addInitScript(() => {
       window.events = []
-      // Keep the repeated 16 MiB downloads out of the Playwright control connection.
       const fetch = window.fetch
       window.fetch = (path, options) => {
         if (!/^\.\/1\.2\.[34]\.bin$/.test(path)) return fetch(path, options)
@@ -548,8 +543,6 @@ test('Nano installer verifies firmware, target and readback before reporting suc
     })
     await page.goto(url + 'guide/nano-esp32/')
     await page.locator('#nano-erase:enabled').waitFor()
-    // Exercise the distributed esptool bundle, including compression and progress.
-    // Replace only the operations that need the physical board.
     await page.evaluate(async md5 => {
       const { ESPLoader } = await import('./esptool.js')
       Object.assign(ESPLoader.prototype, {
@@ -606,7 +599,6 @@ test('guides and the console describe current behavior without RedDB release num
     for (const path of [...collectionArticles, '', 'guide/getting-started/', 'guide/drivers/', 'guide/queues/', 'guide/collection-models/',
       'guide/server/', 'guide/cluster/', 'guide/serverless/', 'deployment/', 'types/', 'types/overview/', 'reference/functions/', 'reference/directed-path-edges/']) {
       await page.goto(url + path)
-      // Allow loopback addresses such as 127.0.0.1 in commands.
       assert.doesNotMatch(await page.locator('body').innerText(), /(?<![\w.])v?\d+\.\d+\.\d+\b(?!\.\d)/, path)
     }
     await page.getByRole('button', { name: /Developer Console/ }).click()
@@ -807,7 +799,6 @@ test('function examples run without a database and need no download', async () =
 })
 
 test('every documented function call returns its documented result', async () => {
-  // The engine wraps numbers that JSON can't hold exactly, as in {"$decimal":"1.5"}.
   const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
     : value.$uint ?? value.$decimal ?? JSON.stringify(value)
   const failures = []
@@ -1072,7 +1063,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await finished(page)
     assert.deepEqual(await cells(page), ['GRU', 'MAD', '640', '€810.00'])
 
-    // A small non-capital airport and a Caribbean destination must work by code.
     await search.fill('USH')
     await from.selectOption('Ushuaia · AR-V')
     await finished(page)
@@ -1085,7 +1075,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await finished(page)
     assert.match(await drawer.locator('.result-summary').innerText(), /JFK/)
 
-    // An imported city remains disconnected when its local legs are deleted.
     await search.fill('OSL')
     await to.selectOption('Oslo')
     await finished(page)
@@ -1097,7 +1086,6 @@ test('Lisbon to Rome reads local flights, compares city itineraries and records 
     await drawer.getByText(/No flight route from Ushuaia · AR-V to Oslo/).waitFor()
     assert.equal(await drawer.locator('[data-table-explorer], [data-graph-explorer]').count(), 0)
 
-    // A saved fare edit must drive planning after reload, without reinstalling the sample.
     await page.evaluate(async root => {
       const engine = await import(new URL('browser/docs-engine.js', root))
       await engine.query('UPDATE flight_network EDGES SET weight = 8000 WHERE route_id = 1')
@@ -1132,7 +1120,6 @@ test('fare history fits prior quotes in Wasm and the local GET caches and refres
 
     const send = page.getByRole('button', { name: 'Send GET' })
     const advance = await controlWorkerClock(page, 'fare-db-worker.js')
-    // The first GET after a reload opens and prepares the sample database.
     const endpointResponse = () => page.waitForResponse(
       response => response.url().endsWith('/api/latest-fare'), { timeout: 120000 })
     const [miss] = await Promise.all([endpointResponse(), send.click()])
@@ -1389,7 +1376,6 @@ test('collection picker opens graph, document, key–value, table, map and time 
     assert.equal(await group('my_pairs'), 'Model · table')
     await picker.selectOption('my_kv')
     await page.getByRole('region', { name: 'Key–value visualization' }).getByText('This collection is empty.').waitFor()
-    // Hold a query against the open database after setup progress has ended.
     const resume = await page.evaluateHandle(() => {
       const post = Worker.prototype.postMessage
       let send
@@ -1655,7 +1641,6 @@ test('a missing remembered file requires confirmation, retries a failed download
     const installed = await files()
     assert.equal(installed.length, 1)
     await page.reload()
-    // Hold the previous page's file lock until the replacement page starts reconnecting.
     await page.evaluate(name => new Promise(held => {
       void navigator.locks.request('reddb-browser:' + name, () => new Promise(resolve => {
         window.releasePreviousPage = resolve
@@ -1805,7 +1790,6 @@ test('the expanded directory extends an existing flight database while preservin
   try {
     await page.goto(url + 'algorithms/#lisbon-to-rome')
     const image = await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async db => {
-      // Restore an actual pre-expansion RedDB file with a local fare and a custom airport.
       for (const sql of [
         'CREATE TABLE flight_countries (code TEXT PRIMARY KEY, name TEXT NOT NULL)',
         'CREATE TABLE flight_cities (name TEXT PRIMARY KEY, country_code TEXT NOT NULL, is_capital BOOLEAN NOT NULL)',
@@ -2395,7 +2379,6 @@ test('the native rail fills its reader column down to the console and scrolls on
     const header = await page.locator('.topbar').boundingBox()
     for (const height of [900, 360]) {
       await page.setViewportSize({ width: 1280, height })
-      // The kit switches to icons in a ResizeObserver after the viewport changes.
       await page.locator('div.rail [data-sidebar-rail-labels]').waitFor({ state: height === 360 ? 'detached' : 'attached' })
       const host = await page.locator('.rail').boundingBox()
       const nav = await rail.boundingBox()

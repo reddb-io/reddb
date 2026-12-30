@@ -1,29 +1,3 @@
-//! On-disk page format for the vector B-tree large-value path.
-//!
-//! Self-contained format module: knows nothing about pagers, MVCC, or
-//! the overflow chain. Subsequent slices wire this format into the
-//! engine; this slice lands the format itself with round-trip and v1
-//! backward-read coverage.
-//!
-//! Two changes relative to v1:
-//!
-//! 1. **`PageType::Overflow`** so deserialisation can tell overflow
-//!    pages from leaf / internal / free pages.
-//! 2. **Two leaf-cell flag bits** — `pointer` (vs inline) and
-//!    `compressed` (vs raw) — encoding the four shapes the read path
-//!    must dispatch on:
-//!      - inline + raw    → bytes-as-stored
-//!      - inline + compressed → decode then return
-//!      - pointer + raw   → follow pointer then return
-//!      - pointer + compressed → follow pointer then decode
-//!
-//! V1 cells have no flag byte. The loader infers `(inline, raw)` for
-//! every v1 cell so existing files keep reading byte-identically.
-//! New writes always emit v2.
-//!
-//! The version is exposed as a constant — callers must read it from
-//! [`FORMAT_VERSION`] / [`FORMAT_VERSION_V1`] rather than hard-coding.
-
 use std::fmt;
 
 pub use crate::file_format::{
@@ -32,37 +6,22 @@ pub use crate::file_format::{
     VECTOR_BTREE_FORMAT_VERSION_V2 as FORMAT_VERSION_V2,
 };
 
-/// Size of an encoded page header in bytes.
 pub const PAGE_HEADER_SIZE: usize = 5;
 
-/// Cell flag byte layout for v2 leaf cells. Bit 0 = pointer, bit 1 =
-/// compressed. Higher bits are reserved and must be zero on disk —
-/// the decoder rejects unknown bits so a future format extension
-/// fails loudly instead of being silently misread.
 const FLAG_POINTER: u8 = 0b0000_0001;
 const FLAG_COMPRESSED: u8 = 0b0000_0010;
 const FLAG_RESERVED_MASK: u8 = !(FLAG_POINTER | FLAG_COMPRESSED);
 
-/// Type of a vector B-tree page. The byte encoding is part of the
-/// stable on-disk contract — do not reorder existing variants.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageType {
-    /// Free page available for allocation.
     Free = 0,
-    /// Leaf page holding key-value cells.
     Leaf = 1,
-    /// Internal (interior) page holding routing keys.
     Internal = 2,
-    /// Overflow page — continuation of a spilled large value.
-    /// Added in v2 so the engine can dispatch on page type without
-    /// touching the cell payload.
     Overflow = 3,
 }
 
 impl PageType {
-    /// Decode a page-type byte. Unknown bytes are rejected so format
-    /// drift fails loudly at read time.
     pub fn from_byte(b: u8) -> Result<Self, PageFormatError> {
         match b {
             0 => Ok(PageType::Free),
@@ -72,35 +31,24 @@ impl PageType {
             other => Err(PageFormatError::UnknownPageType(other)),
         }
     }
-
-    /// Encode as the on-disk byte.
     #[inline]
     pub fn to_byte(self) -> u8 {
         self as u8
     }
 }
 
-/// Leaf-cell flag bits. Each bit is independent — the four
-/// combinations describe how the read path interprets the payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LeafCellFlags {
-    /// `true` → payload is a pointer to an overflow chain head.
-    /// `false` → payload bytes live in the cell.
     pub is_pointer: bool,
-    /// `true` → payload (or what the pointer resolves to) is
-    /// compressed and must be decoded before return.
     pub is_compressed: bool,
 }
 
 impl LeafCellFlags {
-    /// `(inline, raw)` — the v1-equivalent shape. Used as the
-    /// inferred flag for every cell read out of a v1 page.
     pub const INLINE_RAW: Self = LeafCellFlags {
         is_pointer: false,
         is_compressed: false,
     };
 
-    /// Encode the flag bits as the on-disk byte.
     pub fn to_byte(self) -> u8 {
         let mut b = 0u8;
         if self.is_pointer {
@@ -112,8 +60,6 @@ impl LeafCellFlags {
         b
     }
 
-    /// Decode a flag byte. Reserved bits must be zero — non-zero
-    /// reserved bits indicate format drift and are rejected.
     pub fn from_byte(b: u8) -> Result<Self, PageFormatError> {
         if b & FLAG_RESERVED_MASK != 0 {
             return Err(PageFormatError::UnknownCellFlags(b));
@@ -125,8 +71,6 @@ impl LeafCellFlags {
     }
 }
 
-/// Decoded page header. Encoded on disk as
-/// `[version: u16 LE, page_type: u8, cell_count: u16 LE]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader {
     pub version: u16,
@@ -135,7 +79,6 @@ pub struct PageHeader {
 }
 
 impl PageHeader {
-    /// Build a fresh header at the current format version.
     pub fn new(page_type: PageType, cell_count: u16) -> Self {
         Self {
             version: FORMAT_VERSION,
@@ -144,7 +87,6 @@ impl PageHeader {
         }
     }
 
-    /// Serialise into the first [`PAGE_HEADER_SIZE`] bytes of `out`.
     pub fn encode(&self, out: &mut [u8]) -> Result<(), PageFormatError> {
         if out.len() < PAGE_HEADER_SIZE {
             return Err(PageFormatError::ShortBuffer {
@@ -158,9 +100,6 @@ impl PageHeader {
         Ok(())
     }
 
-    /// Parse the first [`PAGE_HEADER_SIZE`] bytes of `bytes`. Versions
-    /// newer than [`FORMAT_VERSION`] are rejected — we never silently
-    /// read a format we cannot write.
     pub fn decode(bytes: &[u8]) -> Result<Self, PageFormatError> {
         if bytes.len() < PAGE_HEADER_SIZE {
             return Err(PageFormatError::ShortBuffer {
@@ -182,9 +121,6 @@ impl PageHeader {
     }
 }
 
-/// View of a decoded leaf cell. The payload slice borrows from the
-/// underlying buffer so decode is allocation-free; callers materialise
-/// (e.g. follow pointer + decompress) downstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeafCell<'a> {
     pub flags: LeafCellFlags,
@@ -192,8 +128,6 @@ pub struct LeafCell<'a> {
     pub payload: &'a [u8],
 }
 
-/// Encode a v2 leaf cell into `out`. Format:
-/// `[flags: u8, key_len: u16 LE, payload_len: u32 LE, key, payload]`.
 pub fn encode_leaf_cell_v2(
     flags: LeafCellFlags,
     key: &[u8],
@@ -221,10 +155,6 @@ pub fn encode_leaf_cell_v2(
     Ok(())
 }
 
-/// Encode a v1 leaf cell into `out`. Format:
-/// `[key_len: u16 LE, payload_len: u32 LE, key, payload]` — no flag
-/// byte. Only used by tests that build legacy fixtures; production
-/// writes always go through [`encode_leaf_cell_v2`].
 pub fn encode_leaf_cell_v1(
     key: &[u8],
     payload: &[u8],
@@ -250,14 +180,6 @@ pub fn encode_leaf_cell_v1(
     Ok(())
 }
 
-/// Decode one leaf cell from the head of `bytes`, dispatching on
-/// `version`. Returns the decoded cell and the number of bytes
-/// consumed so callers can walk a packed cell stream.
-///
-/// For [`FORMAT_VERSION_V1`] there is no flag byte; the cell is
-/// reported with [`LeafCellFlags::INLINE_RAW`] and the payload bytes
-/// are returned byte-identically — that is the v1 read-compat
-/// contract.
 pub fn decode_leaf_cell(
     version: u16,
     bytes: &[u8],
@@ -314,7 +236,6 @@ fn decode_leaf_cell_v2(bytes: &[u8]) -> Result<(LeafCell<'_>, usize), PageFormat
     ))
 }
 
-/// Errors returned by the page-format codec.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PageFormatError {
     UnknownPageType(u8),
@@ -354,9 +275,6 @@ mod tests {
 
     #[test]
     fn format_version_constant_is_v2() {
-        // The constant is the single source of truth for new writes —
-        // tests pin it so a stealth bump shows up here, not later in
-        // a corrupt-file bug report.
         assert_eq!(FORMAT_VERSION, 2);
         assert_eq!(FORMAT_VERSION_V1, 1);
         assert_eq!(FORMAT_VERSION_V2, 2);
@@ -364,8 +282,6 @@ mod tests {
 
     #[test]
     fn page_header_round_trips_overflow_type() {
-        // Acceptance #1: PageType::Overflow round-trips through page
-        // header serialisation.
         let header = PageHeader::new(PageType::Overflow, 0);
         let mut buf = [0u8; PAGE_HEADER_SIZE];
         header.encode(&mut buf).expect("encode");
@@ -449,9 +365,6 @@ mod tests {
 
     #[test]
     fn leaf_cell_flags_reject_reserved_bits() {
-        // Acceptance: unknown bits in the flag byte are not silently
-        // dropped. A future format extension setting bit 2 must blow
-        // up under v2 code rather than be misread.
         for reserved in [0b0000_0100u8, 0b1000_0000, 0xFF] {
             assert_eq!(
                 LeafCellFlags::from_byte(reserved).unwrap_err(),
@@ -462,8 +375,6 @@ mod tests {
 
     #[test]
     fn all_four_leaf_cell_shapes_round_trip() {
-        // Acceptance #2: all four flag combinations round-trip with
-        // their payload preserved byte-identically.
         let key = b"vec:42".as_slice();
         let payload = b"\xDE\xAD\xBE\xEF\x00\x01\x02\x03".as_slice();
         for flags in [
@@ -496,8 +407,6 @@ mod tests {
 
     #[test]
     fn v1_cell_reads_as_inline_raw() {
-        // Acceptance #3: v1 cells have no flag byte; the loader
-        // infers (inline, raw) and returns payload byte-identically.
         let key = b"legacy-key".as_slice();
         let payload = b"\x00\xFF\x10\x20\x30".as_slice();
         let mut buf = Vec::new();
@@ -513,9 +422,6 @@ mod tests {
 
     #[test]
     fn v1_stream_of_cells_decodes_byte_identically() {
-        // Acceptance #3 (stream form): a v1 page is a packed stream of
-        // cells; walk the whole stream and confirm every cell comes
-        // back inline+raw with original bytes.
         let cells: Vec<(&[u8], &[u8])> = vec![
             (b"k0", b"v0"),
             (b"k1", b"\x00\x01\x02"),
@@ -539,9 +445,6 @@ mod tests {
 
     #[test]
     fn freshly_created_page_writes_v2_header() {
-        // Acceptance #4 (write side): a freshly-created page header
-        // pins version = v2 even when callers don't pass a version
-        // explicitly.
         let header = PageHeader::new(PageType::Leaf, 0);
         assert_eq!(header.version, FORMAT_VERSION_V2);
         let mut buf = [0u8; PAGE_HEADER_SIZE];
@@ -551,19 +454,12 @@ mod tests {
 
     #[test]
     fn v1_page_still_reads_after_partial_rewrites_in_place() {
-        // Acceptance #4 (read side): a v1 file rewritten in-place
-        // (some original cells, some freshly-written v1 cells) keeps
-        // reading correctly. Updated cells stay v1-format because the
-        // page header still says v1 — the v1 read path doesn't care
-        // when each cell was written, only that none of them carry a
-        // flag byte.
         let originals: Vec<(Vec<u8>, Vec<u8>)> = vec![
             (b"orig-a".to_vec(), b"value-a".to_vec()),
             (b"orig-b".to_vec(), b"value-b".to_vec()),
             (b"orig-c".to_vec(), b"value-c".to_vec()),
         ];
         let mut page_bytes = Vec::new();
-        // Write a v1 page header so the page's format version is 1.
         let v1_header = PageHeader {
             version: FORMAT_VERSION_V1,
             page_type: PageType::Leaf,
@@ -572,27 +468,15 @@ mod tests {
         let mut hdr_buf = [0u8; PAGE_HEADER_SIZE];
         v1_header.encode(&mut hdr_buf).unwrap();
         page_bytes.extend_from_slice(&hdr_buf);
-
-        // Pack three v1 cells, then rewrite the middle one in-place
-        // with a new payload — still v1, no flag byte.
         let mut cell_offsets = Vec::new();
         for (k, v) in &originals {
             cell_offsets.push(page_bytes.len());
             encode_leaf_cell_v1(k, v, &mut page_bytes).unwrap();
         }
-
-        // Replace cell 1's payload in-place with one of the same length.
-        // (Same length keeps offsets stable, which is the realistic
-        // shape of an in-place rewrite — the only kind v1 supports
-        // without restructuring the page.)
-        let new_value = b"VALUE-B"; // same length as "value-b"
+        let new_value = b"VALUE-B";
         assert_eq!(new_value.len(), originals[1].1.len());
         let rewrite_start = cell_offsets[1] + 2 + 4 + originals[1].0.len();
         page_bytes[rewrite_start..rewrite_start + new_value.len()].copy_from_slice(new_value);
-
-        // Reopen: header says v1, so every cell — original or
-        // rewritten — must read as (inline, raw) with the latest
-        // bytes on disk.
         let header = PageHeader::decode(&page_bytes[..PAGE_HEADER_SIZE]).unwrap();
         assert_eq!(header.version, FORMAT_VERSION_V1);
         let mut cursor = PAGE_HEADER_SIZE;
@@ -613,8 +497,6 @@ mod tests {
 
     #[test]
     fn page_type_byte_values_are_stable() {
-        // Pin the on-disk encoding so a future reorder of the enum
-        // can't silently break v1 files. These bytes are the contract.
         assert_eq!(PageType::Free.to_byte(), 0);
         assert_eq!(PageType::Leaf.to_byte(), 1);
         assert_eq!(PageType::Internal.to_byte(), 2);
@@ -646,9 +528,6 @@ mod tests {
 
     #[test]
     fn encoded_v2_cell_has_flag_byte_then_v1_layout() {
-        // The encoded shape is the contract a future format-aware
-        // tool will rely on. Pin it: byte 0 is flags, then v1 layout
-        // follows verbatim.
         let mut v2 = Vec::new();
         encode_leaf_cell_v2(
             LeafCellFlags {

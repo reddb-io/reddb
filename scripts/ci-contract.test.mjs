@@ -1,6 +1,3 @@
-// Keep the on-demand CI context names aligned with ADR 0059.
-// Core CI runs nightly. The full cross-platform suite remains manual.
-
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,9 +10,6 @@ const MANIFEST = ".github/required-status-checks.json";
 const CI = ".github/workflows/ci.yml";
 const TESTS = ".github/workflows/tests.yml";
 
-// Job-level `name:` lines are indented exactly four spaces (jobs: 0, job-key: 2,
-// name: 4). Step names sit deeper (>=6) and the workflow name at 0, so this
-// regex isolates job display names == status-check contexts.
 function jobNames(yaml) {
   return [...yaml.matchAll(/^ {4}name: (.+)$/gm)].map((m) => m[1].trim());
 }
@@ -42,8 +36,6 @@ test("manifest is a well-formed, unique, non-empty list of context strings", () 
 });
 
 test("manifest matches the 25 required contexts recorded in ADR 0059", () => {
-  // ADR 0059 fixes the gate at 25 contexts. Locking the count makes any silent
-  // expansion/contraction of the manifest a test failure, not a surprise.
   assert.equal(required.length, 25);
 });
 
@@ -55,8 +47,6 @@ test("every required context is actually produced by ci.yml (manifest reflects r
   for (const ctx of required) {
     const fm = ctx.match(/^Feature Matrix \((.+)\)$/);
     if (fm) {
-      // ci.yml renders this context via the matrix template
-      // `Feature Matrix (${{ matrix.features.label }})`.
       assert.ok(ciNames.includes("Feature Matrix (${{ matrix.features.label }})"),
         "ci.yml lost the Feature Matrix job");
       assert.ok(featureLabels.includes(fm[1]), `unknown Feature Matrix label: ${fm[1]}`);
@@ -85,10 +75,7 @@ test("a pull request runs the tests of the night and has one check for them", ()
   const jobs = jobBlocks(read(".github/workflows/quick-checks.yml"));
   assert.match(jobs.get("test-suite"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
   const check = jobs.get("tests");
-  // A draft reports another name. Its check would count as passed for the same
-  // commit once the draft is ready, before the tests have run.
   assert.match(check, /pull_request\.draft && 'Tests \(when ready\)'\n/);
-  // Neither may a manual run without the tests count for a pull request.
   assert.match(check, /!inputs\.tests && github\.ref_name != 'changeset-release\/main' && 'Tests \(not run\)'\n {6}\|\| 'Tests' \}\}$/m);
   assert.match(check, /^ {4}if: always\(\)$/m);
   assert.match(check, /needs\.quick-checks\.outputs\.tests/);
@@ -132,12 +119,10 @@ test("CI jobs require the suite gate or an explicit standalone selection", () =>
     assert.ok(jobs.get(id).includes(condition), id);
     jobs.delete(id);
   }
-  // It has to speak up when the gate itself is red.
   assert.match(jobs.get("nightly-report"), /^    if: \$\{\{ always\(\) && github\.event_name == 'schedule' \}\}$/m);
   jobs.delete("nightly-report");
   jobs.delete("gate");
   jobs.delete("platforms");
-  // Nano can run independently of the full suite via the nano_only input.
   assert.match(jobs.get("nano"), /!inputs\.preview_platforms && \(inputs\.nano_only \|\| inputs\.full_ci\)/);
   jobs.delete("nano");
   assert.ok(jobs.size > 0);

@@ -1,14 +1,9 @@
-//! End-to-end coverage for non-recursive CTEs (#41).
-//!
-//! Verifies that `WITH x AS (...) SELECT ... FROM x` returns the same
-//! rows as the equivalent un-CTE'd query.
-
-use reddb::{RedDBOptions, RedDBRuntime};
+use crate::runtime_ext::RuntimeTestExt;
+use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn seed_users(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE users (id INT, name TEXT, status TEXT, age INT)")
-        .unwrap();
+    rt.exec("CREATE TABLE users (id INT, name TEXT, status TEXT, age INT)");
     let rows = [
         (1, "alice", "active", 30),
         (2, "bob", "inactive", 25),
@@ -17,28 +12,23 @@ fn seed_users(rt: &RedDBRuntime) {
         (5, "eve", "inactive", 35),
     ];
     for (id, name, status, age) in rows {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO users (id, name, status, age) \
              VALUES ({id}, '{name}', '{status}', {age})"
-        ))
-        .unwrap();
+        ));
     }
 }
 
 fn seed_orders(rt: &RedDBRuntime) {
-    rt.execute_query("CREATE TABLE orders (id INT, user_id INT, total INT)")
-        .unwrap();
-    rt.execute_query(
+    rt.exec("CREATE TABLE orders (id INT, user_id INT, total INT)");
+    rt.exec(
         "INSERT INTO orders (id, user_id, total) VALUES \
          (1, 1, 50), (2, 3, 200), (3, 4, 150), (4, 5, 20)",
-    )
-    .unwrap();
+    );
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -54,17 +44,13 @@ fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 
 #[test]
 fn cte_single_reference_filters_through_inlined_subquery() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    let r = rt
-        .execute_query(
-            "WITH active_users AS (SELECT id, name FROM users WHERE status = 'active') \
+    let r = rt.exec(
+        "WITH active_users AS (SELECT id, name FROM users WHERE status = 'active') \
              SELECT * FROM active_users",
-        )
-        .unwrap();
-
-    // 3 active users (alice, carol, dave)
+    );
     assert_eq!(
         r.result.records.len(),
         3,
@@ -75,19 +61,15 @@ fn cte_single_reference_filters_through_inlined_subquery() {
 
 #[test]
 fn cte_chained_definitions_resolve_in_declaration_order() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    let r = rt
-        .execute_query(
-            "WITH \
+    let r = rt.exec(
+        "WITH \
                 active AS (SELECT id, name, age FROM users WHERE status = 'active'), \
                 young_active AS (SELECT id, name FROM active WHERE age < 30) \
              SELECT * FROM young_active",
-        )
-        .unwrap();
-
-    // active = {alice (30), carol (41), dave (22)}; age<30 → dave
+    );
     assert_eq!(
         r.result.records.len(),
         1,
@@ -98,47 +80,33 @@ fn cte_chained_definitions_resolve_in_declaration_order() {
 
 #[test]
 fn cte_referenced_from_inside_join() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    rt.execute_query("CREATE TABLE roles (user_id INT, role TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE roles (user_id INT, role TEXT)");
     for (uid, role) in [(1, "admin"), (3, "admin"), (4, "viewer")] {
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO roles (user_id, role) VALUES ({uid}, '{role}')"
-        ))
-        .unwrap();
+        ));
     }
 
-    let r = rt
-        .execute_query(
-            "WITH active AS (SELECT id, name FROM users WHERE status = 'active') \
+    let r = rt.exec(
+        "WITH active AS (SELECT id, name FROM users WHERE status = 'active') \
              FROM active a JOIN ANY r ON a.id = r._entity_id \
              RETURN a.name, r._score",
-        )
-        .unwrap();
-
-    // active = {alice, carol, dave}; the JOIN ANY here is just to
-    // exercise the parser plumbing — we only assert that the CTE
-    // resolves into the join's left side and the query parses.
-    // Recordset shape varies by JOIN ANY semantics; no row count
-    // assertion past "did not error".
+    );
     let _ = r;
 }
 
 #[test]
 fn explain_renders_cte_marker_node_per_named_cte() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    let r = rt
-        .execute_query(
-            "EXPLAIN WITH active AS (SELECT id, name FROM users WHERE status = 'active') \
+    let r = rt.exec(
+        "EXPLAIN WITH active AS (SELECT id, name FROM users WHERE status = 'active') \
              SELECT * FROM active",
-        )
-        .unwrap();
-
-    // Find the synthetic CteScan row prepended by `explain_as_rows`.
+    );
     let cte_row = r
         .result
         .records
@@ -160,7 +128,7 @@ fn explain_renders_cte_marker_node_per_named_cte() {
 
 #[test]
 fn with_recursive_can_also_name_non_recursive_ctes() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
     let ids = selected_ids(
@@ -172,7 +140,7 @@ fn with_recursive_can_also_name_non_recursive_ctes() {
 
 #[test]
 fn from_subquery_applies_outer_filter_and_ordering() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
     let ids = selected_ids(
@@ -188,7 +156,7 @@ fn from_subquery_applies_outer_filter_and_ordering() {
 
 #[test]
 fn where_in_subquery_materializes_first_column_values() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
     seed_orders(&rt);
 
@@ -204,7 +172,7 @@ fn where_in_subquery_materializes_first_column_values() {
 
 #[test]
 fn cte_from_subquery_and_where_subquery_compose_in_one_statement() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
     seed_orders(&rt);
 
@@ -224,7 +192,7 @@ fn cte_from_subquery_and_where_subquery_compose_in_one_statement() {
 
 #[test]
 fn scalar_subquery_can_drive_where_comparison() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
     let ids = selected_ids(
@@ -239,19 +207,17 @@ fn scalar_subquery_can_drive_where_comparison() {
 
 #[test]
 fn scalar_subquery_in_select_list_can_reference_named_cte() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
     seed_orders(&rt);
 
-    let result = rt
-        .execute_query(
-            "WITH high_value_buyers AS (SELECT user_id FROM orders WHERE total > 100) \
+    let result = rt.exec(
+        "WITH high_value_buyers AS (SELECT user_id FROM orders WHERE total > 100) \
              SELECT id, \
                     (SELECT user_id FROM high_value_buyers WHERE user_id = 3) AS matched_user \
              FROM users \
              WHERE id = 3",
-        )
-        .unwrap();
+    );
 
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(
@@ -264,15 +230,13 @@ fn scalar_subquery_in_select_list_can_reference_named_cte() {
 
 #[test]
 fn correlated_where_subquery_returns_clear_error() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+    let rt = RedDBRuntime::in_memory().unwrap();
     seed_users(&rt);
 
-    let err = rt
-        .execute_query(
-            "SELECT id FROM users u \
+    let err = rt.exec_err(
+        "SELECT id FROM users u \
              WHERE age > (SELECT age FROM users WHERE id = u.id)",
-        )
-        .expect_err("correlated subquery should not silently execute");
+    );
     let msg = format!("{err}");
     assert!(
         msg.contains("correlated subqueries are not supported"),

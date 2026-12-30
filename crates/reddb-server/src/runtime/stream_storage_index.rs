@@ -1,14 +1,3 @@
-//! Durable paged secondary indexes and metadata storage for Durable Streams (ADR 0090).
-//!
-//! Mirrors `queue_storage_index.rs`:
-//! - Per-stream secondary B-Tree indexes (`offset`, `timestamp`, `key`) accelerate
-//!   range reads, timestamp seeks, head/tail inspection, and key compaction when
-//!   paged storage is active, with an exact fallback over `SegmentManager` scans
-//!   for in-memory / unpaged stores.
-//! - `red.stream.meta` persists consumer group definitions, monotonic committed
-//!   offsets, and producer deduplication windows inside `UnifiedStore` so all
-//!   stream state survives crashes, checkpoints, and replication.
-
 use super::execution_context::SnapshotContext;
 use super::RedDBRuntime;
 use crate::catalog::CollectionModel;
@@ -26,12 +15,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, OnceLock};
 
-/// Canonical 7-column alphabetical schema for durable stream events appended via
-/// `STREAM APPEND`, RedWire `StreamAppend`, or CDC `TARGET STREAM`.
-///
-/// Alphabetical order matches `entity_codec.rs`'s zero-allocation stack-sorted
-/// `<= 16` column fast path (zero TimSort heap allocation and zero swaps), and
-/// avoids `SegmentManager::bulk_insert`'s `named -> columnar` payload cloning.
 pub(crate) const COL_CREATED_AT: usize = 0;
 pub(crate) const COL_HEADERS: usize = 1;
 pub(crate) const COL_KEY: usize = 2;
@@ -89,8 +72,6 @@ fn is_canonical_stream_row(row: &RowData, shared_schema: Option<&[String]>) -> b
         && schema[COL_TIMESTAMP_MS] == "timestamp_ms"
 }
 
-/// Durable system collection holding stream consumer group offsets, group
-/// declarations, and producer idempotency dedup entries (ADR 0090).
 pub(crate) const STREAM_META_COLLECTION: &str = "red.stream.meta";
 
 pub(crate) const META_KIND_OFFSET: &str = "stream_offset";
@@ -185,7 +166,6 @@ fn row_u32_with_schema(
     row_u64_with_schema(row, shared_schema, field).and_then(|value| u32::try_from(value).ok())
 }
 
-/// Decoded canonical fields of one durable stream event row.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamEventRow {
     pub(crate) entity_id: EntityId,
@@ -198,7 +178,6 @@ pub(crate) struct StreamEventRow {
     pub(crate) estimated_bytes: u64,
 }
 
-/// Summary bounds of one stream partition derived from durable storage.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartitionBounds {
     pub(crate) head_offset: u64,
@@ -209,7 +188,6 @@ pub(crate) struct PartitionBounds {
     pub(crate) newest_timestamp_ms: Option<u64>,
 }
 
-/// Durable consumer-group committed offset entry from `red.stream.meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamOffsetEntry {
     pub(crate) entity_id: EntityId,
@@ -220,7 +198,6 @@ pub(crate) struct StreamOffsetEntry {
     pub(crate) updated_at_ms: u64,
 }
 
-/// Durable consumer-group declaration entry from `red.stream.meta`.
 #[derive(Debug, Clone)]
 pub(crate) struct StreamGroupEntry {
     pub(crate) entity_id: EntityId,
@@ -325,8 +302,6 @@ fn store_enabled(store: &UnifiedStore) -> bool {
     store.config().resident_memory_bytes_max.is_some() && store.pager().is_some()
 }
 
-/// Register paged secondary indexes for `red.stream.meta` and every existing
-/// `CollectionModel::Stream` collection at runtime boot.
 pub(crate) fn prepare(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let store = runtime.db().store();
     if !store_enabled(store.as_ref()) {
@@ -381,7 +356,6 @@ pub(crate) fn prepare_meta_store(store: &UnifiedStore) -> RedDBResult<()> {
     Ok(())
 }
 
-/// Ensure the durable `red.stream.meta` collection exists in `store`.
 pub(crate) fn ensure_meta_collection(store: &UnifiedStore) -> RedDBResult<()> {
     if store.get_collection(STREAM_META_COLLECTION).is_none() {
         store
@@ -394,7 +368,6 @@ pub(crate) fn ensure_meta_collection(store: &UnifiedStore) -> RedDBResult<()> {
     Ok(())
 }
 
-/// Estimate byte size of a stream event row for `MAX_BYTES` budgeting.
 pub(crate) fn estimate_value_bytes(value: &Value) -> u64 {
     match value {
         Value::Null | Value::Boolean(_) | Value::EnumValue(_) => 1,
@@ -426,16 +399,6 @@ pub(crate) fn estimate_value_bytes(value: &Value) -> u64 {
     }
 }
 
-/// Decode a `UnifiedEntity` from a stream collection into a `StreamEventRow`.
-///
-/// Passes `shared_schema` (from `SegmentManager::column_schema()`) because
-/// borrowed segment scans (`try_scan_for_each` / `for_each_entity`) store
-/// columnar SQL rows with `row.schema == None` to save memory per row.
-///
-/// Legacy rows inserted via plain SQL `INSERT` without an explicit `offset`
-/// column fall back to `entity.id.raw()` on partition `0` and assemble any
-/// non-system columns into a JSON payload object so `STREAM READ` works
-/// uniformly across both `STREAM APPEND` and SQL `INSERT`.
 pub(crate) fn decode_stream_entity(
     entity: &UnifiedEntity,
     shared_schema: Option<&[String]>,
@@ -483,8 +446,6 @@ pub(crate) fn decode_stream_entity(
     let payload = if let Some(value) = row_get_field(row, shared_schema, "payload") {
         value.clone()
     } else {
-        // Plain SQL `INSERT INTO stream (col1, col2) VALUES (...)` compatibility:
-        // project user columns into a JSON object payload.
         let mut map = crate::json::Map::new();
         let is_stream_system_field = |name: &str| {
             name.eq_ignore_ascii_case("offset")
@@ -550,15 +511,6 @@ fn visit_visible_entities(
     });
 }
 
-/// Load the highest persisted (non-aborted) offset AND a resident
-/// `offset -> EntityId` index for `(stream, partition)` on first access.
-///
-/// - On paged stores with a disk secondary index, cold checkpointed rows are
-///   read via `OFFSET_INDEX_NAME` (not loaded into RAM), while uncheckpointed
-///   resident rows populate the in-memory `offset_index` once.
-/// - On in-memory / unbacked stores, every resident row populates `offset_index`
-///   once so all subsequent range reads and live `StreamSubscribe` polls run in
-///   O(log N + batch) with zero full-segment scans.
 pub(crate) fn load_partition_tail_and_resident_index(
     store: &UnifiedStore,
     stream: &str,
@@ -613,7 +565,6 @@ pub(crate) fn load_partition_tail_and_resident_index(
                     }
                 }
             }
-            // Seed resident index from uncheckpointed resident rows once.
             manager.for_each_entity(|entity| {
                 if entity_visible(None, entity) {
                     if let Some(decoded) =
@@ -659,7 +610,6 @@ fn fetch_stream_event_by_id(
     shared_schema: Option<&[String]>,
     budget_limit: usize,
 ) -> RedDBResult<Option<StreamEventRow>> {
-    // Fast borrowed resident lookup avoids cloning `UnifiedEntity` + payload twice.
     if let Some(decoded) = manager.get_with(id, |entity| {
         if !entity_visible(snap_ctx, entity) {
             return None;
@@ -668,7 +618,6 @@ fn fetch_stream_event_by_id(
     }) {
         return Ok(decoded);
     }
-    // Evicted to paged backing: fall back to bounded cold point-get.
     if !manager.has_backing() {
         return Ok(None);
     }
@@ -681,8 +630,6 @@ fn fetch_stream_event_by_id(
     Ok(decode_stream_entity(&entity, shared_schema))
 }
 
-/// Read visible events in `(stream, partition)` with
-/// `from_offset <= offset <= max_offset`, ordered strictly by ascending `offset`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_partition_range(
     store: &UnifiedStore,
@@ -727,7 +674,6 @@ pub(crate) fn read_partition_range(
         let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX];
         let mut rows = Vec::with_capacity(limit.min(512));
         let mut seen_ids = HashSet::new();
-        // 1. Fetch up to `limit` checkpointed rows from disk-backed secondary index (O(log N + limit)).
         while rows.len() < limit {
             let Some((_, id)) = cursor.next_posting(&mut posting)? else {
                 break;
@@ -753,7 +699,6 @@ pub(crate) fn read_partition_range(
             seen_ids.insert(id);
             rows.push(event);
         }
-        // 2. Merge up to `limit` uncheckpointed resident rows via O(log N + limit) offset index.
         let mut cursor_off = from_offset;
         let mut resident_added = 0usize;
         while resident_added < limit && cursor_off <= max_offset {
@@ -808,9 +753,6 @@ pub(crate) fn read_partition_range(
         }
         return Ok(out);
     }
-
-    // Fast path for in-memory / unbacked collections: every live row is tracked
-    // in `StreamCoordinator`'s per-partition O(log N) BTreeMap offset index.
     if !manager.has_backing() {
         let mut out = Vec::with_capacity(limit.min(512));
         let mut bytes_acc = 0u64;
@@ -856,8 +798,6 @@ pub(crate) fn read_partition_range(
         }
         return Ok(out);
     }
-
-    // Defensive fallback for backed collections without secondary indexes.
     let mut rows: Vec<StreamEventRow> = Vec::new();
     visit_visible_entities(&manager, snap_ctx, |entity| {
         if let Some(event) = decode_stream_entity(entity, shared_slice) {
@@ -905,10 +845,6 @@ fn entity_with_shared_schema<'a>(
     std::borrow::Cow::Borrowed(entity)
 }
 
-/// Read visible events in `(stream, partition)` with
-/// `from_offset <= offset <= max_offset`, ordered strictly by ascending `offset`,
-/// filtering each candidate entity through `allow` (used when RLS / tenancy is
-/// active on `stream`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_partition_range_filtered(
     store: &UnifiedStore,
@@ -962,8 +898,6 @@ pub(crate) fn read_partition_range_filtered(
     Ok(out)
 }
 
-/// Find the first visible offset in `(stream, partition)` whose
-/// `timestamp_ms >= target_timestamp_ms` (Kafka `.timeindex` semantics).
 pub(crate) fn first_offset_at_or_after_timestamp(
     store: &UnifiedStore,
     snap_ctx: Option<&SnapshotContext>,
@@ -1056,8 +990,6 @@ pub(crate) fn first_offset_at_or_after_timestamp(
     Ok(best)
 }
 
-/// Compute per-partition head/tail/count/bytes/timestamp bounds across all
-/// partitions of `stream` in a single pass.
 pub(crate) fn all_partition_bounds(
     store: &UnifiedStore,
     snap_ctx: Option<&SnapshotContext>,
@@ -1067,8 +999,6 @@ pub(crate) fn all_partition_bounds(
     all_partition_bounds_filtered(store, snap_ctx, stream, partitions, |_| true)
 }
 
-/// Compute per-partition bounds across all partitions of `stream`, counting
-/// only entities admitted by `allow` (used when RLS / tenancy is active).
 pub(crate) fn all_partition_bounds_filtered(
     store: &UnifiedStore,
     snap_ctx: Option<&SnapshotContext>,
@@ -1115,7 +1045,6 @@ pub(crate) fn all_partition_bounds_filtered(
     map
 }
 
-/// Scan all visible events for a single partition ordered by ascending offset.
 pub(crate) fn scan_partition_events_ordered(
     store: &UnifiedStore,
     snap_ctx: Option<&SnapshotContext>,
@@ -1182,7 +1111,6 @@ fn meta_rows_for_stream(
                     }
                 }
             }
-            // Merge uncheckpointed resident metadata rows.
             manager.for_each_entity(|entity| {
                 if seen_ids.contains(&entity.id) || !entity_visible(None, entity) {
                     return true;
@@ -1217,7 +1145,6 @@ fn meta_rows_for_stream(
     out
 }
 
-/// Read all durable consumer group offset entries (optionally filtered to one stream).
 pub(crate) fn meta_list_offsets(
     store: &UnifiedStore,
     stream: Option<&str>,
@@ -1237,7 +1164,6 @@ pub(crate) fn meta_list_offsets(
         .collect()
 }
 
-/// Read all durable consumer group declarations (optionally filtered to one stream).
 pub(crate) fn meta_list_groups(
     store: &UnifiedStore,
     stream: Option<&str>,
@@ -1255,7 +1181,6 @@ pub(crate) fn meta_list_groups(
         .collect()
 }
 
-/// Look up one durable consumer-group offset entry.
 pub(crate) fn meta_get_offset(
     store: &UnifiedStore,
     stream: &str,
@@ -1267,7 +1192,6 @@ pub(crate) fn meta_get_offset(
         .find(|entry| entry.group == group && entry.partition == partition)
 }
 
-/// Persist (upsert) a consumer group's offset for `(stream, group, partition)`.
 pub(crate) fn meta_upsert_offset(
     store: &UnifiedStore,
     stream: &str,
@@ -1312,7 +1236,6 @@ pub(crate) fn meta_upsert_offset(
     Ok(())
 }
 
-/// Ensure a durable group declaration row exists in `red.stream.meta`.
 pub(crate) fn meta_ensure_group(
     store: &UnifiedStore,
     stream: &str,
@@ -1349,7 +1272,6 @@ pub(crate) fn meta_ensure_group(
     Ok(true)
 }
 
-/// Delete a consumer group declaration and all its per-partition offsets.
 pub(crate) fn meta_delete_group(
     store: &UnifiedStore,
     stream: &str,
@@ -1371,8 +1293,6 @@ pub(crate) fn meta_delete_group(
     Ok(removed)
 }
 
-/// Look up an active producer idempotency dedup entry for `(stream, partition, dedup_key)`.
-/// Lazily cleans expired entries belonging to the same key.
 pub(crate) fn meta_lookup_dedup(
     store: &UnifiedStore,
     stream: &str,
@@ -1398,7 +1318,6 @@ pub(crate) fn meta_lookup_dedup(
     None
 }
 
-/// Persist a producer idempotency dedup entry in `red.stream.meta`.
 pub(crate) fn meta_record_dedup(
     store: &UnifiedStore,
     stream: &str,
@@ -1439,7 +1358,6 @@ pub(crate) fn meta_record_dedup(
     Ok(())
 }
 
-/// Remove every metadata row belonging to `stream` on `DROP STREAM`.
 pub(crate) fn meta_delete_all_for_stream(store: &UnifiedStore, stream: &str) -> RedDBResult<()> {
     for kind in [META_KIND_OFFSET, META_KIND_GROUP, META_KIND_DEDUP] {
         for (id, _) in meta_rows_for_stream(store, kind, Some(stream)) {

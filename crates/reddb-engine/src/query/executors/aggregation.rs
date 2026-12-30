@@ -1,63 +1,27 @@
-//! Aggregation Framework
-//!
-//! Provides aggregation functions for query results.
-//!
-//! # Supported Functions
-//!
-//! - **COUNT**: Count rows (including COUNT(*) and COUNT DISTINCT)
-//! - **SUM**: Sum numeric values
-//! - **AVG**: Average of numeric values
-//! - **MIN**: Minimum value
-//! - **MAX**: Maximum value
-//! - **STDDEV**: Standard deviation
-//! - **VARIANCE**: Statistical variance
-//! - **PERCENTILE**: Nth percentile value
-//!
-//! # GROUP BY
-//!
-//! Aggregations can be grouped by one or more columns.
-//! HAVING clause filters groups after aggregation.
-
 use std::collections::HashMap;
 
 use super::super::engine::binding::{Binding, Value, Var};
 use super::value_compare::total_compare_values;
 
-// ============================================================================
-// Aggregator Trait
-// ============================================================================
-
-/// Trait for aggregation functions
 pub trait Aggregator: Send + Sync {
-    /// Process a single value
     fn accumulate(&mut self, value: Option<&Value>);
 
-    /// Get the final aggregated result
     fn finalize(&self) -> Value;
 
-    /// Reset for new group
     fn reset(&mut self);
 
-    /// Create a fresh copy for a new group
     fn new_instance(&self) -> Box<dyn Aggregator>;
 
-    /// Name of the aggregator
     fn name(&self) -> &'static str;
 }
 
-// ============================================================================
-// COUNT Aggregator
-// ============================================================================
-
-/// COUNT aggregator
 #[derive(Debug, Clone, Default)]
 pub struct CountAggregator {
     count: i64,
-    count_all: bool, // COUNT(*) vs COUNT(column)
+    count_all: bool,
 }
 
 impl CountAggregator {
-    /// Create COUNT(*) aggregator
     pub fn count_all() -> Self {
         Self {
             count: 0,
@@ -65,7 +29,6 @@ impl CountAggregator {
         }
     }
 
-    /// Create COUNT(column) aggregator (ignores nulls)
     pub fn count_column() -> Self {
         Self {
             count: 0,
@@ -101,11 +64,6 @@ impl Aggregator for CountAggregator {
     }
 }
 
-// ============================================================================
-// COUNT DISTINCT Aggregator
-// ============================================================================
-
-/// COUNT DISTINCT aggregator
 #[derive(Debug, Clone, Default)]
 pub struct CountDistinctAggregator {
     seen: std::collections::HashSet<String>,
@@ -145,11 +103,6 @@ impl Aggregator for CountDistinctAggregator {
     }
 }
 
-// ============================================================================
-// SUM Aggregator
-// ============================================================================
-
-/// SUM aggregator
 #[derive(Debug, Clone, Default)]
 pub struct SumAggregator {
     sum: f64,
@@ -160,9 +113,8 @@ pub struct SumAggregator {
 impl SumAggregator {
     pub fn new() -> Self {
         Self {
-            sum: 0.0,
-            has_value: false,
             all_integers: true,
+            ..Default::default()
         }
     }
 }
@@ -215,11 +167,6 @@ impl Aggregator for SumAggregator {
     }
 }
 
-// ============================================================================
-// AVG Aggregator
-// ============================================================================
-
-/// AVG aggregator
 #[derive(Debug, Clone, Default)]
 pub struct AvgAggregator {
     sum: f64,
@@ -264,11 +211,6 @@ impl Aggregator for AvgAggregator {
     }
 }
 
-// ============================================================================
-// MIN Aggregator
-// ============================================================================
-
-/// MIN aggregator
 #[derive(Debug, Clone, Default)]
 pub struct MinAggregator {
     min: Option<Value>,
@@ -314,11 +256,6 @@ impl Aggregator for MinAggregator {
     }
 }
 
-// ============================================================================
-// MAX Aggregator
-// ============================================================================
-
-/// MAX aggregator
 #[derive(Debug, Clone, Default)]
 pub struct MaxAggregator {
     max: Option<Value>,
@@ -364,11 +301,6 @@ impl Aggregator for MaxAggregator {
     }
 }
 
-// ============================================================================
-// SAMPLE Aggregator
-// ============================================================================
-
-/// SAMPLE aggregator (returns first non-null value)
 #[derive(Debug, Clone, Default)]
 pub struct SampleAggregator {
     value: Option<Value>,
@@ -409,11 +341,6 @@ impl Aggregator for SampleAggregator {
     }
 }
 
-// ============================================================================
-// GROUP_CONCAT Aggregator
-// ============================================================================
-
-/// GROUP_CONCAT aggregator
 #[derive(Debug, Clone)]
 pub struct GroupConcatAggregator {
     separator: String,
@@ -459,11 +386,6 @@ impl Aggregator for GroupConcatAggregator {
     }
 }
 
-// ============================================================================
-// STDDEV Aggregator (Population Standard Deviation)
-// ============================================================================
-
-/// Standard deviation aggregator
 #[derive(Debug, Clone, Default)]
 pub struct StdDevAggregator {
     values: Vec<f64>,
@@ -509,11 +431,6 @@ impl Aggregator for StdDevAggregator {
     }
 }
 
-// ============================================================================
-// VARIANCE Aggregator
-// ============================================================================
-
-/// Variance aggregator
 #[derive(Debug, Clone, Default)]
 pub struct VarianceAggregator {
     values: Vec<f64>,
@@ -559,15 +476,10 @@ impl Aggregator for VarianceAggregator {
     }
 }
 
-// ============================================================================
-// PERCENTILE Aggregator
-// ============================================================================
-
-/// Percentile aggregator
 #[derive(Debug, Clone)]
 pub struct PercentileAggregator {
     values: Vec<f64>,
-    percentile: f64, // 0.0 to 1.0 (e.g., 0.5 for median)
+    percentile: f64,
 }
 
 impl PercentileAggregator {
@@ -578,7 +490,6 @@ impl PercentileAggregator {
         }
     }
 
-    /// Create median aggregator (50th percentile)
     pub fn median() -> Self {
         Self::new(0.5)
     }
@@ -618,17 +529,9 @@ impl Aggregator for PercentileAggregator {
     }
 }
 
-// ============================================================================
-// GROUP BY Executor
-// ============================================================================
-
-/// Definition of an aggregation to compute
 pub struct AggregationDef {
-    /// Source variable to aggregate
     pub source_var: Var,
-    /// Result variable name
     pub result_var: Var,
-    /// Aggregator factory
     pub aggregator: Box<dyn Aggregator>,
 }
 
@@ -642,55 +545,24 @@ impl std::fmt::Debug for AggregationDef {
     }
 }
 
-/// Soft memory cap for in-process hash aggregation.
-///
-/// When the groups HashMap grows beyond this threshold, an OOM-guard
-/// warning fires. Full spill-to-disk requires changing the calling
-/// convention to a row-at-a-time streaming API (tracked separately).
 #[cfg(debug_assertions)]
-const WORK_MEM_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+const WORK_MEM_BYTES: usize = 64 * 1024 * 1024;
 
-/// Estimated heap cost per group entry in the streaming HashMap.
-///
-/// In practice each entry holds:
-///   - a String group-key (~32 B avg)
-///   - group key Var/Value pairs (~64 B)
-///   - one Box<dyn Aggregator> per agg_def (~64 B each, assume ≤4 defs → ~256 B)
-///
-/// 512 B is deliberately conservative to avoid premature eviction
-/// in the common case.
 #[cfg(debug_assertions)]
 const AVG_GROUP_ENTRY_BYTES: usize = 512;
 
-/// 1-pass streaming GROUP BY.
-///
-/// Previous implementation accumulated ALL input bindings per group
-/// (`HashMap<String, Vec<Binding>>`), then ran aggregations in a
-/// second pass. Memory cost: O(input_rows) in the groups map.
-///
-/// This version keeps only the incremental aggregation state per group
-/// — one `Box<dyn Aggregator>` per `AggregationDef`. Memory cost drops
-/// to O(distinct_groups × agg_defs), which is dramatically lower for
-/// high-cardinality inputs with few distinct groups.
 pub fn execute_group_by(
     bindings: Vec<Binding>,
     group_vars: &[Var],
     aggregations: &[AggregationDef],
 ) -> Vec<Binding> {
-    // Each entry: (snapshot of group-key values from first binding,
-    //              incremental aggregator state for each agg_def)
     let mut groups: HashMap<String, (Binding, Vec<Box<dyn Aggregator>>)> = HashMap::new();
-
-    // Reused scratch buffer for the group key. Rows falling into an existing
-    // group only borrow it for the lookup, so the key String is cloned once
-    // per *distinct* group (on insert) rather than once per row.
     let mut scratch = String::with_capacity(64);
 
     for binding in &bindings {
         scratch.clear();
         write_group_key(binding, group_vars, &mut scratch);
         if !groups.contains_key(scratch.as_str()) {
-            // New group: capture group key values once from this first binding.
             let mut key_binding = Binding::empty();
             for var in group_vars {
                 if let Some(value) = binding.get(var) {
@@ -698,7 +570,6 @@ pub fn execute_group_by(
                     key_binding = key_binding.merge(&partial).unwrap_or(key_binding);
                 }
             }
-            // Allocate one fresh aggregator instance per agg def.
             let agg_instances = aggregations
                 .iter()
                 .map(|a| a.aggregator.new_instance())
@@ -708,21 +579,12 @@ pub fn execute_group_by(
         let entry = groups
             .get_mut(scratch.as_str())
             .expect("group inserted above when absent");
-
-        // Accumulate each aggregation in a single pass over the binding.
         for (i, agg_def) in aggregations.iter().enumerate() {
             entry.1[i].accumulate(binding.get(&agg_def.source_var));
         }
 
-        // Memory guard: O(1) check, avoids estimating actual heap usage.
-        // When the number of distinct groups × avg cost exceeds WORK_MEM,
-        // we've likely exhausted the intended budget. For now we continue
-        // (the data is already in memory via the input Vec<Binding>) but
-        // emit a debug trace so operators can see when this fires.
         #[cfg(debug_assertions)]
         if groups.len() * AVG_GROUP_ENTRY_BYTES > WORK_MEM_BYTES {
-            // Only log once — on entry count crossing the threshold,
-            // not on every subsequent row.
             static WARNED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -737,8 +599,6 @@ pub fn execute_group_by(
             }
         }
     }
-
-    // Finalize: emit one output Binding per distinct group.
     let mut results = Vec::with_capacity(groups.len());
     for (_, (key_binding, agg_instances)) in groups {
         let mut result = key_binding;
@@ -752,7 +612,6 @@ pub fn execute_group_by(
     results
 }
 
-/// Execute HAVING clause (filter on aggregated results)
 pub fn execute_having<F>(bindings: Vec<Binding>, predicate: F) -> Vec<Binding>
 where
     F: Fn(&Binding) -> bool,
@@ -760,14 +619,6 @@ where
     bindings.into_iter().filter(|b| predicate(b)).collect()
 }
 
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Format a single `Value` as a String. **Cold path** — used by
-/// non-hot consumers like GROUP_CONCAT result formatting. The
-/// hot group-by key path inlines this logic into a shared buffer
-/// in [`write_group_key`] to avoid per-row allocations.
 fn value_to_string(value: &Value) -> String {
     match value {
         Value::Node(id) => format!("node:{}", id),
@@ -781,14 +632,6 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
-/// Build a group-by key for one row into a caller-provided buffer.
-///
-/// **Hot path** — called once per row in `execute_group_by`. The caller
-/// reuses a single scratch `String` across all rows (clearing it before
-/// each call), so rows landing in an existing group allocate nothing:
-/// the buffer is only cloned when a *new* group is inserted. Everything
-/// for one key is written into the shared buffer with no intermediate
-/// per-value String allocations.
 #[doc(hidden)]
 pub fn write_group_key(binding: &Binding, group_vars: &[Var], key: &mut String) {
     use std::fmt::Write;
@@ -833,11 +676,6 @@ fn value_to_number(value: &Value) -> Option<f64> {
     }
 }
 
-// ============================================================================
-// Aggregator Factory
-// ============================================================================
-
-/// Create an aggregator by name
 pub fn create_aggregator(name: &str) -> Option<Box<dyn Aggregator>> {
     match name.to_uppercase().as_str() {
         "COUNT" => Some(Box::new(CountAggregator::count_all())),
@@ -855,10 +693,6 @@ pub fn create_aggregator(name: &str) -> Option<Box<dyn Aggregator>> {
         _ => None,
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -898,7 +732,7 @@ mod tests {
         counter.accumulate(Some(&Value::Null));
         counter.accumulate(Some(&Value::Integer(2)));
 
-        assert_eq!(counter.finalize(), Value::Integer(2)); // Only non-null values
+        assert_eq!(counter.finalize(), Value::Integer(2));
     }
 
     #[test]
@@ -909,8 +743,6 @@ mod tests {
         sum.accumulate(Some(&Value::Integer(4)));
 
         assert_eq!(sum.finalize(), Value::Float(19.5));
-
-        // Above the i64 range.
         let mut sum = SumAggregator::new();
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
         sum.accumulate(Some(&Value::Integer(i64::MAX)));
@@ -989,8 +821,6 @@ mod tests {
         let results = execute_group_by(bindings, &[Var::new("dept")], &aggs);
 
         assert_eq!(results.len(), 2);
-
-        // Find Sales result
         let sales = results
             .iter()
             .find(|b| b.get(&Var::new("dept")) == Some(&Value::String("Sales".to_string())))
@@ -1006,7 +836,6 @@ mod tests {
         for v in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
             p50.accumulate(Some(&Value::Integer(v)));
         }
-        // Median of 1-9 is 5
         assert_eq!(p50.finalize(), Value::Float(5.0));
     }
 }

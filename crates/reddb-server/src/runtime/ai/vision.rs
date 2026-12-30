@@ -1,34 +1,9 @@
-//! Local computer-vision backend + image fetch (#1275, PRD #1267).
-//!
-//! Vision is the second async AI modality wired over the CDC enrichment
-//! lane (the first being embeddings, #1272). A collection that declares a
-//! `VISION (...)` policy names an *image-reference field* whose value is a
-//! URL/URI. After commit, the CDC enrichment consumer fetches the
-//! referenced image and runs the policy's vision provider, producing:
-//!
-//!   * a structured **component-detections** array
-//!     (`[{label, confidence, bbox:[x,y,w,h]}]`) written to a derived
-//!     field that RQL can filter, and
-//!   * an optional **image-embedding** vector reusing the existing vector
-//!     pipeline for image similarity search.
-//!
-//! Mirroring [`super::local_embedding`], the engine is a swappable,
-//! process-global [`LocalVisionBackend`]. The default
-//! [`DeterministicFakeVisionBackend`] derives stable detections from
-//! `SHA-256(model || image-bytes)` so the end-to-end contract (fetch →
-//! analyze → attach) can be exercised without a real model. Tests install
-//! their own mock provider via [`install_local_vision_backend`]; a real
-//! candle/onnx engine slots in the same way at server boot.
-
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use crate::crypto::sha256::Sha256;
 use crate::{RedDBError, RedDBResult};
 
-/// One structured component detection: a labelled, scored bounding box.
-/// `bbox` is `[x, y, w, h]` in image-relative units, matching the
-/// canonical output shape recorded in the issue.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisionDetection {
     pub label: String,
@@ -36,33 +11,20 @@ pub struct VisionDetection {
     pub bbox: [f32; 4],
 }
 
-/// Output of a single vision analysis pass.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VisionResult {
-    /// Structured component detections (present when detections were
-    /// requested by the policy).
     pub detections: Vec<VisionDetection>,
-    /// Image embedding (present only when the policy requested an
-    /// image-embedding output kind).
     pub embedding: Option<Vec<f32>>,
 }
 
-/// A materialised vision request handed to a backend.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VisionRequest {
-    /// Model name as written in the collection's VISION policy.
     pub model: String,
-    /// Fetched image bytes (already resolved from the row's reference).
     pub image_bytes: Vec<u8>,
-    /// Whether the policy asked for structured detections.
     pub want_detections: bool,
-    /// Whether the policy asked for an image-embedding output.
     pub want_embedding: bool,
 }
 
-/// Backend abstraction so the enrichment lane does not depend on a
-/// specific vision engine. Tests install a mock; production installs a
-/// real engine via [`install_local_vision_backend`].
 pub trait LocalVisionBackend: Send + Sync {
     fn analyze(&self, request: &VisionRequest) -> RedDBResult<VisionResult>;
 }
@@ -73,13 +35,8 @@ const LOCAL_VISION_DISABLED_MESSAGE: &str =
      runtime::ai::vision::install_local_vision_backend. Alternatively, declare a \
      vision-capable remote provider in the collection's VISION policy.";
 
-/// Width (in f32 lanes) of the deterministic fake image embedding.
 const FAKE_EMBEDDING_DIM: usize = 16;
 
-/// Deterministic, dependency-free vision backend used to prove the
-/// fetch → analyze → attach contract end-to-end. Output is a pure
-/// function of `(model, image-bytes)` — no I/O, no clocks, no RNGs — so
-/// tests get byte-identical results across runs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DeterministicFakeVisionBackend;
 
@@ -94,10 +51,6 @@ impl LocalVisionBackend for DeterministicFakeVisionBackend {
         };
 
         let detections = if request.want_detections {
-            // One detection per non-overlapping label, chosen
-            // deterministically from a small fixed vocabulary by the
-            // digest. Two distinct, stable detections so containment
-            // filters have something to match.
             const VOCAB: [&str; 4] = ["person", "car", "dog", "bicycle"];
             let pick = |byte: u8| VOCAB[(byte as usize) % VOCAB.len()].to_string();
             let conf = |byte: u8| (byte as f32) / 255.0;
@@ -166,11 +119,6 @@ fn backend_slot() -> &'static RwLock<Option<BackendSlot>> {
     SLOT.get_or_init(|| RwLock::new(None))
 }
 
-/// Install (or replace) the process-global local vision backend.
-///
-/// Production servers built with `--features local-models` call this once
-/// at boot with their real engine. Tests use it to swap in a mock vision
-/// provider. Safe to call from any thread; the most recent install wins.
 pub fn install_local_vision_backend(backend: Arc<dyn LocalVisionBackend>) {
     let mut guard = backend_slot()
         .write()
@@ -178,8 +126,6 @@ pub fn install_local_vision_backend(backend: Arc<dyn LocalVisionBackend>) {
     *guard = Some(backend);
 }
 
-/// Test-only: clear the installed backend so a subsequent call exercises
-/// the feature-disabled path again.
 #[doc(hidden)]
 pub fn clear_local_vision_backend_for_tests() {
     let mut guard = backend_slot()
@@ -196,9 +142,6 @@ fn current_backend() -> Option<BackendSlot> {
         .map(Arc::clone)
 }
 
-/// Resolve and run a local vision request end-to-end. Falls back to the
-/// deterministic fake when the `local-models` feature is on but no engine
-/// was installed; errors with a clear message when neither is available.
 pub fn analyze_local(
     model: &str,
     image_bytes: Vec<u8>,
@@ -228,16 +171,6 @@ pub fn analyze_local(
     })
 }
 
-/// Fetch the bytes of an image referenced by a row field.
-///
-/// The reference is a URL/URI (ADR 0057 stores the reference, never the
-/// bytes). Supported schemes:
-///   * `file://<path>` and bare filesystem paths — read from disk;
-///   * `http://` / `https://` — fetched via `ureq` (rustls).
-///
-/// Network/IO failures surface as [`RedDBError`] so the enrichment lane's
-/// retry-with-backoff and dead-letter machinery handles them like any
-/// other provider failure.
 pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
     let reference = reference.trim();
     if reference.is_empty() {
@@ -245,12 +178,6 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
             "vision image reference is empty".to_string(),
         ));
     }
-
-    // The reference is row data: whoever can write the image column
-    // chooses what the server fetches. Local paths are therefore off
-    // unless the operator opts in, and HTTP targets follow the same
-    // egress rule as AI providers (https off loopback, no private or
-    // link-local hosts).
     if reference.starts_with("http://") || reference.starts_with("https://") {
         crate::ai::validate_custom_provider_url(reference)?;
         return fetch_http_image(reference);
@@ -264,20 +191,14 @@ pub fn fetch_image_bytes(reference: &str) -> RedDBResult<Vec<u8>> {
     }
 
     if let Some(rest) = reference.strip_prefix("file://") {
-        // Tolerate the `file://localhost/path` authority form.
         let path = rest.strip_prefix("localhost").unwrap_or(rest);
         return read_local_image(path);
     }
-
-    // Bare filesystem path.
     read_local_image(reference)
 }
 
-/// Operator opt-in for `file://` and bare-path image references.
 const LOCAL_FILES_ENV: &str = "REDDB_AI_VISION_ALLOW_LOCAL_FILES";
 
-/// Largest image the enrichment lane will read, in bytes; override with
-/// `REDDB_AI_VISION_MAX_IMAGE_BYTES`.
 const DEFAULT_MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
 fn local_files_allowed() -> bool {
@@ -358,7 +279,7 @@ mod tests {
         if std::env::var_os(LOCAL_FILES_ENV).is_some()
             || std::env::var_os("REDDB_AI_ALLOW_PRIVATE_PROVIDERS").is_some()
         {
-            return; // an operator opt-in is active in this environment
+            return;
         }
         for reference in [
             "file:///etc/hostname",
@@ -403,8 +324,7 @@ mod tests {
         let base = VisionRequest {
             model: "m".to_string(),
             image_bytes: b"img".to_vec(),
-            want_detections: false,
-            want_embedding: false,
+            ..Default::default()
         };
         let none = DeterministicFakeVisionBackend.analyze(&base).expect("none");
         assert!(none.detections.is_empty());
@@ -422,8 +342,6 @@ mod tests {
 
     #[test]
     fn local_reads_honour_the_size_limit() {
-        // The policy gate in `fetch_image_bytes` is exercised separately;
-        // this covers the reader an operator opts into.
         let dir = std::env::temp_dir();
         let path = dir.join("reddb_vision_fetch_fixture.bin");
         std::fs::write(&path, b"\x89PNG fixture").expect("write fixture");

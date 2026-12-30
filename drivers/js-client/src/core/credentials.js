@@ -1,24 +1,3 @@
-/**
- * Per-connection credential holder.
- *
- * A routed connection opens many transports over its lifetime (endpoints,
- * replicas, independent streams, replacements after I/O errors). Each one
- * needs a bearer token, but a password login is an Argon2 verification on
- * the server — far too expensive to repeat per transport. The holder logs in
- * once, hands the same session token to every transport until it nears
- * expiry, collapses concurrent logins into one request, and refuses to log
- * in again while the server asked us to back off (HTTP 429 `Retry-After`)
- * or after a failed login (exponential backoff with full jitter). A token
- * the server rejects right after issuing it, before accepting it once,
- * gets one immediate re-login;
- * when the replacement is rejected too, further logins back off the same
- * way instead of turning every operation into a login.
- *
- * Caller-supplied tokens / API keys never trigger a login.
- *
- * Imports zero `node:` built-ins.
- */
-
 import { login } from './auth.js'
 import { RedDBError } from './errors.js'
 
@@ -30,22 +9,17 @@ const REFRESH_MARGIN_FLOOR_MS = 60_000
 const MIN_SESSION_TTL_MS = 60_000
 const BACKOFF_BASE_MS = 1_000
 const BACKOFF_CAP_MS = 30_000
-/** A token rejected younger than this counts as rejected "fresh". */
 export const FRESH_TOKEN_WINDOW_MS = 30_000
 
-/** Internal `connectDirect` option carrying the connection's credential pool. */
 export const CREDENTIALS = Symbol('reddb.credentials')
 
 const AUTH_FAILURE = new Set(['HTTP_401', 'GRPC_16', 'AUTH_REFUSED', 'UNAUTHENTICATED', 'UNAUTHORIZED'])
-/** True when the server rejected the presented credentials. */
 export const isAuthFailure = (error) => AUTH_FAILURE.has(error?.code)
 
-/** Exponential backoff with full jitter: uniform in [0, min(cap, base * 2^attempt)). */
 export function fullJitterBackoff(attempt, random = Math.random, base = BACKOFF_BASE_MS, cap = BACKOFF_CAP_MS) {
   return Math.floor(random() * Math.min(cap, base * 2 ** attempt))
 }
 
-/** A caller-supplied bearer token or API key. Never logs in, never renews. */
 export class StaticCredentials {
   constructor(token) { this.value = token }
   get renewable() { return false }
@@ -54,7 +28,6 @@ export class StaticCredentials {
   accepted() {}
 }
 
-/** Username/password exchanged for a session token, reused until near expiry. */
 export class SessionCredentials {
   constructor({ loginUrl, username, password, login: loginFn = login, now = Date.now, random = Math.random }) {
     this.loginUrl = loginUrl
@@ -73,25 +46,16 @@ export class SessionCredentials {
 
   get renewable() { return true }
 
-  /** Current session token; logs in (single-flight) only when missing or near expiry. */
   async token() {
     const current = this.current
     const now = this.now()
     if (current && !current.invalid && now < current.refreshAt) {
-      // A token that outlived the fresh window was accepted: the server and
-      // this client agree again, so the next rejection starts over.
       if (this.freshRejections && now - current.issuedAt >= FRESH_TOKEN_WINDOW_MS) this.freshRejections = 0
       return current.token
     }
     return this.acquire()
   }
 
-  /**
-   * The server rejected `stale`. Drop it and log in again — once, shared by
-   * every caller reporting the same token. A token that was already replaced
-   * returns the replacement without another login.
-   */
-  /** The server accepted `token`: it is not a fresh rejection candidate. */
   accepted(token) {
     const current = this.current
     if (current?.token !== token || current.accepted) return
@@ -105,8 +69,6 @@ export class SessionCredentials {
       current.invalid = true
       const now = this.now()
       if (!current.accepted && now - current.issuedAt < FRESH_TOKEN_WINDOW_MS) {
-        // Rejected right after the login that minted it. The first time,
-        // log in again at once; after that, back off before every login.
         this.freshRejections++
         if (this.freshRejections > 1) {
           this.blockedUntil = Math.max(
@@ -156,20 +118,13 @@ export class SessionCredentials {
     }
     const now = this.now()
     let expiresAt = Number(session.expires_at)
-    // `expires_at` is Unix milliseconds; without it, reuse until rejected.
     if (!Number.isFinite(expiresAt) || expiresAt <= 0) expiresAt = Infinity
-    // Measure the TTL against the server's clock (its `Date` header) when we
-    // have it, so a skewed client clock neither shortens nor stretches it.
     const issuedAtServer = Number.isFinite(session.serverDateMs) ? session.serverDateMs : now
-    // A skewed clock must not make a fresh token look expired.
     const ttl = Math.max(expiresAt - issuedAtServer, MIN_SESSION_TTL_MS)
     expiresAt = now + ttl
     const refreshAt = ttl === Infinity ? Infinity
       : Math.max(now + ttl / 2, expiresAt - Math.max(REFRESH_MARGIN_FLOOR_MS, ttl * 0.1))
     this.current = { token: session.token, issuedAt: now, expiresAt, refreshAt, invalid: false, accepted: false }
-    // Login failures are over. A fresh-token rejection streak is not: it
-    // only ends once a token outlives the fresh window, so the next
-    // rejection keeps growing the backoff.
     this.failures = 0
     this.blockedUntil = 0
     this.lastError = null
@@ -177,12 +132,6 @@ export class SessionCredentials {
   }
 }
 
-/**
- * All credentials of one logical connection. Password sessions are keyed by
- * login URL: by default that URL is derived from each node's own address, so
- * a node is only ever handed a token it minted. An explicit `loginUrl` makes
- * every transport share a single session.
- */
 export class CredentialPool {
   constructor(auth = {}, hooks = {}) {
     this.auth = auth
@@ -191,7 +140,6 @@ export class CredentialPool {
     this.sessions = new Map()
   }
 
-  /** @param {string | (() => string)} loginUrl derived login URL for the target. */
   session(loginUrl) {
     if (this.static) return this.static
     const { username, password } = this.auth
@@ -207,17 +155,12 @@ export class CredentialPool {
 }
 
 const bound = new WeakMap()
-/** Remember which credentials a transport authenticated with. */
 export function bindCredentials(client, credentials) {
   if (credentials && client && typeof client === 'object') bound.set(client, credentials)
   return client
 }
 export const credentialsOf = (client) => bound.get(client) ?? null
 
-/**
- * Run `open(token)`; on an auth failure renew the token once and retry.
- * Anonymous connections (`credentials == null`) get `token = null`.
- */
 export async function withSessionToken(credentials, open) {
   if (!credentials) return open(null)
   const token = await credentials.token()

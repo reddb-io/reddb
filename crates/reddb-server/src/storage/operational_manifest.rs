@@ -1,8 +1,3 @@
-//! Runtime-facing alias for the file-owned operational manifest contract.
-//!
-//! The persistent manifest format and atomic publish rules live in
-//! `reddb-file`; the server only orchestrates when to call them.
-
 pub(crate) use reddb_file::OperationalManifest;
 
 #[cfg(test)]
@@ -53,7 +48,6 @@ mod tests {
             );
             store.persist().unwrap();
         }
-        // A retired source is neither read nor repaired after import.
         let manifest_path = legacy.current_manifest_path_for_test();
         fs::write(&manifest_path, b"retired source").unwrap();
         let cold = UnifiedStore::open(&path).unwrap();

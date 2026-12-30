@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -156,10 +159,8 @@ fn put_and_delete_config_emit_allowed_events_with_hashed_payload() {
     let ledger = Arc::new(CapturingLedger::default());
     let rt = runtime_with_ledger(ledger.clone());
 
-    rt.execute_query("PUT CONFIG app_settings api_key = 'hunter2'")
-        .expect("put config");
-    rt.execute_query("DELETE CONFIG app_settings api_key")
-        .expect("delete config");
+    rt.exec("PUT CONFIG app_settings api_key = 'hunter2'");
+    rt.exec("DELETE CONFIG app_settings api_key");
 
     let events: Vec<_> = captured_config_events(&ledger)
         .into_iter()
@@ -251,9 +252,7 @@ fn config_write_validation_error_emits_error_event() {
     let ledger = Arc::new(CapturingLedger::default());
     let rt = runtime_with_ledger(ledger.clone());
 
-    let err = rt
-        .execute_query("PUT CONFIG app_settings callback = 'not-a-url' WITH TYPE url")
-        .expect_err("invalid url should fail");
+    let err = rt.exec_err("PUT CONFIG app_settings callback = 'not-a-url' WITH TYPE url");
     assert!(err.to_string().contains("CONFIG value type mismatch"));
 
     let event = last_event(&ledger);
@@ -267,14 +266,10 @@ fn config_write_validation_error_emits_error_event() {
 fn compliance_mode_rolls_back_config_write_when_allowed_event_fails() {
     let rt = compliance_runtime_with_ledger(Arc::new(FailingLedger));
 
-    let err = rt
-        .execute_query("PUT CONFIG app_settings api_key = 'hunter2'")
-        .expect_err("failing ledger aborts write");
+    let err = rt.exec_err("PUT CONFIG app_settings api_key = 'hunter2'");
     assert!(err.to_string().contains("control-event persistence failed"));
 
-    let missing = rt
-        .execute_query("GET CONFIG app_settings api_key")
-        .expect("empty config read should succeed");
+    let missing = rt.exec("GET CONFIG app_settings api_key");
     assert_eq!(
         missing.result.records[0].get("version"),
         Some(&Value::Null),

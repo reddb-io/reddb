@@ -10,7 +10,6 @@ import time
 
 import psutil
 
-
 def paired_times(before, after, cpu, *, rows=524288, pairs=24, warmups=1, reverse=False):
     """Yield adjacent warm SQL timings for two resident fixtures with 64 groups."""
     with ExitStack() as stack:
@@ -37,11 +36,9 @@ def paired_times(before, after, cpu, *, rows=524288, pairs=24, warmups=1, revers
                 if iteration > 0:
                     yield revision, iteration, ms
 
-
 def paired_small(before, after, cpu, writer):
     for revision, iteration, ms in paired_times(before, after, cpu):
         writer.writerow([revision, 64, iteration, "paired_time", ms, "", "", "", "", ""])
-
 
 def measure(binary, groups, cpu, revision, run, writer):
     with subprocess.Popen(
@@ -52,8 +49,6 @@ def measure(binary, groups, cpu, revision, run, writer):
                 raise RuntimeError("probe failed during fixture setup")
             process = psutil.Process(child.pid)
             process.cpu_affinity([cpu])
-            # Measure the cold query's working set externally. The child reports
-            # exactly when execute_query returned, before validating or dropping rows.
             baseline = process.memory_info().rss
             samples = []
             stop = threading.Event()
@@ -95,7 +90,6 @@ def measure(binary, groups, cpu, revision, run, writer):
         if child.wait():
             raise RuntimeError(f"{revision}/{groups}: probe failed")
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("before", "after", "output"):
@@ -116,13 +110,10 @@ def main():
                     measure(binary, cardinality, args.cpu, revision, run, writer)
                     out.flush()
                     print(f"{revision} groups={cardinality} run={run + 1}", flush=True)
-        # Rotation puts the control first in all three largest-cardinality
-        # pairs. Check that case once more with the candidate first.
         for revision, binary in [("after", args.after), ("before", args.before)]:
             measure(binary, 524288, args.cpu, revision, 3, writer)
             out.flush()
         paired_small(args.before, args.after, args.cpu, writer)
-
 
 if __name__ == "__main__":
     if sys.platform == "win32":

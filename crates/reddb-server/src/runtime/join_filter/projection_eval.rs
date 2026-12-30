@@ -1,4 +1,3 @@
-//! Projection-value evaluation and projection scalar helpers.
 use super::*;
 use crate::runtime::authz::privilege::semantic_cache_scope;
 
@@ -64,8 +63,6 @@ pub(in crate::runtime) fn eval_projection_value_with_db(
     }
 }
 
-/// Resolve aggregate/scalar inputs without converting a read failure into NULL
-/// or retrying an optional evaluator after admission has rejected the value.
 pub(in crate::runtime) fn try_eval_projection_value_with_db(
     db: Option<&RedDB>,
     projection: &Projection,
@@ -152,21 +149,6 @@ pub(in crate::runtime) fn try_eval_projection_value_with_db(
         .map(Option::flatten)
 }
 
-/// Handle ML_CLASSIFY / ML_PREDICT_PROBA / SEMANTIC_CACHE_* scalars.
-///
-/// Calling convention:
-/// - `ML_CLASSIFY(model_name, features)` — `features` is either a
-///   `Value::Vector(Vec<f32>)` or a `Value::Array(Vec<numeric>)`.
-///   Returns the predicted class id as `Value::Integer`, or `Null`
-///   when the model is unknown / features shape mismatch.
-/// - `ML_PREDICT_PROBA(model_name, features)` — same shapes; returns
-///   a `Value::Array(Vec<Float>)` of per-class probabilities.
-/// - `SEMANTIC_CACHE_GET(namespace, embedding)` — returns the cached
-///   response `Value::Text` if cosine similarity ≥ the cache's
-///   configured threshold; `Value::Null` otherwise. `namespace` is
-///   reserved for future per-tenant isolation; currently shared.
-/// - `SEMANTIC_CACHE_PUT(namespace, prompt, response, embedding)` —
-///   inserts. Returns `Value::Boolean(true)` on success.
 pub(in crate::runtime::join_filter) fn evaluate_ml_scalar(
     db: &RedDB,
     name: &str,
@@ -174,8 +156,8 @@ pub(in crate::runtime::join_filter) fn evaluate_ml_scalar(
     source: &UnifiedRecord,
 ) -> Option<Value> {
     match name {
-        "ML_CLASSIFY" => ml_classify(db, args, source, /*probas=*/ false),
-        "ML_PREDICT_PROBA" => ml_classify(db, args, source, /*probas=*/ true),
+        "ML_CLASSIFY" => ml_classify(db, args, source, false),
+        "ML_PREDICT_PROBA" => ml_classify(db, args, source, true),
         "SEMANTIC_CACHE_GET" => semantic_cache_get(db, args, source),
         "SEMANTIC_CACHE_PUT" => semantic_cache_put(db, args, source),
         "EMBED" => try_evaluate_embed(args, source).ok().flatten(),
@@ -183,7 +165,6 @@ pub(in crate::runtime::join_filter) fn evaluate_ml_scalar(
     }
 }
 
-/// `EMBED` in a select list, with the error of the provider.
 pub(in crate::runtime) fn try_evaluate_embed(
     args: &[Projection],
     source: &UnifiedRecord,
@@ -226,9 +207,6 @@ pub(in crate::runtime::join_filter) fn ml_classify(
     let features = resolve_feature_vector(args, 1, source)?;
 
     let version = db.ml_runtime().registry().get_active(&model_name).ok()??;
-    // Model kind is stamped into `hyperparams_json` as `{"kind":"logreg"|"nb", ...}`.
-    // Fall back to `logreg` when unset (pre-existing models only ever
-    // registered logreg).
     let kind = parse_model_kind(&version.hyperparams_json);
     let weights_json = std::str::from_utf8(&version.weights_blob).ok()?;
 
@@ -306,12 +284,7 @@ pub(in crate::runtime::join_filter) fn evaluate_projection_config_function(
         return Some(value);
     }
     if let Some(db) = db {
-        // #1743 — gate the raw `red.config` fallback on `config:read`, matching
-        // the expression-path resolver.
         if crate::runtime::impl_core::config_read_permitted(&key) {
-            // `$config.<path>` desugars to CONFIG("red.config/<path>") but SET CONFIG
-            // stores under the bare key — try the stripped key too (#1370). This is
-            // the WHERE-clause / projection legacy path (evaluate_scalar_function_with_db).
             let key_str: &str = key.as_ref();
             let bare = key_str.strip_prefix("red.config/").unwrap_or(key_str);
             if let Some(value) = super::expr_eval::lookup_latest_kv_value(db, "red.config", &key)
@@ -350,9 +323,6 @@ pub(in crate::runtime::join_filter) fn evaluate_projection_secret_ref(
     crate::runtime::impl_core::current_secret_value(&key).or(Some(Value::Null))
 }
 
-/// Resolve `$kv.*` in a projection. Unlike secrets, plain KV values are
-/// not masked — the resolver already enforces `kv:read`, and denied/absent
-/// keys fall through to NULL (#1602).
 pub(in crate::runtime::join_filter) fn evaluate_projection_kv_ref(
     args: &[Projection],
 ) -> Option<Value> {

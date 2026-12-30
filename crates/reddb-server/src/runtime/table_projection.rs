@@ -1,6 +1,3 @@
-//! Disposable SQL projections. Only the paged primary and its WAL own the rows.
-//! Every frame is an independent RDCC extent. The catalog seal binds the
-//! schema, immutable primary image, writer range, statistics and frame hashes.
 use super::*;
 use crate::physical::CollectionContract;
 use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
@@ -17,7 +14,6 @@ const GROUP_BUFFER: usize = 2 << 20;
 const MAX_FRAMES: usize = 32768;
 const MAX_FRAME_BYTES: usize = BATCH_SIZE * 20;
 const MAX_MANIFEST_BYTES: usize = 8 << 20;
-// Blocks written together. The pager's lock is held for one such group.
 const WRITE_GROUP: usize = 64;
 const WRITE_GROUP_BYTES: usize = 1 << 20;
 const VALID: u32 = u32::MAX;
@@ -33,7 +29,6 @@ pub(super) struct ProjectionFrame {
     pub nulls: usize,
     #[serde(default)]
     absolute: u64,
-    // Owned by the old directory until publication.
     #[serde(skip)]
     reused: bool,
 }
@@ -49,11 +44,8 @@ pub(super) struct Column {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Manifest {
     source: String,
-    // Legacy directories remain readable but cannot lend frames.
     #[serde(default)]
     groups: Vec<String>,
-    // Inclusive upper physical ID of each group. Old directories lack
-    // boundaries and acquire them on the next fingerprint pass.
     #[serde(default)]
     ends: Vec<u64>,
     #[serde(default)]
@@ -71,7 +63,6 @@ pub(crate) fn key(name: &str) -> String {
     format!("{KEY_PREFIX}{}", blake3::hash(name.as_bytes()).to_hex())
 }
 
-/// The pages that a stored manifest names.
 pub(crate) fn pages(record: &str) -> Vec<u32> {
     let Some(manifest) = Manifest::decode(record) else {
         return Vec::new();
@@ -153,9 +144,6 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
         && matches!(rt.vcs_is_versioned(&c.name), Ok(false))
 }
 
-/// `false` when the table has changed since its columns were saved. Needs no
-/// publication lock: a change can only turn the answer from `true` to `false`,
-/// and [`Manifest::load`] checks again under the lock.
 pub(super) fn may_be_current(
     store: &crate::storage::unified::UnifiedStore,
     name: &str,
@@ -233,8 +221,6 @@ impl ProjectionFrame {
     }
 }
 
-/// An older image can still own its frames until the next publication. Verify
-/// their physical integrity without treating the projection as current for SQL.
 pub(crate) fn verify_table_projection(
     record: &str,
     mut read: impl FnMut(PageLocation) -> Result<Vec<u8>, Box<dyn std::error::Error>>,
@@ -253,10 +239,8 @@ pub(crate) fn verify_table_projection(
     Ok(())
 }
 
-/// Blocks of new frames that have no page yet: their frame says page 0.
 #[derive(Default)]
 struct Unwritten {
-    // Column and position in that column, in the order of `blocks`.
     frames: Vec<(usize, usize)>,
     blocks: Vec<Vec<u8>>,
     bytes: usize,
@@ -273,7 +257,6 @@ impl Unwritten {
         self.blocks.len() >= WRITE_GROUP || self.bytes >= WRITE_GROUP_BYTES
     }
 
-    /// `replaced`: pages that only the old directory names.
     fn write(
         &mut self,
         pages: &mut BlockPages<'_>,
@@ -454,7 +437,6 @@ impl RedDBRuntime {
                 writers: None,
                 columns,
             };
-            // Whatever ends this pass early gives the new pages back.
             let Some(mut pages) = store.block_pages() else {
                 return;
             };
@@ -464,7 +446,6 @@ impl RedDBRuntime {
                 continue;
             };
             let _publication = store.vault_publication_lock.lock();
-            // Recheck after the scan. A racing DDL or writer wins.
             if !store
                 .get_collection(&c.name)
                 .is_some_and(|m| Arc::ptr_eq(&manager, &m))
@@ -473,7 +454,6 @@ impl RedDBRuntime {
                     .and_then(|current| source(&db, &current, &manager))
                     .as_ref()
                     != Some(&manifest.source)
-                // A competing publisher may have retired our borrowed pages.
                 || Manifest::stored(&db, &c.name).as_ref().map(|m| &m.seal)
                     != old.as_ref().map(|m| &m.seal)
                 || manager.count() != rows
@@ -495,7 +475,6 @@ impl RedDBRuntime {
                 continue;
             }
             let record = format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex());
-            // Control metadata follows the same WAL as the catalog.
             if let Err(error) = pages.publish(|| store_manifest(db.as_ref(), &c.name, record)) {
                 tracing::warn!(table = %c.name, %error, "could not store the column copy");
             }
@@ -513,10 +492,6 @@ fn store_manifest(
     Ok(())
 }
 
-// The caller holds the publication lock. A reader that pinned an old
-// directory verifies the full frame digest before decoding, even if its
-// pages have since been recycled. Never free locations based on an
-// unverified catalog entry (for instance after importing a logical backup).
 fn replaced_pages(db: &RedDB, name: &str, next: Option<&Manifest>) -> Vec<u32> {
     let Some(previous) = Manifest::stored(db, name) else {
         return Vec::new();
@@ -563,8 +538,6 @@ impl RedDB {
 }
 
 impl Manifest {
-    // Fingerprint ordered physical records before decoding. The key, record
-    // boundary and MVCC bytes all matter, even for equal-sized replacements.
     fn build(
         &mut self,
         db: &RedDB,
@@ -590,8 +563,6 @@ impl Manifest {
             };
             (base, limit, manager.backing_revision())
         };
-        // Bind both sides of the delta to their authenticated primary images
-        // and the current schema. Missing history falls back to fingerprinting.
         let changes = store
             .take_primary_changes(&contract.name)
             .and_then(|delta| {
@@ -647,8 +618,6 @@ impl Manifest {
                 digest.update(&record.id.raw().to_le_bytes());
                 digest.update(&(record.bytes.len() as u64).to_le_bytes());
                 digest.update(&record.bytes);
-                // Wide rows can exceed the scratch allowance. Stream the
-                // remainder through the ordinary builder in that case.
                 if bytes.saturating_add(record.bytes.capacity()) > GROUP_BUFFER {
                     candidate = None;
                     self.decode_pending(manager, &mut buffers, &mut pending, version, limit)?;
@@ -684,7 +653,6 @@ impl Manifest {
             return None;
         }
         if reused {
-            // A superset can only reject additional snapshots.
             if let Some((lo, hi)) = previous?.writers {
                 self.include_writer(lo);
                 self.include_writer(hi);

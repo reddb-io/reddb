@@ -1,21 +1,5 @@
-//! Explicit snapshot visibility for entity reads. Hosts retain auth, tenant,
-//! moderation and ambient statement-frame policy around these helpers.
 use std::sync::Arc;
 
-/// Snapshot + manager pair used for read-path visibility checks.
-///
-/// The manager is needed in addition to the snapshot because `aborted`
-/// state mutates after the snapshot is captured — a ROLLBACK by a
-/// committed-at-capture-time writer must still hide its tuples. Keeping
-/// the Arc around is O(pointer) and the RwLock reads on `is_aborted`
-/// are cheap (HashSet lookup under a parking_lot read guard).
-///
-/// `own_xids` (Phase 2.3.2e) lists the xids belonging to the current
-/// connection's transaction — the parent xid plus open and released
-/// savepoint sub-xids. The visibility rule promotes rows stamped with
-/// these xids to "always visible (unless aborted)" so the writer sees
-/// its own nested-savepoint writes even though their xids exceed
-/// `snapshot.xid`.
 #[derive(Clone)]
 pub struct SnapshotContext {
     pub branch: Option<Arc<BranchReadView>>,
@@ -23,21 +7,11 @@ pub struct SnapshotContext {
     pub manager: Arc<super::snapshot::SnapshotManager>,
     pub own_xids: std::collections::HashSet<super::snapshot::Xid>,
     pub requires_index_fallback: bool,
-    /// `requires_index_fallback` is set for no other reason than a real
-    /// writer hidden by `snapshot`. A reader that knows its collection can
-    /// ask whether that writer touches it
-    /// ([`SnapshotManager::snapshot_hides_real_writers_of`](super::snapshot::SnapshotManager::snapshot_hides_real_writers_of)).
     pub hidden_writers_only: bool,
     pub serializable_reader: Option<super::snapshot::Xid>,
 }
 
 impl SnapshotContext {
-    /// Whether the indexes of `collection` cannot answer for this snapshot,
-    /// because another writer can have changed them. Inside of a transaction
-    /// they can, as long as nobody else changed the collection since; the
-    /// transaction's own changes are in them.
-    ///
-    /// Serializable transactions, branches and `AS OF` never use an index.
     pub fn index_is_behind(&self, collection: &str) -> bool {
         if !self.requires_index_fallback {
             return false;
@@ -53,9 +27,6 @@ impl SnapshotContext {
             || self.writer_began_after(collection)
     }
 
-    /// Whether another writer of `collection` can have changed its indexes
-    /// since the snapshot was taken. Ask again after the last index entry was
-    /// read: a writer reports itself before it changes the first one.
     pub fn writer_began_after(&self, collection: &str) -> bool {
         if self.own_xids.is_empty() {
             self.manager
@@ -75,16 +46,12 @@ impl SnapshotContext {
     }
 }
 
-/// Each inherited epoch is frozen at its fork/merge snapshot. Only the current
-/// writer epoch follows the connection's live transaction snapshot.
 #[derive(Clone, Debug)]
 pub struct BranchReadView {
     pub writer_epoch: u64,
     pub epochs: std::collections::BTreeMap<u64, super::snapshot::Snapshot>,
 }
 
-/// Unique keys reserve pending writes in the current epoch, but ancestor
-/// epochs keep their frozen fork view. A sibling branch never reserves a key.
 pub fn entity_reserves_unique_key(
     ctx: &SnapshotContext,
     entity: &crate::storage::entity::UnifiedEntity,
@@ -151,8 +118,6 @@ pub fn entity_visibility_check(
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
 }
 
-/// Record an admitted table-row read after the host has applied visibility and
-/// policy gates. SSI keys use logical identity, shared by all physical versions.
 pub fn record_serializable_read(
     ctx: &SnapshotContext,
     entity: &crate::storage::entity::UnifiedEntity,
@@ -170,29 +135,19 @@ pub fn record_serializable_read(
         .record_serializable_read(reader, entity.kind.collection(), entity.logical_id());
 }
 
-/// Apply captured MVCC visibility, including own/aborted savepoint writers.
-/// This predicate supplies no authorization, tenant or moderation policy.
 #[inline]
 pub fn visibility_check(ctx: &SnapshotContext, xmin: u64, xmax: u64) -> bool {
-    // Writer aborted → tuple never existed from any future reader's view.
-    // Checked *before* the own-xids fast path so an aborted own-sub-xid
-    // (rolled-back savepoint) stays hidden from the parent.
     if xmin != 0 && ctx.manager.is_aborted(xmin) {
         return false;
     }
-    // Deleter aborted → treat xmax as unset; fall back to xmin-only check.
     let effective_xmax = if xmax != 0 && ctx.manager.is_aborted(xmax) {
         0
     } else {
         xmax
     };
-    // Phase 2.3.2e: own-tx writes are always visible to the connection
-    // that stamped them, even when xmin/xmax exceed `snapshot.xid` (as
-    // happens for sub-xids allocated by SAVEPOINT after BEGIN).
     let own_xmin = xmin != 0 && ctx.own_xids.contains(&xmin);
     let own_xmax = effective_xmax != 0 && ctx.own_xids.contains(&effective_xmax);
     if own_xmax {
-        // This connection deleted the row via this xid — hide it from self.
         return false;
     }
     if own_xmin {
@@ -201,8 +156,6 @@ pub fn visibility_check(ctx: &SnapshotContext, xmin: u64, xmax: u64) -> bool {
     ctx.snapshot.sees(xmin, effective_xmax)
 }
 
-/// Candidate access for the canonical table-row version selector. The store
-/// supplies only physical versions of the requested collection/logical identity.
 pub trait TableRowVersionStore {
     fn table_row_versions_by_logical_id(
         &self,
@@ -217,9 +170,6 @@ pub trait TableRowVersionStore {
     ) -> Option<crate::storage::entity::UnifiedEntity>;
 }
 
-/// Select the newest visible physical version, or use the current-row lookup
-/// when the host has no snapshot requiring history. The host's predicate retains
-/// table-kind, authorization and moderation gates before materialization.
 pub fn resolve_logical_id(
     store: &impl TableRowVersionStore,
     collection: &str,
@@ -239,8 +189,6 @@ pub fn resolve_logical_id(
         .filter(|entity| visible(entity))
 }
 
-/// Fallible version access streams candidates instead of retaining a history Vec.
-/// Hosts supply only versions of the requested collection/logical identity.
 pub trait FallibleTableRowVersionStore {
     type Error;
 
@@ -257,9 +205,6 @@ pub trait FallibleTableRowVersionStore {
         visit: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
     ) -> Result<(), Self::Error>;
 
-    /// The live head of `logical_id`'s version chain (`xmax == 0`), when the
-    /// host can name it without walking the collection and no other version
-    /// can be visible alongside it. `None` always falls back to the walk.
     fn try_live_table_row_head(
         &self,
         _collection: &str,
@@ -269,7 +214,6 @@ pub trait FallibleTableRowVersionStore {
     }
 }
 
-/// Retain one selected version; a later read failure invalidates the selection.
 pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
     store: &S,
     collection: &str,
@@ -282,9 +226,6 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
             .try_get_table_row_by_logical_id(collection, logical_id)
             .map(|entity| entity.filter(|entity| visible(entity)));
     }
-    // Every earlier version was closed by a transaction that committed no
-    // later than the head's writer, so a reader that sees the head sees no
-    // other version of the row: the walk below would select the same entity.
     if let Some(head) = store.try_live_table_row_head(collection, logical_id)? {
         if visible(&head) {
             return Ok(Some(head));

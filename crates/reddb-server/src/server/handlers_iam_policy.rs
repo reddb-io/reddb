@@ -1,5 +1,3 @@
-//! IAM policy admin HTTP endpoints.
-
 use super::*;
 use crate::auth::account_changes::AccountChange;
 use std::collections::BTreeMap;
@@ -9,11 +7,8 @@ struct IamPolicyCaller {
     role: crate::auth::Role,
 }
 
-/// The name in the audit log for changes with the token of `RED_ADMIN_TOKEN`.
 const ADMIN_TOKEN_ACTOR: &str = "system:admin_token";
 
-/// Whether the request has the operator's token. Never without a configured
-/// token: then these routes ask for a user with the role `admin`.
 fn has_admin_token(headers: &BTreeMap<String, String>) -> bool {
     super::routing::read_admin_token().is_some() && super::routing::admin_token_ok(headers)
 }
@@ -61,7 +56,6 @@ impl RedDBServer {
             .record(action, &actor, target, outcome, JsonValue::Null);
     }
 
-    /// Who joins or leaves a group: the check of `ALTER USER … ADD GROUP`.
     fn authorize_group_change(
         &self,
         headers: &BTreeMap<String, String>,
@@ -113,7 +107,6 @@ impl RedDBServer {
         }
     }
 
-    /// `PUT /admin/policies/:id` — install or replace an IAM policy.
     pub(crate) fn handle_iam_policy_put(
         &self,
         headers: &BTreeMap<String, String>,
@@ -147,7 +140,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(obj))
     }
 
-    /// `GET /admin/policies/:id` — fetch a single policy as JSON.
     pub(crate) fn handle_iam_policy_get(&self, id: &str) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
@@ -164,7 +156,6 @@ impl RedDBServer {
         }
     }
 
-    /// `GET /admin/policies` — list policies (id-sorted summary).
     pub(crate) fn handle_iam_policy_list(&self) -> HttpResponse {
         let Some(store) = self.auth_store.as_ref() else {
             return json_error(503, "auth store not configured");
@@ -196,9 +187,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(envelope))
     }
 
-    /// `GET /admin/policies/actions` — list every recognised policy
-    /// action verb. Issue #709: HTTP introspection mirror of the
-    /// `red.policy.actions` SQL virtual table.
     pub(crate) fn handle_iam_policy_actions(&self) -> HttpResponse {
         use crate::auth::action_catalog::{LifecycleState, ACTIONS};
 
@@ -247,14 +235,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(envelope))
     }
 
-    /// `POST /admin/policies/lint` — lint a policy document supplied
-    /// in the request body. Returns an envelope `{count, diagnostics:
-    /// [...]}` mirroring the SQL `LINT POLICY` result set. Issue #710.
-    ///
-    /// The body is treated as the policy JSON itself (not an envelope
-    /// containing a policy under some key) so the surface composes
-    /// with `PUT /admin/policies/:id` — operators can lint exactly the
-    /// document they're about to install.
     pub(crate) fn handle_iam_policy_lint(&self, body: Vec<u8>) -> HttpResponse {
         let Ok(text) = std::str::from_utf8(&body) else {
             return json_error(400, "body must be utf-8 JSON");
@@ -267,10 +247,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(envelope))
     }
 
-    /// `POST /admin/policies/migrate-mode` — body
-    /// `{ "target": "policy_only", "dry_run": true | false }`. Runs the
-    /// same pre-flight delta simulator as the SQL `MIGRATE POLICY MODE`
-    /// command and mirrors its outcomes exactly. Issue #714.
     pub(crate) fn handle_iam_policy_migrate_mode(
         &self,
         headers: &BTreeMap<String, String>,
@@ -303,7 +279,6 @@ impl RedDBServer {
             .get("dry_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // As in SQL.
         let action = if dry_run {
             "policy:simulate"
         } else {
@@ -383,8 +358,6 @@ impl RedDBServer {
         envelope.insert("delta".to_string(), JsonValue::Array(items));
 
         if !dry_run && !deltas.is_empty() {
-            // Refuse: 409 Conflict carries the delta so the client
-            // can decide whether to attach allow policies and retry.
             return json_response(409, JsonValue::Object(envelope));
         }
         let response = json_response(200, JsonValue::Object(envelope));
@@ -398,7 +371,6 @@ impl RedDBServer {
         self.warn_unsaved_accounts(response)
     }
 
-    /// `DELETE /admin/policies/:id` — drop a policy.
     pub(crate) fn handle_iam_policy_delete(
         &self,
         headers: &BTreeMap<String, String>,
@@ -428,8 +400,6 @@ impl RedDBServer {
         }
     }
 
-    /// `PUT /admin/users/:user/policies/:policy_id`. `:user` may
-    /// optionally be tenant-qualified as `tenant.username`.
     pub(crate) fn handle_iam_attach_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -464,7 +434,6 @@ impl RedDBServer {
         }
     }
 
-    /// `DELETE /admin/users/:user/policies/:policy_id`.
     pub(crate) fn handle_iam_detach_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -502,7 +471,6 @@ impl RedDBServer {
         }
     }
 
-    /// `PUT /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_add_user_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -535,7 +503,6 @@ impl RedDBServer {
         }
     }
 
-    /// `DELETE /admin/users/:user/groups/:group`.
     pub(crate) fn handle_iam_remove_user_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -571,7 +538,6 @@ impl RedDBServer {
         }
     }
 
-    /// `PUT /admin/groups/:group/policies/:policy_id`.
     pub(crate) fn handle_iam_attach_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -605,7 +571,6 @@ impl RedDBServer {
         }
     }
 
-    /// `DELETE /admin/groups/:group/policies/:policy_id`.
     pub(crate) fn handle_iam_detach_group(
         &self,
         headers: &BTreeMap<String, String>,
@@ -642,7 +607,6 @@ impl RedDBServer {
         }
     }
 
-    /// `GET /admin/users/:user/effective-permissions[?resource=kind:name]`.
     pub(crate) fn handle_iam_effective_permissions(
         &self,
         user: &str,
@@ -653,11 +617,6 @@ impl RedDBServer {
         };
         let uid = decode_user_arg(user);
         let pols = store.effective_policies(&uid);
-
-        // Build a JSON array of policy summaries scoped to the user.
-        // The optional `resource` query string parameter is parsed but
-        // currently only echoed back — fine-grained matching falls
-        // through to `simulate`.
         let resource_echo = query.get("resource").cloned();
         let items: Vec<JsonValue> = pols
             .iter()
@@ -681,8 +640,6 @@ impl RedDBServer {
         json_response(200, JsonValue::Object(envelope))
     }
 
-    /// `POST /admin/policies/simulate` —
-    /// body: `{principal, action, resource: {kind, name, tenant?}, ctx?}`.
     pub(crate) fn handle_iam_simulate(
         &self,
         headers: &BTreeMap<String, String>,
@@ -819,8 +776,6 @@ impl RedDBServer {
 }
 
 fn decode_user_arg(raw: &str) -> crate::auth::UserId {
-    // Accepts `username` (platform tenant), `tenant.username` or
-    // `tenant/username` to align with the SQL path / display form.
     if let Some((tenant, name)) = raw.split_once('/') {
         return crate::auth::UserId::scoped(tenant.to_string(), name.to_string());
     }

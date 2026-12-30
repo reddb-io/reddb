@@ -1,13 +1,10 @@
 use super::super::RedDBRuntime;
 use reddb_types::Value;
 
-/// The documents sort 1, 3, 2 by `deep.n` and 3, 1, 2 by a field `n` beside it.
 fn runtime(beside: bool) -> RedDBRuntime {
     let runtime = RedDBRuntime::in_memory().expect("runtime");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        runtime.exec(sql);
     };
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE cells (id INTEGER, n INTEGER, info JSON)");
@@ -33,9 +30,7 @@ fn runtime(beside: bool) -> RedDBRuntime {
 }
 
 fn numbers(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
-    let found = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let found = runtime.exec(sql);
     let number = |value: Option<&Value>| match value {
         Some(Value::Integer(n) | Value::BigInt(n)) => *n,
         Some(Value::UnsignedInteger(n)) => *n as i64,
@@ -108,7 +103,6 @@ fn a_delete_takes_the_first_row_of_such_a_sort() {
     }
 }
 
-/// Every document has a field `a` too.
 #[test]
 fn a_calculation_reads_the_table_and_not_a_field_of_its_name() {
     let runtime = runtime(false);
@@ -134,7 +128,6 @@ fn a_calculation_reads_the_table_and_not_a_field_of_its_name() {
     ] {
         assert_eq!(numbers(&runtime, sql, "x"), expected, "{sql}");
     }
-    // The column keeps the name that the statement gives it.
     for (sql, plain) in [
         (
             "SELECT ABS(a.id) FROM docs a",

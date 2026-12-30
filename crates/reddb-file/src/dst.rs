@@ -1,23 +1,3 @@
-//! Deterministic simulation context for DST fault decisions.
-//!
-//! `buggify!()` is intentionally debug-only. Release builds compile the macro
-//! to `false`, so production crash hooks keep their legacy env-var behavior.
-//!
-//! # Named fault classes (ADR 0074 §1)
-//!
-//! Beyond the crash/delay boundaries `buggify!` guards, the context owns the
-//! vocabulary for the four modeled storage fault classes — [`FaultClass`]. Each
-//! is individually addressable by name with its own probability (ppm), is **off
-//! by default** (`0` ppm), and is release-inert exactly like `buggify!`: the
-//! [`buggify_fault!`] macro compiles to `None` outside `debug_assertions`.
-//!
-//! A fired knob yields a [`FaultDecision`] whose parameters are drawn from the
-//! same seeded stream as every other simulation decision, so a seed reproduces
-//! the whole fault schedule byte for byte. Every applied injection is appended
-//! to the campaign's **fault log** ([`FaultRecord`]) with class, target file,
-//! offset and length, so an oracle can compute which durable objects a campaign
-//! actually touched.
-
 use crate::clock::{Clock, SimClock};
 use std::cell::RefCell;
 use std::fmt;
@@ -26,32 +6,23 @@ use std::rc::Rc;
 const DEFAULT_BUGGIFY_PPM: u64 = 10_000;
 const PPM_DENOMINATOR: u64 = 1_000_000;
 
-/// The simulated sector size a torn write is cut at.
 pub const SECTOR_BYTES: u64 = 512;
 
-/// The `env` label the fault-class knobs record under in the buggify trace.
 pub const FAULT_ENV: &str = "REDDB_DST_FAULT";
 
 thread_local! {
     static ACTIVE: RefCell<Option<Rc<RefCell<ActiveSimulation>>>> = const { RefCell::new(None) };
 }
 
-/// The four modeled storage fault classes (ADR 0074 §1). Crash-at-any-point is
-/// modeled separately by the existing `buggify!` crash boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FaultClass {
-    /// A write persists only a prefix of its buffer, cut at a sector boundary.
     TornWrite,
-    /// A write persists the correct bytes at a wrong offset, reporting success.
     MisdirectedWrite,
-    /// Stored bytes acquire a flipped bit between the write and a later read.
     BitRot,
-    /// The write (or its fsync effect) is dropped entirely; success is reported.
     LostWrite,
 }
 
 impl FaultClass {
-    /// Every class, in a stable order (the order knobs are rolled in).
     pub const ALL: [Self; 4] = [
         Self::TornWrite,
         Self::MisdirectedWrite,
@@ -59,7 +30,6 @@ impl FaultClass {
         Self::LostWrite,
     ];
 
-    /// The stable, machine-readable name a campaign selects the knob by.
     pub const fn name(self) -> &'static str {
         match self {
             Self::TornWrite => "torn_write",
@@ -69,7 +39,6 @@ impl FaultClass {
         }
     }
 
-    /// Parse a class from its [`name`](Self::name).
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|class| class.name() == name)
     }
@@ -90,21 +59,15 @@ impl fmt::Display for FaultClass {
     }
 }
 
-/// A fired knob's deterministic parameters — what the backend must actually do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultDecision {
-    /// Persist only `persisted` bytes of the buffer, then report the full length.
     TornWrite { persisted: u64 },
-    /// Persist the whole buffer at `actual_offset` instead of the requested one.
     MisdirectedWrite { actual_offset: u64 },
-    /// Flip bit `bit` of the byte at absolute `byte_offset` when it is read back.
     BitRot { byte_offset: u64, bit: u8 },
-    /// Persist nothing; report success.
     LostWrite,
 }
 
 impl FaultDecision {
-    /// The class this decision belongs to.
     pub const fn class(self) -> FaultClass {
         match self {
             Self::TornWrite { .. } => FaultClass::TornWrite,
@@ -115,8 +78,6 @@ impl FaultDecision {
     }
 }
 
-/// One applied injection, as an oracle consumes it: which class hit which file,
-/// at which offset, over how many bytes, with the class-specific parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FaultRecord {
     pub class: FaultClass,
@@ -127,7 +88,6 @@ pub struct FaultRecord {
 }
 
 impl FaultRecord {
-    /// Build a record for a decision applied to `file` over `[offset, offset + length)`.
     pub fn new(file: impl Into<String>, offset: u64, length: u64, decision: FaultDecision) -> Self {
         Self {
             class: decision.class(),
@@ -139,7 +99,6 @@ impl FaultRecord {
     }
 }
 
-/// One `key=value` line per injection: the machine-readable fault-log form.
 impl fmt::Display for FaultRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -165,8 +124,6 @@ pub struct SimulationContext {
     seed: u64,
     clock_start_ms: u64,
     buggify_ppm: u64,
-    /// Per-class probability in parts-per-million, indexed by [`FaultClass::index`].
-    /// All zero: every named fault class is off unless a campaign asks for it.
     fault_ppm: [u64; 4],
 }
 
@@ -186,15 +143,12 @@ impl SimulationContext {
             ..Self::new(seed)
         }
     }
-
-    /// Arm one named fault class at `ppm`. `0` leaves it off (the default).
     #[must_use]
     pub fn with_fault_class(mut self, class: FaultClass, ppm: u64) -> Self {
         self.fault_ppm[class.index()] = ppm.min(PPM_DENOMINATOR);
         self
     }
 
-    /// The probability currently armed for `class`.
     pub fn fault_ppm(&self, class: FaultClass) -> u64 {
         self.fault_ppm[class.index()]
     }
@@ -216,12 +170,10 @@ impl SimulationGuard {
         self.active.borrow().trace.clone()
     }
 
-    /// Every injection applied under this context, in order.
     pub fn fault_log(&self) -> Vec<FaultRecord> {
         self.active.borrow().fault_log.clone()
     }
 
-    /// The fault log as newline-terminated `key=value` lines.
     pub fn fault_log_lines(&self) -> String {
         self.fault_log()
             .iter()
@@ -255,7 +207,7 @@ impl ActiveSimulation {
         trace.extend_from_slice(format!("seed={}\n", context.seed).as_bytes());
         Self {
             clock: SimClock::from_seed(context.clock_start_ms),
-            rng: SplitMix64::new(context.seed ^ 0x4255_4747_4946_595F), // "BUGGIFY_"
+            rng: SplitMix64::new(context.seed ^ 0x4255_4747_4946_595F),
             buggify_ppm: context.buggify_ppm,
             fault_ppm: context.fault_ppm,
             tick: 0,
@@ -312,22 +264,11 @@ pub fn is_active() -> bool {
     ACTIVE.with(|slot| slot.borrow().is_some())
 }
 
-/// Roll the seeded coin for one named fault class over `[offset, offset + length)`.
-///
-/// Returns `None` when no simulation is installed, when the class is not armed
-/// (`0` ppm — the default), or when the coin simply did not fire. A fired knob
-/// consumes further draws from the same stream to derive its parameters, so the
-/// whole schedule is a pure function of the seed and the armed probabilities.
-///
-/// This only *decides*; the backend that applies the fault calls
-/// [`record_fault`] with the target file so the log names a durable object.
 pub fn roll_fault(class: FaultClass, offset: u64, length: u64) -> Option<FaultDecision> {
     ACTIVE.with(|slot| {
         let active = slot.borrow().clone()?;
         let mut active = active.borrow_mut();
         let ppm = active.fault_ppm[class.index()];
-        // An unarmed class draws nothing: "off by default" must not perturb the
-        // stream a campaign without it would have seen.
         if ppm == 0 || !active.boundary(FAULT_ENV, class.name(), ppm) {
             return None;
         }
@@ -336,8 +277,6 @@ pub fn roll_fault(class: FaultClass, offset: u64, length: u64) -> Option<FaultDe
     })
 }
 
-/// Append an applied injection to the active campaign's fault log. A no-op when
-/// no simulation is installed.
 pub fn record_fault(record: FaultRecord) {
     ACTIVE.with(|slot| {
         if let Some(active) = slot.borrow().clone() {
@@ -346,16 +285,6 @@ pub fn record_fault(record: FaultRecord) {
     });
 }
 
-/// Derive a fired knob's parameters from `next`, the campaign's seeded stream.
-///
-/// Pure and stream-driven so both the simulation context and an out-of-context
-/// backend (a `SimVfs` rolling its own coins) produce the same fault shapes.
-///
-/// A [`FaultClass::TornWrite`] is cut at the first simulated sector boundary the
-/// write crosses, choosing uniformly among them. A write that never crosses one
-/// — the common case for small WAL frames — is cut at a byte prefix instead,
-/// modeling sub-sector tearing; the cut is always a strict prefix, so a fired
-/// knob always loses bytes.
 pub fn derive_fault(
     class: FaultClass,
     offset: u64,
@@ -385,8 +314,6 @@ pub fn derive_fault(
     }
 }
 
-/// How many bytes of a torn write reach the platter: a sector-aligned cut when
-/// the write crosses a sector boundary, otherwise a strict byte prefix.
 fn torn_prefix(offset: u64, length: u64, next: &mut dyn FnMut() -> u64) -> u64 {
     if length == 0 {
         return 0;
@@ -394,7 +321,6 @@ fn torn_prefix(offset: u64, length: u64, next: &mut dyn FnMut() -> u64) -> u64 {
     let end = offset + length;
     let first_boundary = (offset / SECTOR_BYTES + 1) * SECTOR_BYTES;
     if first_boundary >= end {
-        // Entirely inside one sector: tear at a strict byte prefix (0..length-1).
         return next() % length;
     }
     let boundaries = (end - 1 - first_boundary) / SECTOR_BYTES + 1;
@@ -444,10 +370,6 @@ macro_rules! buggify {
     }};
 }
 
-/// Roll one named fault class, release-inert like [`buggify!`].
-///
-/// Debug builds consult the installed simulation context; release builds
-/// compile to `None`, so no production write path can ever be perturbed.
 #[macro_export]
 macro_rules! buggify_fault {
     ($class:expr, $offset:expr, $length:expr) => {{
@@ -516,7 +438,6 @@ mod tests {
             assert_eq!(crate::buggify_fault!(class, 0, 64), None);
         }
         assert!(guard.fault_log().is_empty());
-        // An unarmed class draws nothing, so it cannot perturb the seed stream.
         assert!(!String::from_utf8(guard.trace())
             .unwrap()
             .contains("env=REDDB_DST_FAULT"));
@@ -550,7 +471,6 @@ mod tests {
         let guard = SimulationContext::new(5)
             .with_fault_class(FaultClass::TornWrite, 1_000_000)
             .install();
-        // Spans sectors 0..=2, so the cut must land on 512 or 1024.
         let offset = 8;
         let Some(FaultDecision::TornWrite { persisted }) =
             crate::buggify_fault!(FaultClass::TornWrite, offset, 1_200)
@@ -570,7 +490,6 @@ mod tests {
         let _guard = SimulationContext::new(6)
             .with_fault_class(FaultClass::TornWrite, 1_000_000)
             .install();
-        // A 48-byte WAL frame never crosses a sector: sub-sector tearing.
         let Some(FaultDecision::TornWrite { persisted }) =
             crate::buggify_fault!(FaultClass::TornWrite, 64, 48)
         else {
@@ -692,10 +611,6 @@ mod tests {
         }
     }
 
-    /// The `buggify_fault!` posture matches `buggify!`: debug builds consult the
-    /// installed context, release builds compile the call away to `None`, so no
-    /// production write path can be perturbed. Written to hold under both
-    /// profiles, which also type-checks the release arm of the macro.
     #[test]
     fn the_fault_macro_is_release_inert() {
         let _guard = SimulationContext::new(3)

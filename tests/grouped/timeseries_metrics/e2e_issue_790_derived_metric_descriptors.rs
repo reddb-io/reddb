@@ -1,45 +1,10 @@
-//! Issue #790 — Store derived metric descriptors over collections without
-//! executing them.
-//!
-//! A *derived* metric descriptor names the inputs a future execution layer
-//! would consume: an analytics source profile, a free-form query
-//! expression, an evaluation window, and an optional time-field override.
-//! v0 persists the metadata only — there is no engine that turns these
-//! into a value yet. This suite pins:
-//!
-//! * KPI-style derived descriptors (source + query + window) persist and
-//!   survive a checkpoint/reopen cycle;
-//! * SLI-style derived descriptors (with TIME_FIELD override) persist the
-//!   same way;
-//! * `READ METRIC <path>` (attempting to read the *output*) returns a
-//!   structured "not yet implemented" response that names both the path
-//!   and the v0 boundary, so callers can tell it apart from a missing
-//!   descriptor;
-//! * The descriptor itself is reachable through `red.analytics.metrics`
-//!   even when the output read is unsupported.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
-}
 
 fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     match row.get(field) {
@@ -136,8 +101,6 @@ fn sli_derived_descriptor_persists_time_field_override() {
 
 #[test]
 fn raw_descriptor_leaves_derived_columns_null() {
-    // Raw (non-derived) descriptors must still surface NULL for the new
-    // derived-only columns; the catalog shape is uniform across roles.
     let rt = runtime();
     exec(
         &rt,
@@ -170,9 +133,6 @@ fn read_metric_output_returns_not_yet_implemented() {
          QUERY 'count_distinct(user_id)' \
          WINDOW 1 DAY",
     );
-
-    // Descriptor itself is reachable — the error path is for the value
-    // read, not the descriptor read.
     let descriptor = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -181,8 +141,7 @@ fn read_metric_output_returns_not_yet_implemented() {
     assert_eq!(descriptor.result.records.len(), 1);
 
     let err = rt
-        .execute_query("READ METRIC product.daily_active_users")
-        .expect_err("READ METRIC must fail in Analytics v0")
+        .exec_err("READ METRIC product.daily_active_users")
         .to_string();
     assert!(
         err.contains("not yet implemented"),
@@ -200,14 +159,8 @@ fn read_metric_output_returns_not_yet_implemented() {
 
 #[test]
 fn read_metric_output_unsupported_even_for_unknown_path() {
-    // The v0 boundary fires before existence is consulted; we do not want
-    // callers to use the error wording as a "does this exist?" oracle for
-    // an unimplemented surface. Any READ METRIC reaches the same wall.
     let rt = runtime();
-    let err = rt
-        .execute_query("READ METRIC infra.never.declared")
-        .expect_err("READ METRIC must fail regardless of descriptor existence")
-        .to_string();
+    let err = rt.exec_err("READ METRIC infra.never.declared").to_string();
     assert!(
         err.contains("not yet implemented"),
         "expected 'not yet implemented' wording, got {err}"
@@ -218,14 +171,13 @@ fn read_metric_output_unsupported_even_for_unknown_path() {
 fn derived_descriptor_rejects_empty_query_string() {
     let rt = runtime();
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE METRIC product.dau \
              TYPE gauge ROLE kpi \
              SOURCE product_events \
              QUERY '' \
              WINDOW 1 DAY",
         )
-        .expect_err("empty QUERY should fail")
         .to_string();
     assert!(
         err.contains("QUERY"),

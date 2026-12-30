@@ -1,6 +1,3 @@
-//! A queue command waits for the disk without the lock of the store, so other
-//! writes go on (B-855). Nobody may hear of a change that is not on disk.
-
 use super::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::api::DurabilityMode;
 use crate::{RedDBOptions, RedDBRuntime};
@@ -19,8 +16,6 @@ fn open(directory: &Path) -> RedDBRuntime {
             .with_durability_mode(DurabilityMode::WalDurableGrouped),
     )
     .expect("runtime");
-    // The first statement that could use the answer cache writes a row for it.
-    // No test here is about that write.
     run(&rt, 1, "SELECT 1").expect("first statement");
     rt
 }
@@ -49,7 +44,6 @@ fn ask(rt: &RedDBRuntime, connection: u64, sql: &str) -> Receiver<Answer> {
     let (rt, sql) = (rt.clone(), sql.to_string());
     std::thread::spawn(move || {
         let answer = run(&rt, connection, &sql);
-        // Whoever has the answer may open the file again.
         drop(rt);
         let _ = send.send(answer);
     });
@@ -89,7 +83,6 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
     let rt = open(directory.path());
     run(&rt, 1, "CREATE QUEUE q").expect("queue");
     run(&rt, 1, "CREATE TABLE other (id INTEGER)").expect("table");
-    // The first row of a table also creates an index and waits for that.
     run(&rt, 1, "INSERT INTO other (id) VALUES (1)").expect("first row");
     let store = rt.db().store();
     let disk = store.test_hold_wal();
@@ -111,8 +104,6 @@ fn other_writes_go_on_while_a_queue_command_waits_for_the_disk() {
     assert_eq!((rows(&rt, "q"), rows(&rt, "other")), (2, 2));
 }
 
-/// "This message is stored already" must not be said of one that a crash
-/// could still take back.
 #[test]
 fn a_repeated_push_waits_for_the_first_one() {
     let directory = tempfile::tempdir().expect("directory");
@@ -133,7 +124,6 @@ fn a_repeated_push_waits_for_the_first_one() {
     assert_eq!(rows(&rt, "q"), 1);
 }
 
-/// The same for "this delivery is gone" and "the queue is empty".
 #[test]
 fn an_answer_about_a_removed_message_waits_for_the_removal() {
     let directory = tempfile::tempdir().expect("directory");
@@ -195,7 +185,6 @@ fn an_empty_pop_waits_for_a_removal_not_yet_in_the_log() {
     assert!(pop.expect("empty").is_empty());
 }
 
-/// "The queue is empty" and "this group exists already" as well.
 #[test]
 fn empty_answers_and_known_groups_wait_for_the_disk() {
     let directory = tempfile::tempdir().expect("directory");
@@ -235,7 +224,6 @@ fn empty_answers_and_known_groups_wait_for_the_disk() {
     }
 }
 
-/// "0 messages purged" as well.
 #[test]
 fn a_purge_that_finds_nothing_waits_for_the_removal() {
     let directory = tempfile::tempdir().expect("directory");
@@ -255,8 +243,6 @@ fn a_purge_that_finds_nothing_waits_for_the_removal() {
     }
 }
 
-/// Clients whose rows wait for the disk have nothing more to store. They must
-/// not start groups of their own until the flush ends.
 #[test]
 fn clients_that_wait_for_the_disk_do_not_start_new_groups() {
     let directory = tempfile::tempdir().expect("directory");
@@ -278,8 +264,6 @@ fn clients_that_wait_for_the_disk_do_not_start_new_groups() {
     }
 }
 
-/// The list in memory can be loaded while a PUSH waits, and a POP can take the
-/// message before the PUSH adds it to that list.
 #[test]
 fn a_message_taken_while_its_push_waits_does_not_come_back() {
     let directory = tempfile::tempdir().expect("directory");
@@ -308,8 +292,6 @@ fn a_message_taken_while_its_push_waits_does_not_come_back() {
     assert_eq!(count("QUEUE READ q GROUP g CONSUMER c COUNT 5"), 0);
 }
 
-/// The message stays in memory after a failed flush, so nothing that could
-/// rest on it may be stored before a restart.
 #[test]
 fn a_failed_flush_stops_all_writes_and_a_restart_removes_the_message() {
     let directory = tempfile::tempdir().expect("directory");
@@ -328,8 +310,6 @@ fn a_failed_flush_stops_all_writes_and_a_restart_removes_the_message() {
     run(&rt, 1, "QUEUE PUSH q 'new'").expect("push");
 }
 
-/// Many clients at once: every confirmed change is there after a restart, and
-/// every message is delivered once.
 #[test]
 fn many_clients_keep_what_they_were_told() {
     const CLIENTS: u64 = 8;
@@ -345,7 +325,6 @@ fn many_clients_keep_what_they_were_told() {
                 scope.spawn(move || {
                     let mut acked = 0;
                     for n in 0..EACH {
-                        // Two clients use the same key.
                         let key = client / 2 * EACH + n;
                         let push = format!("QUEUE PUSH q '{key}' DEDUP '{key}'");
                         run(rt, client + 2, &push).expect("push");

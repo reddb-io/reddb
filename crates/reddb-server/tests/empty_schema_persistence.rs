@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn empty_sql_tables_survive_cold_reopen() {
@@ -9,12 +12,8 @@ fn empty_sql_tables_survive_cold_reopen() {
 
         {
             let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
-            runtime
-                .execute_query("CREATE TABLE empty_a (id TEXT, payload TEXT)")
-                .expect("first empty table should be created");
-            runtime
-                .execute_query("CREATE TABLE empty_b (id INT PRIMARY KEY)")
-                .expect("second empty table should be created");
+            runtime.exec("CREATE TABLE empty_a (id TEXT, payload TEXT)");
+            runtime.exec("CREATE TABLE empty_b (id INT PRIMARY KEY)");
             if checkpoint_before_close {
                 runtime.checkpoint().expect("explicit checkpoint");
             }

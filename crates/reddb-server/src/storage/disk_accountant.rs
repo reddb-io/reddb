@@ -4,10 +4,6 @@ use crate::storage::engine::{PageType, HEADER_SIZE, PAGE_SIZE};
 use crate::storage::unified::UnifiedStore;
 
 const INTERIOR_DATA_OFFSET: usize = HEADER_SIZE;
-// `red.collections` is an online metadata surface. Walking an unbounded tree
-// here turns one catalog row into a full collection scan and can hold an HTTP
-// handler for seconds. Small trees remain exact; large trees report unknown
-// until their page accounting is persisted incrementally.
 const MAX_SYNCHRONOUS_ACCOUNTING_PAGES: usize = 64;
 
 pub(crate) fn bytes_on_disk_for(store: &UnifiedStore, collection: &str) -> Option<u64> {

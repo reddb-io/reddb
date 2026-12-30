@@ -1,12 +1,3 @@
-//! AI-policy JSON codecs for the physical metadata document contract.
-//!
-//! Split out of the parent `physical_metadata` module to keep that file under
-//! the 2000-line file-contract budget enforced by
-//! `tests/layout_authority/storage.rs`. Behaviour is unchanged — these are the
-//! same `*_json_value` / `*_from_json_value` helpers, moved verbatim. Only the
-//! two entry points the parent calls (`ai_policy_json_value` /
-//! `ai_policy_from_json_value`) are re-exposed to it via `pub(super)`.
-
 use super::json_helpers::*;
 use super::types::*;
 use crate::RdbFileResult;

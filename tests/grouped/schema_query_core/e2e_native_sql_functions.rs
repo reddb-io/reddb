@@ -1,10 +1,5 @@
-//! Public-SQL contracts for every function in the native typed catalog.
-//!
-//! Pure functions use compact table-driven cases. Stateful and contextual
-//! functions keep scenario assertions so the test checks behaviour, not just
-//! that a function name parses. The catalog gate at the bottom makes adding a
-//! function without adding a public SQL journey a test failure.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, rt as runtime};
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,15 +10,6 @@ use reddb::runtime::mvcc::{
 use reddb::RedDBRuntime;
 use reddb_types::function_catalog::FUNCTION_CATALOG;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
 
 fn scalar(rt: &RedDBRuntime, sql: &str) -> Value {
     let result = exec(rt, sql);
@@ -618,8 +604,6 @@ impl Drop for ContextGuard {
     }
 }
 
-/// Without parentheses these names read every collection, and the answer had one
-/// row for each stored record.
 #[test]
 fn session_names_without_parentheses_return_one_value() {
     let _guard = ContextGuard;
@@ -658,8 +642,6 @@ fn session_names_without_parentheses_return_one_value() {
     let user = exec(&rt, "SELECT user");
     assert_eq!(user.result.columns, ["user"]);
     assert_eq!(user.result.records.len(), 1);
-
-    // With a source it is the column.
     assert_eq!(
         scalar(&rt, "SELECT user AS value FROM people WHERE id = 2"),
         Value::text("eve")
@@ -847,8 +829,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
     ] {
         assert_eq!(scalar(&rt, sql), expected, "{sql}");
     }
-
-    // Both rows round to 2.3, so the second key decides.
     let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
     let ids: Vec<_> = exec(&rt, sql)
         .result
@@ -875,18 +855,13 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
             "{sql}: {error}"
         );
     }
-
-    // Text is refused when the view is read, not when it is stored.
     exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
     exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
     exec(
         &rt,
         "CREATE VIEW rounded_labels AS SELECT ROUND(label, 2) AS value FROM labels",
     );
-    let error = rt
-        .execute_query("SELECT * FROM rounded_labels")
-        .expect_err("text is not a number")
-        .to_string();
+    let error = rt.exec_err("SELECT * FROM rounded_labels").to_string();
     assert!(
         error.contains("ROUND: the first argument must be a number"),
         "{error}"

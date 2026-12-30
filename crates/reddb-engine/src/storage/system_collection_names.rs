@@ -1,13 +1,3 @@
-//! Legacy and canonical names of runtime-owned collections.
-//!
-//! These names are persisted. This table alone does not migrate a store: a
-//! caller must reconcile its catalogue, WAL and manifest before publishing it.
-//!
-//! The retired `red_config` spelling of `red.config` is intentionally absent.
-//! Stores last opened by 1.48.5+ already use `red.config`; a store that still
-//! carries `red_config` must first be opened (and, when both spellings hold
-//! rows, offline-reconciled) by 1.51.5, the last release that migrates it.
-
 pub const LEGACY_NAMES: &[(&str, &str)] = &[
     ("red_stats", "red.query.stats_catalog"),
     ("red_index_registry", "red.index.registry"),
@@ -34,13 +24,8 @@ pub const LEGACY_NAMES: &[(&str, &str)] = &[
     ("red_vcs_settings", "red.vcs.settings"),
 ];
 
-/// Spellings that are no longer migrated: `(retired, canonical, last release
-/// that migrates it)`. A store that still carries one boots without touching
-/// it, and the server reports it loudly so an operator can upgrade through the
-/// named release.
 pub const RETIRED_NAMES: &[(&str, &str, &str)] = &[("red_config", "red.config", "1.51.5")];
 
-/// Find the canonical identity of an exact legacy collection name.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
     if !name.starts_with("red_") {
         return None;
@@ -50,9 +35,6 @@ pub fn canonical_name(name: &str) -> Option<&'static str> {
         .find_map(|(legacy, canonical)| (*legacy == name).then_some(*canonical))
 }
 
-/// Return the durable identity for a collection name. Exact legacy system
-/// names remain accepted at API and WAL boundaries, but are never published
-/// into a new catalog or snapshot.
 pub fn canonical_or_self(name: &str) -> &str {
     canonical_name(name).unwrap_or(name)
 }
@@ -61,8 +43,6 @@ pub fn canonical_owned(name: String) -> String {
     canonical_name(&name).map_or(name, str::to_owned)
 }
 
-/// Plan migrations without changing the store. A destination already present
-/// alongside its legacy name is ambiguous and must never be merged implicitly.
 pub fn migration_plan<'a>(
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<(&'static str, &'static str)>, (&'static str, &'static str)> {

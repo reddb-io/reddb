@@ -1,10 +1,7 @@
-//! Durable replication control records share the database WAL/checkpoint fence.
 use crate::storage::unified::UnifiedStore;
 use reddb_types::encoding::hex;
 use std::io;
 
-// The portable dump has its own version. A replica converted back to pages
-// must decode future logical records using the originating pager's version.
 pub(crate) const SOURCE_CODEC: &str = "replication.basebackup.source_codec";
 
 pub(crate) fn read(store: &UnifiedStore, key: &str) -> io::Result<Option<Vec<u8>>> {
@@ -28,9 +25,6 @@ pub(crate) fn write(store: &UnifiedStore, key: &str, bytes: &[u8]) -> io::Result
     write_many(store, &[(key, bytes)])
 }
 
-/// Persist multiple replication control metadata records in ONE `.rdb` WAL
-/// commit + ONE `sync_control_metadata()` barrier under `vault_publication_lock`
-/// (`B-38` / `M-07` Part 7B).
 pub(crate) fn write_many(store: &UnifiedStore, entries: &[(&str, &[u8])]) -> io::Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -73,7 +67,6 @@ fn timeline_crash_point(key: &str, point: &str) {
 pub(crate) const SLOTS: &str = "replication.slots";
 pub(crate) const TIMELINE: &str = "replication.timeline";
 
-/// Call only after the replacement record's WAL durability barrier succeeds.
 pub(crate) fn retire_legacy(path: &std::path::Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -92,8 +85,6 @@ pub(crate) fn timeline(
     match reddb_file::TimelineHistory::read_from_path(legacy_path) {
         Ok(history) => Ok(history),
         Err(reddb_file::RdbFileError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            // No creation timestamp was recorded for this implicit initial timeline.
-            // Its history must be identical on every read, including after restart.
             Ok(reddb_file::TimelineHistory::new(0))
         }
         Err(error) => Err(io::Error::other(error)),

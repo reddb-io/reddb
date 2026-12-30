@@ -1,4 +1,3 @@
-//! The same byte oracle and malformed-input cases run natively and in WASM.
 use crate::codec_corpus as corpus;
 use reddb_engine::storage::{entity::*, entity_codec::*};
 use reddb_file::native_value::{read_native_value, write_native_value, NativeReader};
@@ -20,8 +19,6 @@ fn branch_provenance() {
         entity.set_branch_origin(7);
         entity.set_branch_xmax(9, 30);
         entity.set_branch_xmax(8, 29);
-        // V13 added a cache epoch, not an entity tail. Its bytes must remain
-        // compatible with V12 even when the in-memory entity has provenance.
         let mut legacy = Vec::new();
         write_entity_binary(&mut legacy, &entity, 13);
         let mut older = Vec::new();
@@ -32,8 +29,6 @@ fn branch_provenance() {
             .expect("V13 entity without branch tail");
         assert_eq!(legacy_position, legacy.len());
         assert!(legacy_entity.branch_version().is_none());
-        // A V14 reader replays WAL records, backups and replication frames
-        // written before V14: the provenance tail is optional on read.
         let upgraded =
             read_entity_binary(&legacy, &mut 0, 14).expect("pre-V14 bytes under a V14 reader");
         assert!(upgraded.branch_version().is_none());
@@ -49,7 +44,6 @@ fn branch_provenance() {
         assert_eq!(decoded.xmax, entity.xmax);
         assert_eq!(decoded.branch_xmax(8), 29);
         assert_eq!(decoded.branch_xmax(9), 30);
-        // Every byte in the new required tail participates in decoding.
         for end in encoded.len() - 6..encoded.len() {
             assert!(read_entity_binary(&encoded[..end], &mut 0, 14).is_err());
         }
@@ -164,8 +158,6 @@ fn invalid_values() {
     ] {
         assert!(read_native_value(&bytes, &mut 0).is_err());
     }
-    // Keep the declared length valid as a varint, but inconsistent with the
-    // Zstd frame. Both compressed Text and Blob must reject it.
     for value in [Value::text("x".repeat(2048)), Value::Blob(vec![7; 8192])] {
         let mut bytes = vec![];
         write_native_value(&mut bytes, &value);
@@ -186,8 +178,6 @@ fn entity_boundaries() {
     for entity in corpus::entities() {
         let mut bytes = vec![];
         write_entity_binary(&mut bytes, &entity, 12);
-        // Some old records intentionally omit optional tails. Any accepted
-        // prefix must be re-encodable and retain the entity identity.
         for end in 0..bytes.len() {
             if let Ok(decoded) = read_entity_binary(&bytes[..end], &mut 0, 12) {
                 assert_eq!(decoded.id, entity.id);

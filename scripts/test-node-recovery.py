@@ -25,26 +25,22 @@ root.mkdir(parents=True)
 start = time.monotonic()
 failures = []
 
-
 def event(action, **fields):
     line = json.dumps(dict(ms=round((time.monotonic() - start) * 1000, 2), action=action, **fields))
     with (root / "events.jsonl").open("a", encoding="utf8") as f:
         print(line, file=f)
     print(line, flush=True)
 
-
 def expect(ok, reason):
     if not ok:
         failures.append(reason)
         event("failed", reason=reason)
-
 
 def ports():
     with socket.socket() as a, socket.socket() as b:
         for s in (a, b):
             s.bind(("127.0.0.1", 0))
         return a.getsockname()[1], b.getsockname()[1]
-
 
 class Node:
     def __init__(self, role):
@@ -154,14 +150,12 @@ class Node:
                 raise AssertionError((self.role, expected, code, str(result)[:450]))
             time.sleep(.1)
 
-
 def initialize(node):
     node.launch()
     code, result = node.call("/query", "CREATE TABLE probe (id BIGINT PRIMARY KEY, name TEXT)")
     if code != 200:
         raise AssertionError(result)
     node.insert(1)
-
 
 single = Node("standalone")
 try:
@@ -189,7 +183,6 @@ try:
     r.kill()
     p.insert(2)
     p.verify(1, 2)
-    # A failed replica wait does not roll back the durable local insertion.
     p.insert(5, expected=504, commit_policy="ack_n=1")
     p.verify(1, 2, 5)
     r.launch(p)
@@ -198,7 +191,6 @@ try:
     p.insert(3, commit_policy="ack_n=1")
     r.verify(1, 2, 3, 5)
     p.kill()
-    # Distinguish observing the disconnect from checking the immediate read-only gate.
     deadline = time.monotonic() + 20
     while r.call("/replication/status")[1].get("state") != "connecting":
         if time.monotonic() >= deadline:

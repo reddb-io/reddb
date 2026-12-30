@@ -1,8 +1,3 @@
-//! Embedded integration policy around the canonical RedDB engine.
-//!
-//! Board adapters implement [`VfsFile`]. This crate selects the bounded paged
-//! database; it does not fork SQL, the pager, B-tree, record codec or `.rdb`.
-
 pub use reddb_engine as engine;
 pub use reddb_engine::query::{
     local_database::PagedLocalDatabase as Database,
@@ -21,7 +16,6 @@ pub struct BoardProfile {
     pub name: &'static str,
     pub sram_bytes: usize,
     pub flash_bytes: usize,
-    /// Usable database bytes after firmware and filesystem overhead.
     pub database_bytes: usize,
     pub rust_heap_bytes: usize,
     pub stack_bytes: usize,

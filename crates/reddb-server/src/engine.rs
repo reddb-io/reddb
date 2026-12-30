@@ -1,7 +1,3 @@
-//! Engine layer facade.
-//!
-//! This module keeps the physical storage concerns separated from unified domain APIs.
-
 #![allow(deprecated)]
 
 use std::path::{Path, PathBuf};

@@ -1,5 +1,3 @@
-//! PG Bind and RedWire QueryWithParams must agree at the executor boundary.
-//! Build the PostgreSQL fixtures independently of the server's row encoder.
 use super::param_to_request_value;
 use crate::runtime::query_request::ParamValue;
 use crate::wire::postgres::types::{pg_param_to_param_value, PgOid};

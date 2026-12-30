@@ -1,8 +1,3 @@
-//! Storage boundary for the local SQL session.
-//!
-//! Logical admission and execution stay in `local_database`; a strategy owns
-//! committed visibility, transaction staging and durable publication.
-
 use super::{super::local_read::source::StoreView, LocalReadError, Result};
 use crate::catalog::codec::{deserialize_collection_contracts, serialize_collection_contracts};
 use crate::storage::{

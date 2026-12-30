@@ -1,5 +1,7 @@
-//! Checkpoint work after ordinary failed statements and accumulated background writes.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn failed_unrelated_autocommit_does_not_rescan_payload_history() {
@@ -56,7 +58,7 @@ fn qualify_idle_pressure(reject_unrelated: bool, seal_payload: bool, unlogged_up
         "CREATE UNIQUE INDEX idle_noise_id ON idle_noise (id)",
         "INSERT INTO idle_noise (id,n) VALUES (1,0)",
     ] {
-        runtime.execute_query(query).expect("schema");
+        runtime.exec(query);
     }
     let payload = "p".repeat(4096);
     for batch in 0..10 {
@@ -64,11 +66,9 @@ fn qualify_idle_pressure(reject_unrelated: bool, seal_payload: bool, unlogged_up
             .map(|id| format!("({id},0,'{payload}')"))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO idle_payload (id,n,payload) VALUES {rows}"
-            ))
-            .expect("seed history");
+        runtime.exec(&format!(
+            "INSERT INTO idle_payload (id,n,payload) VALUES {rows}"
+        ));
     }
     runtime.checkpoint().expect("baseline");
     let root_before = published_root(&runtime);
@@ -110,9 +110,7 @@ fn qualify_idle_pressure(reject_unrelated: bool, seal_payload: bool, unlogged_up
         row.columns[1] = reddb_types::Value::Integer(88);
         manager.update(entity).expect("unlogged manager edit");
     }
-    runtime
-        .execute_query("UPDATE idle_payload SET n=77 WHERE id=2")
-        .expect("acknowledged update");
+    runtime.exec("UPDATE idle_payload SET n=77 WHERE id=2");
     let pager = runtime.db().store().pager().expect("pager").clone();
     let before = pager.cache_stats();
     runtime
@@ -140,7 +138,7 @@ fn qualify_idle_pressure(reject_unrelated: bool, seal_payload: bool, unlogged_up
             if unlogged_update { "88" } else { "0" },
         ),
     ] {
-        let result = recovered.execute_query(query).expect("durable readback");
+        let result = recovered.exec(query);
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("n").expect("n").to_string(),

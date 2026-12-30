@@ -1,7 +1,4 @@
-//! A join or a subquery over a view that groups gives the same rows as over a table
-//! of the same rows, and a write that uses it changes the same rows (B-454, B-857).
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const VIEWS: &[(&str, &str)] = &[
     (
@@ -31,7 +28,6 @@ const VIEWS: &[(&str, &str)] = &[
     ),
 ];
 
-/// `{}` is the view or the table.
 const SELECTS: &[&str] = &[
     "SELECT o.shop AS shop, w.total AS total FROM shops o JOIN {} w ON w.shop = o.shop",
     "SELECT o.shop AS shop, w.total AS total FROM shops o JOIN {} w ON o.shop = w.shop",
@@ -102,7 +98,6 @@ const WRITES: &[&str] = &[
 const SHOPS: &str = "('a', 'north', 2), ('b', 'north', 3), ('c', 'south', 4), ('d', 'south', 5)";
 const SALES: &str =
     "('a', 1), ('a', 2), ('a', 3), ('b', 4), ('c', 5), ('c', 6), ('e', 7), (NULL, 8)";
-/// The columns that a statement above gives.
 const OWN: &[&str] = &[
     "shop", "total", "more", "c", "s", "area", "again", "n", "factor",
 ];
@@ -113,8 +108,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
     }
 }
 
-/// The rows, in order if the statement asks for one. Whole numbers and decimals
-/// of the same size are the same.
 fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
     let result = runtime
         .execute_query(sql)
@@ -144,9 +137,8 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
     Ok(rows)
 }
 
-/// `v_<name>` is each view, and `m_<name>` a table with its rows.
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE sales (shop TEXT, n INTEGER)".to_string(),
         "CREATE TABLE renamed_sales (shop_id TEXT, n INTEGER)".to_string(),

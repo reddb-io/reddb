@@ -1,13 +1,3 @@
-//! Columns that a joined row must not take from another relation.
-//!
-//! A joined row has one plain `email`. Where the relation `o` has no value of
-//! its own, `o.email` finds the one of another relation. That is a wrong value,
-//! and a policy can deny the caller that column.
-//!
-//! - A row of a table gets a `NULL` for each declared column that it lacks.
-//! - For a field that a row can lack, the joined row also gets `o.email`, which
-//!   is found first and is `NULL` without a value.
-
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -30,23 +20,17 @@ use crate::storage::query::unified::UnifiedRecord;
 use crate::RedDBResult;
 
 pub(super) struct OwnColumn {
-    /// The alias of the relation, or its name.
     relation: String,
     column: String,
-    /// The full names that a statement can use for it.
     names: Vec<String>,
-    /// Whether a policy denies the caller this column of another relation.
     denied: bool,
-    /// Whether `SELECT *` leaves the full names out.
     hidden: bool,
 }
 
-/// Marks a full name that `SELECT *` leaves out.
 pub(super) const HIDDEN: &str = "_\0join_hidden:";
 
 type OwnColumns = Rc<[OwnColumn]>;
 
-/// The declared columns of a table that another relation of the join can have.
 struct Declared {
     relation: String,
     columns: Vec<String>,
@@ -59,10 +43,8 @@ struct Current {
     read: Rc<[Read]>,
 }
 
-/// The columns that the join names of a table with virtual columns.
 struct Read {
     relation: String,
-    /// `None` stands for all of them.
     columns: Option<BTreeSet<String>>,
 }
 
@@ -74,18 +56,14 @@ thread_local! {
     });
 }
 
-/// The columns of the join that runs now, also for the joins inside it.
 pub(super) fn current() -> OwnColumns {
     CURRENT.with_borrow(|current| Rc::clone(&current.own))
 }
 
-/// Whether the join has a column that a policy denies the caller elsewhere.
 pub(super) fn any_denied() -> bool {
     CURRENT.with_borrow(|current| current.own.iter().any(|own| own.denied))
 }
 
-/// `SELECT *` returns the joined rows as they are: take out the names that the
-/// join added.
 pub(super) fn drop_hidden(rows: &mut [UnifiedRecord]) {
     if !CURRENT.with_borrow(|current| current.own.iter().any(|own| own.hidden)) {
         return;
@@ -103,7 +81,6 @@ pub(super) fn drop_hidden(rows: &mut [UnifiedRecord]) {
     }
 }
 
-/// Restores the columns of the outer statement.
 pub(super) struct Scope(Current);
 
 impl Drop for Scope {
@@ -123,7 +100,6 @@ pub(super) fn enter(runtime: &RedDBRuntime, query: &JoinQuery) -> Scope {
     }))
 }
 
-/// Whether the join reads the virtual column `name` of `relation`.
 pub(super) fn reads(relation: &str, name: &str) -> bool {
     CURRENT.with_borrow(|current| {
         current
@@ -132,7 +108,6 @@ pub(super) fn reads(relation: &str, name: &str) -> bool {
             .filter(|read| read.relation == relation)
             .any(|read| {
                 read.columns.as_ref().is_none_or(|columns| {
-                    // `part.x` reads a field of `part`.
                     let is_name = |column: &String| {
                         let rest = column.strip_prefix(name);
                         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
@@ -159,7 +134,6 @@ fn read_columns(db: &RedDB, query: &JoinQuery, sources: &[Side<'_>]) -> Vec<Read
         let mut columns = BTreeSet::new();
         let mut all = select_all;
         for join in joins.iter().filter(|join| join.lateral) {
-            // The SELECT on the right names columns of the left relation.
             all |= lateral::inputs(join)
                 .and_then(|(left, _, inner)| {
                     lateral::replace_outer_columns(left, inner, |column| {
@@ -203,7 +177,6 @@ fn nested_joins<'a>(query: &'a JoinQuery, out: &mut Vec<&'a JoinQuery>) {
 
 type Side<'a> = (&'a QueryExpr, &'a TableQuery);
 
-/// The relations of `join_sources`, each with its side of a join.
 fn table_sides<'a>(join: &'a JoinQuery, out: &mut Vec<Side<'a>>) {
     for side in [join.left.as_ref(), join.right.as_ref()] {
         match side {
@@ -214,14 +187,12 @@ fn table_sides<'a>(join: &'a JoinQuery, out: &mut Vec<Side<'a>>) {
     }
 }
 
-/// Whether `column` can come from another relation than `source`.
 fn elsewhere(db: &RedDB, sources: &[Side<'_>], source: &TableQuery, column: &str) -> bool {
     sources
         .iter()
         .any(|(side, other)| !std::ptr::eq(*other, source) && may_read(db, side, column))
 }
 
-/// A table whose rows the join reads as they are stored, with its columns.
 fn stored_columns(db: &RedDB, source: &TableQuery) -> Vec<String> {
     let whole = matches!(
         reddb_rql::sql_lowering::effective_table_projections(source).as_slice(),
@@ -253,8 +224,6 @@ fn declared_columns(db: &RedDB, sources: &[Side<'_>]) -> Vec<Declared> {
         .collect()
 }
 
-/// A row that was stored without a declared column has no value in it, and the
-/// joined row would take the one of another relation.
 pub(super) fn fill_declared(side: &QueryExpr, rows: &mut [UnifiedRecord]) {
     let QueryExpr::Table(table) = side else {
         return;
@@ -266,7 +235,6 @@ pub(super) fn fill_declared(side: &QueryExpr, rows: &mut [UnifiedRecord]) {
     else {
         return;
     };
-    // Most rows of a table share one list of columns.
     let mut complete = None;
     for row in rows {
         let columns = (row.columns().as_ptr(), row.columns().len());
@@ -294,7 +262,6 @@ fn own_columns(
 ) -> Vec<OwnColumn> {
     let projections = reddb_rql::sql_lowering::effective_join_projections(query);
     let select_all = projections.is_empty() || projections.contains(&Projection::All);
-    // `*` is refused if any relation of the join has a denied column.
     let denied: Vec<_> = sources
         .iter()
         .filter(|(_, source)| !select_all && is_stored_table(source))
@@ -352,7 +319,6 @@ fn own_columns(
             if !(nested || denied || can_lack(&column) && elsewhere(db, sources, source, &column)) {
                 continue;
             }
-            // Beside `people p`, the name `people` is that of another relation.
             let table_is_free = denied
                 || !sources.iter().any(|(_, other)| {
                     !std::ptr::eq(*other, *source)
@@ -360,7 +326,6 @@ fn own_columns(
                 });
             own.push(OwnColumn {
                 relation: relation(source).to_string(),
-                // No statement can name the table that stands for a `SELECT`.
                 names: std::iter::once(table)
                     .filter(|table| {
                         alias.is_none() || table_is_free && !table.starts_with("__subq_")
@@ -377,7 +342,6 @@ fn own_columns(
     own
 }
 
-/// The columns of `relation` in its `row`.
 pub(super) fn values<'a>(
     own: &'a OwnColumns,
     relation: &str,
@@ -409,7 +373,6 @@ impl OwnColumn {
         self.names.iter().any(|own| own == name)
     }
 
-    /// Give the joined `row` the value under its full names.
     pub(super) fn set(&self, row: &mut UnifiedRecord, value: &Value) {
         for name in &self.names {
             if self.hidden && !row.contains_column(name) {
@@ -420,10 +383,8 @@ impl OwnColumn {
     }
 }
 
-/// Rows of a join without a row of a relation have none of its columns.
 pub(super) struct FillAbsent<'a> {
     own: OwnColumns,
-    /// The relations of this join; it can be a part of the whole one.
     relations: Vec<&'a str>,
     output: &'a mut dyn JoinOutput,
 }

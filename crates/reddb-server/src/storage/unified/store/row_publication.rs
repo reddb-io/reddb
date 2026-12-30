@@ -1,9 +1,3 @@
-//! Combine independent row publications before entering the checkpoint fence.
-//!
-//! N concurrent publications cost one durable WAL batch instead of N fsyncs.
-//! No staged mutation outlives the publication lock, including on failure. The
-//! rows of a queue command are the exception, see [`Request::early`].
-
 use super::commit::{PendingDeferredFsyncs, StoreWalAction, StoreWalCaptureGuard};
 use super::*;
 use std::collections::VecDeque;
@@ -11,47 +5,32 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(crate) struct RowPublication {
     pub inserts: Vec<(String, UnifiedEntity, Option<Metadata>)>,
-    /// Existing physical versions whose MVCC stamps change in this publication.
     pub replacements: Vec<(String, UnifiedEntity, Option<Metadata>)>,
     pub deletes: Vec<(String, EntityId)>,
     pub versioned_update: Option<VersionedRowPublication>,
-    /// Logs what the replicas need to know about these rows with the rows.
     pub records: Option<Arc<dyn RowRecords>>,
 }
 
-/// A row that a publication stored or removed.
 pub(crate) struct PublishedRow {
     pub collection: String,
     pub id: EntityId,
     pub stored: bool,
 }
 
-/// The rows of one publication, for the value that logs its records.
 pub(crate) type RecordedRows = (Arc<dyn RowRecords>, Vec<PublishedRow>);
 
-/// Puts rows and their records for the replicas into the log as one batch, so
-/// a crash keeps both or neither.
 pub(crate) trait RowRecords: Send + Sync {
-    /// Logs `actions` with the records of all `rows` of a group, and waits
-    /// until they are on disk. After an error none of them may be kept.
-    /// Returns the position of the last record. The caller holds
-    /// `vault_publication_lock`.
     fn log(
         &self,
         actions: DeferredStoreWalActions,
         rows: &[RecordedRows],
     ) -> Result<u64, StoreError>;
 
-    /// Whether no replica may ever have only a part of the publication.
     fn together(&self) -> bool;
 
-    /// The rows of this publication are stored. This can run on the thread of
-    /// another publication of the group, so it only notes them.
     fn logged(&self, rows: Vec<PublishedRow>, last_lsn: u64);
 }
 
-/// An autocommit update uses the ordinary MVCC row installer inside the group.
-/// Visibility advances only after the whole group is durable.
 pub(crate) struct VersionedRowPublication {
     pub collection: String,
     pub previous: UnifiedEntity,
@@ -65,26 +44,17 @@ struct Request {
     prepare: RowPreparation,
     bytes: u64,
     result: PublicationResult,
-    /// The group may give back the publication lock while it waits for the
-    /// disk, so that the next write doesn't wait with it (B-855). Its caller
-    /// still gets the answer after the flush. After a failed flush the rows
-    /// stay changed in memory: a later write may rest on them, and the log
-    /// accepts nothing more until a restart.
     early: bool,
     #[cfg(test)]
     enqueued_at: Option<std::time::Instant>,
 }
 
-/// Where the rows of a group are when its write returns.
 enum Logged {
-    /// There were no rows.
     Nothing,
     OnDisk,
-    /// In the queue of the log. Nobody may be told before they are on disk.
     Queued(PendingDeferredFsyncs),
 }
 
-/// Requests that get their answer when the log is on disk.
 struct Unanswered {
     logged: Logged,
     results: Vec<PublicationResult>,
@@ -93,8 +63,6 @@ struct Unanswered {
 
 type PublicationResult = Arc<parking_lot::Mutex<Option<Result<(), String>>>>;
 
-// Preparation cannot change storage. If it reserves derived cache state, register
-// its invalidation here so a later planner cannot observe a failed reservation.
 type DiscardPlan = Box<dyn FnOnce() + Send>;
 type RowPreparation = Box<
     dyn FnOnce(
@@ -109,13 +77,9 @@ type RowPreparation = Box<
 struct QueueState {
     active: bool,
     requests: VecDeque<Request>,
-    /// Requests that wait for the disk without the publication lock.
     unanswered: usize,
     #[cfg(test)]
     groups: usize,
-    /// Recent concurrent writers observed during the previous batch, mirroring
-    /// `EmbeddedGroupCommit`'s adaptive window: lone writers flush immediately
-    /// without waiting, while concurrent bursts coalesce within the window.
     recent_writers: Option<(usize, std::time::Instant)>,
 }
 
@@ -139,8 +103,6 @@ impl UnifiedStore {
         &stripes[hash.finish() as usize % stripes.len()].0
     }
 
-    /// A resident point lookup normally needs no publication lock. Retry if
-    /// it overlapped the staged part of a counter chain, including rollback.
     pub(crate) fn read_keyed<T>(
         &self,
         collection: &str,
@@ -199,9 +161,6 @@ impl UnifiedStore {
         self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes, false)
     }
 
-    /// Prepare independent rows under the checkpoint fence and return the
-    /// associated result only after their publication is durable. The closure
-    /// may run on a different caller's thread; it must not use ambient TLS.
     pub(crate) fn prepare_and_publish_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -211,8 +170,6 @@ impl UnifiedStore {
         self.prepare_rows(false, move |store, previous, _| prepare(store, previous))
     }
 
-    /// As [`Self::prepare_and_publish_rows`] for a queue command: other writes
-    /// go on while it waits for the disk. See [`Request::early`].
     pub(crate) fn prepare_and_publish_queue_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -222,7 +179,6 @@ impl UnifiedStore {
         self.prepare_rows(true, move |store, previous, _| prepare(store, previous))
     }
 
-    /// As [`Self::publish_rows`] for a queue command.
     pub(crate) fn publish_queue_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         self.prepare_and_publish_queue_rows(move |_, _| Ok((rows, ())))
     }
@@ -232,8 +188,6 @@ impl UnifiedStore {
         self.row_publications.state.lock().groups
     }
 
-    /// Run the registered discard under the publication fence after a failed
-    /// write or rejected plan. Successful publications drop the callback.
     pub(crate) fn prepare_queue_rows_with_discard<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(
@@ -340,7 +294,6 @@ impl UnifiedStore {
         early: bool,
     ) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
-        // A reentrant caller must not wait for another thread to take its lock.
         if (self.commit.is_none() && self.config.embedded_wal_path.is_none())
             || self.config.durability_mode != DurabilityMode::WalDurableGrouped
             || self.vault_publication_lock.is_owned_by_current_thread()
@@ -374,8 +327,6 @@ impl UnifiedStore {
             if let Some(result) = result.lock().take() {
                 return result.map_err(|error| StoreError::Io(std::io::Error::other(error)));
             }
-            // A request that has left the list belongs to a group that waits for
-            // the disk. Its caller must not lead the next one.
             let mine_is_open = |state: &QueueState| {
                 let mut requests = state.requests.iter();
                 requests.any(|request| Arc::ptr_eq(&request.result, &result))
@@ -401,7 +352,6 @@ impl UnifiedStore {
             let adaptive_sub_ms =
                 options.window_ms == 0 && window < std::time::Duration::from_millis(1);
             let target = if adaptive_sub_ms {
-                // Those that wait for the disk can't come before it.
                 state
                     .recent_writers
                     .filter(|(_, until)| started <= *until)
@@ -494,8 +444,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Whether a write may give back the publication lock before its flush.
-    /// With several lanes a later record can be on disk before an earlier one.
     fn can_wait_without_lock(&self) -> bool {
         self.config.embedded_wal_path.is_none()
             && self.wal_lane_count() == 1
@@ -503,11 +451,6 @@ impl UnifiedStore {
             && !self.is_read_only()
     }
 
-    /// Waits until everything that the log has accepted is on disk.
-    ///
-    /// An answer that rests on a stored row but writes nothing has no flush of
-    /// its own. If the row is of a queue command that still waits, a crash can
-    /// take it back: "this message is stored already" would lose the message.
     pub(crate) fn wait_for_queued_log(&self) -> Result<(), StoreError> {
         self.vault_publication_lock.wait_for_exclusive_writer();
         match &self.commit {
@@ -535,9 +478,6 @@ impl UnifiedStore {
             *result.lock() = Some(on_disk.clone());
         }
     }
-
-    /// Returns the requests that get their answer from
-    /// [`Self::answer_when_on_disk`], after the publication lock is free.
     #[must_use = "these requests wait for their answer"]
     fn publish_prepared_group(&self, requests: Vec<Request>) -> Vec<Unanswered> {
         let early = requests.iter().all(|request| request.early) && self.can_wait_without_lock();
@@ -546,7 +486,6 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let mut rows = Vec::new();
         let mut results = Vec::new();
-        // Ordinary row writers do not allocate any discard callbacks.
         let mut discards = Vec::new();
         let mut bytes = 0u64;
         let mut flush = |rows: &mut Vec<RowPublication>,
@@ -603,7 +542,6 @@ impl UnifiedStore {
                 Ok(value) => value,
                 Err(error) => {
                     if let Some(discard) = discard {
-                        // Finish the valid prefix before discarding a shared cache.
                         if !rows.is_empty() {
                             let _ = flush(&mut rows, &mut results, &mut discards);
                             bytes = 0;
@@ -614,9 +552,6 @@ impl UnifiedStore {
                     continue;
                 }
             };
-            // A single oversized request may publish alone. Its preparation
-            // already observed the preceding group, so it cannot be retried
-            // independently if that group fails.
             if !rows.is_empty()
                 && bytes.saturating_add(size) > self.config.group_commit.max_wal_bytes
             {
@@ -655,10 +590,6 @@ impl UnifiedStore {
             .map(|_| ())
     }
 
-    /// The caller holds the RMW lock and allocated every RID in this chain.
-    /// Each increment has its own row and WAL transition. Intermediate deletes
-    /// remove rows inserted by this group, so rollback needs no disk preimage
-    /// for those IDs. Ordinary row publications still require every preimage.
     pub(crate) fn publish_keyed_chain(
         &self,
         collection: &str,
@@ -700,9 +631,6 @@ impl UnifiedStore {
         Ok(true)
     }
 
-    /// Stage rows under the usual publication fence and rollback guard. The
-    /// caller commits the captured WAL together with its replication outbox.
-    /// Returning an error must mean that neither side became durable.
     pub(crate) fn publish_rows_with_outbox(
         &self,
         rows: RowPublication,
@@ -721,7 +649,6 @@ impl UnifiedStore {
         outbox_commit: Option<
             Box<dyn FnOnce(DeferredStoreWalActions) -> Result<(), StoreError> + '_>,
         >,
-        // Return with the record in the queue of the log, if that is possible.
         early: bool,
     ) -> Result<Logged, StoreError> {
         let _publication = self.vault_publication_lock.lock();
@@ -754,8 +681,6 @@ impl UnifiedStore {
                 .check()
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
         }
-        // Read every preimage before changing anything. Failed cold reads must
-        // not turn a partial view into a successful delete or replacement.
         let mut before = Vec::new();
         let mut inserted = Vec::new();
         let mut deleted_ids = std::collections::HashSet::new();
@@ -807,8 +732,6 @@ impl UnifiedStore {
                         )));
                     }
                     let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
-                    // The staged predecessor already carries the writer's
-                    // deletion xid. Undo must restore the validated live xmax.
                     let mut preimage = update.previous.clone();
                     preimage.set_xmax(update.previous_xmax);
                     before.push((collection.clone(), id, preimage, metadata));
@@ -845,8 +768,6 @@ impl UnifiedStore {
                     self.resident.entity_cache.remove(entity.id.raw());
                     manager.update_with_metadata(entity.clone(), metadata.as_ref())?;
                     if let Some(published) = &mut published {
-                        // A replica stores a row that it has already only
-                        // after the old one is gone.
                         for stored in [false, true] {
                             published.push(PublishedRow {
                                 collection: collection.clone(),
@@ -935,12 +856,6 @@ impl UnifiedStore {
                 .as_ref()
                 .filter(|_| !durable_control && !self.is_read_only())
             {
-                // All mutations above ran inside `StoreWalCaptureGuard`, so
-                // zero pager B-tree pages were dirtied (`dirty_page_count() == 0`).
-                // Commit directly through the WAL coordinator for every mode
-                // (avoiding redundant `flush_paged_state()` rewrites in
-                // `DurabilityMode::Strict` while still strictly fsyncing the
-                // WAL batch — `B-47`).
                 let mode = self.effective_durability_mode();
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
@@ -950,8 +865,6 @@ impl UnifiedStore {
                     let queued =
                         self.enqueue_grouped_actions_with_projection(&actions.actions, track)?;
                     if let Some(mut queued) = queued {
-                        // This thread answers for others, so its own scope must
-                        // not take their flush.
                         return Self::without_deferred_fsyncs(|| {
                             let scope = self.begin_deferred_fsync_scope();
                             self.complete_grouped_actions(&mut queued, &[])?;
@@ -997,7 +910,6 @@ impl UnifiedStore {
         Ok(logged)
     }
 
-    /// Takes a group out of memory again that did not reach the log.
     fn restore_rows(
         &self,
         inserted: Vec<(String, EntityId)>,
@@ -1138,7 +1050,6 @@ mod tests {
                     prepare: Box::new(move |store, previous, discard| {
                         assert!(store.vault_publication_lock.is_owned_by_current_thread());
                         if index == 2 {
-                            // Preparing the third request forces a flush of the second.
                             assert_eq!(previous.len(), 1);
                             store
                                 .test_fail_deferred_wal_append

@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime};
@@ -15,9 +16,7 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("db.rdb")))
             .expect("fixture runtime");
-    runtime
-        .execute_query("CREATE VECTOR embeddings DIM 2 METRIC cosine")
-        .expect("vectors");
+    runtime.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
     if !turbo {
         let db = runtime.db();
         let mut contract = db.collection_contract("embeddings").expect("contract");
@@ -29,37 +28,25 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
             .expect("legacy contract");
     }
     let collection = if turbo { "embeddings" } else { "legacy" };
-    // More denied high-score rows than TurboQuant's normal rerank overfetch.
     for index in 0..64 {
-        runtime.execute_query(&format!("INSERT INTO {collection} VECTOR (dense,content) VALUES ([1.0,0.0],'bob_{index}') WITH METADATA (owner='bob',eligible=true)")).expect("private candidate");
+        runtime.exec(&format!("INSERT INTO {collection} VECTOR (dense,content) VALUES ([1.0,0.0],'bob_{index}') WITH METADATA (owner='bob',eligible=true)"));
     }
-    runtime.execute_query(&format!("INSERT INTO {collection} VECTOR (dense,content) VALUES ([0.8,0.6],'alice') WITH METADATA (owner='alice',eligible=true)")).expect("allowed candidate");
-    runtime
-        .execute_query("CREATE DOCUMENT papers")
-        .expect("documents");
-    runtime
-        .execute_query("INSERT INTO papers DOCUMENT VALUES ({name:'alice'})")
-        .expect("public document");
-    runtime
-        .execute_query("INSERT INTO papers DOCUMENT VALUES ({name:'bob_0'})")
-        .expect("public document");
-    runtime
-        .execute_query(&format!(
-            "CREATE POLICY own_vectors ON {collection} USING (metadata.owner=CURRENT_USER())"
-        ))
-        .expect("legacy policy syntax");
-    runtime
-        .execute_query(&format!(
-            "ALTER TABLE {collection} ENABLE ROW LEVEL SECURITY"
-        ))
-        .expect("enable RLS");
+    runtime.exec(&format!("INSERT INTO {collection} VECTOR (dense,content) VALUES ([0.8,0.6],'alice') WITH METADATA (owner='alice',eligible=true)"));
+    runtime.exec("CREATE DOCUMENT papers");
+    runtime.exec("INSERT INTO papers DOCUMENT VALUES ({name:'alice'})");
+    runtime.exec("INSERT INTO papers DOCUMENT VALUES ({name:'bob_0'})");
+    runtime.exec(&format!(
+        "CREATE POLICY own_vectors ON {collection} USING (metadata.owner=CURRENT_USER())"
+    ));
+    runtime.exec(&format!(
+        "ALTER TABLE {collection} ENABLE ROW LEVEL SECURITY"
+    ));
     (directory, runtime)
 }
 
 fn contents(runtime: &RedDBRuntime, sql: &str, field: &str) -> Vec<String> {
     runtime
-        .execute_query(sql)
-        .expect("query")
+        .exec(sql)
         .result
         .records
         .iter()
@@ -141,9 +128,7 @@ fn vector_rls_revocation_invalidates_warm_results() {
     assert_eq!(contents(&runtime, sql, "content"), ["alice"]);
     assert_eq!(contents(&runtime, sql, "content"), ["alice"]);
     clear_current_auth_identity();
-    runtime
-        .execute_query("DROP POLICY own_vectors ON embeddings")
-        .expect("revoke");
+    runtime.exec("DROP POLICY own_vectors ON embeddings");
     set_current_auth_identity("alice".into(), Role::Read);
     assert!(
         contents(&runtime, sql, "content").is_empty(),
@@ -155,29 +140,20 @@ fn vector_rls_revocation_invalidates_warm_results() {
 fn vector_rls_analysis_preserves_active_transaction_and_excludes_private_scoring() {
     let (_directory, runtime) = fixture(true);
     let _identity = IdentityGuard;
-    runtime
-        .execute_query("CREATE TABLE changes (id INT)")
-        .expect("table");
-    runtime.execute_query("BEGIN").expect("begin");
-    runtime
-        .execute_query("INSERT INTO changes (id) VALUES (1)")
-        .expect("pending write");
+    runtime.exec("CREATE TABLE changes (id INT)");
+    runtime.exec("BEGIN");
+    runtime.exec("INSERT INTO changes (id) VALUES (1)");
     set_current_auth_identity("alice".into(), Role::Read);
-    let result = runtime
-        .execute_query("EXPLAIN ANALYZE VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1")
-        .expect("analyze");
+    let result =
+        runtime.exec("EXPLAIN ANALYZE VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1");
     let stats = result.result.stats.vector.expect("vector counters");
     assert_eq!(stats.rows_returned, 1);
-    // These would tell Alice how many vectors the policy hides.
     assert_eq!(stats.rls_rejected, 0);
     assert_eq!(stats.exact_distance_evaluations, 0);
     clear_current_auth_identity();
-    runtime
-        .execute_query("ROLLBACK")
-        .expect("transaction remains active");
+    runtime.exec("ROLLBACK");
     assert!(runtime
-        .execute_query("SELECT * FROM changes")
-        .expect("rolled back")
+        .exec("SELECT * FROM changes")
         .result
         .records
         .is_empty());
@@ -189,9 +165,7 @@ fn vector_rls_is_enforced_in_hybrid_and_vector_source_subqueries() {
         FusionStrategy, HybridQuery, QueryExpr, TableQuery, VectorQuery, VectorSource,
     };
     let (_directory, runtime) = fixture(true);
-    runtime
-        .execute_query("CREATE TABLE empty_rows (id INT)")
-        .expect("empty structured source");
+    runtime.exec("CREATE TABLE empty_rows (id INT)");
     let _identity = IdentityGuard;
     set_current_auth_identity("alice".into(), Role::Read);
     let vector = VectorQuery::new("embeddings", VectorSource::literal(vec![1.0, 0.0])).limit(1);
@@ -237,12 +211,9 @@ fn vector_rls_is_enforced_in_hybrid_and_vector_source_subqueries() {
 fn vector_rls_prevents_private_reference_as_query_source() {
     use reddb_rql::ast::{QueryExpr, VectorQuery, VectorSource};
     let (_directory, runtime) = fixture(true);
-    // Bob can obtain a reference to his own vector; Alice cannot resolve it.
     let _identity = IdentityGuard;
     set_current_auth_identity("bob".into(), Role::Read);
-    let result = runtime
-        .execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1")
-        .expect("bob search");
+    let result = runtime.exec("VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1");
     let vector_id = match result.result.records[0].get("entity_id") {
         Some(Value::UnsignedInteger(id)) => *id,
         other => panic!("expected vector identity, got {other:?}"),
@@ -287,21 +258,15 @@ fn vector_rls_toggle_does_not_reuse_unrestricted_cached_rows() {
     let (_directory, runtime) = fixture(true);
     let _identity = IdentityGuard;
     let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
-    runtime
-        .execute_query("ALTER TABLE embeddings DISABLE ROW LEVEL SECURITY")
-        .expect("disable");
+    runtime.exec("ALTER TABLE embeddings DISABLE ROW LEVEL SECURITY");
     set_current_auth_identity("alice".into(), Role::Read);
     assert!(contents(&runtime, sql, "content")[0].starts_with("bob_"));
     clear_current_auth_identity();
-    runtime
-        .execute_query("ALTER TABLE embeddings ENABLE ROW LEVEL SECURITY")
-        .expect("enable");
+    runtime.exec("ALTER TABLE embeddings ENABLE ROW LEVEL SECURITY");
     set_current_auth_identity("alice".into(), Role::Read);
     assert_eq!(contents(&runtime, sql, "content"), ["alice"]);
     clear_current_auth_identity();
-    runtime
-        .execute_query("CREATE POLICY own_vectors ON embeddings USING (false)")
-        .expect("replace policy");
+    runtime.exec("CREATE POLICY own_vectors ON embeddings USING (false)");
     set_current_auth_identity("alice".into(), Role::Read);
     assert!(contents(&runtime, sql, "content").is_empty());
 }

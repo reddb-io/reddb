@@ -1,5 +1,3 @@
-// The same calls run against the native SDK and the installed browser SDK.
-// Only project fields where a result includes runtime clocks or generated IDs.
 export async function exerciseEmbedded(open) {
   const observations = {}
   async function errorCode(call) {
@@ -89,7 +87,6 @@ export async function exerciseEmbedded(open) {
     await query("INSERT INTO parity_ticks (metric,value,timestamp,tags) VALUES ('GIG-LHR',218.5,$1,{currency:'BRL'})", [1704067200000000123n])
     await db.queues.create('parity_queue')
     await db.queues.push('parity_queue', 'ticket')
-    // Prometheus ingests samples via HTTP. Both embedded clients can read them.
     observations.metricsWrite = await errorCode(() => query("INSERT INTO parity_metrics (metric,value,timestamp) VALUES ('requests_total',8,1704067200000000000)"))
     observations.sealedVault = await errorCode(() => query('CREATE VAULT another_vault'))
     observations.reveal = await errorCode(() => db.vault('parity_secrets').reveal('ticket'))
@@ -110,7 +107,6 @@ export async function exerciseEmbedded(open) {
   } finally { await db.close() }
   db = await openTracked()
   try { observations.reopened = await readModels() } finally { await db.close() }
-  // The browser releases the worker directly while stdio closes over RPC.
   methods.delete('close')
   observations.methods = [...methods].sort()
   return observations

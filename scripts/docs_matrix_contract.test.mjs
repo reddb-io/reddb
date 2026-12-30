@@ -56,9 +56,6 @@ test("every covered doc carries the generated block on disk", () => {
 });
 
 test("a generated block can never claim more than the matrix", () => {
-  // The block is rendered purely from the matrix, so a doc cannot show a
-  // status the matrix does not back. An `unsupported` cell must render as
-  // "unsupported" in its promise row — never "supported"/"partial".
   const surfaces = Object.keys(matrix.surfaces);
   const block = renderBlock(matrix, { surfaces, promises: matrix.promises, intro: "x" });
   const rowFor = (id) => block.split("\n").find((l) => l.includes(`**${id}**`));
@@ -77,9 +74,6 @@ test("a generated block can never claim more than the matrix", () => {
 });
 
 test("--check fails (drift) when a doc upgrades a status by hand", () => {
-  // Simulate a human editing a doc to claim a feature the matrix marks
-  // unsupported: tamper the README block, then assert the regenerated content
-  // differs (which is exactly what --check compares).
   const readme = read("README.md");
   const inner = buildTargets(matrix).find((t) => t.file === "README.md").inner;
   const expected = applyBlock(readme, inner);
@@ -87,8 +81,6 @@ test("--check fails (drift) when a doc upgrades a status by hand", () => {
 
   const tampered = readme.replace("❌ unsupported", "✅ supported");
   assert.notEqual(tampered, readme, "test fixture: README has an unsupported cell to tamper");
-  // Re-applying the matrix-derived block over the tampered doc restores truth,
-  // i.e. the tampered doc is detected as out of date.
   assert.notEqual(applyBlock(tampered, inner), tampered);
 });
 

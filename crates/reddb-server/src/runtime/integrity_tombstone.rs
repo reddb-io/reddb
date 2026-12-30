@@ -1,30 +1,9 @@
-//! Issue #765 / S6 — opt-in SHA-256 integrity tombstones for input streams.
-//!
-//! Per ADR 0029 ("Integrity") and PRD #759: input streams support opt-in
-//! end-to-end SHA-256. The client streams a rolling hash over the row
-//! payloads and emits the expected digest in the terminal frame; the server
-//! recomputes the same hash and compares. Because S4 commits per chunk, rows
-//! are already durable when a mismatch is detected — rollback is impossible.
-//! Instead the server marks the affected RID range with an **integrity
-//! tombstone** in the collection metadata. Default reads filter tombstoned
-//! RIDs out of result sets.
-//!
-//! This module owns the durable representation (a JSON list persisted under
-//! a single `red.config` key) and the pure helpers the runtime + stream
-//! handler use. The runtime caches the parsed ranges in-memory so the common
-//! no-tombstone read path pays only a single relaxed atomic load.
-
 use crate::storage::unified::UnifiedStore;
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
 
-/// Single dot-notation key under which the whole tombstone list is stored.
-/// [`load_ranges`] uses the fallible store-config reader, which resolves the
-/// latest row by entity id and reads both resident and paged generations.
 pub const TOMBSTONE_KEY: &str = "stream.integrity.tombstones";
 
-/// Verification mode requested for an input stream. `None` is the default
-/// (`stream.integrity.default_verify`) and incurs no hashing overhead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyMode {
     #[default]
@@ -33,8 +12,6 @@ pub enum VerifyMode {
 }
 
 impl VerifyMode {
-    /// Parse the wire token. Unknown / empty values fall back to `None` so a
-    /// malformed opt-in never terminates a stream that would otherwise run.
     pub fn parse(token: &str) -> VerifyMode {
         match token.trim().to_ascii_lowercase().as_str() {
             "sha256" => VerifyMode::Sha256,
@@ -47,10 +24,6 @@ impl VerifyMode {
     }
 }
 
-/// One tombstoned RID range, inclusive on both ends, scoped to a collection.
-/// RIDs (entity logical ids) are globally unique, but we still carry the
-/// table so reads filter precisely and forensic tooling can attribute the
-/// range to its origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TombstoneRange {
     pub table: String,
@@ -67,21 +40,11 @@ impl TombstoneRange {
         }
     }
 
-    /// True when `rid` falls inside this tombstoned range. RIDs (entity
-    /// logical ids) are drawn from a single global counter and never reused,
-    /// so a RID identifies exactly one row across the whole store — the read
-    /// filter can therefore match on RID alone and stays correct even for
-    /// projections that drop the `collection` system field. The `table` is
-    /// retained for the error envelope and forensic attribution.
     pub fn covers_rid(&self, rid: u64) -> bool {
         self.lo <= rid && rid <= self.hi
     }
 }
 
-/// Serialize the range list to the compact JSON array persisted in
-/// `red.config`. Table names are SQL identifiers (validated at OpenStream),
-/// so the only escaping needed is the JSON string quote — kept explicit here
-/// rather than pulling a serializer for a three-field record.
 pub fn serialize_ranges(ranges: &[TombstoneRange]) -> String {
     let mut out = String::with_capacity(2 + ranges.len() * 40);
     out.push('[');
@@ -102,8 +65,6 @@ pub fn serialize_ranges(ranges: &[TombstoneRange]) -> String {
     out
 }
 
-/// A malformed persisted list cannot safely be treated as an empty list:
-/// that would expose rows already quarantined after a failed integrity check.
 pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
     let invalid = || RedDBError::Query("invalid persisted stream integrity tombstones".into());
     let value: crate::json::Value =
@@ -131,8 +92,6 @@ pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
     Ok(out)
 }
 
-// Persisted RID bounds are integer literals. Reject floating point values
-// instead of truncating a fractional/corrupted bound into another row's ID.
 fn parse_range_bound(value: &crate::json::Value) -> Option<u64> {
     match value {
         crate::json::Value::Integer(value) => u64::try_from(*value).ok(),
@@ -141,7 +100,6 @@ fn parse_range_bound(value: &crate::json::Value) -> Option<u64> {
     }
 }
 
-/// Load the current persisted ranges, propagating paging, codec and I/O errors.
 pub fn load_ranges(store: &UnifiedStore) -> RedDBResult<Vec<TombstoneRange>> {
     match store.try_get_config(TOMBSTONE_KEY)? {
         None => Ok(Vec::new()),
@@ -152,16 +110,12 @@ pub fn load_ranges(store: &UnifiedStore) -> RedDBResult<Vec<TombstoneRange>> {
     }
 }
 
-/// Persist the full range list through the ordinary WAL-ordered config path.
 pub fn persist_ranges(store: &UnifiedStore, ranges: &[TombstoneRange]) -> RedDBResult<()> {
     let json = serialize_ranges(ranges);
     store.try_set_config_tree(TOMBSTONE_KEY, &crate::serde_json::Value::String(json))?;
     Ok(())
 }
 
-/// Extract a record's RID (logical entity id) as exposed by SELECT scans.
-/// Mirrors the system-field convention in `record_search` where every
-/// scanned record carries `rid` as an unsigned integer.
 pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
     match record.get("rid")? {
         Value::Integer(v) if *v >= 0 => Some(*v as u64),
@@ -170,10 +124,6 @@ pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Opt
     }
 }
 
-/// True when a record is tombstoned by any range, matched on RID alone
-/// (RIDs are globally unique — see [`TombstoneRange::covers_rid`]). A record
-/// without a resolvable RID is never filtered (fail-open on read — a scan
-/// that cannot identify a row must not silently drop it).
 pub fn record_tombstoned(
     ranges: &[TombstoneRange],
     record: &crate::storage::query::unified::UnifiedRecord,
@@ -236,8 +186,6 @@ mod tests {
 
     #[test]
     fn table_name_with_quote_is_escaped() {
-        // Identifiers are validated at OpenStream so this can't occur in
-        // practice, but the serializer must not produce invalid JSON.
         let ranges = vec![TombstoneRange::new("a\"b", 1, 2)];
         let json = serialize_ranges(&ranges);
         let parsed = parse_ranges(&json).expect("valid ranges");

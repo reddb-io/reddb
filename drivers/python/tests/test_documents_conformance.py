@@ -21,8 +21,6 @@ import sys
 
 import reddb
 
-
-# ----------------------------------------------------- documents.crud_nested_patch
 def test_documents_crud_nested_patch():
     with reddb.connect("memory://") as db:
         inserted = db.documents.insert(
@@ -40,27 +38,20 @@ def test_documents_crud_nested_patch():
         assert len(listed["items"]) >= 1
 
         patched = db.documents.patch("conf_events", rid, {"attempts": 3})
-        # Top-level merge patch: unrelated fields MUST survive.
         assert patched["event_type"] == "login"
 
         deleted = db.documents.delete("conf_events", rid)
         assert deleted["affected"] == 1
         assert deleted["deleted"] is True
 
-
-# ----------------------------------------------- documents.delete_missing_no_error
 def test_documents_delete_missing_no_error():
     with reddb.connect("memory://") as db:
-        # Seed the collection so the table exists.
         ins = db.documents.insert("conf_events_missing", {"k": "v"})
         db.documents.delete("conf_events_missing", str(ins["rid"]))
-        # Deleting an absent rid MUST NOT raise; affected = 0.
         r = db.documents.delete("conf_events_missing", "999999999")
         assert r["affected"] == 0
         assert r["deleted"] is False
 
-
-# --------------------------------------------------- documents.patch_empty_rejects
 def test_documents_patch_empty_rejects():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_events_patch", {"k": "v"})
@@ -72,11 +63,8 @@ def test_documents_patch_empty_rejects():
         else:
             raise AssertionError("expected INVALID_ARGUMENT on empty patch")
 
-
-# ----------------------------------------------- errors.not_found.document_get
 def test_errors_not_found_document_get():
     with reddb.connect("memory://") as db:
-        # Seed + delete so the table exists but the rid is absent.
         ins = db.documents.insert("conf_errors_nf", {"k": "v"})
         db.documents.delete("conf_errors_nf", str(ins["rid"]))
         try:
@@ -85,7 +73,6 @@ def test_errors_not_found_document_get():
             assert "NOT_FOUND" in str(exc), f"expected NOT_FOUND, got {exc}"
         else:
             raise AssertionError("expected NOT_FOUND on missing rid")
-
 
 if __name__ == "__main__":
     cases = [

@@ -1,23 +1,4 @@
-//! Integration tests for the `AiProviderGate` (#711, S3).
-//!
-//! Acceptance criteria these tests pin:
-//!
-//! * `Deny ai:provider:openai` attached to a principal causes
-//!   `ASK ... USING openai`, `INSERT ... WITH AUTO EMBED (...) USING
-//!   openai`, and `SEARCH SIMILAR TEXT 'q' COLLECTION c USING openai`
-//!   to fail at the planner with the typed policy error.
-//! * The same principal can still run the same queries `USING
-//!   huggingface` if no Deny matches huggingface (the gate lets the
-//!   query through; downstream resolvers may then fail for other
-//!   reasons like a missing API key — that's the back-compat shape).
-//! * With no `ai:provider:*` policy attached, the gate is silent and
-//!   the planner error (if any) comes from downstream layers, not
-//!   from the gate.
-//! * A planner-level `ai.provider.gate` audit event records the
-//!   policy decision so operators can reconstruct both layers.
-//! * No `ai.credential.resolve` audit event fires when the planner
-//!   denied the query.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 mod support;
 
@@ -36,9 +17,6 @@ fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
         .expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    // LegacyRbac (default) — Role::Admin grants the SQL surface so
-    // statements reach the AI provider gate rather than failing at an
-    // earlier RBAC check.
     store.create_user("alice", "p", Role::Admin).unwrap();
     store.create_user("bob", "p", Role::Admin).unwrap();
     rt.set_auth_store(Arc::clone(&store));
@@ -73,8 +51,6 @@ fn gate_error_msg(principal: &str, token: &str) -> String {
     format!("policy: principal '{principal}' is not allowed to use AI provider '{token}'")
 }
 
-// --- ASK ----------------------------------------------------------------
-
 #[test]
 fn ask_using_denied_provider_fails_at_planner() {
     let (_dir, rt, store) = runtime_with_auth();
@@ -89,7 +65,6 @@ fn ask_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     }));
@@ -113,10 +88,6 @@ fn ask_using_allowed_provider_passes_the_gate() {
             ]
         }"#,
     );
-
-    // huggingface is not denied — the gate must let the planner pass.
-    // The query will still fail downstream (no API key, no data) but
-    // the error must NOT be the gate's typed policy error.
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING huggingface")
     }));
@@ -129,7 +100,6 @@ fn ask_using_allowed_provider_passes_the_gate() {
 #[test]
 fn ask_back_compat_no_policy_attached_passes_the_gate() {
     let (_dir, rt, _store) = runtime_with_auth();
-    // bob has no `ai:provider:*` policy attached — default-allow.
     let err = err_text(as_user("bob", Role::Admin, || {
         rt.execute_query("ASK 'hello' USING openai")
     }));
@@ -168,15 +138,11 @@ fn ask_gate_records_planner_audit_event_on_deny() {
         body.contains("\"outcome\":\"denied\""),
         "expected deny outcome in audit; audit:\n{body}"
     );
-    // The credential resolver must NOT have been reached — no
-    // `ai.credential.resolve` audit event should be present.
     assert!(
         !body.contains("ai.credential.resolve"),
         "credential resolver must not run when the gate denied; audit:\n{body}"
     );
 }
-
-// --- EMBED() ------------------------------------------------------------
 
 #[test]
 fn embed_function_uses_the_same_gate() {
@@ -192,7 +158,6 @@ fn embed_function_uses_the_same_gate() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SELECT EMBED('hello', 'openai') AS e")
     }));
@@ -202,7 +167,6 @@ fn embed_function_uses_the_same_gate() {
     );
 }
 
-/// Another tenant for the statement doesn't change who logged in.
 #[test]
 fn a_deny_also_counts_within_another_tenant() {
     let (_dir, rt, store) = runtime_with_auth();
@@ -228,11 +192,10 @@ fn a_deny_also_counts_within_another_tenant() {
         });
         let local = as_user("alice", Role::Admin, || {
             set_current_connection_id(542);
-            rt.execute_query("BEGIN").expect("begin");
-            rt.execute_query("SET LOCAL TENANT 'acme'")
-                .expect("set local tenant");
+            rt.exec("BEGIN");
+            rt.exec("SET LOCAL TENANT 'acme'");
             let result = rt.execute_query(statement);
-            rt.execute_query("ROLLBACK").expect("rollback");
+            rt.exec("ROLLBACK");
             clear_current_connection_id();
             result
         });
@@ -246,7 +209,6 @@ fn a_deny_also_counts_within_another_tenant() {
     }
 }
 
-/// A provider belongs to no tenant, so its name in a policy needs none.
 #[test]
 fn a_deny_counts_for_a_user_of_a_tenant() {
     let (_dir, rt, store) = runtime_with_auth();
@@ -281,8 +243,6 @@ fn a_deny_counts_for_a_user_of_a_tenant() {
     }
 }
 
-/// Only a denial refuses: a policy that allows one provider takes no other
-/// provider away.
 #[test]
 fn an_allow_for_one_provider_refuses_no_other() {
     let (_dir, rt, store) = runtime_with_auth();
@@ -319,13 +279,10 @@ fn an_allow_for_one_provider_refuses_no_other() {
     }
 }
 
-// --- INSERT ... WITH AUTO EMBED USING -----------------------------------
-
 #[test]
 fn insert_auto_embed_using_denied_provider_fails_at_planner() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",
@@ -338,7 +295,6 @@ fn insert_auto_embed_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query(
             "INSERT INTO notes (id, body) VALUES (1, 'hello world') \
@@ -354,8 +310,7 @@ fn insert_auto_embed_using_denied_provider_fails_at_planner() {
 #[test]
 fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",
@@ -368,7 +323,6 @@ fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query(
             "INSERT INTO notes (id, body) VALUES (1, 'hello world') \
@@ -381,13 +335,10 @@ fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
     );
 }
 
-// --- SEARCH SIMILAR ... USING -------------------------------------------
-
 #[test]
 fn search_similar_using_denied_provider_fails_at_planner() {
     let (_dir, rt, store) = runtime_with_auth();
-    rt.execute_query("CREATE TABLE notes (id INT, body TEXT)")
-        .unwrap();
+    rt.exec("CREATE TABLE notes (id INT, body TEXT)");
     attach_user_policy(
         &store,
         "alice",
@@ -399,7 +350,6 @@ fn search_similar_using_denied_provider_fails_at_planner() {
             ]
         }"#,
     );
-
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SEARCH SIMILAR TEXT 'hello world' COLLECTION notes USING openai")
     }));
@@ -408,8 +358,6 @@ fn search_similar_using_denied_provider_fails_at_planner() {
         "expected gate error, got: {err}"
     );
 }
-
-// --- Wildcard coverage --------------------------------------------------
 
 #[test]
 fn wildcard_ai_provider_deny_blocks_all_providers() {

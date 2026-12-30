@@ -11,9 +11,7 @@ mod tests {
 
     fn fixture() -> CollectionContract {
         let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT catalog.item = 1")
-            .expect("seed");
+        runtime.exec("KV PUT catalog.item = 1");
         runtime
             .db()
             .collection_contract("catalog")
@@ -168,22 +166,10 @@ mod tests {
                 .expect("cluster preset"),
         )
         .expect("open persistent runtime");
-        rt.execute_query("CREATE TABLE seed_tbl (id INT PRIMARY KEY)")
-            .expect("create seed_tbl");
+        rt.exec("CREATE TABLE seed_tbl (id INT PRIMARY KEY)");
 
         let db = rt.db();
         let store = db.store();
-
-        // Reproduce the exact B-56 AB-BA lock-order inversion deterministically:
-        // 1. Thread A acquires `vault_publication_lock` and invalidates the
-        //    contract cache (matching `CREATE TABLE` / `CREATE KV` across
-        //    `save_collection_contract` + `persist_metadata`).
-        // 2. Thread B misses the cache, takes `CollectionContractCache::load_lock`,
-        //    and blocks inside `load_or_bootstrap_physical_metadata` waiting on
-        //    Thread A's `vault_publication_lock`.
-        // 3. Thread A calls `collection_contract` + `has_foreign_keys` while still
-        //    holding `vault_publication_lock` — must bypass contended `load_lock`
-        //    and complete immediately instead of deadlocking forever.
         let _pub_guard = store.vault_publication_lock.lock();
         db.invalidate_collection_contract_cache();
 
@@ -200,8 +186,6 @@ mod tests {
         while !reader_started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        // Let Thread B enter `CollectionContractCache::get_or_load` and block on
-        // `vault_publication_lock` while holding `load_lock`.
         std::thread::sleep(Duration::from_millis(25));
 
         let started = Instant::now();
@@ -262,15 +246,11 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let rt_ddl = Arc::clone(&rt);
         let ddl = std::thread::spawn(move || {
-            rt_ddl
-                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .expect("disable result cache");
+            rt_ddl.exec("SET CONFIG runtime.result_cache.enabled = false");
             for i in 0..16 {
-                rt_ddl
-                    .execute_query(&format!(
-                        "CREATE TABLE t{i} (id INT PRIMARY KEY, body TEXT)"
-                    ))
-                    .expect("create table");
+                rt_ddl.exec(&format!(
+                    "CREATE TABLE t{i} (id INT PRIMARY KEY, body TEXT)"
+                ));
             }
             let _ = done_tx.send(());
         });

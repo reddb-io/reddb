@@ -1,20 +1,3 @@
-//! Drill: snapshot ↔ restored DB must be content-equal (issue #26).
-//!
-//! The acceptance contract is "every row that existed in the snapshot
-//! also exists in the restored DB with the same field values, and no
-//! extras". Stricter than the existing round-trip drill, which only
-//! checks the WAL replay metadata; this one drives the comparison
-//! through the public DB API.
-//!
-//! The originally-proposed bytewise check turned out to be infeasible
-//! at the file level — RedDB rewrites scattered catalog and metadata
-//! pages on every open, so two physically different `.rdb` files can
-//! be logically identical. The drill therefore pins **content**
-//! equality (set of entities + their fields) rather than physical
-//! bytewise equality. The `snapshot_sha256` in `SnapshotManifest`
-//! still acts as the chain-integrity check at the snapshot file
-//! level; this drill complements it from the consumer side.
-
 use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::storage::backend::LocalBackend;
 use reddb::storage::wal::{archive_snapshot, publish_snapshot_manifest, PointInTimeRecovery};
@@ -31,8 +14,6 @@ fn temp_dir(tag: &str) -> support::TempDataDir {
     support::temp_data_dir(tag)
 }
 
-/// Snapshot of every collection's name and entity count. Sorted to
-/// rule out any iteration-order non-determinism.
 fn collection_inventory(db: &RedDB) -> BTreeSet<(String, usize)> {
     let store = db.store();
     let names = store.list_collections();
@@ -55,16 +36,10 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
     std::fs::create_dir_all(restore_path.parent().unwrap()).unwrap();
-
-    // 1) Open primary, capture inventory at this empty-but-bootstrapped
-    // baseline. The catalog already has a few internal collections
-    // — that's the surface the test pins.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
     let snapshot_inventory = collection_inventory(&primary);
     drop(primary);
-
-    // 2) Archive the snapshot.
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -87,10 +62,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         },
     )
     .unwrap();
-
-    // 3) Restore from the snapshot. Empty WAL prefix because the
-    // contract under test is "snapshot-restore returns the snapshot's
-    // state with zero WAL replay".
     let wal_prefix = work.join("wal");
     std::fs::create_dir_all(&wal_prefix).unwrap();
     let recovery = PointInTimeRecovery::new(
@@ -102,8 +73,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         .restore_to(0, &restore_path)
         .expect("restore_to succeeds with no WAL");
     assert!(restore_path.exists(), "restored DB exists");
-
-    // 4) Open the restored DB and compare inventories.
     let restored = RedDB::open(&restore_path).unwrap();
     let restored_inventory = collection_inventory(&restored);
     drop(restored);
@@ -112,13 +81,6 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         restored_inventory, snapshot_inventory,
         "restored DB collection inventory must match the snapshot's"
     );
-
-    // 5) Pin the snapshot-side SHA-256 too — the manifest already
-    // captures it, but a follow-up regression that silently changes
-    // snapshot serialization would slip past the inventory check.
-    // We assert the snapshot file still hashes to a stable value
-    // *for itself* (idempotency). Restored hashing differs because
-    // restore physically reorganizes the file.
     let snap_sha =
         SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("snapshot file hashable");
     let snap_sha_again = SnapshotManifest::compute_snapshot_sha256(&primary_path)

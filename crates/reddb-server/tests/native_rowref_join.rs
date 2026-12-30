@@ -1,5 +1,5 @@
 use reddb_server::storage::{EntityId, UnifiedEntity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 #[test]
@@ -36,7 +36,7 @@ fn check_reference_join(
 ) {
     let max = u64::MAX;
     for mixed_side in [None, Some("lhs"), Some("rhs")] {
-        let db = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let db = RedDBRuntime::in_memory().unwrap();
         for table in ["lhs", "rhs"] {
             db.execute_query(&format!(
                 "CREATE TABLE {table} (v {kind}, {table}_marker INTEGER)"
@@ -49,7 +49,6 @@ fn check_reference_join(
                 reference("tenant:items".into(), max - 1),
                 reference(table.into(), max),
             ];
-            // Same name and ID across the colon and document namespaces must never match.
             if table == "lhs" {
                 keys[3] = if kind == "DOCREF" {
                     Value::VectorRef("tenant:items".into(), max)
@@ -57,7 +56,6 @@ fn check_reference_join(
                     Value::DocRef("tenant:items".into(), max)
                 };
             }
-            // Mixed persisted rows exercise the transition after a native bucket already exists.
             if mixed_side == Some(table) {
                 keys[1] = equivalent.clone();
             }

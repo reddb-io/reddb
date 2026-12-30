@@ -1,12 +1,9 @@
-//! Multi-range SQL inserts. A successful sub-batch is never sent twice.
 use super::*;
 use reddb_rql::ast::OnConflictAction;
 use std::cell::RefCell;
 
 type BatchGroups = BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>>;
 
-// A failed preflight blocks every fragment before any live WAL exists.
-// Hold the hint across rerouting and remove it on every exit, including errors.
 struct BlockedBatch<'a> {
     coord: &'a LiveClusterCoordinator,
     keys: Vec<(String, u64)>,
@@ -26,9 +23,6 @@ impl Drop for BlockedBatch<'_> {
     }
 }
 
-// No remaining fragment is in flight during its inventory probe. Stop waiting
-// for an unreachable former owner as soon as its routing plan is stale.
-// Never apply this cancellation to a write RPC: its original ACK matters.
 async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() -> bool) -> bool {
     tokio::pin!(checks);
     loop {
@@ -41,22 +35,14 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
     }
 }
 
-// Large SQL attachments can overlap a catalog sync on the owner and on
-// a mirror. Keep the dispatch deadline separate from both durability waits.
 pub(super) fn owner_ack_budget(managed: bool, sql_bytes: usize) -> Duration {
     if !managed && sql_bytes > 64 * 1024 {
-        // Both mirrors can be checkpointing. Let the original delivery
-        // answer before declaring the outcome uncertain.
         MIRROR_DELIVERY_TIMEOUT
     } else {
         Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS)
     }
 }
 
-// The owner waits for a mirror *after* its local commit. Keep the original
-// reply alive for that nested wait on unmanaged batches and managed
-// batches with a keyed DO NOTHING clause.
-// This budget never admits another attempt or extends the inventory probe.
 fn insert_reply_budget(
     deadline: Option<Instant>,
     keyed: bool,
@@ -71,10 +57,6 @@ fn insert_reply_budget(
     Some(if keyed { remaining + rpc } else { remaining })
 }
 
-// An earlier attempt may have committed locally but failed its mirror wait.
-// DO NOTHING emits no CDC for a conflict. Remember exactly which rows the
-// mutation engine skipped, then require a new mirror ACK for their row images.
-// The guard lives entirely inside one synchronous owner write under its lock.
 #[derive(Default)]
 pub(super) struct BatchChanges {
     pub(super) inserted: Vec<u64>,
@@ -187,7 +169,6 @@ pub(super) fn retry_key<'a>(
         .iter()
         .position(|c| c.eq_ignore_ascii_case(shard))
         .ok_or_else(|| RedDBError::InvalidOperation("missing explicit shard key column".into()))?;
-    // UNIQUE permits multiple NULLs. Such rows cannot be replayed safely.
     if rows
         .iter()
         .any(|row| matches!(row.get(idx), None | Some(Value::Null)))
@@ -199,8 +180,6 @@ pub(super) fn retry_key<'a>(
     Ok(Some(&query.columns[idx]))
 }
 
-// None means no set of currently assigned hot mirrors can supply the ACKs.
-// Probe only indispensable peers on a degraded range, never optional mirrors.
 fn required_probes(range: &RangeOwnership, policy: CommitPolicy) -> Option<&[NodeIdentity]> {
     let mirrors = range.hot_mirror_replicas();
     let needed = RangeWriteState::required_acks(range, policy, mirrors.len());
@@ -292,8 +271,6 @@ impl LiveClusterCoordinator {
         Ok(groups)
     }
 
-    // Only the owner can test its path to the required mirrors. An ingress
-    // may be unable to contact a mirror even when the owner can still commit.
     pub(super) fn degraded_write_peers(
         &self,
         coll: &CollectionId,
@@ -375,7 +352,6 @@ impl LiveClusterCoordinator {
         let mut total = 0u64;
         let mut uncertain = false;
         let mut blocked = None;
-        // No part runs on this thread, and the caller's rights count for all.
         let caller = crate::runtime::execution_context::snapshot_bundle();
         let forwarded_caller = self.capture_forwarded_identity_snapshot();
         loop {
@@ -388,15 +364,10 @@ impl LiveClusterCoordinator {
                     };
                     return Err(RedDBError::Query(reason.into()));
                 }
-                // A reachable local owner can still need a failed peer for quorum.
-                // Check before dispatching any fragment. Repair can change the
-                // required peers without changing the owner's epoch.
                 let effective = policy.unwrap_or(self.config.default_commit_policy);
                 let plan = |catalog: &ShardOwnershipCatalog| {
                     self.batch_probes(catalog, coll, &groups, effective)
                 };
-                // Subscribe before reading the plan. A commit during the peer
-                // probe must also wake a batch that hasn't started waiting yet.
                 let published = self.catalog_applied.notified();
                 let peers = plan(&self.catalog.read());
                 let stale = || self.catalog.try_read().is_some_and(|c| plan(&c) != peers);
@@ -535,7 +506,6 @@ impl LiveClusterCoordinator {
                 insert_reply_budget(deadline, keyed, Instant::now(), sql_bytes)
             })
             .await
-            // Other fragments may have committed even on a connect error.
             .map_err(|_| RedDBError::Query(FORWARD_UNCERTAIN.into()))?;
         if !reply.ok {
             if !reply.moved_json.is_empty() {
@@ -634,12 +604,9 @@ mod tests {
     #[test]
     fn attachment_ack_survives_overlapping_mirror_checkpoints() {
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-        // Both mirrors held writers during the same 250 kB insert. The second
-        // reply matters when the first mirror is unavailable.
         let held = Duration::from_millis(11_487);
         assert_eq!(owner_ack_budget(false, 64 * 1024), rpc);
         assert_eq!(owner_ack_budget(true, 250_000), rpc);
-        // A 900 kB batch can be split into individual 100 kB receipts.
         for bytes in [64 * 1024 + 1, 100_000, 128 * 1024, 250_000] {
             let ack = owner_ack_budget(false, bytes);
             assert!(ack > held);
@@ -792,7 +759,6 @@ mod tests {
         let stale = || plan() != initial;
         assert!(await_inventory(std::future::ready(true), stale).await);
         assert!(!await_inventory(std::future::ready(false), stale).await);
-        // The old endpoint is still live, but it is no longer the owner.
         let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
         peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
             range: WireRangeOwnership::from_range(&promoted),

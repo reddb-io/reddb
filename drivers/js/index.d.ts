@@ -1,19 +1,8 @@
-/**
- * RedDB JavaScript driver — TypeScript definitions.
- *
- * Hand-written, kept in sync with src/index.js.
- */
-
 export type AuthOptions =
   | { token: string }
   | { apiKey: string }
   | { username: string; password: string; loginUrl?: string }
 
-/**
- * TLS / mTLS configuration for `redwire(s)://` connections.
- * `ca` / `cert` / `key` accept a filesystem path or a PEM string
- * starting with `-----BEGIN`.
- */
 export interface TlsOptions {
   ca?: string | Uint8Array
   cert?: string | Uint8Array
@@ -23,11 +12,8 @@ export interface TlsOptions {
 }
 
 export interface ConnectOptions {
-  /** Override the path to the `red` binary (defaults to bundled). */
   binary?: string
-  /** Rejected for embedded SDK connections; use @reddb-io/client remotely. */
   auth?: AuthOptions
-  /** Reserved for remote clients; ignored by the embedded SDK. */
   tls?: TlsOptions
 }
 
@@ -93,9 +79,7 @@ export interface AskReasoningStep {
 
 export interface AskReasoning {
   summary: string
-  /** Effective plan budget after applying the server cap. */
   max_plan_steps?: number
-  /** Includes retrieval refinements, tool calls, the final query and evidence reads. */
   executed_steps?: number
   evidence_policy: 'final_query_only' | 'final_query_and_review'
   review?: {
@@ -111,7 +95,6 @@ export interface AskReasoning {
 
 export interface AskQueryResult {
   answer: string
-  /** Optional per-turn USD ceiling and cumulative estimate when BUDGET was used. */
   budget_usd?: number
   budget_used_usd?: number
   cache_hit: boolean
@@ -153,7 +136,6 @@ export interface GetResult {
 
 export interface DeleteResult {
   affected: number
-  /** `affected > 0`. Present on `documents.delete` / `kv.delete` (spec §2.4). */
   deleted?: boolean
 }
 
@@ -209,17 +191,9 @@ export class RedDBError extends Error {
   constructor(code: string, message: string, data?: unknown)
 }
 
-// ---------------------------------------------------------------------------
-// Cache API
-// ---------------------------------------------------------------------------
-
-/** Options for cache.put(). Maps to Rust BlobCachePolicy fields. */
 export interface CachePutOptions {
-  /** Hard TTL in milliseconds. Omit for no time-based expiry. */
   ttl_ms?: number
-  /** Tags for group invalidation via cache.invalidateTags(). */
   tags?: string[]
-  /** Native hard-expiry and admission policy for remote HTTP cache entries. */
   policy?: {
     ttl_ms?: number
     expires_at_unix_ms?: number
@@ -231,7 +205,6 @@ export interface CachePutOptions {
 }
 
 export interface CacheGetResult {
-  /** Raw bytes of the cached value. null when not found. */
   value: Uint8Array | null
 }
 
@@ -241,30 +214,19 @@ export interface CacheInvalidateResult {
   removed: number
 }
 
-/**
- * Access the native Blob Cache over an embedded session or the HTTP transport.
- * Namespaces used by a local database owner are separate from HTTP namespaces.
- */
 export class CacheClient {
   scope(namespace: string): ScopedCacheClient
-  /** Fetch a cached value. Returns Uint8Array on hit, null on miss. */
   get(namespace: string, key: string): Promise<Uint8Array | null>
-  /** Store a value in the cache. */
   put(
     namespace: string,
     key: string,
     value: Uint8Array | string,
     opts?: CachePutOptions,
   ): Promise<void>
-  /** Check whether a key exists. */
   exists(namespace: string, key: string): Promise<CacheExistsStatus>
-  /** Remove a single entry. */
   invalidate(namespace: string, key: string): Promise<void>
-  /** Remove all entries whose key starts with prefix. Returns count removed. */
   invalidatePrefix(namespace: string, prefix: string): Promise<number>
-  /** Remove all entries tagged with any of the given tags. Returns count removed. */
   invalidateTags(namespace: string, tags: string[]): Promise<number>
-  /** Remove entries through the caller-scoped POST /cache/ns/:namespace/flush endpoint. */
   flushNamespace(namespace: string): Promise<void>
 }
 
@@ -295,13 +257,11 @@ export class KvClient {
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
-  /** Spec-canonical alias for `put` (spec §5.1 `kv.set`). */
   set(
     key: string,
     value: unknown,
     options?: { collection?: string; expireMs?: number; tags?: string[] },
   ): Promise<QueryResult>
-  /** Atomically add a positive integer and return the updated counter. TTL is in milliseconds. */
   incr(key: string, options?: { collection?: string; by?: number; expireMs?: number }): Promise<number | bigint>
   get(key: string, options?: { collection?: string }): Promise<unknown | null>
   getMany(keys: string[], options?: { collection?: string }): Promise<Array<unknown | null>>
@@ -350,7 +310,6 @@ export class DocumentClient {
 
 export class QueueClient {
   scope(queue: string): ScopedQueueClient
-  /** Idempotent CREATE QUEUE IF NOT EXISTS (spec §6.1). */
   create(queue: string): Promise<QueryResult>
   push(
     queue: string,
@@ -361,13 +320,6 @@ export class QueueClient {
   peek(queue: string, count?: number): Promise<unknown[]>
   len(queue: string): Promise<number>
   purge(queue: string): Promise<QueryResult>
-  /**
-   * Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-   * until a message is available, the wait budget elapses, or the
-   * server cancels. Timeout returns an empty array — same shape as
-   * an empty pop, never throws. `waitMs` is required; there is no
-   * infinite-wait default.
-   */
   readWait(
     queue: string,
     consumer: string,
@@ -397,7 +349,6 @@ export interface QueueConsumerOptions {
   concurrency?: number
   receiveBackoff?: QueueReceiveBackoffOptions
   leaseHeartbeatMs?: number
-  /** Cooperative timeout: aborts `context.signal`, then waits for the handler to settle before NACK. */
   handlerTimeoutMs?: number
   handleMessage(message: QueueMessage, context: QueueConsumerContext): void | Promise<void>
   onError?(error: unknown, message: QueueMessage | null): void | Promise<void>
@@ -438,7 +389,6 @@ export class ScopedQueueClient {
   readWaitEntries(consumer: string, options: { waitMs: number; group?: string; count?: number }): Promise<QueueMessage[]>
   ack(deliveryId: string): Promise<QueryResult>
   nack(deliveryId: string, options?: { delay?: string }): Promise<QueryResult>
-  /** Refreshes the delivery visibility deadline using the queue's current lock policy. */
   extend(deliveryId: string): Promise<QueryResult>
   consumer(options: QueueConsumerOptions): QueueConsumer
 }
@@ -447,19 +397,12 @@ export class QueueConsumer {
   readonly status: QueueConsumerStatus
   start(): this
   stop(): Promise<void>
-  /** Request graceful stop without awaiting completion; safe inside the handler. */
   requestStop(): this
   pause(): this
   resume(): this
   finished(): Promise<void>
 }
 
-/**
- * Spec §7 transaction client returned by `db.tx()`. Imperative
- * `begin`/`commit`/`rollback` each resolve to a `QueryResult`; `run` is the
- * callback form (commit on success, rollback + re-throw on failure). Nested
- * `run` rejects with `INVALID_ARGUMENT`.
- */
 export class TxClient {
   begin(): Promise<QueryResult>
   commit(): Promise<QueryResult>
@@ -467,10 +410,6 @@ export class TxClient {
   run<T>(callback: (tx: RedDBTransaction) => T | Promise<T>): Promise<T>
 }
 
-/**
- * Caller-typed SELECT builder. RedDB does not infer `T`; provide it
- * explicitly with `db.from<T>('collection')`.
- */
 export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string, unknown>> {
   select(): TypedQueryBuilder<T>
   select(column: '*'): TypedQueryBuilder<T>
@@ -563,13 +502,10 @@ export interface RedDBTransaction {
 }
 
 export class RedDB {
-  /** Underlying transport label. connect() returns 'embedded'. */
   readonly transport: string | null
-  /** SDK Helper Spec version this driver implements (spec §14). */
   readonly helperSpecVersion: string
   readonly cache: CacheClient & ((namespace: string) => ScopedCacheClient)
   readonly queue: QueueClient & ((queue: string) => ScopedQueueClient)
-  /** Spec-canonical plural alias for `queue` (spec §6). */
   readonly queues: QueueClient & ((queue: string) => ScopedQueueClient)
   readonly documents: DocumentClient
   readonly timeseries: TimeSeriesClient
@@ -593,14 +529,9 @@ export class RedDB {
   transaction<T>(
     callback: (tx: RedDBTransaction) => T | Promise<T>,
   ): Promise<T>
-  /** Spec §7 transaction handle: imperative begin/commit/rollback + run(). */
   tx(): TxClient
   exists(collection: string): Promise<boolean>
   list(): Promise<CollectionMeta[]>
-  /**
-   * Caller-typed collection handle. Supply `T`; the SDK does not
-   * generate or validate row types at runtime.
-   */
   from<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
   ): TypedQueryBuilder<T>
@@ -609,8 +540,6 @@ export class RedDB {
   health(): Promise<HealthResult>
   version(): Promise<VersionResult>
 
-  // Auth surface is not available through embedded SDK connections.
-  // Use @reddb-io/client for remote authenticated servers.
   login(username: string, password: string): Promise<LoginResult>
   whoami(): Promise<WhoamiResult>
   changePassword(currentPassword: string, newPassword: string): Promise<ChangePasswordResult>
@@ -620,35 +549,17 @@ export class RedDB {
   close(): Promise<void>
 }
 
-/**
- * Connect to a RedDB instance.
- *
- * Accepted URI schemes:
- *   - `memory://`              — ephemeral RAM-backed database
- *   - `tmp://`                 — ephemeral file-backed database
- *   - `file:///absolute/path`  — embedded, persisted to disk
- *
- * Remote URI schemes throw `EMBEDDED_ONLY`; use @reddb-io/client.
- */
 export function connect(uri: string, options?: ConnectOptions): Promise<RedDB>
 
 export const EMBEDDED_ONLY_MESSAGE: string
 
-/** SDK Helper Spec version implemented by this driver (spec §14). */
 export const HELPER_SPEC_VERSION: string
 
-/**
- * Translate a connection URI + (optional) auth into argv for
- * `red rpc --stdio`. Remote URI schemes throw `EMBEDDED_ONLY`.
- */
 export function uriToArgs(
   uri: string,
   auth?: { kind: 'token'; token: string } | null,
 ): string[]
 
-/**
- * Parsed `red://` (or legacy) URI. Returned by `parseUri`.
- */
 export interface ParsedUri {
   kind: 'embedded' | 'http' | 'https' | 'red' | 'reds' | 'grpc' | 'grpcs' | 'pg'
   host?: string
@@ -663,17 +574,10 @@ export interface ParsedUri {
   originalUri: string
 }
 
-/** Parse any URI (red://, memory://, tmp://, file://, grpc://, http(s)://) into a normalised shape. */
 export function parseUri(uri: string): ParsedUri
 
-/** Derive the HTTP `/auth/login` URL from a parsed URI. */
 export function deriveLoginUrl(parsed: ParsedUri): string
 
-// ---------------------------------------------------------------
-// RedWire native TCP transport (drivers/js/src/redwire.js)
-// ---------------------------------------------------------------
-
-/** RedWire frame kinds. Numeric values are the wire-stable spec. */
 export const MessageKind: Readonly<{
   Query: 0x01
   Result: 0x02
@@ -700,26 +604,12 @@ export interface RedWireConnectOptions {
   port: number
   auth?: RedWireAuth
   clientName?: string
-  /** When set, wraps the socket in TLS (mTLS via cert + key). */
   tls?: TlsOptions
 }
 
-/**
- * Open a RedWire connection. Speaks the binary protocol directly via
- * a TCP socket — no spawn, no fetch. Returned client matches the
- * `RpcClient` / `HttpRpcClient` surface so it slots into the
- * existing `RedDB` class.
- */
 export function connectRedwire(opts: RedWireConnectOptions): Promise<RedWireClient>
 
 export class RedWireClient {
-  /**
-   * Generic RPC entry. Routes:
-   *  - 'query' → Query frame (SQL string)
-   *  - 'insert' → BulkInsert frame, single-row shape
-   *  - 'bulk_insert' → BulkInsert frame, array shape
-   *  - 'health' / 'version' → Ping frame
-   */
   call(method: string, params?: Record<string, unknown>): Promise<unknown>
   close(): Promise<void>
 }

@@ -1,5 +1,3 @@
-//! Full reads while other sessions change the rows, and while the segments of
-//! the table are sealed, merged and saved (B-789).
 use super::*;
 use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use crate::{RedDBOptions, RedDBRuntime};
@@ -10,13 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ROWS: i64 = 1200;
 const WRITERS: i64 = 3;
 const READS: i64 = 150;
-/// The value of a row is its id times this, plus the number of its changes.
 const SCALE: i64 = 1_000_000;
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn number(record: &UnifiedRecord, name: &str) -> i64 {
@@ -28,7 +23,6 @@ fn number(record: &UnifiedRecord, name: &str) -> i64 {
     }
 }
 
-/// `(id, v)` of the rows that `condition` finds, in the order of their ids.
 fn rows(runtime: &RedDBRuntime, condition: &str) -> Vec<(i64, i64)> {
     let sql = format!("SELECT id, v FROM numbers WHERE {condition}");
     let mut found: Vec<_> = run(runtime, &sql)
@@ -41,7 +35,6 @@ fn rows(runtime: &RedDBRuntime, condition: &str) -> Vec<(i64, i64)> {
     found
 }
 
-/// Every id of `ids` once, each with a value of its own.
 fn check(found: &[(i64, i64)], ids: std::ops::Range<i64>, when: &str) {
     let expected: Vec<i64> = ids.clone().collect();
     let got: Vec<i64> = found.iter().map(|(id, _)| *id).collect();
@@ -55,7 +48,6 @@ fn check(found: &[(i64, i64)], ids: std::ops::Range<i64>, when: &str) {
     }
 }
 
-/// Changes the rows of one writer until `stop`, and returns their last values.
 fn write(runtime: &RedDBRuntime, writer: i64, stop: &AtomicBool) -> BTreeMap<i64, i64> {
     let mut values: BTreeMap<i64, i64> = (0..ROWS)
         .filter(|id| id % WRITERS == writer)
@@ -101,7 +93,6 @@ fn write(runtime: &RedDBRuntime, writer: i64, stop: &AtomicBool) -> BTreeMap<i64
     values
 }
 
-/// Reads the whole table and parts of it.
 fn read(runtime: &RedDBRuntime, reader: i64) {
     for turn in 0..READS {
         let when = format!("reader {reader}, read {turn}");
@@ -133,7 +124,6 @@ fn read(runtime: &RedDBRuntime, reader: i64) {
     }
 }
 
-/// A transaction finds what it found at its start, in every way to read it.
 fn read_again(runtime: &RedDBRuntime, stop: &AtomicBool) -> usize {
     let mut transactions = 0;
     while !stop.load(Ordering::Acquire) {
@@ -249,7 +239,6 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
     check(&rows(&runtime, "v + 1 > 0"), 0..ROWS, "after a restart");
 }
 
-/// Leaves no connection behind on a thread.
 struct Connection;
 
 impl Drop for Connection {

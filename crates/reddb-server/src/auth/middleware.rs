@@ -1,46 +1,24 @@
-//! Auth middleware helpers.
-//!
-//! Provides the [`AuthResult`] type and [`check_permission`] function used by
-//! the gRPC and HTTP layers to decide whether an incoming request is allowed.
-
 use super::{CertIdentity, OAuthIdentity, Role, UserId};
 
-// ---------------------------------------------------------------------------
-// AuthResult
-// ---------------------------------------------------------------------------
-
-/// How the caller's identity was established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthSource {
-    /// Classic password / API-key / session cookie path.
     Password,
-    /// mTLS client certificate (Phase 3.4 PG parity).
     ClientCert,
-    /// OAuth/OIDC Bearer token (Phase 3.4 PG parity).
     Oauth,
 }
 
-/// Outcome of auth validation for an incoming request.
 #[derive(Debug, Clone)]
 pub enum AuthResult {
-    /// Fully authenticated with RBAC.
     Authenticated {
         principal: UserId,
         role: Role,
-        /// Which auth path produced this identity. Defaults to
-        /// `Password` for callers that haven't been updated to set it
-        /// explicitly, keeping backwards compatibility.
         source: AuthSource,
     },
-    /// No credentials provided.
     Anonymous,
-    /// Credentials were provided but rejected.
     Denied(String),
 }
 
 impl AuthResult {
-    /// Back-compat constructor for password auth — callers that predate
-    /// the `AuthSource` field can keep passing `(user, role)`.
     pub fn password(username: impl Into<String>, role: Role) -> Self {
         Self::Authenticated {
             principal: UserId::platform(username),
@@ -57,7 +35,6 @@ impl AuthResult {
         }
     }
 
-    /// Build an `AuthResult` from a validated client certificate.
     pub fn from_cert(id: CertIdentity) -> Self {
         Self::Authenticated {
             principal: UserId::platform(id.username),
@@ -66,7 +43,6 @@ impl AuthResult {
         }
     }
 
-    /// Build an `AuthResult` from a validated OAuth/OIDC token.
     pub fn from_oauth(id: OAuthIdentity) -> Self {
         Self::Authenticated {
             principal: UserId::from_parts(id.tenant.as_deref(), &id.username),
@@ -75,7 +51,6 @@ impl AuthResult {
         }
     }
 
-    /// Short description suitable for logging.
     pub fn summary(&self) -> String {
         match self {
             Self::Authenticated {
@@ -95,21 +70,11 @@ impl AuthResult {
         }
     }
 
-    /// Whether this result represents a successfully identified caller.
     pub fn is_authenticated(&self) -> bool {
         matches!(self, Self::Authenticated { .. })
     }
 }
 
-// ---------------------------------------------------------------------------
-// Permission check
-// ---------------------------------------------------------------------------
-
-/// Check whether the given [`AuthResult`] has sufficient privileges.
-///
-/// * `requires_write` -- the operation mutates data.
-/// * `requires_admin` -- the operation requires admin privileges (user
-///   management, index ops, etc.).
 pub fn check_permission(
     auth: &AuthResult,
     requires_write: bool,
@@ -129,16 +94,11 @@ pub fn check_permission(
             if requires_admin {
                 return Err("admin authentication required".into());
             }
-            // When auth is disabled, anonymous can read AND write
             Ok(())
         }
         AuthResult::Denied(reason) => Err(reason.clone()),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -184,7 +144,6 @@ mod tests {
     #[test]
     fn test_anonymous_access() {
         let auth = AuthResult::Anonymous;
-        // When auth disabled: anonymous can read and write, but not admin
         assert!(check_permission(&auth, false, false).is_ok());
         assert!(check_permission(&auth, true, false).is_ok());
         assert!(check_permission(&auth, false, true).is_err());

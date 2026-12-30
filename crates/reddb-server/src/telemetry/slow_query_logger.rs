@@ -1,11 +1,3 @@
-//! Dedicated slow-query sink — writes structured JSON lines to `red-slow.log`.
-//!
-//! Below-threshold calls pay only one relaxed atomic load and return
-//! immediately with zero allocations. Above-threshold calls go through
-//! a deterministic counter-based sampler before writing to the
-//! `NonBlocking` writer, which pushes the bytes onto a channel and
-//! returns without waiting for the disk write.
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -16,18 +8,12 @@ use tracing_appender::non_blocking::{NonBlocking, NonBlockingBuilder, WorkerGuar
 
 use crate::runtime::EffectiveScope;
 
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
 pub struct SlowQueryOpts {
     pub log_dir: PathBuf,
     pub threshold_ms: u64,
-    /// 0..=100; values > 100 are clamped to 100.
     pub sample_pct: u8,
 }
 
-/// Closed enum of query kinds emitted in the slow-query log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryKind {
     Select,
@@ -41,9 +27,6 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
-    /// Every variant, in stable order. The histogram substrate (#1241)
-    /// keys one fixed cell per variant off this array, so the order
-    /// here defines the bounded `kind` cardinality budget (ADR 0060 §4).
     pub const ALL: [QueryKind; 8] = [
         Self::Select,
         Self::Insert,
@@ -68,8 +51,6 @@ impl QueryKind {
         }
     }
 
-    /// Dense index into [`QueryKind::ALL`] — the cell offset used by the
-    /// latency histogram substrate.
     pub fn index(self) -> usize {
         match self {
             Self::Select => 0,
@@ -84,27 +65,16 @@ impl QueryKind {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SlowQueryLogger
-// ---------------------------------------------------------------------------
-
 pub struct SlowQueryLogger {
-    /// Interior-mutable because `Write::write_all` takes `&mut self`.
     #[cfg(not(target_family = "wasm"))]
     writer: Mutex<NonBlocking>,
     #[cfg(target_family = "wasm")]
     writer: Mutex<Box<dyn Write + Send>>,
-    /// Keeps the background writer thread alive for the process lifetime.
     #[cfg(not(target_family = "wasm"))]
     _guard: WorkerGuard,
     threshold_ms: AtomicU64,
-    /// 0..100; 100 means "emit every above-threshold query".
     sample_pct: AtomicU8,
-    /// Monotonic counter across above-threshold calls — drives round-robin
-    /// sampling so exactly `sample_pct`% of above-threshold calls emit.
     above_count: AtomicU64,
-    /// Durable telemetry substrate (ADR 0060). When attached, above-threshold
-    /// events are dual-written: file sink (existing behavior) + ring store.
     store: std::sync::OnceLock<std::sync::Arc<super::slow_query_store::SlowQueryStore>>,
 }
 
@@ -114,10 +84,6 @@ impl SlowQueryLogger {
         Self::open_at(path, opts.threshold_ms, opts.sample_pct)
     }
 
-    /// Resolve a [`crate::storage::layout::LogDestination`] into a concrete
-    /// slow-query sink. `File(p)` writes to that exact path and `Stderr`
-    /// writes to stderr. `Syslog` falls back to a file until its dedicated
-    /// sink is wired (ADR 0018). Unavailable files fall back to stderr.
     pub fn for_destination(
         dest: &crate::storage::layout::LogDestination,
         fallback_log_dir: &std::path::Path,
@@ -189,17 +155,10 @@ impl SlowQueryLogger {
         })
     }
 
-    /// Attach the operational telemetry substrate store (ADR 0060).
-    ///
-    /// Called once at runtime startup. Above-threshold, sampled events will
-    /// be written to both the file sink and the ring store. A second call
-    /// is a no-op (first registration wins).
     pub fn attach_store(&self, store: std::sync::Arc<super::slow_query_store::SlowQueryStore>) {
         let _ = self.store.set(store);
     }
 
-    /// Record a completed query. Below-threshold: single relaxed load, no
-    /// allocation. Above-threshold + sampled: emit a JSON line to the sink.
     pub fn record(
         &self,
         kind: QueryKind,
@@ -212,7 +171,6 @@ impl SlowQueryLogger {
         }
     }
 
-    /// Build the log payload only for statements that pass both gates.
     pub(crate) fn record_lazy(
         &self,
         kind: QueryKind,
@@ -226,14 +184,9 @@ impl SlowQueryLogger {
     }
 
     fn should_record(&self, duration_ms: u64) -> bool {
-        // Hot path: threshold gate — single relaxed atomic load.
         if duration_ms < self.threshold_ms.load(Ordering::Relaxed) {
             return false;
         }
-
-        // Sampling: deterministic round-robin counter.
-        // `above_count % 100 < sample_pct` gives exactly sample_pct% over
-        // long runs without any floating-point or RNG overhead.
         let pct = u64::from(self.sample_pct.load(Ordering::Relaxed));
         pct == 100 || self.above_count.fetch_add(1, Ordering::Relaxed) % 100 < pct
     }
@@ -253,10 +206,6 @@ impl SlowQueryLogger {
             .map(|(u, _)| u.as_str())
             .unwrap_or("")
             .to_string();
-
-        // Durable substrate (ADR 0060): push to the ring store with hashed
-        // tenant/identity before writing the file line. Store is optional;
-        // missing store → file-only behavior (backward-compatible).
         if let Some(store) = self.store.get() {
             store.push(super::slow_query_store::SlowQueryEvent {
                 ts_ms,
@@ -294,10 +243,6 @@ impl SlowQueryLogger {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -398,8 +343,6 @@ mod tests {
     }
 
     fn flush(log: Arc<SlowQueryLogger>) {
-        // Dropping the final WorkerGuard drains and joins the non-blocking
-        // writer. A fixed sleep is racy under parallel CI load.
         drop(log);
     }
 
@@ -411,10 +354,6 @@ mod tests {
             .map(|l| crate::json::from_str::<crate::json::Value>(l).expect("valid JSON"))
             .collect()
     }
-
-    // -----------------------------------------------------------------------
-    // Below-threshold: zero writes, fast
-    // -----------------------------------------------------------------------
 
     #[test]
     fn lazy_slow_log_skips_details_for_filtered_queries() {
@@ -451,10 +390,6 @@ mod tests {
     fn below_threshold_fast_path_does_not_wait_for_writer() {
         let dir = tmp_dir();
         let log = logger(&dir, 1000, 100);
-
-        // Hold the slow sink lock. The below-threshold path must complete
-        // without consulting it; this verifies the hot-path property without
-        // a wall-clock microbenchmark that flakes under parallel CI load.
         let writer_guard = log.writer.lock().expect("writer lock");
         let worker_log = Arc::clone(&log);
         let (done_tx, done_rx) = mpsc::channel();
@@ -474,10 +409,6 @@ mod tests {
             "below-threshold calls waited for the slow-query writer"
         );
     }
-
-    // -----------------------------------------------------------------------
-    // Above-threshold: structured JSON line, parseable fields
-    // -----------------------------------------------------------------------
 
     #[test]
     fn above_threshold_emits_json_line() {
@@ -539,14 +470,9 @@ mod tests {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Sampling property test: sample_pct=10 → ~10% (±2pp) over 10_000 calls
-    // -----------------------------------------------------------------------
-
     #[test]
     fn sampling_property_10pct() {
         let dir = tmp_dir();
-        // threshold=0 so every call is above-threshold
         let log = logger(&dir, 0, 10);
         let scope = empty_scope();
 
@@ -558,16 +484,11 @@ mod tests {
 
         let lines = read_log_lines(&dir);
         let emitted = lines.len() as u64;
-        // Expected: 1000 ± 200 (2pp of 10_000)
         assert!(
             emitted >= 800 && emitted <= 1200,
             "sample_pct=10 over {calls} calls emitted {emitted} (expected 800..=1200)"
         );
     }
-
-    // -----------------------------------------------------------------------
-    // Adversarial SQL: CRLF / NUL / quote → escape-safe JSON
-    // -----------------------------------------------------------------------
 
     #[test]
     fn adversarial_sql_is_escape_safe() {
@@ -594,34 +515,22 @@ mod tests {
                 .lines()
                 .find(|l| !l.is_empty())
                 .unwrap_or_else(|| panic!("{label}: no line emitted"));
-
-            // Must be a single JSONL row — no embedded newline.
             assert!(
                 !line.contains('\n'),
                 "{label}: embedded newline in JSONL row"
             );
-
-            // Must parse as valid JSON.
             let v: crate::json::Value = crate::json::from_str(line)
                 .unwrap_or_else(|e| panic!("{label}: not valid JSON: {e}\n{line:?}"));
-
-            // SQL must round-trip correctly.
             let recovered = v.get("sql").and_then(|x| x.as_str()).unwrap_or("");
             assert_eq!(recovered, *sql, "{label}: SQL round-trip mismatch");
         }
     }
-
-    // -----------------------------------------------------------------------
-    // Exact-threshold boundary: duration == threshold emits
-    // -----------------------------------------------------------------------
 
     #[test]
     fn at_threshold_boundary_emits() {
         let dir = tmp_dir();
         let log = logger(&dir, 50, 100);
         let scope = empty_scope();
-
-        // Exactly at threshold: duration_ms < threshold_ms is false → emits.
         log.record(QueryKind::Select, 50, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);

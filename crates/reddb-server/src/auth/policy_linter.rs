@@ -1,48 +1,8 @@
-//! `PolicyLinter` — pure-function linter for IAM policy documents.
-//!
-//! Issue #710. Builds on the [`ActionCatalog`](crate::auth::action_catalog)
-//! (S1A, #707) to produce structured diagnostics about a policy *without*
-//! rejecting it. Unlike [`Policy::from_json_str`], which validates
-//! eagerly and refuses to parse a policy that references an unknown
-//! action, the linter walks the raw JSON loosely and emits one
-//! diagnostic per finding so operator tooling can present a complete
-//! report.
-//!
-//! This slice ships four diagnostic kinds:
-//!
-//! * [`DiagnosticCode::UnknownAction`] — action verb absent from the
-//!   catalog (severity: error).
-//! * [`DiagnosticCode::DeprecatedAction`] — action is `Deprecated` in
-//!   the catalog; the diagnostic carries the `replacement` hint from
-//!   the catalog entry (severity: warning).
-//! * [`DiagnosticCode::SuspectResource`] — resource is missing a
-//!   `<kind>:` prefix, or is bare `*` (severity: warning).
-//! * [`DiagnosticCode::NoEffectStatements`] — an `Allow` statement is
-//!   strictly shadowed by a no-condition `Deny` with overlapping
-//!   action/resource sets, making the Allow effectively dead code
-//!   (severity: warning).
-//! * [`DiagnosticCode::SelfLockRisk`] — the candidate policy, if
-//!   attached, would fail the [`crate::auth::self_lock_guard`]
-//!   invariant, i.e. would prevent the synthetic platform owner from
-//!   ever detaching policies again. Severity is `error` because the
-//!   attach-time guard will refuse the same policy.
-//!
-//! ## Diagnostic ordering
-//!
-//! Diagnostics are emitted in a deterministic order: by `(severity,
-//! code, location)` after they have been collected, so two runs on the
-//! same input always produce the same sequence. `Error` sorts before
-//! `Warning` so the most actionable findings surface first.
-
 use std::cmp::Ordering;
 
 use crate::auth::action_catalog::{lookup, LifecycleState};
 use crate::serde_json::{self, Value};
 
-/// Severity of a [`Diagnostic`].
-///
-/// Ordering: `Error < Warning`. The linter sorts by severity ascending
-/// so errors come first in the output stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Severity {
     Error,
@@ -50,7 +10,6 @@ pub enum Severity {
 }
 
 impl Severity {
-    /// Stable lowercase identifier used by the SQL + HTTP surfaces.
     pub fn as_str(&self) -> &'static str {
         match self {
             Severity::Error => "error",
@@ -66,9 +25,6 @@ impl Severity {
     }
 }
 
-/// Stable diagnostic code. Operator tooling matches on the string form
-/// (via [`DiagnosticCode::as_str`]), so these names are part of the
-/// public contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiagnosticCode {
     UnknownAction,
@@ -90,21 +46,16 @@ impl DiagnosticCode {
     }
 }
 
-/// One structured finding produced by the linter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub code: DiagnosticCode,
     pub message: String,
-    /// Optional remediation hint — for `DeprecatedAction` this carries
-    /// the catalog's `replacement` verb verbatim.
     pub suggested_fix: Option<String>,
-    /// Dotted path inside the policy document (`statements[0].actions[1]`).
     pub location: Option<String>,
 }
 
 impl Diagnostic {
-    /// JSON encoding shared by the SQL and HTTP surfaces.
     pub fn to_json_value(&self) -> Value {
         use crate::serde_json::Map;
         let mut obj = Map::new();
@@ -132,22 +83,13 @@ impl Diagnostic {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Entry point
-// ---------------------------------------------------------------------------
-
-/// Lint a policy document supplied as raw JSON.
-///
-/// Always returns a `Vec<Diagnostic>` — a top-level parse failure is
-/// itself encoded as a single `Error` diagnostic so callers don't have
-/// to branch on `Result`. A clean policy returns an empty vec.
 pub fn lint(policy_json: &str) -> Vec<Diagnostic> {
     let value: Value = match serde_json::from_str(policy_json) {
         Ok(v) => v,
         Err(msg) => {
             return vec![Diagnostic {
                 severity: Severity::Error,
-                code: DiagnosticCode::UnknownAction, // best-effort code reuse — see note
+                code: DiagnosticCode::UnknownAction,
                 message: format!("policy json failed to parse: {msg}"),
                 suggested_fix: None,
                 location: None,
@@ -157,9 +99,6 @@ pub fn lint(policy_json: &str) -> Vec<Diagnostic> {
     lint_value(&value)
 }
 
-/// Lint an already-parsed [`Value`]. The HTTP and SQL surfaces use
-/// this entry point after they have decoded the body / fetched the
-/// stored document so they don't have to re-stringify.
 pub fn lint_value(policy: &Value) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
 
@@ -183,26 +122,18 @@ pub fn lint_value(policy: &Value) -> Vec<Diagnostic> {
         });
         return finalize(out);
     };
-
-    // Pass 1: per-statement diagnostics (action verbs + resources).
     let mut parsed_statements: Vec<ParsedStatement> = Vec::with_capacity(statements.len());
     for (s_idx, st) in statements.iter().enumerate() {
         let parsed = lint_statement(s_idx, st, &mut out);
         parsed_statements.push(parsed);
     }
-
-    // Pass 2: cross-statement NoEffectStatements check.
     lint_no_effect(&parsed_statements, &mut out);
-
-    // Pass 3: SelfLockRisk — reuse the attach-time guard from S6 so
-    // operators see the identical explanation at author time.
     lint_self_lock(policy, &parsed_statements, &mut out);
 
     finalize(out)
 }
 
 fn finalize(mut out: Vec<Diagnostic>) -> Vec<Diagnostic> {
-    // Stable ordering: severity (Error < Warning), then code, then location.
     out.sort_by(|a, b| {
         a.severity
             .rank()
@@ -219,15 +150,6 @@ fn finalize(mut out: Vec<Diagnostic>) -> Vec<Diagnostic> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Statement-level passes
-// ---------------------------------------------------------------------------
-
-/// Loose-parsed shape of a statement used by the cross-statement
-/// no-effect check. We keep raw strings here rather than ActionPattern
-/// / ResourcePattern because the linter must run even on documents
-/// that reference unknown actions, and `compile_action` would silently
-/// promote a typo to `Exact(...)` and hide the bug.
 struct ParsedStatement {
     effect: Option<String>,
     actions: Vec<String>,
@@ -310,8 +232,6 @@ fn check_action(s_idx: usize, a_idx: usize, name: &str, out: &mut Vec<Diagnostic
 
 fn check_resource(s_idx: usize, r_idx: usize, raw: &str, out: &mut Vec<Diagnostic>) {
     let location = format!("statements[{s_idx}].resources[{r_idx}]");
-    // Bare `*` is the global wildcard — flagged because it is rarely
-    // what an operator means. Use a kind-scoped `<kind>:*` instead.
     if raw == "*" {
         out.push(Diagnostic {
             severity: Severity::Warning,
@@ -322,8 +242,6 @@ fn check_resource(s_idx: usize, r_idx: usize, raw: &str, out: &mut Vec<Diagnosti
         });
         return;
     }
-    // Missing `<kind>:` prefix — e.g. `"orders"` or `"public.orders"`
-    // without a leading namespace.
     if !raw.contains(':') {
         out.push(Diagnostic {
             severity: Severity::Warning,
@@ -337,23 +255,6 @@ fn check_resource(s_idx: usize, r_idx: usize, raw: &str, out: &mut Vec<Diagnosti
     }
 }
 
-// ---------------------------------------------------------------------------
-// Cross-statement: NoEffectStatements
-// ---------------------------------------------------------------------------
-
-/// Flag Allow statements that are universally shadowed by an
-/// unconditional Deny on the same action/resource pair.
-///
-/// Heuristic: for each `(Allow, Deny)` pair, if
-///
-/// 1. the action sets share at least one entry,
-/// 2. the resource sets share at least one entry, and
-/// 3. the Deny statement has no `condition` (so it always fires when
-///    its action/resource match),
-///
-/// then the Allow's intersected matches will always be overridden by
-/// the Deny. We surface a single diagnostic against the Allow with the
-/// shadowing Deny statement index in the message.
 fn lint_no_effect(stmts: &[ParsedStatement], out: &mut Vec<Diagnostic>) {
     for (a_idx, a) in stmts.iter().enumerate() {
         if a.effect.as_deref() != Some("allow") {
@@ -367,11 +268,6 @@ fn lint_no_effect(stmts: &[ParsedStatement], out: &mut Vec<Diagnostic>) {
                 continue;
             }
             if d.has_condition {
-                // The Deny only fires when its condition holds — it
-                // does not shadow the Allow universally. The brief's
-                // "disjoint condition sets" wording maps to this:
-                // when the Deny carries a condition, the Allow may
-                // still apply in the complementary window.
                 continue;
             }
             let action_overlap: Vec<&String> = a
@@ -404,26 +300,11 @@ fn lint_no_effect(stmts: &[ParsedStatement], out: &mut Vec<Diagnostic>) {
                 ),
                 location: Some(format!("statements[{a_idx}]")),
             });
-            // One diagnostic per Allow is enough — don't spam if
-            // multiple Denys shadow the same Allow.
             break;
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// SelfLockRisk — author-time mirror of `PolicySelfLockGuard` (S6, #713)
-// ---------------------------------------------------------------------------
-
-/// Feed the candidate policy through the same simulation the attach-time
-/// guard runs and, if the invariant would refuse the attach, surface a
-/// diagnostic whose `message` is the verbatim attach-time error string.
-///
-/// If the policy fails to parse via [`Policy::from_json_str`] — typically
-/// because an `UnknownAction` diagnostic has already flagged a typo — we
-/// skip the check rather than double-reporting. The other diagnostic
-/// kinds tell the operator what's wrong before they ever reach this
-/// pass.
 fn lint_self_lock(
     policy: &Value,
     parsed_statements: &[ParsedStatement],
@@ -447,10 +328,6 @@ fn lint_self_lock(
     let Some(message) = format_block_error(&outcome) else {
         return;
     };
-
-    // Best-effort location: if the guard named a sid, map it back to
-    // a statement index in the raw document so operator tooling can
-    // jump to the offending statement.
     let location = sid.as_ref().and_then(|target| {
         parsed_statements
             .iter()
@@ -468,10 +345,6 @@ fn lint_self_lock(
         location,
     });
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -513,8 +386,6 @@ mod tests {
 
     #[test]
     fn deprecated_action_carries_replacement_hint() {
-        // The catalog ships `vault:unseal_history` with replacement
-        // `vault:reveal_history` since 0.5.0.
         let p = r#"{"id":"p","version":1,"statements":[
             {"effect":"allow","actions":["vault:unseal_history"],"resources":["vault:secret/foo"]}
         ]}"#;
@@ -580,9 +451,6 @@ mod tests {
 
     #[test]
     fn no_effect_is_suppressed_when_deny_has_a_condition() {
-        // The Deny only fires inside its time window — it does NOT
-        // universally shadow the Allow, so the no-effect heuristic
-        // must not trigger.
         let p = r#"{"id":"p","version":1,"statements":[
             {"effect":"allow","actions":["select"],"resources":["table:foo"]},
             {"effect":"deny","actions":["select"],"resources":["table:foo"],
@@ -599,8 +467,6 @@ mod tests {
 
     #[test]
     fn no_effect_requires_action_overlap() {
-        // Allow on `select`, Deny on `insert` — different actions,
-        // not a no-op.
         let p = r#"{"id":"p","version":1,"statements":[
             {"effect":"allow","actions":["select"],"resources":["table:foo"]},
             {"effect":"deny","actions":["insert"],"resources":["table:foo"]}
@@ -616,9 +482,6 @@ mod tests {
 
     #[test]
     fn diagnostics_sort_errors_before_warnings() {
-        // Mix one Unknown (Error) with one SuspectResource (Warning)
-        // and one Deprecated (Warning); error must come first, then
-        // warnings in code order.
         let p = r#"{"id":"p","version":1,"statements":[
             {"effect":"allow",
              "actions":["definitely-not-an-action","vault:unseal_history"],
@@ -627,7 +490,6 @@ mod tests {
         let diags = lint(p);
         assert!(diags.len() >= 3, "{diags:?}");
         assert_eq!(diags[0].severity, Severity::Error);
-        // Following diagnostics are warnings.
         for d in &diags[1..] {
             assert_eq!(d.severity, Severity::Warning);
         }
@@ -680,15 +542,11 @@ mod tests {
                 "resources": ["*"]
             }]
         }"#;
-
-        // Linter side.
         let diags = lint(raw);
         let d = diags
             .iter()
             .find(|d| d.code == DiagnosticCode::SelfLockRisk)
             .expect("self-lock diagnostic");
-
-        // Attach-side error built from the same primitive.
         let policy = Arc::new(Policy::from_json_str(raw).expect("parses"));
         let outcome = check_self_lock_invariant(&[policy]);
         let attach_msg = format_block_error(&outcome).expect("blocked carries a message");
@@ -698,8 +556,6 @@ mod tests {
 
     #[test]
     fn self_lock_risk_silent_for_narrower_deny() {
-        // The same deny restricted to tenant-scoped principals does
-        // not lock the synthetic platform owner out.
         let p = r#"{
             "id": "p-narrow",
             "version": 1,

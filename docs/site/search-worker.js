@@ -1,5 +1,3 @@
-// All inputs come from the same docs build. Only the manifest is revalidated.
-// Cache entries are addressed by their bytes, never by a reader's query.
 const root = new URL('./search/', import.meta.url)
 const store = Promise.resolve().then(() => caches.open('reddb-docs-search-v1')).catch(() => null)
 const encoder = new TextEncoder()
@@ -50,7 +48,6 @@ async function load() {
     send(input)
     engine.add()
   }
-  // A slow or unavailable model never blocks keyword results.
   model.then(async buffer => {
     if (!buffer) return
     const bytes = new Uint8Array(buffer)

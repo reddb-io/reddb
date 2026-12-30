@@ -1,22 +1,13 @@
-//! Deterministic seeded PRNG.
-//!
-//! `splitmix64` matches the constants used by the C shim so workload content
-//! and fault decisions are derived from the same seed family. Same seed → same
-//! byte stream → exact reproduction.
-
-/// A `splitmix64` generator: tiny, allocation-free, fully deterministic.
 #[derive(Debug, Clone)]
 pub struct SplitMix64 {
     state: u64,
 }
 
 impl SplitMix64 {
-    /// Seed the generator.
     pub fn new(seed: u64) -> Self {
         Self { state: seed }
     }
 
-    /// Next pseudo-random `u64`.
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -25,7 +16,6 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    /// Uniform-ish `u64` in `[0, bound)`. `bound == 0` returns `0`.
     pub fn below(&mut self, bound: u64) -> u64 {
         if bound == 0 {
             0
@@ -34,7 +24,6 @@ impl SplitMix64 {
         }
     }
 
-    /// Fill a byte buffer with deterministic bytes.
     pub fn fill_bytes(&mut self, out: &mut [u8]) {
         let mut i = 0;
         while i < out.len() {

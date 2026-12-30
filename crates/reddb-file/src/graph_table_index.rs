@@ -1,8 +1,3 @@
-//! Persisted graph-table index frame.
-//!
-//! The server owns the bidirectional in-memory indexes and locking. This
-//! module owns the durable byte contract for node-to-row mappings.
-
 use crate::{decode_graph_table_ref, encode_graph_table_ref, GraphTableRef, GRAPH_TABLE_REF_SIZE};
 
 pub const GRAPH_TABLE_INDEX_ENTRY_HEADER_LEN: usize = 2;

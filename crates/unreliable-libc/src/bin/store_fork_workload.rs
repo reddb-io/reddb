@@ -1,5 +1,3 @@
-//! Store-fork lifecycle workload, driven under the `unreliable-libc` shim.
-
 #![allow(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};

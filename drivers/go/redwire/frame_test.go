@@ -48,7 +48,6 @@ func TestEncodeDecode_StreamID(t *testing.T) {
 }
 
 func TestEncodeDecode_CompressedRoundTrip(t *testing.T) {
-	// highly compressible payload
 	payload := bytes.Repeat([]byte("abcabcabc"), 200)
 	f := &Frame{
 		Kind:          KindResult,
@@ -87,7 +86,7 @@ func TestDecode_TruncatedHeader(t *testing.T) {
 
 func TestDecode_LengthBelowHeader(t *testing.T) {
 	buf := make([]byte, FrameHeaderSize)
-	binary.LittleEndian.PutUint32(buf[0:4], 15) // < FrameHeaderSize
+	binary.LittleEndian.PutUint32(buf[0:4], 15)
 	if _, _, err := DecodeFrame(buf); err == nil {
 		t.Errorf("expected error for length<16")
 	}
@@ -123,7 +122,7 @@ func TestDecode_UnknownFlagBits(t *testing.T) {
 func TestEncode_RejectsUnknownFlags(t *testing.T) {
 	f := &Frame{
 		Kind:    KindPing,
-		Flags:   0x80, // unknown
+		Flags:   0x80,
 		Payload: nil,
 	}
 	if _, err := EncodeFrame(f); err == nil {
@@ -132,7 +131,6 @@ func TestEncode_RejectsUnknownFlags(t *testing.T) {
 }
 
 func TestDecode_PayloadTruncated(t *testing.T) {
-	// header says length=20 but buffer has only 18.
 	buf := make([]byte, 18)
 	binary.LittleEndian.PutUint32(buf[0:4], 20)
 	buf[4] = byte(KindPing)

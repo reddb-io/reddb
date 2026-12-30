@@ -1,12 +1,8 @@
-//! Prepared key indexes share the data generation's publication and retirement.
 use super::*;
 use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
 use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 
 impl UnifiedStore {
-    /// Physical redo can change records without changing their root address.
-    /// Recount bases and discard derived indexes before this private copy is
-    /// published; normal startup recreates secondary indexes from definitions.
     pub(crate) fn reconcile_physical_recovery(&self) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         if self.config.resident_memory_bytes_max.is_none() {
@@ -119,8 +115,6 @@ impl UnifiedStore {
             let mut run = super::secondary_index::PostingRun::default();
             while let Some(record) = cursor.next_record(limit)? {
                 let (entity, _) = record.decode_with_budget(self.format_version(), limit)?;
-                // A legacy positional row has no durable column names. Never
-                // turn an unclassified key into a trusted indexed absence.
                 if matches!(&entity.data, EntityData::Row(row) if row.named.is_none()
                     && row.schema.is_none() && !row.columns.is_empty())
                 {

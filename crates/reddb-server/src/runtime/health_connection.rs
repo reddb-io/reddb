@@ -7,7 +7,6 @@ impl HealthProvider for RedDBRuntime {
 }
 
 impl RedDBRuntime {
-    /// The report with the names of collections, for the server itself.
     pub(super) fn whole_health(&self) -> HealthReport {
         self.health_with_runtime_diagnostics(self.inner.db.snapshot().health())
     }
@@ -19,9 +18,6 @@ impl RedDBRuntime {
         self.health_for_caller(self.inner.db.snapshot().health_from_catalog(catalog))
     }
 
-    /// Health probes answer anonymous callers too. The state, the issues and
-    /// the totals are for everyone; the diagnostics that name collections,
-    /// indexes, projections and jobs are for a platform administrator.
     fn health_for_caller(&self, mut report: HealthReport) -> HealthReport {
         self.leave_out_names(&mut report);
         self.health_with_runtime_diagnostics(report)
@@ -37,8 +33,6 @@ impl RedDBRuntime {
     }
 
     fn health_with_runtime_diagnostics(&self, mut report: HealthReport) -> HealthReport {
-        // Pool counters need a short observation, not a lock held across
-        // catalog inspection and checkpoint publication waits.
         let (active_connections, idle_connections) = {
             let pool = self
                 .inner
@@ -110,8 +104,6 @@ impl Drop for RuntimeConnection {
             background_tasks: self.background_tasks.clone(),
             inner: Arc::clone(&self.inner),
         };
-        // Cleanup targets this lease, independently of the dropping thread's
-        // current connection. Never recycle a lease whose cleanup failed.
         let reusable = match runtime.rollback_connection(self.id) {
             Ok(_) => true,
             Err(error) => {
@@ -133,7 +125,6 @@ impl Drop for RuntimeConnection {
             pool.idle.push(self.id);
         }
         drop(pool);
-        // Issue #1245 — record the disconnect after releasing the pool lock.
         self.inner.node_load_telemetry.record_disconnect();
     }
 }

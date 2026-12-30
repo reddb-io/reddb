@@ -1,11 +1,3 @@
-//! First-boot bootstrap manifest support.
-//!
-//! The manifest is applied only before `system.bootstrap.completed` is
-//! persisted by the server bootstrap path. It is intentionally a thin
-//! translation layer over existing public surfaces: `AuthStore` for users
-//! and IAM policies, `ConfigRegistry` for managed guardrails, and
-//! `red.config` rows for config values.
-
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -820,13 +812,6 @@ fn registry_entry_from_json(value: &JsonValue, idx: usize) -> Result<ConfigRegis
     })
 }
 
-/// Write an initial config value only when the key is absent (issue #1232,
-/// acceptance #3). The fenced bootstrap owner applies the manifest exactly
-/// once, but initial config must use first-boot/write-if-absent semantics so
-/// a value an operator has already set for the same key is never overwritten.
-/// Internal bootstrap bookkeeping (e.g. the registry snapshot) keeps using
-/// [`insert_config_value`] directly, because that state is owned by the
-/// bootstrap path itself, not by the operator.
 fn insert_config_value_if_absent(
     runtime: &RedDBRuntime,
     key: &str,
@@ -858,7 +843,6 @@ fn insert_config_value(runtime: &RedDBRuntime, key: &str, value: Value) -> Resul
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [
                     ("key".to_string(), Value::text(key.to_string())),
@@ -867,7 +851,7 @@ fn insert_config_value(runtime: &RedDBRuntime, key: &str, value: Value) -> Resul
                 .into_iter()
                 .collect::<HashMap<_, _>>(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     store
@@ -880,11 +864,10 @@ fn registry_context(user: &User) -> EvalContext {
     EvalContext {
         principal_tenant: user.tenant_id.clone(),
         current_tenant: user.tenant_id.clone(),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: current_unix_ms(),
         principal_is_admin_role: user.role == Role::Admin,
         principal_is_platform_scoped: user.tenant_id.is_none(),
+        ..Default::default()
     }
 }
 
@@ -892,11 +875,10 @@ fn manifest_user_context(user: &ManifestUser) -> EvalContext {
     EvalContext {
         principal_tenant: user.tenant.clone(),
         current_tenant: user.tenant.clone(),
-        peer_ip: None,
-        mfa_present: false,
         now_ms: current_unix_ms(),
         principal_is_admin_role: user.role == Role::Admin,
         principal_is_platform_scoped: user.tenant.is_none(),
+        ..Default::default()
     }
 }
 
@@ -1157,8 +1139,6 @@ mod tests {
 
     #[test]
     fn owner_apply_creates_user_and_initial_config() {
-        // Acceptance #1/#4: the fenced owner applies the manifest, creating the
-        // initial admin and writing initial config.
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         write_manifest(
             &path,
@@ -1211,8 +1191,6 @@ mod tests {
 
     #[test]
     fn initial_config_is_write_if_absent_and_keeps_operator_value() {
-        // Acceptance #3: initial config uses write-if-absent semantics — a value
-        // an operator has already set for the same key survives manifest apply.
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         super::insert_config_value(
             &runtime,
@@ -1241,9 +1219,6 @@ mod tests {
 
     #[test]
     fn duplicate_manifest_apply_is_rejected_idempotently() {
-        // Acceptance #4: a duplicate apply (e.g. a restart that re-runs the
-        // manifest) refuses to recreate existing global auth state instead of
-        // silently mutating it.
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         write_manifest(
             &path,
@@ -1263,11 +1238,6 @@ mod tests {
 
     #[test]
     fn cloud_policy_first_bootstrap_protects_cloud_admin_lifecycle() {
-        // Issue #1233: prove the RedDB Cloud first-boot model on the bootstrap
-        // manifest path. The cloud/head admin and the customer admin are
-        // ordinary policy-governed users — broad admin authority is allowed,
-        // but an explicit deny fences the customer admin out of the protected
-        // cloud admin lifecycle operations.
         use crate::auth::{Role, UserId};
 
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
@@ -1314,8 +1284,6 @@ mod tests {
         let actor =
             apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
         assert_eq!(actor, "cloud-admin");
-
-        // Acceptance #1: both admins exist as ordinary, policy-governed users.
         assert!(
             auth.get_user(None, "cloud-admin").is_some(),
             "cloud/head admin must be created"
@@ -1327,9 +1295,6 @@ mod tests {
 
         let customer = UserId::platform("customer-admin");
         let cloud_admin = UserId::platform("cloud-admin");
-
-        // Acceptance #3: the customer admin is denied the protected lifecycle
-        // operations on the cloud admin resource.
         for action in [
             "user:delete",
             "user:disable",
@@ -1341,10 +1306,6 @@ mod tests {
                 "customer admin must be denied {action} on the cloud admin"
             );
         }
-
-        // Acceptance #2: the customer admin keeps broad admin authority outside
-        // the protected cloud admin lifecycle — the same operations succeed
-        // against any other user.
         let other = UserId::platform("some-tenant-user");
         for action in [
             "user:delete",
@@ -1363,9 +1324,6 @@ mod tests {
 
     #[test]
     fn rejects_policy_condition_system_owned() {
-        // Acceptance #4: policies in a manifest still reject the retired
-        // `condition.system_owned` key — protection is expressed with explicit
-        // resource-scoped deny policies, not a magic system-owned flag.
         let result = BootstrapManifest::parse(
             r#"{
                 "users": [{"username":"cloud-admin","password":"head","role":"admin"}],

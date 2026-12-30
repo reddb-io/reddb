@@ -1,7 +1,10 @@
-//! A failed checkpoint must leave its published tree generation readable.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::storage::engine::{BTree, HEADER_SIZE, PAGE_SIZE};
 use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore, UnifiedStoreConfig};
 use reddb_types::Value;
+#[allow(unused_imports)]
+use runtime_ext::RuntimeTestExt;
 use std::{path::Path, sync::Arc};
 
 fn open(path: &Path) -> UnifiedStore {
@@ -12,8 +15,6 @@ fn open(path: &Path) -> UnifiedStore {
 fn published_file_bytes(store: &UnifiedStore) -> Vec<u8> {
     use reddb_file::VfsFile;
     use std::io::SeekFrom;
-
-    // Read the on-disk image through the handle that owns the file lock.
     store
         .pager()
         .unwrap()
@@ -96,7 +97,6 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
     assert_eq!(root(&store), old_root);
     let stable_length = std::fs::metadata(&path).unwrap().len();
     if stable_length != initial_length {
-        // The first catalog switch can need a page before it can release the old catalog.
         let catalog = store.pager().unwrap().manifest_page_id().unwrap();
         assert_eq!(u64::from(catalog) * PAGE_SIZE as u64, initial_length);
         assert_eq!(stable_length, initial_length + PAGE_SIZE as u64);
@@ -192,12 +192,8 @@ fn physical_metadata_fingerprint_changes_after_an_update_without_a_row_count_cha
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE checkpoint_rows (value INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO checkpoint_rows (value) VALUES (1)")
-        .expect("row");
+    runtime.exec("CREATE TABLE checkpoint_rows (value INT)");
+    runtime.exec("INSERT INTO checkpoint_rows (value) VALUES (1)");
     runtime.checkpoint().expect("initial checkpoint");
     let physical_root = || {
         runtime
@@ -239,12 +235,8 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
         .expect("paged profile");
     let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE inspection_rows (value INT)")
-        .expect("table");
-    runtime
-        .execute_query("INSERT INTO inspection_rows (value) VALUES (1)")
-        .expect("row");
+    runtime.exec("CREATE TABLE inspection_rows (value INT)");
+    runtime.exec("INSERT INTO inspection_rows (value) VALUES (1)");
     runtime.checkpoint().expect("initial checkpoint");
 
     let sidecar = reddb_server::physical::PhysicalMetadataFile::metadata_binary_path_for(&path);
@@ -312,9 +304,7 @@ fn metadata_inspection_reads_a_journal_without_healing_the_primary() {
             .expect("paged profile"),
     )
     .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE journal_rows (value INT)")
-        .expect("table");
+    runtime.exec("CREATE TABLE journal_rows (value INT)");
     runtime.checkpoint().expect("checkpoint");
     let metadata = runtime.db().physical_metadata().expect("metadata");
     let primary = PhysicalMetadataFile::metadata_binary_path_for(&path);
@@ -372,8 +362,6 @@ fn failed_checkpoint_preserves_all_previously_committed_rows() {
         let store = open(path);
         insert_unpublished_row(&store);
         let limit = (std::fs::metadata(path).unwrap().len() / 2).max((64 * PAGE_SIZE) as u64);
-        // Apply a file-size bound only in the isolated child. Ignoring SIGXFSZ
-        // turns a partial checkpoint's next growth into a real EFBIG I/O error.
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
             assert_eq!(
@@ -388,7 +376,6 @@ fn failed_checkpoint_preserves_all_previously_committed_rows() {
             );
         }
         let failed = store.persist().is_err();
-        // Do not let destructors or another checkpoint repair this crash image.
         std::process::exit(if failed { 0 } else { 91 });
     }
     let directory = tempfile::tempdir().unwrap();
@@ -503,26 +490,17 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
     if let Some(path) = std::env::var_os(CHILD) {
         let rt = runtime(Path::new(&path));
         for revision in 1..=12 {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "UPDATE indexed_docs SET score = {} WHERE name = 'bob'",
                 100 + revision
-            ))
-            .expect("indexed update");
+            ));
             rt.checkpoint().expect("changed checkpoint");
             assert_eq!(
-                names(
-                    rt.execute_query(
-                        "SELECT name FROM indexed_docs WHERE score > 40 ORDER BY score ASC"
-                    )
-                    .expect("ordered range during page reuse")
-                ),
+                names(rt.exec("SELECT name FROM indexed_docs WHERE score > 40 ORDER BY score ASC")),
                 vec!["carol", "bob"]
             );
         }
-        rt.execute_query("UPDATE indexed_docs SET score = 200 WHERE name = 'alice'")
-            .expect("acknowledged write after the last checkpoint");
-        // Skip all destructors: recovery must use the durable checkpoint + WAL,
-        // rather than an orderly shutdown rebuilding/persisting the indexes.
+        rt.exec("UPDATE indexed_docs SET score = 200 WHERE name = 'alice'");
         std::process::exit(0);
     }
 
@@ -530,18 +508,14 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
     let path = directory.path().join("indexes.rdb");
     {
         let rt = runtime(&path);
-        rt.execute_query("CREATE DOCUMENT indexed_docs")
-            .expect("document collection");
+        rt.exec("CREATE DOCUMENT indexed_docs");
         for (name, score) in [("alice", 30), ("bob", 10), ("carol", 50), ("dave", 20)] {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO indexed_docs DOCUMENT VALUES ({{\"name\":\"{name}\",\"score\":{score}}})"
-            ))
-            .expect("seed document");
+            ));
         }
-        rt.execute_query("CREATE INDEX idx_score ON indexed_docs (score) USING BTREE")
-            .expect("ordered index");
-        rt.execute_query("CREATE INDEX idx_name ON indexed_docs (name) USING HASH")
-            .expect("hash index");
+        rt.exec("CREATE INDEX idx_score ON indexed_docs (score) USING BTREE");
+        rt.exec("CREATE INDEX idx_name ON indexed_docs (name) USING HASH");
         rt.checkpoint().expect("seed checkpoint");
     }
     let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
@@ -560,24 +534,15 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         .sorted
         .has_index("indexed_docs", "score"));
     assert_eq!(
-        names(
-            rt.execute_query("SELECT name FROM indexed_docs WHERE name = 'alice' AND score = 200")
-                .expect("hash lookup after WAL recovery")
-        ),
+        names(rt.exec("SELECT name FROM indexed_docs WHERE name = 'alice' AND score = 200")),
         vec!["alice"]
     );
     assert_eq!(
-        names(
-            rt.execute_query("SELECT name FROM indexed_docs WHERE score > 40 ORDER BY score ASC")
-                .expect("ordered range after WAL recovery")
-        ),
+        names(rt.exec("SELECT name FROM indexed_docs WHERE score > 40 ORDER BY score ASC")),
         vec!["carol", "bob", "alice"]
     );
     assert_eq!(
-        names(
-            rt.execute_query("SELECT name FROM indexed_docs ORDER BY score DESC LIMIT 2")
-                .expect("top-N after WAL recovery")
-        ),
+        names(rt.exec("SELECT name FROM indexed_docs ORDER BY score DESC LIMIT 2")),
         vec!["alice", "bob"]
     );
 }
@@ -633,17 +598,10 @@ fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_s
         let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded))
             .expect("open existing paged database with embedded options");
         assert!(runtime.db().is_paged());
+        runtime.exec("CREATE DOCUMENT reopened_docs");
         runtime
-            .execute_query("CREATE DOCUMENT reopened_docs")
-            .expect("declare document contract");
-        runtime
-            .execute_query(
-                "INSERT INTO reopened_docs DOCUMENT VALUES ({\"name\":\"alice\",\"score\":1})",
-            )
-            .expect("insert document");
-        runtime
-            .execute_query("CREATE INDEX idx_reopened_name ON reopened_docs (name) USING HASH")
-            .expect("declare document index");
+            .exec("INSERT INTO reopened_docs DOCUMENT VALUES ({\"name\":\"alice\",\"score\":1})");
+        runtime.exec("CREATE INDEX idx_reopened_name ON reopened_docs (name) USING HASH");
         runtime.checkpoint().expect("checkpoint document contract");
     }
     let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded))
@@ -662,12 +620,8 @@ fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_s
         .list_indices("reopened_docs")
         .iter()
         .any(|index| index.name == "idx_reopened_name"));
-    runtime
-        .execute_query("UPDATE reopened_docs SET score = 2 WHERE name = 'alice'")
-        .expect("update document after reopening");
-    let result = runtime
-        .execute_query("SELECT score FROM reopened_docs WHERE name = 'alice'")
-        .expect("read document post-image");
+    runtime.exec("UPDATE reopened_docs SET score = 2 WHERE name = 'alice'");
+    let result = runtime.exec("SELECT score FROM reopened_docs WHERE name = 'alice'");
     assert_eq!(
         result.result.records[0].get("score"),
         Some(&Value::Integer(2))
@@ -699,14 +653,8 @@ fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
             RedDBRuntime::with_options(options(Path::new(&path), StorageDeployPreset::Embedded))
                 .expect("legacy paged child");
         assert!(runtime.db().is_paged());
-        runtime
-            .execute_query("CREATE DOCUMENT acknowledged_docs")
-            .expect("acknowledged document definition");
-        runtime
-            .execute_query("INSERT INTO acknowledged_docs DOCUMENT VALUES ({\"score\":7})")
-            .expect("acknowledged document write");
-        // Neither runtime shutdown nor an explicit checkpoint may make the
-        // definition durable on behalf of the acknowledged DDL statement.
+        runtime.exec("CREATE DOCUMENT acknowledged_docs");
+        runtime.exec("INSERT INTO acknowledged_docs DOCUMENT VALUES ({\"score\":7})");
         std::process::exit(0);
     }
     let directory = tempfile::tempdir().expect("temporary database");
@@ -735,9 +683,7 @@ fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
             .declared_model,
         reddb_server::catalog::CollectionModel::Document,
     );
-    let result = runtime
-        .execute_query("SELECT score FROM acknowledged_docs")
-        .expect("recover document post-image");
+    let result = runtime.exec("SELECT score FROM acknowledged_docs");
     assert_eq!(
         result.result.records[0].get("score"),
         Some(&Value::Integer(7))
@@ -784,16 +730,11 @@ fn malformed_collection_name_fails_open_instead_of_truncating_the_catalog() {
 fn existing_unique_index_if_not_exists_does_not_revalidate_legacy_duplicates() {
     use reddb_server::RedDBRuntime;
     let rt = RedDBRuntime::in_memory().expect("runtime");
-    rt.execute_query("CREATE TABLE lease_rows (id TEXT, holder TEXT)")
-        .expect("table");
-    rt.execute_query("INSERT INTO lease_rows (id,holder) VALUES ('worker','first')")
-        .expect("row");
-    rt.execute_query("CREATE UNIQUE INDEX idx_lease_rows_id ON lease_rows (id)")
-        .expect("initial index");
+    rt.exec("CREATE TABLE lease_rows (id TEXT, holder TEXT)");
+    rt.exec("INSERT INTO lease_rows (id,holder) VALUES ('worker','first')");
+    rt.exec("CREATE UNIQUE INDEX idx_lease_rows_id ON lease_rows (id)");
     let store = rt.db().store();
     let manager = store.get_collection("lease_rows").expect("manager");
-    // Model data retained from an older writer, bypassing today's DML admission.
-    // Reopening deliberately preserves such data instead of discarding rows.
     let mut duplicate = manager.query_all(|_| true).remove(0);
     duplicate.id = EntityId::new(100_000);
     duplicate.set_logical_id(duplicate.id);
@@ -803,8 +744,7 @@ fn existing_unique_index_if_not_exists_does_not_revalidate_legacy_duplicates() {
         .expect("index registry");
     let before = registry.count();
     for _ in 0..3 {
-        rt.execute_query("CREATE UNIQUE INDEX IF NOT EXISTS idx_lease_rows_id ON lease_rows (id)")
-            .expect("existing index is a no-op, not a new uniqueness validation");
+        rt.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_lease_rows_id ON lease_rows (id)");
     }
     assert_eq!(
         registry.count(),
@@ -830,10 +770,8 @@ fn catalog_observation_does_not_publish_missing_metadata() {
             .expect("paged profile"),
     )
     .expect("runtime");
-    rt.execute_query("CREATE TABLE observed_rows (id INT)")
-        .expect("table");
-    rt.execute_query("INSERT INTO observed_rows (id) VALUES (1)")
-        .expect("row");
+    rt.exec("CREATE TABLE observed_rows (id INT)");
+    rt.exec("INSERT INTO observed_rows (id) VALUES (1)");
     rt.checkpoint().expect("checkpoint");
     let metadata_paths = [
         PhysicalMetadataFile::metadata_path_for(&path),
@@ -872,10 +810,8 @@ fn metadata_only_health_detects_artifact_descriptor_drift() {
             .with_capability(reddb_server::api::Capability::FullText),
     )
     .expect("runtime");
-    rt.execute_query("CREATE TABLE artifact_rows (body TEXT)")
-        .expect("table");
-    rt.execute_query("INSERT INTO artifact_rows (body) VALUES ('searchable text')")
-        .expect("row");
+    rt.exec("CREATE TABLE artifact_rows (body TEXT)");
+    rt.exec("INSERT INTO artifact_rows (body) VALUES ('searchable text')");
     rt.checkpoint().expect("checkpoint");
     let db = rt.db();
     let before = db.health();

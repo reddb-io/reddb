@@ -1,17 +1,3 @@
-//! Authority fence for the logical type system (ADR 0052, PRD #1060).
-//!
-//! `reddb-io-types` is the neutral keystone crate that owns the logical type
-//! vocabulary — `Value`, `DataType`, `SqlTypeName`, `TypeModifier`,
-//! `TypeCategory`, `ValueError`, `Row` — and the coercion entry points
-//! (`coerce`, `find_cast`, the spine resolvers). The server tree must import
-//! those items directly from `reddb_types`; it must never *declare* them again.
-//! The same fence covers the native operators and pages moved to `reddb-engine`
-//! for Browser (ADR 0077); their existing concept exceptions move with them.
-//!
-//! This mirrors the layout-authority prior art in `reddb-file`'s test suite
-//! (`tests/layout_authority/boundary.rs`): a mechanical fence that fails the
-//! instant a forbidden redeclaration reappears in the server source tree.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -22,10 +8,6 @@ struct SeededConcept {
     removal_slice: &'static str,
 }
 
-// These are the architectural concepts that were declared on both sides of an
-// authority boundary when phase 2 began (#2113) and are still duplicated. Generic cross-domain names
-// (`Cursor`, `JsonValue`, `ParseError`, and `Value`) are deliberately absent:
-// their declarations represent unrelated concepts and cannot seed this fence.
 const SEEDED_CONCEPTS: &[SeededConcept] = &[
     concept(
         "ColumnStats",
@@ -268,9 +250,6 @@ fn read(path: impl AsRef<Path>) -> String {
         .unwrap_or_else(|err| panic!("read {}: {err}", path.as_ref().display()))
 }
 
-/// Drop the tail from the inline test module on, so its local fixtures never
-/// trip the fence. A single `#[cfg(test)]` item doesn't end the file: the
-/// declarations after it still count.
 fn non_test_source(text: &str) -> &str {
     const MARKER: &str = "#[cfg(test)]";
     let mut offset = 0;
@@ -316,9 +295,6 @@ fn rust_files_under(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// True when `text` *declares* a type named `name` (as opposed to re-exporting
-/// it via `pub use`). Trailing-delimiter forms give a cheap word boundary so a
-/// longer identifier like `DataTypeRegistry` does not match `DataType`.
 fn declares_type(text: &str, name: &str) -> bool {
     ["enum", "struct"].iter().any(|kind| {
         [" ", "{", "<", "("]
@@ -327,16 +303,10 @@ fn declares_type(text: &str, name: &str) -> bool {
     })
 }
 
-/// True when `text` declares a free function (or method) named `name`.
-/// Re-exports use `pub use`, never `fn name(`, so this only fires on a real
-/// redeclaration of a coercion entry point.
 fn declares_fn(text: &str, name: &str) -> bool {
     text.contains(&format!("fn {name}("))
 }
 
-/// Tokenize enough Rust to compare declaration shapes without depending on a
-/// parser implementation. Comments and whitespace disappear, quoted literals
-/// stay atomic, and identifiers remain available as semantic anchors.
 fn rust_tokens(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
@@ -467,9 +437,6 @@ fn type_declarations(text: &str) -> Vec<TypeDeclaration> {
         declarations.push(TypeDeclaration {
             name,
             shape,
-            // A markerless/unit declaration is not concept-identifying. Its
-            // seeded name remains blocked, while renamed near-duplicates need
-            // the review rule documented in monorepo-structure.md.
             has_distinctive_shape: semantic_anchors >= 2,
         });
         index = end;
@@ -551,8 +518,6 @@ fn concept_violations_in_source(root: &Path, path: &Path, text: &str) -> Vec<Str
     concept_violations_with_fingerprints(root, path, text, &fingerprints)
 }
 
-/// The types crate is the sole declaration site for the logical vocabulary.
-/// Anchors the positive side of the boundary so the fence below has meaning.
 #[test]
 fn types_crate_owns_the_logical_type_system() {
     let root = repo_root();
@@ -609,14 +574,9 @@ fn types_crate_owns_the_logical_type_system() {
     }
 }
 
-/// The fence: the shared engine and server must never redeclare a logical
-/// type-system item. Reintroduce any declaration below and this test fails.
 #[test]
 fn engine_and_server_must_not_redeclare_the_logical_type_system() {
     let root = repo_root();
-
-    // Distinctive type-system names — they have zero legitimate collisions in
-    // the server, so the fence applies tree-wide.
     const TYPE_NAMES: &[&str] = &[
         "DataType",
         "SqlTypeName",
@@ -624,7 +584,6 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
         "TypeCategory",
         "ValueError",
     ];
-    // Coercion entry points re-homed into reddb-types (ADR 0052).
     const COERCION_FNS: &[&str] = &[
         "coerce",
         "coerce_via_catalog",
@@ -657,14 +616,6 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
             );
         }
     }
-
-    // `Value` and `Row` are generic names the server legitimately reuses for
-    // unrelated domains — the JSON value (`serde_json.rs`) and the graph
-    // binding value (`storage/query/engine/binding.rs`). The *logical* SQL
-    // `Value`/`Row` historically lived in `storage::schema`, which is now a
-    // pure re-export shim. Fence those two names there: the only way to
-    // reintroduce the logical type into the server is to redeclare it in the
-    // schema module, and this catches exactly that.
     let schema = root.join("crates/reddb-server/src/storage/schema");
     for path in rust_files_under(&schema) {
         let raw = read(&path);
@@ -690,15 +641,8 @@ fn engine_and_server_must_not_redeclare_the_logical_type_system() {
     }
 }
 
-/// The concept fence blocks the known cross-boundary concepts by both name
-/// and exact declaration shape. Existing declarations are temporary,
-/// path-specific exceptions; moving or renaming one does not preserve the
-/// exception.
 #[test]
 fn engine_and_server_must_not_redeclare_seeded_authority_concepts() {
-    // 32 concepts seeded at phase-2 start, minus `DistanceMetric`, whose
-    // duplicate this slice (#2164) removed. Retiring a concept means deleting
-    // its entry, never loosening this count.
     assert_eq!(
         SEEDED_CONCEPTS.len(),
         31,
@@ -749,8 +693,6 @@ fn engine_and_server_must_not_redeclare_seeded_authority_concepts() {
     );
 }
 
-/// Server imports must name the types keystone directly, and the retired
-/// `storage::schema` re-export shims must not return.
 #[test]
 fn server_imports_name_types_keystone_directly() {
     let root = repo_root();
@@ -773,10 +715,6 @@ fn server_imports_name_types_keystone_directly() {
             "retired storage/schema/{shim} shim must not exist"
         );
     }
-
-    // The gate matches qualified paths anywhere on the line, not just `use`
-    // statements: the shim is only retired once no call site can still name a
-    // type through it, however the path is spelled.
     let retired_paths = [
         "crate::storage::schema::",
         "reddb_server::storage::schema::",
@@ -790,8 +728,6 @@ fn server_imports_name_types_keystone_directly() {
         root.join("crates/reddb-client/tests"),
         root.join("tests"),
         root.join("examples"),
-        // drivers/ is a separate workspace, so `cargo check --workspace`
-        // never sees it — the gate is the only thing that does.
         root.join("drivers"),
     ] {
         if !dir.exists() {
@@ -816,9 +752,6 @@ fn server_imports_name_types_keystone_directly() {
         "call sites still name retired storage::schema paths:\n{}",
         violations.join("\n")
     );
-
-    // The mod-level re-export is the trunk of the shim: while it stands, every
-    // qualified path above keeps resolving.
     let mod_rs = read(&schema.join("mod.rs"));
     assert!(
         !mod_rs.contains("pub use reddb_types::"),

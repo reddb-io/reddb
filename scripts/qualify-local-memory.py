@@ -24,15 +24,12 @@ import uuid
 
 MIB = 1024**2
 
-
 def command(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=45).stdout.strip()
-
 
 def rows(response):
     result = response.get('result', {})
     return [row['values'] for row in result['records']] if 'records' in result else result.get('rows', [])
-
 
 def storage(directory):
     allocated = logical = 0
@@ -51,7 +48,6 @@ def storage(directory):
         except FileNotFoundError:
             components[label] = 0
     return {'allocatedBytes': allocated, 'logicalBytes': logical, **components}
-
 
 class Engine:
     def __init__(self, args):
@@ -222,13 +218,11 @@ class Engine:
                 self.sampler.join(timeout=3)
             self.unit = None
 
-
 def payload(table, identity, revision):
     if table == 'compressed':
         return f'{identity}:{revision}:' + 'x' * (24 * 1024)
     size = 240 if table == 'inline_rows' else 24 * 1024
     return base64.b64encode(random.Random(f'{table}:{identity}:{revision}').randbytes(size)).decode()[:size]
-
 
 def insert(engine, table, records):
     items = list(records.items())
@@ -239,7 +233,6 @@ def insert(engine, table, records):
             params.extend([identity, *row])
             placeholders.append('(' + ','.join(f'${index}' for index in range(start, start + 4)) + ')')
         engine.query(f'INSERT INTO {table} (id,group_id,payload,revision) VALUES ' + ','.join(placeholders), params)
-
 
 def verify(engine, expected, counter, documents):
     checked = 0
@@ -257,7 +250,6 @@ def verify(engine, expected, counter, documents):
     actual = engine.query('SELECT * FROM qualification_documents')
     assert sorted(row['payload'] for row in actual) == sorted(documents), 'document payload mismatch'
     return {'checkedRows': checked, 'checkedDocuments': len(documents), 'counter': counter}
-
 
 def qualify(engine):
     engine.start()
@@ -304,8 +296,6 @@ def qualify(engine):
         checkpoint = time.monotonic()
         engine.request('/checkpoint', {})
         checkpoint = time.monotonic() - checkpoint
-        # Bursts can temporarily create MVCC history faster than paced GC.
-        # Compare equivalent, drained generations; keep the burst observations.
         if cycle % 4 == 0 and engine.args.settle_seconds:
             engine.log('before-settle', cycle=cycle, **storage(engine.data))
             time.sleep(engine.args.settle_seconds)
@@ -350,7 +340,6 @@ def qualify(engine):
     for _ in range(5):
         engine.request('/checkpoint', {})
     engine.log('idle-checkpoints', **storage(engine.data))
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -401,7 +390,6 @@ def main():
         (engine.directory / 'result.json').write_text(json.dumps(report, indent=2) + '\n')
         print(json.dumps({key: value for key, value in report.items() if key != 'events'}), flush=True)
     return 0 if report['passed'] else 1
-
 
 if __name__ == '__main__':
     raise SystemExit(main())

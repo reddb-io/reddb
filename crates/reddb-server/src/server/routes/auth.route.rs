@@ -316,13 +316,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(AUTH_ADMIN_TOKEN, ADMIN_AUTH_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
-/// Credential endpoints accept only `Content-Type: application/json`.
-/// They parsed whatever arrived, so a cross-site form or `text/plain`
-/// POST — the simple-request shapes a browser sends without a preflight —
-/// could drive a login or a bootstrap from another origin.
 fn require_json_body(req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let content_type = req
         .headers

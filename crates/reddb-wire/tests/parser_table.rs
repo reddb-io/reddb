@@ -1,9 +1,3 @@
-//! Table-driven coverage for the connection-string parser.
-//!
-//! Every row pins one expected behaviour from
-//! `docs/clients/connection-strings.md` so the documented vocabulary
-//! cannot drift silently.
-
 use std::path::PathBuf;
 
 use reddb_wire::{
@@ -420,11 +414,6 @@ fn connection_uri_parse_errors_redact_query_secrets() {
     assert!(rendered.contains("<redacted>"), "{rendered}");
 }
 
-/// A `red://` cluster URI must say *why* it is wrong. The ported form
-/// (`red://a:1,b:2`) reaches `Url::parse` first, which rejects it as
-/// "invalid port number" — the right kind for the wrong reason, and a
-/// message that sends the reader looking at their ports. Both forms must
-/// name the actual constraint and the transport that lifts it.
 #[test]
 fn red_cluster_uri_is_rejected_with_an_actionable_message() {
     for uri in [

@@ -1,44 +1,20 @@
-//! Vector Metadata Storage
-//!
-//! Type-aware metadata storage for vectors, inspired by Chroma's design.
-//! Supports efficient filtering on metadata during vector search.
-//!
-//! # Design
-//!
-//! - Metadata values are stored by type for efficient comparisons
-//! - Inverted indexes enable fast filtering by metadata
-//! - Supports rich filter operators (eq, ne, gt, gte, lt, lte, in, contains)
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::hnsw::NodeId;
 use reddb_types::{CanonicalKey, CanonicalKeyFamily};
 
-// `MetadataValue` / `MetadataEntry` / `MetadataFilter` re-homed to the neutral
-// keystone crate (ADR 0053, RQL Phase 2 S4b) so the canonical SQL AST
-// (`VectorQuery.filter`) resolves them without a `reddb-server` edge. The
-// server-side inverted index below consumes `metadata_value_to_canonical_key`
-// from there. This shim keeps `storage::engine::vector_metadata::{...}` valid
-// for existing call-sites.
 pub use reddb_types::vector_metadata::{
     metadata_value_to_canonical_key, MetadataEntry, MetadataFilter, MetadataValue,
 };
 
-/// Inverted index for a single metadata key
 #[derive(Debug, Clone, Default)]
 struct KeyIndex {
-    /// String value -> vector IDs
     string_index: HashMap<String, HashSet<NodeId>>,
-    /// Integer value -> vector IDs
     integer_index: HashMap<i64, HashSet<NodeId>>,
-    /// Boolean value -> vector IDs
     bool_index: HashMap<bool, HashSet<NodeId>>,
-    /// Canonical ordered value -> vector IDs
     ordered_index: BTreeMap<CanonicalKey, HashSet<NodeId>>,
-    /// Family seen in this key's metadata values. Mixed families disable range pushdown.
     range_family: Option<CanonicalKeyFamily>,
     has_mixed_families: bool,
-    /// All vector IDs that have a value for this key
     all_ids: HashSet<NodeId>,
 }
 
@@ -184,16 +160,12 @@ enum MetadataRangeOp {
     Lte,
 }
 
-/// Metadata storage with inverted indexes for filtering
 pub struct MetadataStore {
-    /// Vector ID -> metadata entry
     entries: HashMap<NodeId, MetadataEntry>,
-    /// Key -> inverted index
     indexes: HashMap<String, KeyIndex>,
 }
 
 impl MetadataStore {
-    /// Create a new empty metadata store
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -201,19 +173,15 @@ impl MetadataStore {
         }
     }
 
-    /// Get the number of entries
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Insert or update metadata for a vector
     pub fn insert(&mut self, id: NodeId, entry: MetadataEntry) {
-        // Remove old indexes
         if let Some(old_entry) = self.entries.get(&id) {
             for key in old_entry.keys() {
                 if let Some(value) = old_entry.get(&key) {
@@ -223,8 +191,6 @@ impl MetadataStore {
                 }
             }
         }
-
-        // Add new indexes
         for key in entry.keys() {
             if let Some(value) = entry.get(&key) {
                 self.indexes
@@ -237,12 +203,10 @@ impl MetadataStore {
         self.entries.insert(id, entry);
     }
 
-    /// Get metadata for a vector
     pub fn get(&self, id: NodeId) -> Option<&MetadataEntry> {
         self.entries.get(&id)
     }
 
-    /// Remove metadata for a vector
     pub fn remove(&mut self, id: NodeId) -> Option<MetadataEntry> {
         if let Some(entry) = self.entries.remove(&id) {
             for key in entry.keys() {
@@ -258,7 +222,6 @@ impl MetadataStore {
         }
     }
 
-    /// Filter entries and return matching vector IDs
     pub fn filter(&self, filter: &MetadataFilter) -> HashSet<NodeId> {
         self.filter_internal(filter)
     }
@@ -397,7 +360,6 @@ impl MetadataStore {
                 }
                 result
             }
-            // For complex filters, fall back to scanning
             _ => self.scan(filter),
         }
     }
@@ -410,7 +372,6 @@ impl MetadataStore {
             .collect()
     }
 
-    /// The entries that have `key` with none of `values`, for `<>` and `NOT IN`.
     fn with_other_values<'v>(
         &self,
         filter: &MetadataFilter,
@@ -497,21 +458,15 @@ mod tests {
             entry.insert("score", MetadataValue::Integer(i));
             store.insert(i as u64, entry);
         }
-
-        // score > 5
         let filter = MetadataFilter::gt("score", MetadataValue::Integer(5));
         let results = store.filter(&filter);
-        assert_eq!(results.len(), 4); // 6, 7, 8, 9
-
-        // score >= 5
+        assert_eq!(results.len(), 4);
         let filter = MetadataFilter::gte("score", MetadataValue::Integer(5));
         let results = store.filter(&filter);
-        assert_eq!(results.len(), 5); // 5, 6, 7, 8, 9
-
-        // score < 3
+        assert_eq!(results.len(), 5);
         let filter = MetadataFilter::lt("score", MetadataValue::Integer(3));
         let results = store.filter(&filter);
-        assert_eq!(results.len(), 3); // 0, 1, 2
+        assert_eq!(results.len(), 3);
     }
 
     #[test]

@@ -87,7 +87,6 @@ fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
         )
         .expect("dedup row");
     }
-    // One nanosecond on either side of the boundary, before cleanup.
     let lookup = |now| {
         crate::runtime::impl_queue::find_queue_dedup(&store, "jobs", "key-200", now)
             .expect("lookup before cleanup")
@@ -200,8 +199,6 @@ fn cold_dedup_and_capacity_do_not_scan_payloads_and_propagate_read_errors() {
     let tail = dedup_rows(&store, "jobs", None, 100, 64).expect("last page");
     assert_eq!(tail.len(), 32);
     assert_eq!(metadata.reads.load(Ordering::Relaxed), 161);
-    // A completed sweep wraps, so a failed delete or a newly expired older
-    // record is retried; the cursor is never the source of truth.
     assert_eq!(
         dedup_rows(&store, "jobs", None, 100, 64)
             .expect("wrap")

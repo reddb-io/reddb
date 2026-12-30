@@ -1,4 +1,3 @@
-//! Storage-independent physical query operators.
 pub mod aggregation;
 pub mod join;
 pub mod set_ops;

@@ -98,8 +98,6 @@ service RedDb {
   rpc GraphCycles(JsonPayloadRequest) returns (PayloadReply);
   rpc GraphTopologicalSort(JsonPayloadRequest) returns (PayloadReply);
   rpc CreateRow(JsonCreateRequest) returns (EntityReply);
-  // Structured single-row insert. Values use the same typed vocabulary as
-  // parameterized queries; no SQL or JSON payload is assembled by the caller.
   rpc CreateRowTyped(TypedCreateRowRequest) returns (EntityReply);
   rpc CreateNode(JsonCreateRequest) returns (EntityReply);
   rpc CreateEdge(JsonCreateRequest) returns (EntityReply);
@@ -108,13 +106,7 @@ service RedDb {
   rpc CreateKv(JsonCreateRequest) returns (EntityReply);
   rpc KvWatch(KvWatchRequest) returns (stream KvWatchEvent);
   rpc BulkCreateRows(JsonBulkCreateRequest) returns (BulkEntityReply);
-  // Binary bulk insert — zero JSON, zero parse. Like PostgreSQL COPY FROM.
   rpc BulkInsertBinary(BinaryBulkInsertRequest) returns (BulkInsertReply);
-  // Analytics BatchInsertEndpoint (issue #586, slice 5 of #575). Client
-  // streams `BatchInsertChunk` rows; the first chunk MUST carry the
-  // collection. Initial-metadata `idempotency-key` (lowercase, gRPC
-  // convention) flips dedup against the process-wide cache that is
-  // shared with the HTTP (#582) and RedWire (#587) mirrors.
   rpc BatchInsert(stream BatchInsertChunk) returns (BatchInsertReply);
   rpc BulkCreateNodes(JsonBulkCreateRequest) returns (BulkEntityReply);
   rpc BulkCreateEdges(JsonBulkCreateRequest) returns (BulkEntityReply);
@@ -132,46 +124,22 @@ service RedDb {
   rpc DeleteEntity(DeleteEntityRequest) returns (OperationReply);
   rpc Checkpoint(Empty) returns (OperationReply);
 
-  // Cluster topology (issue #166, ADR 0008). Carries the canonical
-  // version-tagged Topology bytes produced by the shared encoder in
-  // `reddb_wire::topology` — same bytes the RedWire HelloAck embeds
-  // base64-wrapped. Distinct from the human-readable
-  // ReplicationStatus observability endpoint below.
   rpc Topology(TopologyRequest) returns (TopologyReply);
 
-  // Operator observations exchanged by registered replication peers only.
   rpc ExchangeReplicaVolumes(ReplicaVolume) returns (ReplicaVolumes);
 
-  // Replication
   rpc ReplicationStatus(Empty) returns (PayloadReply);
-  // Versioned binary WAL data plane. The legacy JSON/hex unary RPC remains
-  // available during rolling upgrades; new replicas fall back only when an
-  // older primary reports UNIMPLEMENTED.
   rpc StreamWalRecords(WalStreamRequest) returns (stream WalStreamChunk);
-  // Bidirectional binary WAL stream carrying inline binary replica ACKs on
-  // the same HTTP/2 stream (eliminating per-batch unary JSON AckReplicaLsn RPCs).
-  // Replicas fall back transparently to StreamWalRecords + AckReplicaLsn on UNIMPLEMENTED.
   rpc StreamWalBidi(stream WalStreamBidiRequest) returns (stream WalStreamChunk);
   rpc PullWalRecords(JsonPayloadRequest) returns (PayloadReply);
   rpc ReplicationSnapshot(Empty) returns (PayloadReply);
-  // Replica-to-primary ASK side effects. Initial commands:
-  // {"command":"ask.side_effects.v1", "usage": {...}, "audit_row": {...}}
-  // and {"command":"ask.cache_put.v1", "cache_entry": {...}}.
-  // The primary ACKs only after applying the submitted side effects.
   rpc SubmitAskSideEffects(JsonPayloadRequest) returns (PayloadReply);
-  // Replica-driven LSN ack (PLAN.md Phase 11.4). JSON payload:
-  // {"replica_id": "...", "applied_lsn": <u64>, "durable_lsn": <u64>}.
-  // Idempotent — older LSNs are ignored. Updates per-replica state
-  // (last_acked_lsn, last_durable_lsn, last_seen_at_unix_ms) for
-  // /metrics + /admin/status.
   rpc AckReplicaLsn(JsonPayloadRequest) returns (PayloadReply);
 
-  // DDL
   rpc CreateCollection(JsonPayloadRequest) returns (PayloadReply);
   rpc DropCollection(JsonPayloadRequest) returns (OperationReply);
   rpc DescribeCollection(CollectionRequest) returns (PayloadReply);
 
-  // Auth
   rpc AuthBootstrap(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthLogin(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthCreateUser(JsonPayloadRequest) returns (PayloadReply);
@@ -384,14 +352,9 @@ message QueryReply {
   repeated string columns = 5;
   uint64 record_count = 6;
   string result_json = 7;
-  // Affected-row count for DML (INSERT / UPDATE / DELETE). `record_count`
-  // reports rows *returned*; this reports rows *changed* so clients can
-  // honour the spec's DeleteResult/QueryResult `affected` field over the
-  // wire. Field 8, default 0 — backward compatible with pre-1.2 clients.
   uint64 affected_rows = 8;
 }
 
-// Server-side bookmark validation and the read execute in the same call.
 message CausalQueryRequest {
   QueryRequest query = 1;
   string bookmark = 2;
@@ -493,7 +456,6 @@ message PrepareQueryReply {
 
 message ExecutePreparedRequest {
   uint64 prepared_id = 1;
-  // Each element is a JSON-encoded value literal: "42", "\"alice\"", "null"
   repeated string bind_json = 2;
 }
 
@@ -535,11 +497,9 @@ message OperationReply {
   string message = 2;
 }
 
-// Binary bulk insert — zero JSON overhead. Each BinaryRow has typed values
-// sent as protobuf native types (no string serialization/parsing).
 message BinaryBulkInsertRequest {
   string collection = 1;
-  repeated string field_names = 2;  // column names (sent once for all rows)
+  repeated string field_names = 2;
   repeated BinaryRow rows = 3;
 }
 
@@ -555,7 +515,6 @@ message BinaryValue {
     bool bool_value = 4;
     bytes blob_value = 5;
   }
-  // absence of any field = null
 }
 
 message BulkInsertReply {
@@ -564,34 +523,16 @@ message BulkInsertReply {
   uint64 first_id = 3;
 }
 
-// One row in a BatchInsert client stream. The first chunk MUST set
-// `collection`; subsequent chunks MAY leave it empty (the server pins
-// the collection from the first chunk and one stream = one batch =
-// one collection). `row_json` mirrors the HTTP slice 4 row envelope
-// `{"fields":{...}}` verbatim so the shared `process_batch_insert`
-// pipeline parses it identically across all three transports.
 message BatchInsertChunk {
   string collection = 1;
   string row_json = 2;
 }
 
-// Reply for a successful BatchInsert stream. On row-level failures
-// (parse / schema / oversize) the server returns a `tonic::Status`
-// error instead — `RESOURCE_EXHAUSTED` for oversize, otherwise
-// `FAILED_PRECONDITION` with the `x-row-index` and `x-batch-error-code`
-// trailing metadata set so the caller can pinpoint the broken row
-// without re-parsing the message text.
 message BatchInsertReply {
   bool ok = 1;
   uint64 count = 2;
 }
 
-// Topology RPC (#166). The canonical, version-tagged byte string is
-// produced by the shared encoder in `reddb_wire::topology` and
-// carried verbatim in `topology_bytes`. Schema evolution rule: new
-// optional fields are added inside the version-tagged body, NOT as
-// new protobuf fields, so the wire shape stays identical to the
-// HelloAck-embedded form. See ADR 0008 §4.
 message TopologyRequest {}
 
 message ReplicaVolume {

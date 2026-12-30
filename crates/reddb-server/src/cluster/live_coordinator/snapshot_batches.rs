@@ -1,5 +1,3 @@
-//! The receiver resets the range on the first request. Validate the entire
-//! snapshot before that reset, consuming the source rows as we encode them.
 use prost::Message;
 
 use super::{
@@ -7,14 +5,9 @@ use super::{
     DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
 };
 
-// Amortize snapshot RPCs and WAL batches while bounding uncompressed
-// apply work. A single larger record can still travel alone if it fits.
 const TARGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 512;
 
-// A new capture stamps every envelope with the current time. Only this
-// transport timestamp may differ on replay. Include the full entity (with
-// its own timestamps), metadata, position and authority in every receipt.
 pub(super) fn receipt(records: &mut [ChangeRecord]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     let mut bytes = Vec::new();
@@ -127,17 +120,12 @@ impl Iterator for SnapshotBatchStream {
     }
 }
 
-/// Validate that every chunk of `records` fits within `message_limit` BEFORE
-/// returning a lazy iterator that encodes only one chunk (<= 512 rows / 4 MiB)
-/// at a time and drops consumed `ChangeRecord`s as they are streamed.
 pub(super) fn stream(
     records: Vec<ChangeRecord>,
     mut header: ClusterRangeBatchRequest,
     message_limit: usize,
 ) -> RedDBResult<SnapshotBatchStream> {
     header.is_range_snapshot = true;
-    // Reserve room for the RDCB header, bytes field tag/length and both flags.
-    // The final check below uses the actual compressed or raw protobuf.
     let target = TARGET_BYTES.min(message_limit.saturating_sub(header.encoded_len() + 32));
     if records.is_empty() {
         let mut request = header.clone();
@@ -151,9 +139,6 @@ pub(super) fn stream(
             )));
         }
     } else {
-        // Pre-validate using a single reusable scratch buffer (O(max_row) RAM,
-        // zero per-chunk retention) so an oversized late row always rejects the
-        // entire snapshot before chunk 0 resets the receiver.
         let mut scratch = Vec::new();
         let mut chunk_index = 0usize;
         let mut chunk_records = 0usize;
@@ -230,12 +215,9 @@ mod tests {
             entity_id: lsn,
             entity_kind: "row".into(),
             entity_bytes: Some(vec![17; bytes]),
-            metadata: None,
-            publication: None,
-            old_key: None,
-            refresh_records: None,
             range_id: Some(42),
             ownership_epoch: Some(9),
+            ..Default::default()
         }
     }
 
@@ -333,8 +315,6 @@ mod tests {
         }
         assert_eq!(streamed, expected);
         assert!(iter.next().is_none());
-
-        // Oversized late row must fail in `stream()` before chunk 0 is ever yielded.
         let err = stream(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .err()
             .expect("oversized late row must reject before chunk 0");

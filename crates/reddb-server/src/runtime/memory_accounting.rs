@@ -1,46 +1,14 @@
-//! Live usage reporting into the shared accounting pool — ADR 0073 §2.
-//!
-//! Every governed pool already owns a counter for its own footprint: the page
-//! cache knows its resident slot count, the blob cache its `bytes_in_use`, the
-//! segments their resident estimates and retained lifetimes, the WAL queue its
-//! buffered bytes.
-//! This module is the seam that reads those counters and stores them into the
-//! one shared pool, so `red.stats` can show per-pool `share_bytes` /
-//! `used_bytes` against a single total.
-//!
-//! Storage pools use **pull, not push**. The alternative — every subsystem holding an
-//! `Arc<MemoryAccounting>` and updating it inline — would thread the pool into
-//! the page-cache hit path and the segment insert path, which is exactly the
-//! per-operation cost ADR 0073 §3 forbids. Instead the pools keep the atomics
-//! they already maintain and a reader samples them. A refresh is a handful of
-//! resident-counter reads under the segment publication locks. Direct output
-//! scans sample once before entering storage callbacks, never once per row.
-//!
-//! This sampler reports usage. `memory_admission` applies the growth checks
-//! against the shared budget (ADR 0073 §4).
-//!
-//! Query buffers are the exception: their owned reservations charge capacity
-//! before allocation and return it after the last owner drops. Never overwrite
-//! that pool with a sampled estimate.
-//!
-//! While an admission fits for sure, it takes the last count instead of a new
-//! one: see [`RedDBRuntime::last_count_will_do`].
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::runtime::RedDBRuntime;
 use crate::storage::memory_pools::MemoryPool;
 
-/// When the pools were counted last. Whoever holds the lock counts them.
 pub(super) struct LastCount {
     counting: parking_lot::Mutex<()>,
     epoch: Instant,
-    /// Milliseconds after `epoch`, plus one. 0: not counted yet.
     began: AtomicU64,
-    /// How many counts have begun.
     counts: AtomicU64,
-    /// The caches at the last count: the only pools that grow without booking.
     caches: AtomicU64,
 }
 
@@ -68,27 +36,6 @@ impl LastCount {
 }
 
 impl RedDBRuntime {
-    /// Whether an admission of `bytes` may use the last count of the pools.
-    /// A count visits every table, so its price grows with their number. It is
-    /// needed for a refusal, not for what fits anyway.
-    ///
-    /// What an old count can miss is little. Buffers of answers and the growth
-    /// of writes are booked at once, before they are allocated, and what a
-    /// write booked stays until a count has seen its rows. Only the caches grow
-    /// without booking, each up to its share. So one caller counts again every
-    /// 10 ms while the others go on, and all wait once 100 ms have passed.
-    ///
-    /// With less than a quarter of the budget free, the growth of the caches
-    /// since that count is added, a sixteenth stays free for what a reader
-    /// builds beside a table, and all wait after 20 ms. What does not fit then
-    /// is counted exactly.
-    ///
-    /// The sixteenth also covers the one thing of a write that is not booked:
-    /// a segment lists its row ids, and the list doubles when it is full. Right
-    /// after that it has room for twice the rows, 16 bytes for each, however
-    /// often it has doubled since the last count. That is 1.6 MB with the
-    /// 100,000 rows that a segment takes, against 16 MiB free with a budget of
-    /// 256 MiB.
     pub(super) fn last_count_will_do(&self, bytes: u64) -> bool {
         const COUNT_AGAIN: Duration = Duration::from_millis(10);
         const TOO_OLD: Duration = Duration::from_millis(100);
@@ -123,7 +70,6 @@ impl RedDBRuntime {
         true
     }
 
-    /// The pools that grow without booking. Reads counters only.
     fn cache_bytes(&self) -> u64 {
         let db = self.db();
         let store = db.store();
@@ -140,13 +86,6 @@ impl RedDBRuntime {
         .fold(0, u64::saturating_add)
     }
 
-    /// Bytes of the rows in memory, for the decision to write them out before
-    /// `limit` is reached. Counts every table only when the rows of the last
-    /// count and all that is booked since could reach it.
-    ///
-    /// The list of row ids isn't booked (see [`Self::last_count_will_do`]): up
-    /// to 16 bytes for each row are missing. A row takes at least 128, so an
-    /// eighth of the limit covers them.
     pub(super) fn segment_bytes_below(&self, limit: u64, growth: u64) -> u64 {
         if self.last_count_will_do(growth) {
             let booked = self.inner.memory_reservations.lock().reserved_bytes;
@@ -167,8 +106,6 @@ impl RedDBRuntime {
         self.cache_bytes().saturating_sub(caches)
     }
 
-    /// Nobody can count until the answer is dropped. The last count stays
-    /// recent for the test, however slow the machine is.
     #[cfg(test)]
     pub(super) fn hold_the_memory_count_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
         let last = &self.inner.memory_count;
@@ -177,8 +114,6 @@ impl RedDBRuntime {
         counting
     }
 
-    /// Whether the last count is still exact: no write is booked and no pool
-    /// has changed.
     pub(super) fn nothing_changed_since_last_count(&self) -> bool {
         if self
             .inner
@@ -194,15 +129,6 @@ impl RedDBRuntime {
         last != 0 && last == self.accounting_state_fingerprint()
     }
 
-    /// Sample every governed pool and store its footprint into the shared
-    /// accounting. Called before the `red.stats` budget section is rendered.
-    ///
-    /// Samples store/segment inventories without scanning entity payloads.
-    /// Maintenance publication can delay a sample. Output admission must call
-    /// this outside storage callbacks and use the short ledger during a scan.
-    ///
-    /// Callers that wait together share a count: one that began after a caller
-    /// asked is as fresh as its own would be.
     pub fn refresh_memory_accounting(&self) {
         let last = &self.inner.memory_count;
         let asked = last.counts.load(Ordering::Acquire);
@@ -211,10 +137,6 @@ impl RedDBRuntime {
             self.count_memory();
         }
     }
-
-    /// Lock-free atomic fingerprint of every non-query storage/cache pool.
-    /// When this fingerprint is unchanged and no mutation reservation is
-    /// pending, the last exact accounting sample is guaranteed still valid.
     #[inline]
     pub(super) fn accounting_state_fingerprint(&self) -> u64 {
         let store = self.db().store();
@@ -233,7 +155,6 @@ impl RedDBRuntime {
         mix(&mut h, self.db().doc_bitmap_cache_bytes_in_use());
         mix(&mut h, self.db().vector_sq8_cache_bytes_in_use());
         mix(&mut h, self.db().catalog_copy.bytes_in_use());
-        // Never emit 0 so 0 remains the "never refreshed" sentinel.
         if h == 0 {
             1
         } else {
@@ -241,10 +162,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Caller holds the lock of `memory_count`, so an older count cannot
-    /// overwrite this one. A reservation returns its headroom only if it was
-    /// completed before the count began: only then the count has surely seen
-    /// its writes. Writers book and complete meanwhile, without waiting.
     fn count_memory(&self) {
         let last = &self.inner.memory_count;
         let began = last.now();
@@ -278,9 +195,6 @@ impl RedDBRuntime {
                 .saturating_add(self.db().vector_sq8_cache_bytes_in_use())
                 .saturating_add(self.db().catalog_copy.bytes_in_use()),
         );
-        // Paged stores keep a resident group-commit writer and queue; embedded
-        // single-file stores append WAL payloads synchronously to the artifact
-        // and retain no live WAL buffer between mutations.
         accounting.report(MemoryPool::WalBuffers, store.wal_buffer_bytes_in_use());
         accounting.observe_total_used(accounting.total_used_bytes());
         let mut reservations = self.inner.memory_reservations.lock();

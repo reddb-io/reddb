@@ -11,9 +11,6 @@ import { RedDBError } from '../src/protocol.js'
 
 const pipe = promisify(pipeline)
 
-// A tiny configurable HTTP server. `routes` maps "<METHOD> <path>" to an
-// async (req, res, body) handler. POST /query is stubbed so connect()'s
-// `SELECT 1` probe succeeds without the caller wiring it every time.
 async function startHttpServer(routes = {}) {
   const seen = { aborted: false }
   const server = createServer((req, res) => {
@@ -110,8 +107,6 @@ test('http: a mid-stream error frame propagates as a rejected iteration + error 
       streamHead(res)
       res.write(ndjson({ descriptor: { columns: [{ name: 'id' }] } }))
       res.write(ndjson({ row: { id: 1 } }))
-      // Delay the error so the row is consumed before the failure lands —
-      // an errored destroy() drops anything still buffered.
       setTimeout(() => {
         if (!res.writableEnded) res.end(ndjson({ error: { code: 'query_error', message: 'boom mid-stream' } }))
       }, 25)
@@ -130,8 +125,6 @@ test('http: a mid-stream error frame propagates as a rejected iteration + error 
       })(),
       (err) => err instanceof RedDBError && err.code === 'query_error',
     )
-    // An errored teardown discards any row still buffered, so a `for await`
-    // sees a prefix of the rows; what matters is the error propagation.
     assert.ok(rows.length <= 1, `unexpected rows before error: ${JSON.stringify(rows)}`)
     if (rows.length === 1) assert.deepEqual(rows[0], { id: 1 })
     assert.equal(errorEvents.length, 1)
@@ -172,7 +165,6 @@ test('http: cancel() mid-stream terminates the transport and rejects the iterati
       streamHead(res)
       res.write(ndjson({ descriptor: { columns: [{ name: 'id' }] } }))
       res.write(ndjson({ row: { id: 1 } }))
-      // Keep dribbling rows forever until the client aborts.
       let n = 2
       timer = setInterval(() => {
         if (!res.writableEnded) res.write(ndjson({ row: { id: n++ } }))
@@ -242,7 +234,6 @@ test('http: createReadStream-style NDJSON piped through splitNdjson backpressure
   })
   try {
     const db = await connect(srv.baseUrl)
-    // Build an NDJSON source like a file would produce.
     const fileText = Array.from({ length: 50 }, (_, i) => JSON.stringify({ row: { id: i } })).join('\n') + '\n'
     const source = Readable.from([fileText], { objectMode: false })
     const sink = db.collection('rows').inputStream({ columns: ['id'] })
@@ -268,8 +259,6 @@ test('http: Writable signals backpressure via write() returning false and a drai
     const db = await connect(srv.baseUrl)
     const sink = db.inputStream('bulk', { columns: ['id'] })
     let sawBackpressure = false
-    // A tight synchronous burst overruns the object-mode buffer, so
-    // write() must return false at least once.
     for (let i = 0; i < 500; i += 1) {
       if (!sink.write({ id: i })) sawBackpressure = true
     }

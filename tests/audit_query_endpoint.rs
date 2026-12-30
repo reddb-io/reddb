@@ -1,9 +1,3 @@
-//! End-to-end smoke for `GET /admin/audit`.
-//!
-//! Spins a `RedDBServer`, emits a handful of audit events through the
-//! runtime's `AuditLogger`, then issues filtered HTTP requests and
-//! confirms the response matches the in-memory expectation.
-
 #[allow(dead_code)]
 mod support;
 
@@ -16,8 +10,6 @@ use reddb::runtime::audit_log::{AuditAuthSource, AuditEvent, Outcome};
 use reddb::server::RedDBServer;
 use reddb::{RedDBOptions, RedDBRuntime};
 
-/// Unique per-test data path so the audit logger doesn't share
-/// `<tmp>/.audit.log` across parallel tests.
 fn isolated_runtime(dir: &support::TempDataDir) -> RedDBRuntime {
     let opts = RedDBOptions::in_memory().with_data_path(dir.join("data.rdb"));
     RedDBRuntime::with_options(opts).expect("runtime")
@@ -55,8 +47,6 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 }
 
 fn seed_events(rt: &RedDBRuntime) {
-    // Make sure RED_ADMIN_TOKEN isn't set across the test surface
-    // (other tests may have set it).
     std::env::remove_var("RED_ADMIN_TOKEN");
 
     let logger = rt.audit_log();
@@ -149,7 +139,6 @@ fn query_jsonl_format_returns_ndjson() {
     let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), 3, "ndjson body = {body}");
     for line in &lines {
-        // Each line is parseable JSON.
         let _: reddb::json::Value =
             reddb::json::from_str(line).unwrap_or_else(|e| panic!("bad jsonl: {e}: {line}"));
     }

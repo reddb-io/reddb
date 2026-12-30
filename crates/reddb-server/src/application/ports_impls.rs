@@ -1,9 +1,3 @@
-//! Runtime adapters for ports that carry application invariants.
-//!
-//! Entity enforces collection contracts, graph resolves projections and limits,
-//! and VCS owns repository consistency. Schema, tree, admin, and native retain
-//! command validation and lifecycle transitions rather than mirroring runtime calls.
-
 pub(crate) use super::*;
 
 #[path = "ports_impls_admin.rs"]

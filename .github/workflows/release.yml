@@ -482,6 +482,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
@@ -540,6 +541,17 @@ jobs:
             cargo build --locked --release --target ${{ matrix.target }} -p reddb-io
           fi
 
+      - name: Check trial server before stripping
+        if: runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'
+        shell: bash
+        run: |
+          uname -srm
+          strip --version
+          cd target/${{ matrix.target }}
+          cmp release-pgo/red release/red
+          readelf -W -h -l release-pgo/red
+          release-pgo/red version
+
       - name: Strip (Linux native)
         if: needs.plan.outputs.archives == '' && matrix.part != 'ffi' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
         run: |
@@ -556,6 +568,15 @@ jobs:
             cp "target/${{ matrix.target }}/release/${BIN}${EXT}" "${ASSET}"
             shasum -a 256 "${ASSET}" > "${ASSET}.sha256" 2>/dev/null || certutil -hashfile "${ASSET}" SHA256 > "${ASSET}.sha256"
           done
+
+      - name: Check packaged trial server
+        if: runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'
+        shell: bash
+        run: |
+          binary=target/${{ matrix.target }}/release/red
+          cmp "$binary" red-${{ matrix.asset_name }}
+          readelf -W -h -l "$binary"
+          "$binary" version
 
       - name: Package shared embedded ABI
         if: needs.plan.outputs.archives == '' && matrix.part != 'server'
@@ -679,6 +700,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: ${{ env.CACHE_PGO_DEPS == 'true' && 'trial-pgo-musl' || 'release-musl' }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |
             . -> target
@@ -870,6 +892,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: drivers/node -> target
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -1053,6 +1076,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-cargo-package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
