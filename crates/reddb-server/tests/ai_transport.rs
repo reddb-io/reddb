@@ -107,7 +107,6 @@ async fn ai_transport_retries_connection_refused() {
 
 #[tokio::test]
 async fn ai_transport_retries_an_unresponsive_peer() {
-    // The socket is listening but nobody reads or answers the requests.
     let peer = TcpListener::bind("127.0.0.1:0").unwrap();
     let transport = transport_with_timeout(2, Duration::from_millis(250));
     let err = transport
@@ -124,7 +123,6 @@ async fn ai_transport_retries_an_unresponsive_peer() {
 }
 
 fn test_transport(max_attempts: u32) -> AiTransport {
-    // These tests require actual HTTP responses, even on a loaded CI runner.
     transport_with_timeout(max_attempts, Duration::from_secs(5))
 }
 
@@ -199,8 +197,6 @@ impl Drop for SequencedStub {
     }
 }
 
-// A single TCP read may only contain the headers. Closing a connection
-// with unread request bytes can reset it before the client sees the 500.
 fn read_http_request(mut input: impl BufRead) {
     let mut length = None;
     let mut line = String::new();

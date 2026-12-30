@@ -1,5 +1,4 @@
-//! Legacy sidecar toggles cannot override the runtime single-database contract.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -10,7 +9,6 @@ use reddb::{
 };
 use std::sync::Mutex;
 
-// Serialises the two tests because they mutate a process-global toggle.
 static POLICY_GUARD: Mutex<()> = Mutex::new(());
 
 fn persistent_path(prefix: &str) -> support::TempDbFile {
@@ -34,8 +32,7 @@ fn standard_tier_default_does_not_write_json_sidecar() {
     {
         let rt = RedDBRuntime::with_options(sidecar_options(path.path()))
             .expect("persistent runtime opens");
-        rt.execute_query("CREATE TABLE sidecar_off (name TEXT)")
-            .expect("ddl");
+        rt.exec("CREATE TABLE sidecar_off (name TEXT)");
         rt.checkpoint().expect("flush");
     }
 
@@ -74,8 +71,7 @@ fn legacy_opt_in_does_not_enable_runtime_json_sidecars() {
     {
         let rt = RedDBRuntime::with_options(sidecar_options(path.path()))
             .expect("persistent runtime opens");
-        rt.execute_query("CREATE TABLE sidecar_on (name TEXT)")
-            .expect("ddl");
+        rt.exec("CREATE TABLE sidecar_on (name TEXT)");
         rt.checkpoint().expect("flush");
     }
 

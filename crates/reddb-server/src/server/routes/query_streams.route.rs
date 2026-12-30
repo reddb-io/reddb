@@ -185,9 +185,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(STREAM_USER, STREAM_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
 fn query_contract(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_query_contract())
 }
@@ -197,7 +194,7 @@ fn query_execute(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRes
         req.headers,
         req.query,
     );
-    Some(server.handle_query_with_format(req.body.to_vec(), format))
+    Some(server.handle_query_with_http_context(req.body.to_vec(), format, req.headers, req.query))
 }
 
 fn query_explain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

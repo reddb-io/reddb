@@ -29,8 +29,6 @@ class BrowserRuntimeException implements Exception {
   String toString() => 'BrowserRuntimeException($code): $message';
 }
 
-/// A storage-independent worker using the application's locally bundled JS module.
-/// Exact integers/decimals retain RedDB's tagged JSON representation.
 class BrowserRuntime {
   final _Bridge _bridge;
   BrowserRuntime._(this._bridge);

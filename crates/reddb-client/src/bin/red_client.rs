@@ -1,32 +1,3 @@
-//! `red_client` — thin RedDB client binary.
-//!
-//! Connects to a running `red` server using the documented
-//! connection-string vocabulary (`docs/clients/connection-strings.md`)
-//! and rejects every embedded scheme. Memory and file modes belong
-//! to the full `red` binary; this one is remote-only by design.
-//!
-//! Schemes accepted:
-//!   - `red://host[:port]`   → RedWire / gRPC default port 5050
-//!   - `reds://host[:port]`  → RedWire-over-TLS (same default port)
-//!   - `grpc://host[:port]`  → gRPC plain   default port 55055
-//!   - `grpcs://host[:port]` → gRPC + TLS
-//!   - `http://host[:port]`  → REST plain
-//!     (not yet wired through red_client; surfaces as a clear
-//!     "transport not implemented" error)
-//!   - `https://host[:port]` → REST + TLS  (idem)
-//!
-//! Schemes rejected (point the user at `red`):
-//!   - `memory://` / `memory:`     (in-memory embedded engine)
-//!   - `file:///abs/path`          (file-backed embedded engine)
-//!
-//! Exit codes:
-//!   - 0  success
-//!   - 1  usage / argv parse error
-//!   - 2  embedded scheme rejected (use `red`)
-//!   - 3  connection failure
-//!   - 4  query / RPC error
-//!   - 5  transport not yet implemented in red_client
-
 use std::env;
 use std::process::ExitCode;
 
@@ -345,8 +316,6 @@ fn resolve_target(uri: &str) -> Result<ResolvedTarget, EndpointError> {
         ConnectionTarget::RedWire { host, port, tls } => {
             Ok(ResolvedTarget::RedWire { host, port, tls })
         }
-        // `red+wss://` / `red+ws://` is a browser-native WS transport;
-        // the CLI client has no WS transport, so reject with a clear error.
         ConnectionTarget::WsNative { .. } => Err(EndpointError::ParseFailed(
             "red+wss:// / red+ws:// targets require a browser UI; \
              use red://host or reds://host for the CLI client"

@@ -1,5 +1,3 @@
-//! Changes of an open transaction, kept out of the change log until `COMMIT`.
-
 use std::collections::VecDeque;
 
 use super::execution_context::current_connection_id;
@@ -7,7 +5,6 @@ use super::{OpenXid, RedDBRuntime};
 use crate::replication::cdc::ChangeOperation;
 
 struct PendingChange {
-    /// The transaction or the savepoint that wrote the rows.
     xid: u64,
     operation: ChangeOperation,
     collection: String,
@@ -19,12 +16,8 @@ struct PendingChange {
 #[derive(Default)]
 pub(super) struct PendingChanges {
     changes: VecDeque<PendingChange>,
-    /// Rows in `changes`. The change log keeps only the last ones, so more
-    /// than it can hold need no memory here either.
     rows: usize,
-    /// Rows left out for that reason.
     left_out: usize,
-    /// How many changes came in, for [`Self::back_to`].
     received: usize,
 }
 
@@ -33,7 +26,6 @@ impl PendingChanges {
         self.received
     }
 
-    /// Forget what a failed statement added.
     pub(super) fn back_to(&mut self, received: usize) {
         while self.received > received {
             self.received -= 1;
@@ -59,9 +51,6 @@ impl PendingChanges {
 }
 
 impl RedDBRuntime {
-    /// Write changes of `ids` to the change log and return their positions. In
-    /// an open transaction, the entries follow with the `COMMIT`, at later
-    /// positions, and a `ROLLBACK` drops them.
     pub(super) fn log_changes(
         &self,
         operation: ChangeOperation,
@@ -83,7 +72,6 @@ impl RedDBRuntime {
         positions
     }
 
-    /// [`Self::log_changes`] for one row.
     pub(super) fn log_change(
         &self,
         operation: ChangeOperation,
@@ -137,8 +125,6 @@ impl RedDBRuntime {
             .push(change, self.inner.cdc.max_size());
     }
 
-    /// Write the changes of a committed transaction, without those of a
-    /// savepoint that was rolled back.
     pub(super) fn log_transaction_changes(&self, connection_id: u64) {
         let Some(pending) = self.inner.pending_changes.lock().remove(&connection_id) else {
             return;
@@ -262,7 +248,6 @@ mod tests {
                         run(&rt, sql);
                     }
                     assert!(log(&rt, since).is_empty(), "before the end: {state}");
-                    // A reader has moved on in the meantime.
                     let since = rt.cdc_current_lsn();
                     run(&rt, end);
                     let expected = if end == "COMMIT" { &expected[..] } else { &[] };

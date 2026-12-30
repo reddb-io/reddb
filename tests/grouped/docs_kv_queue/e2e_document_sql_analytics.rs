@@ -1,3 +1,4 @@
+use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -9,22 +10,6 @@ use reddb::server::RedDBServer;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 use serde_json::{json, Value as JsonValue};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
-}
 
 fn int(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     match row.get(field) {
@@ -227,15 +212,10 @@ fn http_query_document_fields_json_paths_arrays_and_groups() {
     assert_eq!(json_value(&grouped_rows[0], "count"), &json!(2));
 }
 
-// --- Ordered B-tree index tests (#1400) ---
-
-/// CREATE INDEX on a document body path; verify range predicates (>, <, BETWEEN),
-/// ORDER BY, and top-N (LIMIT) all resolve through the index.
 #[test]
 fn runtime_btree_document_path_range_order_and_limit() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT range_docs");
-    // Tier values in lexicographic order: bronze < copper < gold < platinum < silver
     exec(
         &rt,
         r#"INSERT INTO range_docs DOCUMENT VALUES
@@ -246,66 +226,49 @@ fn runtime_btree_document_path_range_order_and_limit() {
         ({"name":"eee","tier":"silver"})"#,
     );
     exec(&rt, "CREATE INDEX idx_range_tier ON range_docs (body.tier)");
-
-    // Equality — uses the companion hash index auto-created by BTree.
     let eq = exec(&rt, "SELECT name FROM range_docs WHERE body.tier = 'gold'");
     assert_eq!(eq.result.records.len(), 1, "equality hit: {eq:?}");
     assert_eq!(text(&eq.result.records[0], "name"), "ccc");
-
-    // Range >: body.tier > 'copper' → gold(ccc), platinum(ddd), silver(eee)
     let gt = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier > 'copper' ORDER BY body.tier",
     );
     assert_eq!(gt.result.records.len(), 3, "gt={gt:?}");
-    assert_eq!(text(&gt.result.records[0], "name"), "ccc"); // gold
-    assert_eq!(text(&gt.result.records[1], "name"), "ddd"); // platinum
-    assert_eq!(text(&gt.result.records[2], "name"), "eee"); // silver
-
-    // Range <: body.tier < 'gold' → bronze(aaa), copper(bbb)
+    assert_eq!(text(&gt.result.records[0], "name"), "ccc");
+    assert_eq!(text(&gt.result.records[1], "name"), "ddd");
+    assert_eq!(text(&gt.result.records[2], "name"), "eee");
     let lt = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier < 'gold' ORDER BY body.tier",
     );
     assert_eq!(lt.result.records.len(), 2, "lt={lt:?}");
-    assert_eq!(text(&lt.result.records[0], "name"), "aaa"); // bronze
-    assert_eq!(text(&lt.result.records[1], "name"), "bbb"); // copper
-
-    // Range BETWEEN: body.tier BETWEEN 'copper' AND 'platinum' → copper, gold, platinum
+    assert_eq!(text(&lt.result.records[0], "name"), "aaa");
+    assert_eq!(text(&lt.result.records[1], "name"), "bbb");
     let between = exec(
         &rt,
         "SELECT name FROM range_docs WHERE body.tier BETWEEN 'copper' AND 'platinum' ORDER BY body.tier",
     );
     assert_eq!(between.result.records.len(), 3, "between={between:?}");
-    assert_eq!(text(&between.result.records[0], "name"), "bbb"); // copper
-    assert_eq!(text(&between.result.records[1], "name"), "ccc"); // gold
-    assert_eq!(text(&between.result.records[2], "name"), "ddd"); // platinum
-
-    // ORDER BY via index: all docs sorted ascending by tier
+    assert_eq!(text(&between.result.records[0], "name"), "bbb");
+    assert_eq!(text(&between.result.records[1], "name"), "ccc");
+    assert_eq!(text(&between.result.records[2], "name"), "ddd");
     let sorted = exec(&rt, "SELECT name FROM range_docs ORDER BY body.tier");
     assert_eq!(sorted.result.records.len(), 5, "sorted={sorted:?}");
-    assert_eq!(text(&sorted.result.records[0], "name"), "aaa"); // bronze
-    assert_eq!(text(&sorted.result.records[4], "name"), "eee"); // silver
-
-    // Top-N: LIMIT 2 returns the two lowest-tier docs in sorted order
+    assert_eq!(text(&sorted.result.records[0], "name"), "aaa");
+    assert_eq!(text(&sorted.result.records[4], "name"), "eee");
     let top2 = exec(
         &rt,
         "SELECT name FROM range_docs ORDER BY body.tier LIMIT 2",
     );
     assert_eq!(top2.result.records.len(), 2, "top2={top2:?}");
-    assert_eq!(text(&top2.result.records[0], "name"), "aaa"); // bronze
-    assert_eq!(text(&top2.result.records[1], "name"), "bbb"); // copper
+    assert_eq!(text(&top2.result.records[0], "name"), "aaa");
+    assert_eq!(text(&top2.result.records[1], "name"), "bbb");
 }
 
-/// Verify that INSERT / UPDATE / DELETE correctly refresh the BTree index on a
-/// document body path, so range queries return up-to-date results.
-/// This specifically exercises the bug-fix for HOT-path and damage-vector checks
-/// that previously skipped refresh for dot-path indexed columns.
 #[test]
 fn runtime_btree_document_path_index_refresh_on_dml() {
     let rt = runtime();
     exec(&rt, "CREATE DOCUMENT refresh_docs");
-    // Initial documents:  svc1=gold (in range), svc2=bronze (boundary), svc3=silver (in range)
     exec(
         &rt,
         r#"INSERT INTO refresh_docs DOCUMENT VALUES
@@ -332,12 +295,8 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         })
         .collect::<Vec<_>>()
     };
-
-    // Baseline: > 'bronze' → gold(svc1), silver(svc3)
     let initial = above_bronze(&rt);
     assert_eq!(initial, vec!["svc1", "svc3"], "initial={initial:?}");
-
-    // INSERT: add svc4 with tier=platinum (platinum > bronze)
     exec(
         &rt,
         r#"INSERT INTO refresh_docs DOCUMENT VALUES ({"name":"svc4","tier":"platinum"})"#,
@@ -348,8 +307,6 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         vec!["svc1", "svc4", "svc3"],
         "after INSERT of platinum svc4: {after_insert:?}"
     );
-
-    // UPDATE: move svc1 from gold → aaa (aaa < bronze, drops out of range)
     exec(
         &rt,
         "UPDATE refresh_docs SET tier = 'aaa' WHERE name = 'svc1'",
@@ -360,8 +317,6 @@ fn runtime_btree_document_path_index_refresh_on_dml() {
         vec!["svc4", "svc3"],
         "after UPDATE svc1 tier→aaa: {after_update:?}"
     );
-
-    // DELETE: remove svc3
     exec(&rt, "DELETE FROM refresh_docs WHERE name = 'svc3'");
     let after_delete = above_bronze(&rt);
     assert_eq!(

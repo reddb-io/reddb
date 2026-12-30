@@ -1,20 +1,3 @@
-//! Log-workload helpers built on top of the hypertable + retention
-//! + continuous-aggregate primitives.
-//!
-//! This module gives application code a tight, typed surface to:
-//!
-//! * Batch-ingest structured log lines (`LogLine`) with explicit
-//!   severity levels and label maps.
-//! * Tail new lines since a timestamp watermark for streaming UIs.
-//! * Enforce retention windows alongside the daemon that already
-//!   ships in [`super::retention`].
-//!
-//! The underlying storage is the same [`super::hypertable::HypertableRegistry`];
-//! physical records live wherever the caller plugs the registry
-//! into. This module owns the log-shaped conveniences that make
-//! "log workload" idiomatic without forcing every consumer to
-//! hand-roll timestamp parsing + label hashing.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,8 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::hypertable::{ChunkId, HypertableRegistry, HypertableSpec};
 use super::retention::{RetentionBackend, RetentionPolicy, RetentionRegistry};
 
-/// Severity levels mapped to the standard syslog numeric rank so
-/// downstream queries can do `WHERE severity >= WARN` cheaply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogSeverity {
     Trace = 0,
@@ -63,11 +44,6 @@ impl LogSeverity {
     }
 }
 
-/// One structured log line. `labels` is the low-cardinality map
-/// (`service`, `region`, `severity_str`); `fields` carries typed
-/// extra payload (`latency_ms`, `status`, `bytes_out`). Keeping them
-/// separate lets the codec layer pick `Dict` for labels and
-/// `T64` / `Delta` for numeric fields.
 #[derive(Debug, Clone)]
 pub struct LogLine {
     pub ts_ns: u64,
@@ -76,9 +52,6 @@ pub struct LogLine {
     pub message: String,
     pub labels: HashMap<String, String>,
     pub numeric_fields: HashMap<String, f64>,
-    /// Optional trace / span identifiers — wiring for graph-based
-    /// span traversal comes later; the field lives here so the
-    /// ingest pipe doesn't need to reshape when that lands.
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
 }
@@ -122,7 +95,6 @@ impl LogLine {
     }
 }
 
-/// Stats surface for dashboards + health probes.
 #[derive(Debug, Default, Clone)]
 pub struct LogIngestStats {
     pub lines_ingested: u64,
@@ -131,17 +103,12 @@ pub struct LogIngestStats {
     pub last_flush_unix_ns: u64,
 }
 
-/// Hypertable-backed log pipeline. Accepts batched writes, routes
-/// each line to the owning chunk, and exposes retention + tail APIs.
 #[derive(Clone)]
 pub struct LogPipeline {
     name: String,
     hypertables: HypertableRegistry,
     retention: RetentionRegistry,
     stats: Arc<Mutex<LogIngestStats>>,
-    /// Records tailed by `tail_since`. Kept in a small ring so the
-    /// tail API can back a `WATCH` endpoint without re-scanning
-    /// chunk metadata on every poll.
     recent: Arc<Mutex<Vec<LogLine>>>,
     recent_capacity: usize,
 }
@@ -156,8 +123,6 @@ impl std::fmt::Debug for LogPipeline {
 }
 
 impl LogPipeline {
-    /// Build a pipeline routing into `hypertable_name` with the
-    /// given chunk interval (e.g. `"1d"`).
     pub fn new(
         hypertable_name: impl Into<String>,
         time_column: impl Into<String>,
@@ -197,8 +162,6 @@ impl LogPipeline {
         &self.name
     }
 
-    /// Ingest one line. Returns the chunk it landed in (useful for
-    /// diagnostics and tests).
     pub fn ingest_one(&self, line: LogLine) -> Option<ChunkId> {
         let chunk = self.hypertables.route(&self.name, line.ts_ns)?;
         self.record_recent(&line);
@@ -210,9 +173,6 @@ impl LogPipeline {
         Some(chunk)
     }
 
-    /// Ingest a batch. Routing + accounting happen under a single
-    /// lock per chunk boundary — typical tight-loop shape for
-    /// 100k lines/s ingest.
     pub fn ingest_batch(&self, lines: &[LogLine]) -> u64 {
         if lines.is_empty() {
             return 0;
@@ -254,9 +214,6 @@ impl LogPipeline {
         }
     }
 
-    /// Return every line seen by `ingest_one` / `ingest_batch` with
-    /// `ts_ns > watermark`. Streaming UIs call this from a polling
-    /// loop or a `WATCH` subscription.
     pub fn tail_since(&self, watermark_ns: u64) -> Vec<LogLine> {
         let guard = match self.recent.lock() {
             Ok(g) => g,
@@ -269,19 +226,11 @@ impl LogPipeline {
             .collect()
     }
 
-    /// Install / replace a retention policy for this pipeline's
-    /// hypertable. The daemon in [`super::retention::RetentionRegistry`]
-    /// is the consumer — wire it separately at startup.
     pub fn set_retention(&self, max_age_secs: u64) {
         self.retention
             .set_policy(self.name.clone(), RetentionPolicy::from_secs(max_age_secs));
     }
 
-    /// Declare a partition-level TTL — applies to every chunk that
-    /// belongs to this pipeline's hypertable. Combines with the
-    /// retention-daemon sweep: expired chunks disappear in O(1)
-    /// metadata updates instead of row-by-row deletes. `None`
-    /// clears the TTL.
     pub fn set_partition_ttl(&self, ttl: &str) -> bool {
         let ns = match super::retention::parse_duration_ns(ttl) {
             Some(n) if n > 0 => n,
@@ -291,9 +240,6 @@ impl LogPipeline {
         true
     }
 
-    /// Run the partition-level sweep once. Returns the chunks that
-    /// expired (their physical storage release is the caller's
-    /// responsibility — the registry only owns the metadata).
     pub fn sweep_expired_chunks(&self, now_ns: u64) -> Vec<super::hypertable::ChunkMeta> {
         self.hypertables.sweep_expired(&self.name, now_ns)
     }
@@ -306,11 +252,6 @@ impl LogPipeline {
         guard.clone()
     }
 
-    /// Count of lines matching a severity threshold — used by
-    /// health-check endpoints that alert on "ERROR rate in the last
-    /// minute". Looks at the in-memory tail buffer only; for the
-    /// full historical view go through `time_bucket` over the
-    /// hypertable.
     pub fn recent_count_at_or_above(&self, severity: LogSeverity) -> u64 {
         let guard = match self.recent.lock() {
             Ok(g) => g,
@@ -319,9 +260,6 @@ impl LogPipeline {
         guard.iter().filter(|l| l.severity >= severity).count() as u64
     }
 
-    /// Adapter so the retention daemon can see this pipeline's
-    /// hypertable. Returning `Arc<dyn RetentionBackend>` lets the
-    /// caller hand the backend to `RetentionRegistry::start`.
     pub fn retention_backend(&self) -> Arc<dyn RetentionBackend> {
         Arc::new(LogRetentionBackend {
             name: self.name.clone(),
@@ -379,7 +317,6 @@ mod tests {
         ] {
             assert_eq!(LogSeverity::from_token(s.token()), Some(s));
         }
-        // Aliases.
         assert_eq!(LogSeverity::from_token("warning"), Some(LogSeverity::Warn));
         assert_eq!(LogSeverity::from_token("err"), Some(LogSeverity::Error));
         assert_eq!(
@@ -462,15 +399,13 @@ mod tests {
     #[test]
     fn retention_backend_drops_expired_chunks() {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
-        // Three chunks (0, 1h, 2h).
         for t in [0, 3_600_000_000_000, 7_200_000_000_000] {
             pipe.ingest_one(line_at(t, LogSeverity::Info, "m"));
         }
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 3);
 
-        pipe.set_retention(3_600); // keep last hour only
+        pipe.set_retention(3_600);
         let backend = pipe.retention_backend();
-        // cutoff exactly at 1h boundary drops chunks whose max_ts ≤ cutoff.
         let dropped = backend.drop_chunks_older_than("logs", 3_600_000_000_000);
         assert_eq!(dropped, 2);
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 1);
@@ -500,14 +435,9 @@ mod tests {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
         assert!(pipe.set_partition_ttl("2h"));
         const HOUR: u64 = 3_600_000_000_000;
-        // Three hourly chunks with exactly one row each at the
-        // chunk boundary — so max_ts = 0, 1h, 2h.
         for t in [0, HOUR, 2 * HOUR] {
             pipe.ingest_one(line_at(t, LogSeverity::Info, "m"));
         }
-        // now = 3h + 1ns → expiries are 2h, 3h, 4h. The 3h chunk
-        // (max_ts=1h) is exactly at its expiry (1h+2h=3h) so it
-        // qualifies; the 4h one does not. Plus the 0-start chunk.
         let dropped = pipe.sweep_expired_chunks(3 * HOUR + 1);
         assert_eq!(dropped.len(), 2);
         assert_eq!(pipe.hypertables().show_chunks("logs").len(), 1);
@@ -518,7 +448,6 @@ mod tests {
         let pipe = LogPipeline::new("logs", "ts", "1h").unwrap();
         assert!(!pipe.set_partition_ttl("raw"));
         assert!(!pipe.set_partition_ttl("nonsense"));
-        // A valid TTL still works after a rejected call.
         assert!(pipe.set_partition_ttl("1d"));
     }
 }

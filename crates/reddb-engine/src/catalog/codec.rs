@@ -1,4 +1,3 @@
-//! Runtime contract mappings; reddb-file owns persisted JSON and table bytes.
 use super::*;
 use reddb_types::encoding::hex;
 use reddb_types::json::Value as JsonValue;
@@ -706,7 +705,6 @@ pub fn collection_model_from_str(value: &str) -> io::Result<crate::catalog::Coll
             "probabilistic model '{value}' moved to red.sketches (ADR 0087)"
         ))),
         "kv" => Ok(CollectionModel::KV),
-        // Legacy flat profile names accepted on decode for backward compatibility.
         "config" => Ok(CollectionModel::CONFIG),
         "vault" => Ok(CollectionModel::VAULT),
         "mixed" => Err(invalid_data(
@@ -773,17 +771,11 @@ pub fn contract_origin_from_str(value: &str) -> io::Result<ContractOrigin> {
     }
 }
 
-/// Serialize a set of collection contracts to a self-describing JSON-array
-/// blob. Used to carry contracts through the single-file binary dump (store
-/// format V10+) so each collection's `declared_model` survives a restart.
 pub fn serialize_collection_contracts(contracts: &[CollectionContract]) -> Vec<u8> {
     let array = JsonValue::Array(contracts.iter().map(collection_contract_to_json).collect());
     array.to_string_compact().into_bytes()
 }
 
-/// The declaration of a sketch from v1.61 or older, when each sketch had a
-/// collection of its own. Its state now lives in `red.sketches.state`, so the
-/// declaration has no successor.
 fn is_old_sketch_declaration(value: &JsonValue) -> bool {
     matches!(
         value.get("declared_model").and_then(JsonValue::as_str),
@@ -791,8 +783,6 @@ fn is_old_sketch_declaration(value: &JsonValue) -> bool {
     )
 }
 
-/// Decode every stored declaration of a database. Old sketch declarations are
-/// left out: the runtime reads and moves the sketches themselves.
 pub fn collection_contracts_from_json(items: &[JsonValue]) -> io::Result<Vec<CollectionContract>> {
     let mixed: Vec<&str> = items
         .iter()
@@ -820,7 +810,6 @@ pub fn collection_contracts_from_json(items: &[JsonValue]) -> io::Result<Vec<Col
         .collect()
 }
 
-/// Inverse of [`serialize_collection_contracts`].
 pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<CollectionContract>> {
     let text = std::str::from_utf8(bytes)
         .map_err(|err| invalid_data(format!("collection contract blob is not utf8: {err}")))?;
@@ -848,8 +837,6 @@ pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<Collecti
     }
 }
 
-/// The stored entries behind [`deserialize_collection_contracts`], one for each
-/// contract it returns and in the same order.
 pub fn decoded_contract_entries(bytes: &[u8]) -> io::Result<Vec<JsonValue>> {
     match crate::json::from_slice::<JsonValue>(bytes)
         .map_err(|err| invalid_data(format!("invalid snapshot catalog: {err}")))?
@@ -862,8 +849,6 @@ pub fn decoded_contract_entries(bytes: &[u8]) -> io::Result<Vec<JsonValue>> {
     }
 }
 
-/// The optional hypertable snapshot is derived data, not part of a contract
-/// or its WAL representation. Keep it alongside the canonicalized declaration.
 pub(crate) fn canonicalize_snapshot_contracts(bytes: &[u8]) -> io::Result<Vec<u8>> {
     const KEY: &[u8] = b"\"rdcc_snapshot\"";
     if bytes.first() != Some(&b'[') || !bytes.windows(KEY.len()).any(|w| w == KEY) {
@@ -882,9 +867,6 @@ pub(crate) fn canonicalize_snapshot_contracts(bytes: &[u8]) -> io::Result<Vec<u8
     Ok(JsonValue::Array(entries).to_string_compact().into_bytes())
 }
 
-/// Canonicalize the single-file auxiliary contract blob when it is one. The
-/// store-level field predates collection contracts and remains opaque for
-/// non-JSON callers, so unrelated payloads must pass through byte-for-byte.
 pub fn canonicalize_collection_contract_blob(bytes: &[u8]) -> io::Result<Vec<u8>> {
     if bytes.first() != Some(&b'[') {
         return Ok(bytes.to_vec());

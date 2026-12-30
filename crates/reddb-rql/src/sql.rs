@@ -18,15 +18,11 @@ use crate::ast::{
     UpdateQuery, VcsCommand, VcsConflictResolution, VcsRefKind, VcsResetMode, VectorQuery,
 };
 use crate::lexer::Token;
-use crate::parser::{ParseError, Parser, SafeTokenDisplay};
+use crate::parser::{ParseError, Parser};
 use crate::sql_lowering::filter_to_expr;
 use reddb_types::catalog::CollectionModel;
 use reddb_types::types::Value;
 
-/// Canonical SQL frontend command surface.
-///
-/// This is the single entrypoint for SQL/RQL-style commands before they are
-/// lowered into the broader multi-backend `QueryExpr` space.
 #[derive(Debug, Clone)]
 pub enum SqlStatement {
     Query(SqlQuery),
@@ -148,18 +144,10 @@ pub enum SqlCommand {
     DropServer(DropServerQuery),
     CreateForeignTable(CreateForeignTableQuery),
     DropForeignTable(DropForeignTableQuery),
-    /// `GRANT … ON … TO …`
     Grant(GrantStmt),
-    /// `REVOKE … ON … FROM …`
     Revoke(RevokeStmt),
-    /// `ALTER USER name <attrs>`
     AlterUser(AlterUserStmt),
-    /// `CREATE USER name PASSWORD '...' [ROLE read|write|admin]`
     CreateUser(CreateUserStmt),
-    /// IAM policy DDL (CREATE POLICY '...' AS '...', DROP POLICY '...',
-    /// ATTACH/DETACH POLICY, SHOW POLICIES, SIMULATE, SHOW EFFECTIVE
-    /// PERMISSIONS). Stored as a pre-built QueryExpr so the dispatcher
-    /// can route the multitude of shapes through a single arm.
     IamPolicy(QueryExpr),
     CreateMigration(CreateMigrationQuery),
     ApplyMigration(ApplyMigrationQuery),
@@ -167,14 +155,6 @@ pub enum SqlCommand {
     ExplainMigration(ExplainMigrationQuery),
 }
 
-/// Issue #789 — Analytics v0 non-goal map for `CREATE …` forms.
-///
-/// PRD #782 ringfences Analytics v0 around a metric-centric catalog and
-/// explicitly excludes generic analytics objects, a separate event
-/// storage model, cohorts, funnels, SLA contracts, and adapter surfaces.
-/// When the parser sees one of these idents in the `CREATE` head, return
-/// a stable v0-scoped rejection message; otherwise return `None` and let
-/// the regular CREATE fallback handle the token.
 fn analytics_v0_non_goal_create(token: &Token) -> Option<String> {
     let ident = match token {
         Token::Ident(s) => s,
@@ -1797,10 +1777,6 @@ pub(crate) fn finish_frontend(mut parser: Parser<'_>) -> Result<FrontendStatemen
     let statement = parser.parse_frontend_statement()?;
     if !parser.check(&Token::Eof) {
         return Err(ParseError::new(
-            // F-05: `Token::Ident` / `Token::String` / `Token::JsonLiteral`
-            // Display arms emit raw user bytes. Render via `{:?}` so
-            // embedded CR/LF/NUL/quotes are escaped before the message
-            // reaches downstream JSON / audit / log / gRPC sinks.
             format!("Unexpected token after query: {:?}", parser.current.token),
             parser.position(),
         ));
@@ -1814,9 +1790,6 @@ fn is_vcs_command_head(name: &str) -> bool {
         || name.eq_ignore_ascii_case("MERGE")
         || name.eq_ignore_ascii_case("CHERRY")
         || name.eq_ignore_ascii_case("REVERT")
-    // NOTE: RESOLVE is intentionally excluded here — it is shared with the
-    // config surface (`RESOLVE CONFIG …`). The VCS `RESOLVE CONFLICT` shape is
-    // dispatched by a dedicated arm that peeks for the CONFLICT keyword.
 }
 
 impl SqlCommand {
@@ -2104,7 +2077,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_events_command(&mut self) -> Result<QueryExpr, ParseError> {
-        self.expect_ident()?; // EVENTS
+        self.expect_ident()?;
         if self.consume_ident_ci("STATUS")? {
             let mut query = TableQuery::new("red.subscriptions");
             let collection = match self.peek().clone() {
@@ -2174,10 +2147,6 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parse an optional `OPTIONS (key 'value', key2 'value2', ...)` clause
-    /// used by Phase 3.2 FDW DDL statements. Returns an empty vec when the
-    /// clause is absent. Values are always single-quoted string literals —
-    /// consistent with PG's generic-options model.
     pub(crate) fn parse_fdw_options_clause(&mut self) -> Result<Vec<(String, String)>, ParseError> {
         if !self.consume(&Token::Options)? {
             return Ok(Vec::new());
@@ -2185,10 +2154,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::LParen)?;
         let mut out: Vec<(String, String)> = Vec::new();
         loop {
-            // Option keys frequently collide with reserved words
-            // (`path`, `format`, `delimiter`, `header`, …) — accept
-            // the keyword form and lowercase it so downstream
-            // option-name matching stays case-insensitive.
             let was_ident = matches!(self.peek(), Token::Ident(_));
             let raw = self.expect_ident_or_keyword()?;
             let key = if was_ident {
@@ -2196,7 +2161,6 @@ impl<'a> Parser<'a> {
             } else {
                 raw.to_ascii_lowercase()
             };
-            // Value is a single-quoted string literal.
             let value = self.parse_string()?;
             out.push((key, value));
             if !self.consume(&Token::Comma)? {
@@ -2207,7 +2171,6 @@ impl<'a> Parser<'a> {
         Ok(out)
     }
 
-    /// Parse any top-level frontend statement through a single shared surface.
     pub fn parse_frontend_statement(&mut self) -> Result<FrontendStatement, ParseError> {
         self.enter_depth()?;
         let result = self.parse_frontend_statement_inner();
@@ -2274,7 +2237,7 @@ impl<'a> Parser<'a> {
                 } {
                     self.parse_sql_statement().map(FrontendStatement::Sql)
                 } else {
-                    self.advance()?; // EXPLAIN
+                    self.advance()?;
                     let inner = self.parse_sql_statement()?.into_query_expr();
                     Ok(FrontendStatement::Explain(ExplainQuery {
                         inner: Box::new(inner),
@@ -2638,8 +2601,6 @@ impl<'a> Parser<'a> {
                     || name.eq_ignore_ascii_case("DECR")
                     || name.eq_ignore_ascii_case("INVALIDATE") =>
             {
-                // `RESOLVE CONFLICT …` is the VCS working-set verb, not config
-                // resolution — route it to the SQL/VCS command surface.
                 if name.eq_ignore_ascii_case("RESOLVE")
                     && matches!(self.peek_next()?, Token::Ident(next) if next.eq_ignore_ascii_case("CONFLICT"))
                 {
@@ -2896,7 +2857,6 @@ impl<'a> Parser<'a> {
         u64::try_from(raw)
             .map_err(|_| ParseError::value_out_of_range(field, "must be an unsigned integer", pos))
     }
-
     #[inline(never)]
     fn parse_vcs_atom(&mut self, field: &'static str) -> Result<String, ParseError> {
         match self.peek().clone() {
@@ -2911,7 +2871,6 @@ impl<'a> Parser<'a> {
             other => Err(ParseError::expected(vec![field], &other, self.position())),
         }
     }
-
     #[inline(never)]
     fn parse_vcs_command(&mut self) -> Result<VcsCommand, ParseError> {
         let head = self.expect_ident()?;
@@ -2935,7 +2894,6 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("SOFT")? {
                 VcsResetMode::Soft
             } else {
-                // MIXED is the default; consume the optional explicit keyword.
                 let _ = self.consume_ident_ci("MIXED")?;
                 VcsResetMode::Mixed
             };
@@ -3011,13 +2969,12 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Parse any SQL/RQL-style command into the canonical SQL frontend IR.
     pub fn parse_sql_statement(&mut self) -> Result<SqlStatement, ParseError> {
         self.parse_sql_command().map(SqlCommand::into_statement)
     }
 
     fn parse_fork_store_command(&mut self) -> Result<SqlCommand, ParseError> {
-        self.advance()?; // FORK
+        self.advance()?;
         if !self.consume_ident_ci("STORE")? {
             return Err(ParseError::expected(
                 vec!["STORE"],
@@ -3043,7 +3000,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_promote_fork_command(&mut self) -> Result<SqlCommand, ParseError> {
-        self.advance()?; // PROMOTE
+        self.advance()?;
         if !self.consume_ident_ci("FORK")? {
             return Err(ParseError::expected(
                 vec!["FORK"],
@@ -3056,10 +3013,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_dotted_admin_path(&mut self, lowercase: bool) -> Result<String, ParseError> {
-        // Config/secret/KV paths are open dotted namespaces rather than SQL
-        // identifiers. A valid first segment can therefore also be a lexer
-        // keyword (`queue.*`, `kv.*`, `server.*`, ...), just like every
-        // segment after the first dot.
         let head = self.collection_name_segment(true)?;
         let path = self.finish_collection_name(head, false)?;
         Ok(if lowercase {
@@ -3078,15 +3031,6 @@ impl<'a> Parser<'a> {
             path
         }
     }
-
-    /// Parse any SQL/RQL-style command through a single frontend module.
-    /// Parse a `CREATE ...` statement. Split out of
-    /// [`parse_sql_command`] so its very large per-arm locals
-    /// (every CREATE variant's query struct) live in their own
-    /// stack frame instead of inflating the dispatcher's frame.
-    /// `parse_sql_command` recurses (CREATE VIEW ... AS <stmt>,
-    /// nested subqueries), so a fat dispatcher frame stacked on
-    /// itself overflowed small (2 MiB) worker-thread stacks (#635).
     #[inline(never)]
     fn parse_create_command(&mut self) -> Result<SqlCommand, ParseError> {
         let pos = self.position();
@@ -3101,10 +3045,6 @@ impl<'a> Parser<'a> {
             };
             return Ok(SqlCommand::CreateTable(table));
         }
-
-        // CREATE [OR REPLACE] [MATERIALIZED] VIEW [IF NOT EXISTS] name AS <select>
-        // Detect the VIEW path early so OR REPLACE / MATERIALIZED modifiers
-        // don't collide with other CREATE variants (TABLE, INDEX, etc.).
         let mut or_replace = false;
         if self.consume(&Token::Or)? || self.consume_ident_ci("OR")? {
             let _ = self.consume_ident_ci("REPLACE")?;
@@ -3115,13 +3055,6 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let if_not_exists = self.match_if_not_exists()?;
             let name = self.expect_ident()?;
-            // Issue #584 slice 12 — `WITH RETENTION <duration>`
-            // on CREATE MATERIALIZED VIEW. Parsed before `AS`
-            // so the SELECT body parser cannot consume the
-            // trailing `WITH` for its own (TTL / METADATA /
-            // …) clauses. Persisted on the view definition;
-            // the physical sweep against view-backing rows
-            // activates with the slice-9 row-storage follow-up.
             let mut retention_duration_ms: Option<u64> = None;
             if self.check(&Token::With) {
                 self.advance()?;
@@ -3144,8 +3077,6 @@ impl<'a> Parser<'a> {
                 let unit_mult = self.parse_duration_unit()?;
                 retention_duration_ms = Some((value * unit_mult).round() as u64);
             }
-            // Accept `AS` — the lexer promotes it to `Token::As`
-            // (keyword) but some paths still see it as an ident.
             if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
                 return Err(ParseError::expected(
                     vec!["AS"],
@@ -3153,13 +3084,7 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-            // Recursive parse of the body. Any QueryExpr that the
-            // rest of the grammar accepts is valid (Select, Join, etc.).
             let body = self.parse_sql_command()?.into_query_expr();
-            // Optional `REFRESH EVERY <duration>` clause on
-            // materialized views (issue #583 slice 10). The
-            // background scheduler reads this off the view
-            // descriptor and ticks the view on its cadence.
             let mut refresh_every_ms: Option<u64> = None;
             if self.check(&Token::Refresh) {
                 if !materialized {
@@ -3192,8 +3117,6 @@ impl<'a> Parser<'a> {
                 retention_duration_ms,
             }));
         }
-        // If OR REPLACE / MATERIALIZED was consumed but VIEW was not,
-        // bail out — no other CREATE form accepts those modifiers.
         if or_replace || materialized {
             return Err(ParseError::expected(
                 vec!["VIEW"],
@@ -3369,7 +3292,6 @@ impl<'a> Parser<'a> {
                 )),
             }
         } else if self.check(&Token::Schema) {
-            // CREATE SCHEMA [IF NOT EXISTS] name
             self.advance()?;
             let if_not_exists = self.match_if_not_exists()?;
             let name = self.expect_ident()?;
@@ -3378,19 +3300,9 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             }))
         } else if self.check(&Token::Policy) {
-            // Two forms share the leading `CREATE POLICY` tokens:
-            //   * IAM:   CREATE POLICY '<id>' AS '<json>'          (string literal id)
-            //   * RLS:   CREATE POLICY <name> ON <target> ...      (bare ident name)
-            // Disambiguate by peeking the token after POLICY.
             self.advance()?;
             if matches!(self.peek(), Token::String(_)) {
-                // IAM form — short-circuit out of the SQL command stack.
                 let expr = self.parse_create_iam_policy_after_keywords()?;
-                // Inline command-wrapping: produce a synthetic SqlCommand by
-                // routing through a generic IAM admin holder. We don't
-                // have a dedicated SqlCommand variant for IAM yet, so we
-                // bounce through the existing Grant-shaped Admin slot
-                // which expects no further tokens.
                 return Ok(SqlCommand::IamPolicy(expr));
             }
             let name = self.expect_ident()?;
@@ -3474,9 +3386,6 @@ impl<'a> Parser<'a> {
                 target_kind,
             }))
         } else if self.check(&Token::Server) {
-            // CREATE SERVER [IF NOT EXISTS] name
-            //   FOREIGN DATA WRAPPER kind
-            //   [OPTIONS (key 'value', ...)]
             self.advance()?;
             let if_not_exists = self.match_if_not_exists()?;
             let name = self.expect_ident()?;
@@ -3492,9 +3401,6 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             }))
         } else if self.check(&Token::Foreign) {
-            // CREATE FOREIGN TABLE [IF NOT EXISTS] name (cols)
-            //   SERVER server_name
-            //   [OPTIONS (key 'value', ...)]
             self.advance()?;
             self.expect(Token::Table)?;
             let if_not_exists = self.match_if_not_exists()?;
@@ -3504,8 +3410,6 @@ impl<'a> Parser<'a> {
             loop {
                 let col_name = self.expect_ident()?;
                 let data_type = self.expect_ident_or_keyword()?;
-                // Inline NOT NULL check — the CREATE TABLE path's helper is
-                // private and coupling to it just for FDW columns isn't worth it.
                 let mut not_null = false;
                 if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("NOT")) {
                     self.advance()?;
@@ -3535,21 +3439,16 @@ impl<'a> Parser<'a> {
                 if_not_exists,
             }))
         } else if self.check(&Token::Sequence) {
-            // CREATE SEQUENCE [IF NOT EXISTS] name
-            //   [START [WITH] n] [INCREMENT [BY] n]
             self.advance()?;
             let if_not_exists = self.match_if_not_exists()?;
             let name = self.expect_ident()?;
             let mut start: i64 = 1;
             let mut increment: i64 = 1;
-            // Loop over optional clauses in any order.
             loop {
                 if self.consume(&Token::Start)? {
-                    // Accept `START 100` or `START WITH 100`.
                     let _ = self.consume(&Token::With)? || self.consume_ident_ci("WITH")?;
                     start = self.parse_integer()?;
                 } else if self.consume(&Token::Increment)? {
-                    // Accept `INCREMENT 5` or `INCREMENT BY 5`.
                     let _ = self.consume(&Token::By)? || self.consume_ident_ci("BY")?;
                     increment = self.parse_integer()?;
                 } else {
@@ -3563,7 +3462,7 @@ impl<'a> Parser<'a> {
                 increment,
             }))
         } else if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION")) {
-            self.advance()?; // consume MIGRATION
+            self.advance()?;
             match self.parse_create_migration_body()? {
                 QueryExpr::CreateMigration(q) => Ok(SqlCommand::CreateMigration(q)),
                 other => Err(ParseError::new(
@@ -3572,13 +3471,6 @@ impl<'a> Parser<'a> {
                 )),
             }
         } else if let Some(reason) = analytics_v0_non_goal_create(self.peek()) {
-            // Issue #789 — enforce Analytics v0 non-goals at the parser
-            // surface. The parent PRD (#782) explicitly excludes generic
-            // analytics objects, a new event storage model, cohorts,
-            // funnels, SLA contracts, and adapters from v0. Reject these
-            // CREATE forms here with a stable, non-goal-specific message
-            // so accidental use surfaces an obvious "out of scope for v0"
-            // error rather than the generic CREATE fallback.
             Err(ParseError::new(reason, self.position()))
         } else if let Some(err) =
             ParseError::unsupported_recognized_token(self.peek(), self.position())
@@ -3621,24 +3513,12 @@ impl<'a> Parser<'a> {
         self.exit_depth();
         result
     }
-
-    /// Desugar a `SHOW BRANCHES` / `SHOW TAGS` statement into a scan of the
-    /// matching VCS virtual table. Kept out of `parse_sql_command_inner` and
-    /// marked `#[inline(never)]` so its `TableQuery` locals do not inflate
-    /// that already-huge match frame, which is paid twice on the nested
-    /// `CREATE MATERIALIZED VIEW ... AS SELECT` parse path (issue #1569).
     #[inline(never)]
     fn parse_show_vcs_ref_table(&mut self, table: &str) -> Result<SqlCommand, ParseError> {
         let mut query = TableQuery::new(table);
         self.parse_table_clauses(&mut query)?;
         Ok(SqlCommand::Select(query))
     }
-
-    /// Parse the body of a `CREATE BRANCH` / `CREATE TAG` statement.
-    /// Kept out of `parse_create_command`/`parse_sql_command_inner` and marked
-    /// `#[inline(never)]` so its `QueryExpr`/`SqlCommand` locals do not inflate
-    /// those already-huge match frames, which are paid twice on the nested
-    /// `CREATE MATERIALIZED VIEW ... AS SELECT` parse path (issue #1570).
     #[inline(never)]
     fn parse_create_vcs_ref(&mut self, kind: VcsRefKind) -> Result<SqlCommand, ParseError> {
         match self.parse_create_vcs_ref_body(kind)? {
@@ -3655,10 +3535,6 @@ impl<'a> Parser<'a> {
             }
         }
     }
-
-    /// Parse the body of a `DROP BRANCH` / `DROP TAG` statement.
-    /// Kept out of `parse_sql_command_inner` and marked `#[inline(never)]` for
-    /// the same stack-frame reason as [`Self::parse_create_vcs_ref`] (#1570).
     #[inline(never)]
     fn parse_drop_vcs_ref(&mut self, kind: VcsRefKind) -> Result<SqlCommand, ParseError> {
         match self.parse_drop_vcs_ref_body(kind)? {
@@ -3722,14 +3598,14 @@ impl<'a> Parser<'a> {
             Token::Delete => {
                 if matches!(self.peek_next()?, Token::Ident(n) if n.eq_ignore_ascii_case("SECRET"))
                 {
-                    self.advance()?; // DELETE
-                    self.advance()?; // SECRET
+                    self.advance()?;
+                    self.advance()?;
                     let key =
                         Self::normalize_secret_admin_path(self.parse_dotted_admin_path(true)?);
                     Ok(SqlCommand::DeleteSecret { key })
                 } else if matches!(self.peek_next()?, Token::Kv) {
-                    self.advance()?; // DELETE
-                    self.advance()?; // KV
+                    self.advance()?;
+                    self.advance()?;
                     let key = self.parse_dotted_admin_path(true)?;
                     Ok(SqlCommand::DeleteKv { key })
                 } else {
@@ -3791,11 +3667,9 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::Explain => {
-                // Peek ahead: EXPLAIN MIGRATION name → ExplainMigration
-                // EXPLAIN ALTER FOR ... → ExplainAlter (existing path)
                 if matches!(self.peek_next()?, Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION"))
                 {
-                    self.advance()?; // consume EXPLAIN
+                    self.advance()?;
                     match self.parse_explain_migration_after_keyword()? {
                         QueryExpr::ExplainMigration(q) => Ok(SqlCommand::ExplainMigration(q)),
                         other => Err(ParseError::new(
@@ -3819,8 +3693,6 @@ impl<'a> Parser<'a> {
             Token::Drop => {
                 let pos = self.position();
                 self.advance()?;
-
-                // DROP [MATERIALIZED] VIEW [IF EXISTS] name
                 let materialized = self.consume(&Token::Materialized)?;
                 if self.check(&Token::View) {
                     self.advance()?;
@@ -3945,9 +3817,6 @@ impl<'a> Parser<'a> {
                     }
                 } else if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("HYPERTABLE"))
                 {
-                    // DROP HYPERTABLE name reuses the same AST as
-                    // DROP TIMESERIES — runtime clears the registry
-                    // entry *and* drops the backing collection.
                     self.advance()?;
                     match self.parse_drop_timeseries_body()? {
                         QueryExpr::DropTimeSeries(query) => Ok(SqlCommand::DropTimeSeries(query)),
@@ -3999,7 +3868,6 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if self.check(&Token::Schema) {
-                    // DROP SCHEMA [IF EXISTS] name [CASCADE]
                     self.advance()?;
                     let if_exists = self.match_if_exists()?;
                     let name = self.expect_ident()?;
@@ -4010,9 +3878,6 @@ impl<'a> Parser<'a> {
                         cascade,
                     }))
                 } else if self.check(&Token::Policy) {
-                    // Two forms:
-                    //   * IAM:   DROP POLICY '<id>'
-                    //   * RLS:   DROP POLICY [IF EXISTS] name ON table
                     self.advance()?;
                     if matches!(self.peek(), Token::String(_)) {
                         let expr = self.parse_drop_iam_policy_after_keywords()?;
@@ -4028,7 +3893,6 @@ impl<'a> Parser<'a> {
                         if_exists,
                     }))
                 } else if self.check(&Token::Server) {
-                    // DROP SERVER [IF EXISTS] name [CASCADE]
                     self.advance()?;
                     let if_exists = self.match_if_exists()?;
                     let name = self.expect_ident()?;
@@ -4039,7 +3903,6 @@ impl<'a> Parser<'a> {
                         cascade,
                     }))
                 } else if self.check(&Token::Foreign) {
-                    // DROP FOREIGN TABLE [IF EXISTS] name
                     self.advance()?;
                     self.expect(Token::Table)?;
                     let if_exists = self.match_if_exists()?;
@@ -4049,7 +3912,6 @@ impl<'a> Parser<'a> {
                         if_exists,
                     }))
                 } else if self.check(&Token::Sequence) {
-                    // DROP SEQUENCE [IF EXISTS] name
                     self.advance()?;
                     let if_exists = self.match_if_exists()?;
                     let name = self.expect_ident()?;
@@ -4083,18 +3945,14 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::Alter => {
-                // Disambiguate ALTER USER / ALTER QUEUE / ALTER TABLE without
-                // committing to a path until we've seen the target.
-                // We peek the *next* token (without consuming) and
-                // dispatch accordingly.
                 let next = self.peek_next()?.clone();
                 if matches!(next, Token::Ident(ref s) if s.eq_ignore_ascii_case("USER")) {
-                    self.advance()?; // consume ALTER
+                    self.advance()?;
                     let stmt = self.parse_alter_user_statement()?;
                     Ok(SqlCommand::AlterUser(stmt))
                 } else if matches!(next, Token::Queue) {
-                    self.advance()?; // consume ALTER
-                    self.advance()?; // consume QUEUE
+                    self.advance()?;
+                    self.advance()?;
                     match self.parse_alter_queue_body()? {
                         QueryExpr::AlterQueue(query) => Ok(SqlCommand::AlterQueue(query)),
                         other => Err(ParseError::new(
@@ -4103,8 +3961,8 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if matches!(next, Token::Ident(ref s) if s.eq_ignore_ascii_case("STREAM")) {
-                    self.advance()?; // consume ALTER
-                    self.advance()?; // consume STREAM
+                    self.advance()?;
+                    self.advance()?;
                     match self.parse_alter_stream_body()? {
                         QueryExpr::AlterStream(query) => Ok(SqlCommand::AlterStream(query)),
                         other => Err(ParseError::new(
@@ -4113,8 +3971,8 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if matches!(next, Token::Metric) {
-                    self.advance()?; // consume ALTER
-                    self.advance()?; // consume METRIC
+                    self.advance()?;
+                    self.advance()?;
                     match self.parse_alter_metric_body()? {
                         QueryExpr::AlterMetric(query) => Ok(SqlCommand::AlterMetric(query)),
                         other => Err(ParseError::new(
@@ -4123,9 +3981,6 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if matches!(next, Token::Graph) {
-                    // Issue #801 — `ALTER GRAPH name ADD|DROP ANALYTICS ...`
-                    // shares the AlterTable AST so analytics-config lifecycle
-                    // mutations dispatch through the existing executor path.
                     match self.parse_alter_graph_query()? {
                         QueryExpr::AlterTable(query) => Ok(SqlCommand::AlterTable(query)),
                         other => Err(ParseError::new(
@@ -4139,11 +3994,6 @@ impl<'a> Parser<'a> {
                     || matches!(next, Token::Collection)
                     || matches!(next, Token::Ident(ref s) if s.eq_ignore_ascii_case("COLLECTION"))
                 {
-                    // Issue #522 — `ALTER COLLECTION` shares the AlterTable
-                    // AST so signer-registry mutations dispatch through the
-                    // existing executor. The DDL parser body accepts either
-                    // keyword interchangeably for the open-vocabulary alters
-                    // we own (currently `ADD|REVOKE SIGNER`).
                     match self.parse_alter_table_query()? {
                         QueryExpr::AlterTable(query) => Ok(SqlCommand::AlterTable(query)),
                         other => Err(ParseError::new(
@@ -4240,9 +4090,6 @@ impl<'a> Parser<'a> {
                 Ok(SqlCommand::IamPolicy(expr))
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("MIGRATE") => {
-                // `MIGRATE POLICY MODE TO ...` is the S5B (#714) path.
-                // Lookahead one token because `MIGRATE` is otherwise
-                // unused at this layer.
                 let next = self.peek_next()?.clone();
                 let is_policy_mode = matches!(&next, Token::Policy)
                     || matches!(&next, Token::Ident(name)
@@ -4260,9 +4107,6 @@ impl<'a> Parser<'a> {
             Token::Ident(name) if is_vcs_command_head(name) => {
                 self.parse_vcs_command().map(SqlCommand::Vcs)
             }
-            // RESOLVE CONFLICT is the VCS working-set verb. The frontend only
-            // routes RESOLVE here when CONFLICT follows; plain RESOLVE / RESOLVE
-            // CONFIG stays on the config surface and never reaches this arm.
             Token::Ident(name) if name.eq_ignore_ascii_case("RESOLVE") => {
                 self.parse_vcs_command().map(SqlCommand::Vcs)
             }
@@ -4288,8 +4132,6 @@ impl<'a> Parser<'a> {
                     let value = self.parse_literal_value()?;
                     Ok(SqlCommand::SetKv { key, value })
                 } else if self.consume_ident_ci("TENANT")? {
-                    // SET TENANT 'id'  |  SET TENANT = 'id'  |
-                    // SET TENANT NULL  |  SET TENANT = NULL
                     let _ = self.consume(&Token::Eq)?;
                     if self.consume_ident_ci("NULL")? {
                         Ok(SqlCommand::SetTenant(None))
@@ -4323,9 +4165,6 @@ impl<'a> Parser<'a> {
                 }
             }
             Token::Ident(name) if name.eq_ignore_ascii_case("RESET") => {
-                // RESET TENANT clears session-local tenant state; every
-                // other RESET shape in this parser belongs to the VCS
-                // working-set command (`RESET [HARD|SOFT|MIXED] TO ...`).
                 if matches!(self.peek_next()?, Token::Ident(next) if next.eq_ignore_ascii_case("TENANT"))
                 {
                     self.advance()?;
@@ -4388,9 +4227,6 @@ impl<'a> Parser<'a> {
                     ));
                     Ok(SqlCommand::Select(query))
                 } else if self.consume_ident_ci("CONFIG")? {
-                    // Accept dotted prefixes the same way SET CONFIG does
-                    // (`SHOW CONFIG durability.mode`), and empty prefix
-                    // (`SHOW CONFIG`) for a catalog-wide listing.
                     let prefix = if !(self.check(&Token::Eof)
                         || self.check(&Token::As)
                         || self.check(&Token::Format))
@@ -4445,13 +4281,6 @@ impl<'a> Parser<'a> {
                         self, "table",
                     )?))
                 } else if self.consume_ident_ci("QUEUES")? {
-                    // Issue #535 — `SHOW QUEUES` desugars to the
-                    // `red.queues` virtual table (queue-shaped
-                    // columns), not the filtered `red.collections`
-                    // view. `INCLUDING INTERNAL` mirrors the
-                    // `SHOW COLLECTIONS` opt-in: without it, DLQ
-                    // targets and other auto-created queues are
-                    // hidden via the `internal = false` filter.
                     let mut query = TableQuery::new("red.queues");
                     let include_internal = if self.consume_ident_ci("INCLUDING")? {
                         if !self.consume_ident_ci("INTERNAL")? {
@@ -4597,8 +4426,6 @@ impl<'a> Parser<'a> {
                     Ok(SqlCommand::Select(query))
                 } else if self.consume_ident_ci("STATS")? {
                     let mut query = TableQuery::new("red.stats");
-                    // Optional `FOR` keyword: `SHOW STATS FOR <collection>`
-                    // desugars identically to `SHOW STATS <collection>`.
                     let _ = self.consume(&Token::For)?;
                     let collection = match self.peek().clone() {
                         Token::Ident(name) => {
@@ -4678,7 +4505,6 @@ impl<'a> Parser<'a> {
                     ))
                 }
             }
-            // Transaction modes are accepted in either order, with or without commas.
             Token::Begin | Token::Start => {
                 self.advance()?;
                 let _ = self.consume(&Token::Work)? || self.consume(&Token::Transaction)?;
@@ -4718,14 +4544,11 @@ impl<'a> Parser<'a> {
                     TxnControl::Begin(isolation)
                 }))
             }
-            // COMMIT [WORK | TRANSACTION]
             Token::Commit => {
                 self.advance()?;
                 let _ = self.consume(&Token::Work)? || self.consume(&Token::Transaction)?;
                 Ok(SqlCommand::TransactionControl(TxnControl::Commit))
             }
-            // ROLLBACK [WORK | TRANSACTION] [TO [SAVEPOINT] name]
-            // ROLLBACK MIGRATION name
             Token::Rollback => {
                 self.advance()?;
                 if matches!(self.peek(), Token::Ident(n) if n.eq_ignore_ascii_case("MIGRATION")) {
@@ -4751,13 +4574,11 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            // SAVEPOINT name
             Token::Savepoint => {
                 self.advance()?;
                 let name = self.expect_ident()?;
                 Ok(SqlCommand::TransactionControl(TxnControl::Savepoint(name)))
             }
-            // RELEASE [SAVEPOINT] name
             Token::Release => {
                 self.advance()?;
                 let _ = self.consume(&Token::Savepoint)?;
@@ -4766,7 +4587,6 @@ impl<'a> Parser<'a> {
                     TxnControl::ReleaseSavepoint(name),
                 ))
             }
-            // VACUUM [FULL] [table]
             Token::Vacuum => {
                 self.advance()?;
                 let full = self.consume(&Token::Full)?;
@@ -4780,7 +4600,6 @@ impl<'a> Parser<'a> {
                     full,
                 }))
             }
-            // REFRESH MATERIALIZED VIEW name
             Token::Refresh => {
                 self.advance()?;
                 self.expect(Token::Materialized)?;
@@ -4790,7 +4609,6 @@ impl<'a> Parser<'a> {
                     RefreshMaterializedViewQuery { name },
                 ))
             }
-            // ANALYZE [table]
             Token::Analyze => {
                 self.advance()?;
                 let target = if self.check(&Token::Eof) {
@@ -4802,11 +4620,6 @@ impl<'a> Parser<'a> {
                     target,
                 }))
             }
-            // COPY table FROM 'path' [WITH (...)] [DELIMITER 'x'] [HEADER [true|false]]
-            //
-            // Accepts both PG-style `WITH (FORMAT csv, HEADER true)` and the
-            // short-form `DELIMITER ',' HEADER`. The only supported format
-            // today is CSV.
             Token::Copy => {
                 self.advance()?;
                 let table = self.parse_collection_name()?;
@@ -4816,21 +4629,14 @@ impl<'a> Parser<'a> {
                 let mut delimiter: Option<char> = None;
                 let mut has_header = false;
                 let format = CopyFormat::Csv;
-
-                // Optional `WITH (FORMAT csv, HEADER true, DELIMITER ',')` block.
-                // `WITH` is a reserved keyword token — accept both the keyword
-                // form and the ident form that non-CTE callers sometimes emit.
                 if self.consume(&Token::With)? || self.consume_ident_ci("WITH")? {
                     self.expect(Token::LParen)?;
                     loop {
                         if self.consume(&Token::Format)? || self.consume_ident_ci("FORMAT")? {
                             let _ = self.consume(&Token::Eq)?;
-                            // Only CSV for now — accept the ident and move on.
                             let _ = self.expect_ident()?;
                         } else if self.consume(&Token::Header)? {
                             let _ = self.consume(&Token::Eq)?;
-                            // Accept `HEADER`, `HEADER = true`, `HEADER = false`,
-                            // or an ident spelling of true/false.
                             has_header = match self.peek().clone() {
                                 Token::True => {
                                     self.advance()?;
@@ -4863,8 +4669,6 @@ impl<'a> Parser<'a> {
                     }
                     self.expect(Token::RParen)?;
                 }
-
-                // Short form clauses outside WITH (in either order).
                 loop {
                     if self.consume(&Token::Delimiter)? {
                         let s = self.parse_string()?;

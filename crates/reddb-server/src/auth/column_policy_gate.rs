@@ -1,22 +1,7 @@
-//! Column-level IAM policy gate.
-//!
-//! This module is the narrow enforcement interface for column resources
-//! (`column:[schema.]table.column`). It deliberately sits on top of the
-//! existing IAM policy kernel instead of adding a second policy language.
-//!
-//! Semantics:
-//! - table access is checked first and is required;
-//! - explicit column `deny` rejects that projected column;
-//! - explicit column `allow` permits that projected column;
-//! - column `default-deny` inherits an allowed table decision so existing
-//!   table-only policies keep working until callers opt into precise
-//!   projection checks.
-
 use std::fmt;
 
 use super::policies::{self as iam_policies, Decision, EvalContext, Policy, ResourceRef};
 
-/// One resolved table column requested by a query path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnRef {
     pub schema: Option<String>,
@@ -45,8 +30,6 @@ impl ColumnRef {
         }
     }
 
-    /// Parse the documented column resource name shape:
-    /// `[schema.]table.column`. JSON paths are intentionally not accepted.
     pub fn parse_resource_name(name: &str) -> Result<Self, ColumnPolicyError> {
         let parts: Vec<&str> = name.split('.').collect();
         match parts.as_slice() {
@@ -74,7 +57,6 @@ impl ColumnRef {
     }
 }
 
-/// A set of resolved columns from one table-like source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnAccessRequest {
     pub action: String,
@@ -129,7 +111,6 @@ impl ColumnAccessRequest {
     }
 }
 
-/// Per-column decision after table inheritance is applied.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDecision {
     pub column: String,
@@ -145,7 +126,6 @@ pub enum ColumnDecisionEffect {
     InheritedTableAllow,
 }
 
-/// Full gate result for one projected table source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnPolicyOutcome {
     pub table_resource: ResourceRef,
@@ -187,7 +167,6 @@ impl fmt::Display for ColumnPolicyError {
 
 impl std::error::Error for ColumnPolicyError {}
 
-/// Thin evaluator wrapper over effective IAM policies.
 pub struct ColumnPolicyGate<'a> {
     policies: &'a [&'a Policy],
 }

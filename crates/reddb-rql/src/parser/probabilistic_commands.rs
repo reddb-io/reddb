@@ -1,14 +1,11 @@
-//! Parser for probabilistic data structure commands: HLL, SKETCH, FILTER
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{ProbabilisticCommand, QueryExpr};
 use crate::lexer::Token;
 
 impl<'a> Parser<'a> {
-    /// Parse HLL subcommand: HLL ADD|COUNT|MERGE|INFO name ...
     pub fn parse_hll_command(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume HLL
+        self.advance()?;
 
         match self.peek().clone() {
             Token::Add => {
@@ -62,9 +59,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse SKETCH subcommand: SKETCH ADD|COUNT|MERGE|INFO name ...
     pub fn parse_sketch_command(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume SKETCH
+        self.advance()?;
 
         match self.peek().clone() {
             Token::Add => {
@@ -118,9 +114,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse FILTER subcommand: FILTER ADD|CHECK|DELETE|COUNT|INFO name ...
     pub fn parse_filter_command(&mut self) -> Result<QueryExpr, ParseError> {
-        self.advance()?; // consume FILTER
+        self.advance()?;
 
         match self.peek().clone() {
             Token::Add => {
@@ -169,7 +164,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse CREATE HLL|SKETCH|FILTER ... (called after CREATE has been consumed)
     pub fn parse_create_probabilistic(&mut self) -> Result<QueryExpr, ParseError> {
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HLL") => {
@@ -193,11 +187,6 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let if_not_exists = self.match_if_not_exists()?;
                 let name = self.parse_collection_name()?;
-                // Optional WIDTH and DEPTH. `DEPTH` lexes as the
-                // reserved `Token::Depth` keyword (used by graph
-                // traversal modifiers), so `consume_ident_ci("DEPTH")`
-                // would never match — fall through to the typed
-                // consumer for that arm.
                 let mut width = 1000usize;
                 let mut depth = 5usize;
                 for _ in 0..2 {
@@ -243,7 +232,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse DROP HLL|SKETCH|FILTER ... (called after DROP has been consumed)
     pub fn parse_drop_probabilistic(&mut self) -> Result<QueryExpr, ParseError> {
         match self.peek().clone() {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HLL") => {

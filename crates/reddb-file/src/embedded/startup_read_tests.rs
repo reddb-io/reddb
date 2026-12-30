@@ -91,9 +91,6 @@ fn v3_single_barrier_append_never_rewrites_superblock_and_fences_checkpoints() {
     let path = directory.path().join("single-barrier.rdb");
     let created = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-intact").expect("create");
     let initial_sb_bytes = std::fs::read(&path).expect("read initial")[..8192].to_vec();
-
-    // Multiple V3 appends must leave both superblock copies completely untouched
-    // on disk (zero 4 KiB superblock rewrites, 1 sync barrier per append).
     let mut open = created;
     for i in 0..8u8 {
         let mut file = CountingFile {
@@ -124,9 +121,6 @@ fn v3_single_barrier_append_never_rewrites_superblock_and_fences_checkpoints() {
     assert_eq!(recovered.len(), 8);
     assert_eq!(recovered[0], vec![0u8; 64]);
     assert_eq!(recovered[7], vec![7u8; 64]);
-
-    // Checkpoint advances generation; stale V3 frames from prior generation in
-    // the circular WAL ring must never be replayed.
     let checkpointed =
         EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-gen2").expect("checkpoint");
     assert!(checkpointed.selected_superblock.generation > reopened.selected_superblock.generation);
@@ -140,9 +134,6 @@ fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("legacy-v2.rdb");
     let created = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v2").expect("create");
-
-    // Hand-craft a V2 36-byte header WAL frame and publish it in the alternate
-    // superblock copy (matching pre-Wave-5B V2 files on disk).
     let payload = b"legacy-v2-record";
     let mut v2_frame = Vec::with_capacity(WAL_FRAME_V2_HEADER_BYTES + payload.len());
     v2_frame.extend_from_slice(WAL_FRAME_MAGIC);
@@ -181,8 +172,6 @@ fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
         EmbeddedRdbArtifact::read_wal_payloads(&opened).expect("read v2 wal"),
         vec![payload.to_vec()]
     );
-
-    // Appending a V3 single-barrier frame on top of the V2 prefix chains cleanly.
     let upgraded = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"v3-followup".to_vec()])
         .expect("append v3 on v2");
     assert_eq!(

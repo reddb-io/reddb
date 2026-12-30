@@ -1,6 +1,3 @@
-//! An immutable vocabulary and every offset into it share one leaf image.
-//! Splits, merges and compaction unpack records before interning them in the
-//! destination leaf. Logical WAL, replication and cursors see portable RER2.
 use super::*;
 use reddb_file::btree_value_layout::{
     btree_reference_parts, leaf_vocabulary, BTREE_REFERENCE_VOCABULARY,
@@ -28,15 +25,10 @@ fn entry(page: &Page, at: usize) -> BTreeResult<(usize, &[u8])> {
     Ok((next, names))
 }
 
-// On a leaf the low half of right_child is the dictionary head. The high
-// half is a lower bound on live cell/slot bytes. Records already on a leaf
-// when its first dictionary entry arrives need not be scanned to initialize it.
 pub(super) fn live_bound(page: &Page) -> usize {
     (page.right_child() >> 16) as usize
 }
 
-/// Count each live vocabulary once without expanding any record. A leaf can
-/// retain orphaned entries after deletes, so the linked list alone overcounts.
 pub(super) fn full_enough(page: &Page, minimum: usize) -> BTreeResult<bool> {
     if page.right_child() == 0 {
         return Ok(leaf_used_bytes(page)? >= minimum);
@@ -175,8 +167,6 @@ pub(super) fn pack_existing<'a>(page: &Page, value: &'a [u8]) -> BTreeResult<Cow
     Ok(Cow::Borrowed(value))
 }
 
-/// Reconstitute the exact caller bytes, charging the expanded length before
-/// allocating. Key-only probes never call this function.
 pub(super) fn expand(
     page: &Page,
     value: &[u8],
@@ -204,9 +194,6 @@ pub(super) fn expand(
     Ok(out)
 }
 
-/// Borrow the leaf vocabulary (`[varu32(len)][names...]`) and record body
-/// (`&value[3..]`) straight from a pinned leaf page without allocating or
-/// copying, preserving the exact expanded-length read-budget guard (`B-35c`).
 pub(super) fn borrowed_parts<'a>(
     page: &'a Page,
     value: &'a [u8],
@@ -230,8 +217,6 @@ pub(super) fn shared(stored: &[u8]) -> bool {
     stored.first() == Some(&BTREE_REFERENCE_VOCABULARY)
 }
 
-/// Exact footprint of a freshly packed subset, including its distinct
-/// vocabulary entries. Used for split and sibling redistribution decisions.
 #[derive(Default)]
 pub(super) struct Occupancy<'a> {
     pub bytes: usize,

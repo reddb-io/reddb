@@ -1,6 +1,3 @@
-//! Reads after `ALTER TABLE`: the column list of a table keeps its first form
-//! until a restart, so every reader must check the columns of the row itself.
-
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
@@ -35,7 +32,6 @@ fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Row> {
     rows
 }
 
-/// Every form of a read that selects columns by name and has a condition.
 fn assert_reads(runtime: &RedDBRuntime, table: &str, columns: &[&str], expected: &[Row]) {
     let list = columns.join(", ");
     for form in [
@@ -124,8 +120,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
         vec![Some(8), None, None, Some(8000)],
     ]);
     assert_reads(&runtime, "t", &columns, &expected);
-
-    // An update of another column, and of the new one in an old row.
     run(
         &runtime,
         &[
@@ -165,7 +159,7 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
 
 #[test]
 fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -173,7 +167,6 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
             "INSERT INTO dropped (id, a, b) VALUES (1, 10, 100)",
             "ALTER TABLE dropped DROP COLUMN a",
             "ALTER TABLE dropped ADD COLUMN c INT",
-            // `c` now has the position that `b` had in the first row.
             "INSERT INTO dropped (id, b, c) VALUES (2, 200, 2000)",
             "INSERT INTO dropped (id, b, c) VALUES (3, 300, 3000), (4, 400, 4000)",
             "CREATE TABLE renamed (id INT, a INT)",
@@ -194,8 +187,6 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
     run(&runtime, &["DELETE FROM dropped WHERE b = 300"]);
     expected.remove(2);
     assert_reads(&runtime, "dropped", &["id", "b", "c"], &expected);
-
-    // A row from before a rename keeps its value under the old name.
     let sql = "SELECT id, a, c FROM renamed WHERE id > 2";
     assert_eq!(
         rows(&runtime, sql, &["id", "a", "c"]),
@@ -206,7 +197,7 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
 #[test]
 fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
     for kind in ["BTREE", "HASH"] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         run(
             &runtime,
             &[
@@ -253,7 +244,7 @@ fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
 
 #[test]
 fn another_connection_reads_the_added_column() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let columns = ["id", "a", "b"];
     set_current_connection_id(1);
     run(
@@ -282,7 +273,7 @@ fn another_connection_reads_the_added_column() {
 
 #[test]
 fn a_large_table_shows_the_added_column() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let insert = |columns: &str, values: Vec<String>| {
         let sql = format!("INSERT INTO t ({columns}) VALUES {}", values.join(", "));
         runtime.execute_query(&sql).expect("insert rows");

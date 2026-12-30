@@ -70,11 +70,6 @@ pub fn scrub_embedded_store(
     };
 
     let mut superblocks = Vec::new();
-    // A resumed pass (cursor past a superblock) still needs the superblock
-    // authority that an earlier tick verified: reload it silently — no
-    // findings, no verified counters — since the tick that verified it
-    // already reported any corruption. Without this, every zone after the
-    // split would report a false missing-authority finding.
     for copy_index in 0..start_cursor.min(2) {
         if let Some(parsed) = load_superblock(&mut file, copy_index as u8)? {
             superblocks.push(parsed);
@@ -98,9 +93,6 @@ pub fn scrub_embedded_store(
     Ok(report)
 }
 
-/// Embedded and paged stores have different authorities and payload layouts.
-/// Check both slots before scanning or carving: a damaged primary must not
-/// turn a surviving paged authority into an embedded recovery candidate.
 pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileResult<()> {
     let mut prefix = [0; crate::PAGED_SUPERBLOCK_ZONE_SIZE];
     let mut read = 0;
@@ -124,11 +116,6 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
             )));
         }
     }
-    // If both superblocks lose their magic, an intact or partly damaged
-    // native catalog is still evidence of a paged store. Refuse embedded
-    // carving rather than promote an unrelated embedded-looking value into
-    // a supposedly recovered database. This is only a rejection signal;
-    // it does not establish that the catalog or the store is healthy.
     let catalog_offset = crate::PAGED_PAGE_SIZE as u64;
     let mut catalog = [0u8; crate::PAGED_PAGE_HEADER_SIZE + 4];
     if file.metadata()?.len() >= catalog_offset + catalog.len() as u64 {
@@ -153,9 +140,6 @@ pub(crate) fn reject_paged_store(file: &mut File, operation: &str) -> RdbFileRes
     Ok(())
 }
 
-/// Read and parse a superblock copy for use as zone authority, reporting
-/// nothing: a checksum-invalid copy yields `None` exactly as it yields no
-/// authority in the verifying path.
 fn load_superblock(file: &mut File, copy_index: u8) -> RdbFileResult<Option<ParsedSuperblock>> {
     let offset = match copy_index {
         0 => EMBEDDED_RDB_SUPERBLOCK_0_OFFSET,
@@ -352,8 +336,6 @@ fn parse_superblock(copy_index: u8, bytes: &[u8]) -> Option<ParsedSuperblock> {
         manifest_len: read_u64(bytes, 33)?,
         manifest_checksum: read_u32(bytes, 41)?,
         wal_recovery_boundary: read_u64(bytes, 61)?,
-        // offset 69..77 is wal_live_bytes (superblock v2); the census does
-        // not need it, but the snapshot fields sit 8 bytes further out.
         snapshot_offset: read_u64(bytes, 77)?,
         snapshot_bytes: read_u64(bytes, 85)?,
         snapshot_checksum: read_u32(bytes, 93)?,

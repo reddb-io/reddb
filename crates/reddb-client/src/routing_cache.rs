@@ -1,17 +1,11 @@
-//! Driver routing cache updates from cluster topology snapshots and MOVED redirects.
-
 use std::collections::BTreeMap;
 
 use reddb_wire::MovedRedirect;
 
-/// Fixed production hash-slot count matching the server cluster slot map.
 pub const PRODUCTION_HASH_SLOT_COUNT: u16 = reddb_wire::routing::HASH_SLOT_COUNT;
 
-/// Default shard-key routing mode for legacy topology payloads without `shard_key_mode`.
 pub const DEFAULT_SHARD_KEY_MODE: &str = "hash";
 
-/// Hash a logical shard key into the cluster's `0..16_384` hash-slot ring
-/// using the canonical `reddb_wire::routing::hash_shard_key_to_slot`.
 #[inline]
 pub fn hash_shard_key_to_slot(shard_key: &[u8]) -> u16 {
     reddb_wire::routing::hash_shard_key_to_slot(shard_key)
@@ -26,11 +20,6 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, String> {
     }
 }
 
-/// Decode a case-insensitive even-length hex string into raw bytes.
-///
-/// An empty string `""` decodes to `Ok(Vec::new())` (matching the concrete empty
-/// key `b""`, distinct from an open bound represented by JSON `null` or absence).
-/// Odd-length or non-hex inputs fail closed with `Err`.
 pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     let raw = hex.as_bytes();
     if raw.len() % 2 != 0 {
@@ -48,7 +37,6 @@ pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Encode raw bytes as a lowercase hexadecimal string.
 pub fn encode_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -59,12 +47,6 @@ pub fn encode_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode an optional JSON hex-encoded bound field (`lower_bound_hex` / `upper_bound_hex`).
-///
-/// - Absent field or JSON `null` -> `Ok(None)` (open `RangeBound::Min` / `RangeBound::Max`).
-/// - Empty string `""` -> `Ok(Some(Vec::new()))` (concrete empty byte key `b""`).
-/// - Valid even-length hex string -> `Ok(Some(bytes))`.
-/// - Odd-length, non-hex, or non-string JSON value -> `Err(...)` (fail closed).
 pub fn parse_optional_bound_hex(
     raw: &serde_json::Value,
     field: &str,
@@ -87,9 +69,6 @@ pub struct CachedOwner {
     pub catalog_version: u64,
 }
 
-/// One range route learned from `GET /cluster/topology`, supporting both
-/// `"hash"` (`0..16_384` slot intervals) and `"ordered"` (arbitrary half-open
-/// `[lower_bound, upper_bound)` byte intervals).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterRangeRoute {
     pub collection: String,
@@ -109,8 +88,6 @@ pub struct ClusterRangeRoute {
 }
 
 impl ClusterRangeRoute {
-    /// Returns `true` when this route uses ordered byte-interval routing rather
-    /// than canonical BLAKE3 hash-slot routing.
     pub fn is_ordered(&self) -> bool {
         self.shard_key_mode.eq_ignore_ascii_case("ordered")
     }
@@ -119,14 +96,11 @@ impl ClusterRangeRoute {
         slot >= self.slot_start && slot < self.slot_end
     }
 
-    /// Returns `true` when `key` falls inside the half-open `[lower_bound, upper_bound)`
-    /// byte interval (`None` lower = open `Min`, `None` upper = open `Max`).
     pub fn contains_ordered_key(&self, key: &[u8]) -> bool {
         self.lower_bound.as_deref().is_none_or(|lo| key >= lo)
             && self.upper_bound.as_deref().is_none_or(|hi| key < hi)
     }
 
-    /// Returns `true` when `key` belongs to this range under its `shard_key_mode`.
     pub fn contains_key(&self, key: &[u8]) -> bool {
         if self.is_ordered() {
             self.contains_ordered_key(key)
@@ -135,10 +109,6 @@ impl ClusterRangeRoute {
         }
     }
 
-    /// Parse one `GET /cluster/topology` range JSON object using caller-resolved
-    /// transport addresses, preserving full backward compatibility with older
-    /// servers that omit `shard_key_mode`, `lower_bound_hex`, `upper_bound_hex`,
-    /// or `logical_partition_id`.
     pub fn from_topology_json(
         raw: &serde_json::Value,
         owner_addr: String,
@@ -223,7 +193,6 @@ impl ClusterRangeRoute {
         })
     }
 
-    /// Render this route back to the additive `GET /cluster/topology` JSON shape.
     pub fn to_topology_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
         map.insert(
@@ -352,8 +321,6 @@ impl RoutingCache {
         updated
     }
 
-    /// Replace or advance cached ranges for collections learned from an
-    /// authoritative `GET /cluster/topology` snapshot.
     pub fn apply_topology_ranges(&mut self, incoming: Vec<ClusterRangeRoute>) {
         let mut by_coll: BTreeMap<String, Vec<ClusterRangeRoute>> = BTreeMap::new();
         for route in incoming {
@@ -392,12 +359,6 @@ impl RoutingCache {
         }
     }
 
-    /// Resolve a logical `(collection, shard_key)` directly to its cached range
-    /// owner in O(log ranges_per_collection) without any network hop.
-    ///
-    /// Routes `"hash"` collections via canonical BLAKE3 hash slots and
-    /// `"ordered"` collections via half-open `[lower_bound, upper_bound)` byte
-    /// intervals.
     pub fn route_key(&self, collection: &str, shard_key: &[u8]) -> Option<&ClusterRangeRoute> {
         let routes = self.slot_ranges.get(collection)?;
         if routes.first()?.is_ordered() {
@@ -413,10 +374,6 @@ impl RoutingCache {
         }
     }
 
-    /// Resolve a pre-computed hash `slot` in `0..PRODUCTION_HASH_SLOT_COUNT` to
-    /// its cached range owner in O(log ranges_per_collection).
-    ///
-    /// Returns `None` for `"ordered"` collections, which route by raw key bytes.
     pub fn route_slot(&self, collection: &str, slot: u16) -> Option<&ClusterRangeRoute> {
         let routes = self.slot_ranges.get(collection)?;
         if routes.first()?.is_ordered() {
@@ -552,8 +509,6 @@ mod tests {
                 "http://127.0.0.1:8002"
             }
         );
-
-        // MOVED updates the range owner in-place.
         let mut moved_ev = moved("http://127.0.0.1:8003", 2, 2);
         moved_ev.range_id = route.range_id;
         cache.apply_moved(&moved_ev);
@@ -568,8 +523,6 @@ mod tests {
         let mut cache = RoutingCache::new();
         assert!(cache.route_key("missing", b"k").is_none());
         assert!(cache.route_slot("missing", 0).is_none());
-
-        // 512 contiguous ranges covering 0..16_384 (width 32), supplied in reverse order.
         let mut routes = Vec::with_capacity(512);
         for idx in (0..512u16).rev() {
             let slot_start = idx * 32;
@@ -592,8 +545,6 @@ mod tests {
             });
         }
         cache.apply_topology_ranges(routes);
-
-        // Verify boundary slots 0, mid, and 16_383, plus all 16,384 slots match linear scan.
         assert_eq!(cache.route_slot("orders", 0).unwrap().range_id, 1);
         assert_eq!(cache.route_slot("orders", 8_191).unwrap().range_id, 256);
         assert_eq!(cache.route_slot("orders", 8_192).unwrap().range_id, 257);
@@ -618,8 +569,6 @@ mod tests {
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
             assert_eq!(binary, linear, "mismatch for key {key}");
         }
-
-        // Verify leading, middle, and trailing gaps return None.
         cache.apply_topology_ranges(vec![
             ClusterRangeRoute {
                 collection: "gapped".into(),
@@ -714,7 +663,6 @@ mod tests {
     #[test]
     fn ordered_range_routing_handles_open_bounds_empty_key_gaps_and_moved() {
         let mut cache = RoutingCache::new();
-        // Supply out of order to verify sorting (`None` < `Some(b"")` < `Some(b"m")`).
         cache.apply_topology_ranges(vec![
             ordered_route(
                 "events",
@@ -741,25 +689,17 @@ mod tests {
                 "http://127.0.0.1:8101",
             ),
         ]);
-
-        // Ordered collections do not route via hash slots.
         assert!(cache.route_slot("events", 0).is_none());
-
-        // Concrete empty key `b""` belongs to `[Key(b""), Key(b"m"))`, NOT `[Min, Key(b""))`.
         let r_empty = cache.route_key("events", b"").expect("empty key routes");
         assert_eq!(r_empty.range_id, 2);
         assert_eq!(r_empty.logical_partition_id.as_deref(), Some("p-mid"));
 
         assert_eq!(cache.route_key("events", b"\x00").unwrap().range_id, 2);
         assert_eq!(cache.route_key("events", b"l\xff").unwrap().range_id, 2);
-
-        // Half-open boundary `b"m"` belongs to range 3, never range 2.
         let r_m = cache.route_key("events", b"m").expect("boundary routes");
         assert_eq!(r_m.range_id, 3);
         assert_eq!(r_m.logical_partition_id.as_deref(), Some("p-high"));
         assert_eq!(cache.route_key("events", b"\xff\xff").unwrap().range_id, 3);
-
-        // Single open `[Min, Max)` range routes every key including empty key.
         cache.apply_topology_ranges(vec![ordered_route(
             "full_open",
             10,
@@ -771,8 +711,6 @@ mod tests {
         for key in [b"".as_slice(), b"\x00", b"alpha", b"\xff\xff\xff"] {
             assert_eq!(cache.route_key("full_open", key).unwrap().range_id, 10);
         }
-
-        // Gapped ordered ranges return None in leading, middle, and trailing gaps.
         cache.apply_topology_ranges(vec![
             ordered_route(
                 "ordered_gaps",
@@ -807,8 +745,6 @@ mod tests {
             cache.route_key("ordered_gaps", b"g\xff").unwrap().range_id,
             22
         );
-
-        // MOVED updates an ordered range owner in-place without disturbing bounds.
         let moved_ordered = MovedRedirect {
             slot: None,
             collection: "events".to_string(),
@@ -829,9 +765,6 @@ mod tests {
     fn ordered_range_binary_search_handles_negative_timestamps_and_composite_prefixes() {
         const HOUR_NS: i64 = 3_600_000_000_000;
         let mut cache = RoutingCache::new();
-
-        // Build 64 contiguous ordered ranges spanning negative & positive timestamps
-        // across two list groups and 4 hash-slot buckets, supplied in reverse order.
         let mut boundaries: Vec<Vec<u8>> = Vec::new();
         for group in ["eu", "us"] {
             for hour in [-2i64, -1, 0, 1, 2, 3, 4, 5] {
@@ -897,7 +830,6 @@ mod tests {
 
     #[test]
     fn topology_json_round_trip_preserves_legacy_defaults_and_rejects_malformed_hex() {
-        // Legacy server payload omitting optional ordered/partition metadata fields.
         let legacy = serde_json::json!({
             "collection": "orders",
             "range_id": 7,
@@ -921,9 +853,6 @@ mod tests {
         assert_eq!(parsed_legacy.logical_partition_id, None);
         assert_eq!(parsed_legacy.slot_start, 4096);
         assert_eq!(parsed_legacy.slot_end, 8192);
-
-        // Ordered route with explicit empty lower bound `""` vs null upper bound (`Max`),
-        // uppercase hex, and logical_partition_id round-trips cleanly.
         let ordered_empty_lo = serde_json::json!({
             "collection": "events",
             "range_id": 11,
@@ -961,8 +890,6 @@ mod tests {
         )
         .expect("round trip re-parses");
         assert_eq!(reparsed, parsed_ordered);
-
-        // Explicit JSON null produces open None bounds (distinct from empty string "").
         let open_null = serde_json::json!({
             "collection": "events",
             "range_id": 12,
@@ -981,8 +908,6 @@ mod tests {
         assert_eq!(parsed_open.lower_bound, None);
         assert_eq!(parsed_open.upper_bound, None);
         assert_eq!(parsed_open.logical_partition_id, None);
-
-        // Fail closed on odd-length hex, bad hex chars, wrong JSON type, and inverted bounds.
         for bad in [
             serde_json::json!({"collection": "e", "lower_bound_hex": "abc"}),
             serde_json::json!({"collection": "e", "upper_bound_hex": "1"}),

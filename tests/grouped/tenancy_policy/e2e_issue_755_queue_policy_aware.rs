@@ -1,17 +1,4 @@
-//! Issue #755 — queue operations are policy-aware.
-//!
-//! Pins the granular action names exposed for Red UI (`queue:enqueue`,
-//! `queue:read`, `queue:peek`, `queue:ack`, `queue:nack`, `queue:retry`,
-//! `queue:dlq:move`, `queue:purge`, `queue:presence:read`) and the
-//! structured UI-safe denial envelope (`principal=… action=queue:…
-//! resource=queue:… denied by IAM policy`).
-//!
-//! The tests run under `PolicyOnly` enforcement so the IAM evaluator is
-//! exercised directly — `LegacyRbac` would let the role-based fallback
-//! mask a missing grant.
-//!
-//! Refs #755 — child of PRD #735.
-
+use crate::runtime_ext::{as_user, attach_alice_policy};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -19,7 +6,6 @@ mod support;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
@@ -34,39 +20,11 @@ fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>, support::TempDataDir) {
     (rt, store, dir)
 }
 
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
-fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
-    let policy = format!(
-        r#"{{
-        "id":"{id}",
-        "version":1,
-        "statements":{statements}
-    }}"#
-    );
-    store
-        .put_policy(reddb::auth::policies::Policy::from_json_str(&policy).unwrap())
-        .unwrap();
-    store
-        .attach_policy(
-            reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
-            id,
-        )
-        .unwrap();
-}
-
 fn err_string<T: std::fmt::Debug>(result: Result<T, reddb::RedDBError>) -> String {
     format!("{:?}", result.unwrap_err())
 }
 
 fn setup_queue(rt: &RedDBRuntime, queue: &str) {
-    // CREATE QUEUE is a Write-role DDL; do it as admin so the test focus
-    // remains on the per-operation policy check.
     as_user("admin", Role::Admin, || {
         rt.execute_query(&format!("CREATE QUEUE {queue}")).unwrap();
     });
@@ -75,9 +33,6 @@ fn setup_queue(rt: &RedDBRuntime, queue: &str) {
 #[test]
 fn catalog_advertises_granular_queue_actions() {
     use reddb::auth::action_catalog::{is_valid_action, lookup};
-
-    // The contract Red UI builds against: every granular verb is in
-    // the catalog and validates as a policy action.
     for action in &[
         "queue:enqueue",
         "queue:read",
@@ -92,8 +47,6 @@ fn catalog_advertises_granular_queue_actions() {
     ] {
         assert!(is_valid_action(action), "missing catalog entry: {action}");
         let entry = lookup(action).expect("lookup entry");
-        // Description is non-empty so /admin/policies/actions stays
-        // useful as a discovery surface.
         assert!(
             !entry.gates_description.is_empty(),
             "{action} missing gates_description",
@@ -123,8 +76,6 @@ fn enqueue_allowed_with_queue_enqueue_grant() {
 fn enqueue_denied_returns_structured_reason() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
-    // Grant peek but not enqueue: Red UI should see the producer
-    // toolbar action rejected with a structured, UI-safe reason.
     attach_alice_policy(
         &store,
         "queue-peek-only",
@@ -162,11 +113,6 @@ fn peek_allowed_with_queue_peek_grant() {
 
 #[test]
 fn typed_queue_select_succeeds_with_queue_peek_grant() {
-    // The typed `SELECT … FROM QUEUE <q>` projection maps to the
-    // `QueueSelect` AST variant. It must succeed once the principal
-    // carries a `queue:peek` grant on the target queue — pinning that
-    // the `queue:peek` action covers the typed-select surface, not
-    // just the `QUEUE PEEK` command.
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     as_user("admin", Role::Admin, || {
@@ -211,15 +157,10 @@ fn read_pop_denied_without_queue_read_grant() {
 fn ack_and_nack_are_independently_grantable() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
-    // Seed two messages and read them as admin to acquire delivery
-    // handles. The IAM check fires before runtime execution, so we only
-    // need handles to exercise the ack/nack code paths under alice.
     as_user("admin", Role::Admin, || {
         rt.execute_query("QUEUE PUSH jobs 'a'").unwrap();
         rt.execute_query("QUEUE PUSH jobs 'b'").unwrap();
     });
-
-    // alice can ack but not nack.
     attach_alice_policy(
         &store,
         "queue-ack-only",
@@ -227,10 +168,6 @@ fn ack_and_nack_are_independently_grantable() {
             {"effect":"allow","actions":["queue:read","queue:ack"],"resources":["queue:jobs"]}
         ]"#,
     );
-
-    // Ack must clear the IAM gate. With no live pending delivery the
-    // runtime returns a NotFound — the error message must NOT mention
-    // the IAM denial envelope.
     let ack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE ACK jobs GROUP g '1'")
     }));
@@ -238,9 +175,6 @@ fn ack_and_nack_are_independently_grantable() {
         !ack_err.contains("denied by IAM policy"),
         "ack should pass the IAM gate, got {ack_err}"
     );
-
-    // Nack must be rejected by the IAM gate before reaching the
-    // runtime — error mentions the `queue:nack` verb.
     let nack_err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("QUEUE NACK jobs GROUP g '1'")
     }));
@@ -251,9 +185,6 @@ fn ack_and_nack_are_independently_grantable() {
 fn purge_requires_dedicated_grant() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
-    // Grant every consumer/producer verb but NOT purge — a destructive
-    // toolbar action must not be reachable through a broad consumer
-    // grant.
     attach_alice_policy(
         &store,
         "queue-no-purge",
@@ -268,8 +199,6 @@ fn purge_requires_dedicated_grant() {
         rt.execute_query("QUEUE PURGE jobs")
     }));
     assert!(err.contains("action=`queue:purge`"), "got {err}");
-
-    // Granting queue:purge unblocks the operation.
     attach_alice_policy(
         &store,
         "queue-purge-jobs",
@@ -288,9 +217,6 @@ fn dlq_move_uses_dedicated_action() {
     let (rt, store, _dir) = runtime_with_auth();
     setup_queue(&rt, "jobs");
     setup_queue(&rt, "jobs_dlq");
-
-    // Broad consumer grant (no dlq:move): the DLQ replay toolbar must
-    // refuse.
     attach_alice_policy(
         &store,
         "queue-no-dlq",
@@ -372,10 +298,7 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
         let err = err_string(run(sql));
         assert!(err.contains("action=`queue:enqueue`"), "{sql}: {err}");
     }
-    // Nothing happens to a queue that is there, so an application that runs
-    // this at every start needs no more rights than before.
     run("CREATE QUEUE IF NOT EXISTS jobs WITH DLQ other").unwrap();
-    // The own ones, also when the server creates the second.
     run("CREATE QUEUE jobs_a WITH DLQ jobs_a_failed").unwrap();
     run("ALTER QUEUE jobs SET DLQ jobs_a_failed").unwrap();
 
@@ -387,7 +310,6 @@ fn a_dead_letter_queue_needs_the_right_to_push_into_it() {
         ]"#,
     );
     run("CREATE QUEUE jobs_b WITH DLQ other").unwrap();
-    // The right to push doesn't include creating it.
     let err = err_string(run("CREATE QUEUE jobs_c WITH DLQ missing"));
     assert!(err.contains("create"), "got {err}");
     let store = rt.db().store();

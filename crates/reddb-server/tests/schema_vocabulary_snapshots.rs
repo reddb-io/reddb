@@ -1,16 +1,3 @@
-//! Pinned SchemaVocabulary lookup snapshots (issue #120).
-//!
-//! Each test seeds a small synthetic catalog into a fresh
-//! `SchemaVocabulary`, runs `lookup` for a representative token, and
-//! pins the deterministic, sorted formatting of the resulting hits.
-//!
-//! Snapshots flow through the shared `secret_redactor` filter chain
-//! so the audit lint at `tests/snapshot_redaction_lint.rs` stays
-//! clean.
-//!
-//! Workflow: `cargo insta accept` on first run, `cargo insta review`
-//! when intentionally changing the output.
-
 mod support {
     pub mod parser_hardening;
 }
@@ -38,11 +25,6 @@ fn fmt_hits(token: &str, hits: &[VocabHit]) -> String {
     out
 }
 
-/// Build the representative fixture used across the pinned scenarios.
-///
-/// Three collections that exercise: collection-name hit, shared
-/// column across collections, doc-shape type tag, index name,
-/// policy name, and an accent-folded variant.
 fn fixture() -> SchemaVocabulary {
     let mut vocab = SchemaVocabulary::new();
     vocab.on_ddl(DdlEvent::CreateCollection {
@@ -84,9 +66,6 @@ fn lookup_passport_resolves_collection() {
     let _guard = secret_redactor::install_redactions();
     let vocab = fixture();
     let hits = vocab.lookup("passport");
-    // The collection is named `passports`; the singular form does
-    // *not* match because the index keys on the literal token. The
-    // pinned snapshot makes that intent explicit.
     insta::assert_snapshot!(
         "lookup_passport_resolves_collection",
         fmt_hits("passport", hits)
@@ -127,8 +106,6 @@ fn lookup_email_resolves_collection_and_index() {
 fn lookup_accent_folded_variant_matches_passports() {
     let _guard = secret_redactor::install_redactions();
     let vocab = fixture();
-    // `pässpörts` is the accent-folded sibling of `passports`. The
-    // snapshot pins the normaliser's behaviour on a real fixture.
     let hits = vocab.lookup("pässpörts");
     insta::assert_snapshot!(
         "lookup_accent_folded_variant_matches_passports",

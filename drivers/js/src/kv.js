@@ -17,7 +17,6 @@ export class KvClient {
     })
   }
 
-  // Spec-canonical alias for `put` (SDK Helper Spec §5.1 `kv.set`).
   set(key, value, options = {}) {
     return this.put(key, value, options)
   }
@@ -34,8 +33,6 @@ export class KvClient {
       sql: `KV INCR ${kvPath(collection, key)} BY ${by}${expire}`,
     })
     const value = result?.rows?.[0]?.value
-    // Embedded JSON-RPC can return the exact i64 envelope. Other transports
-    // may already have decoded it to bigint.
     if (typeof value?.$int === 'string') return BigInt(value.$int)
     if (typeof value === 'bigint' || Number.isSafeInteger(value)) return value
     throw new RedDBError('INVALID_RESPONSE', 'kv.incr expected an integer counter')
@@ -65,7 +62,6 @@ export class KvClient {
       sql: `KV DELETE ${kvPath(collection, key)}`,
     })
     const affected = result.affected ?? result.affected_rows ?? 0
-    // Spec §5.4 / §2.4 DeleteResult: `deleted` is `affected > 0`.
     return { affected, deleted: affected > 0 }
   }
 

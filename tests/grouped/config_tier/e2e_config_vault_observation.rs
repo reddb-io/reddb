@@ -1,9 +1,10 @@
+use crate::runtime_ext::as_user;
+use crate::runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
 use reddb::replication::cdc::ChangeOperation;
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 
@@ -68,13 +69,6 @@ fn tags(row: &reddb::storage::query::unified::UnifiedRecord) -> Vec<String> {
     }
 }
 
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
-}
-
 fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {
     let policy = format!(
         r#"{{
@@ -96,16 +90,11 @@ fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {
 fn list_config_prefix_paginates_values_and_tags() {
     let rt = rt();
 
-    rt.execute_query("PUT CONFIG app feature_a = 'alpha' TAGS [scope:prod]")
-        .expect("put feature_a");
-    rt.execute_query("PUT CONFIG app feature_b = 'beta' TAGS [scope:dev]")
-        .expect("put feature_b");
-    rt.execute_query("PUT CONFIG app other = 'ignored'")
-        .expect("put other");
+    rt.exec("PUT CONFIG app feature_a = 'alpha' TAGS [scope:prod]");
+    rt.exec("PUT CONFIG app feature_b = 'beta' TAGS [scope:dev]");
+    rt.exec("PUT CONFIG app other = 'ignored'");
 
-    let listed = rt
-        .execute_query("LIST CONFIG app PREFIX feature LIMIT 1 OFFSET 1")
-        .expect("list config");
+    let listed = rt.exec("LIST CONFIG app PREFIX feature LIMIT 1 OFFSET 1");
     assert_eq!(listed.result.records.len(), 1);
     let row = &listed.result.records[0];
     assert_eq!(text(row, "collection"), "app");
@@ -115,8 +104,7 @@ fn list_config_prefix_paginates_values_and_tags() {
     assert_eq!(tags(row), vec!["scope:dev".to_string()]);
 
     let err = rt
-        .execute_query("INVALIDATE TAGS [scope:prod] FROM app")
-        .expect_err("config collections must reject KV invalidation")
+        .exec_err("INVALIDATE TAGS [scope:prod] FROM app")
         .to_string();
     assert!(err.contains("expected kv, got config"), "{err}");
 }
@@ -129,10 +117,8 @@ fn watch_config_events_include_values_only_when_read_is_allowed() {
     rt.set_auth_store(Arc::clone(&auth));
 
     let start = rt.cdc_current_lsn();
-    rt.execute_query("PUT CONFIG app flag = 'off'")
-        .expect("put config");
-    rt.execute_query("ROTATE CONFIG app flag = 'on'")
-        .expect("rotate config");
+    rt.exec("PUT CONFIG app flag = 'off'");
+    rt.exec("ROTATE CONFIG app flag = 'on'");
 
     let anonymous = rt.config_watch_events_since("app", "flag", start, 10);
     assert_eq!(anonymous.len(), 2);
@@ -190,21 +176,15 @@ fn list_and_watch_vault_are_metadata_only() {
     let secret = "vault_plaintext_observation_probe";
     let (rt, _auth) = open_runtime_with_vault(path.path());
 
-    rt.execute_query("CREATE VAULT secrets WITH OWN MASTER KEY")
-        .expect("create vault");
+    rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     let start = rt.cdc_current_lsn();
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "VAULT PUT secrets.api_key = '{secret}' TAGS [scope:prod]"
-    ))
-    .expect("vault put");
-    rt.execute_query("ROTATE VAULT secrets.api_key = 'next_secret' TAGS [scope:prod]")
-        .expect("vault rotate");
-    rt.execute_query("VAULT PUT secrets.api_other = 'other_secret' TAGS [scope:dev]")
-        .expect("vault put other");
+    ));
+    rt.exec("ROTATE VAULT secrets.api_key = 'next_secret' TAGS [scope:prod]");
+    rt.exec("VAULT PUT secrets.api_other = 'other_secret' TAGS [scope:dev]");
 
-    let listed = rt
-        .execute_query("LIST VAULT secrets PREFIX api_ LIMIT 1 OFFSET 1")
-        .expect("list vault");
+    let listed = rt.exec("LIST VAULT secrets PREFIX api_ LIMIT 1 OFFSET 1");
     assert_eq!(listed.result.records.len(), 1);
     let row = &listed.result.records[0];
     assert_eq!(text(row, "collection"), "secrets");

@@ -1,5 +1,3 @@
-//! Embedded runtime with connection pooling, scans and health.
-
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -115,8 +113,6 @@ pub struct SystemInfo {
 }
 
 impl SystemInfo {
-    /// Whether the system has enough cores to benefit from parallelism.
-    /// Returns false on single-core machines where thread overhead > gains.
     pub fn should_parallelize() -> bool {
         reddb_engine::execution::should_parallelize()
     }
@@ -126,7 +122,7 @@ impl SystemInfo {
             #[cfg(not(target_os = "wasi"))]
             pid: std::process::id(),
             #[cfg(target_os = "wasi")]
-            pid: 0, // WASI preview 1 has no process ID.
+            pid: 0,
             cpu_cores: std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1),
@@ -341,10 +337,6 @@ impl KvTagIndex {
         self.key_to_tags.read().is_empty() && self.tag_to_entries.read().is_empty()
     }
 
-    /// Evict all resident tag entries for `collection` once the collection is
-    /// backed on disk under bounded disk residency (`B-46`). Backed lookups
-    /// (`try_tags_for_key`, `invalidate_tags`) consult persisted entity metadata
-    /// directly so this resident cache must not retain unbounded keys.
     pub(crate) fn clear_collection(&self, collection: &str) {
         if self.is_empty() {
             return;
@@ -537,15 +529,12 @@ pub struct RuntimeQueryResult {
     pub engine: &'static str,
     pub result: UnifiedResult,
     pub affected_rows: u64,
-    /// High-level statement type: "select", "insert", "update", "delete", "create", "drop", "alter"
     pub statement_type: &'static str,
     pub bookmark: Option<String>,
     pub notice: Option<String>,
 }
 
 impl RuntimeQueryResult {
-    /// Pure materialized results can receive late read-budget admission.
-    /// Command acknowledgements must preserve already committed side effects.
     pub(crate) fn is_materialized_read(&self) -> bool {
         self.statement_type == "select"
             && matches!(
@@ -554,7 +543,6 @@ impl RuntimeQueryResult {
             )
     }
 
-    /// Construct a result representing a DML operation (insert/update/delete).
     pub fn dml_result(
         query: String,
         affected: u64,
@@ -574,7 +562,6 @@ impl RuntimeQueryResult {
         }
     }
 
-    /// Construct a result representing a DDL message (create/drop/alter).
     pub fn ok_message(query: String, message: &str, statement_type: &'static str) -> Self {
         let mut result = UnifiedResult::empty();
         let mut record = UnifiedRecord::new();
@@ -595,9 +582,6 @@ impl RuntimeQueryResult {
         }
     }
 
-    /// Construct a multi-column record result for read-only meta commands
-    /// (EXPLAIN ALTER, schema introspection, etc.). Each row is a Vec of
-    /// (column_name, value) pairs in column order.
     pub fn ok_records(
         query: String,
         columns: Vec<String>,
@@ -632,6 +616,105 @@ impl RuntimeQueryResult {
     }
 }
 
+pub const MAX_BOOKMARK_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+pub const MAX_QUERY_OPERATION_ID_BYTES: usize = 256;
+
+pub const MAX_QUERY_MIN_BOOKMARK_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryEnvelopeMetadata {
+    pub range_trace: Option<crate::cluster::range_trace::QueryRangeTrace>,
+    pub freshness: Option<crate::cluster::scatter_partial::PartialReadReport>,
+}
+
+impl QueryEnvelopeMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.range_trace.is_none() && self.freshness.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryRequestOptions {
+    pub operation_id: Option<String>,
+    pub operation_created_at_ms: Option<u64>,
+    pub allow_partial_regions: bool,
+    pub range_trace: bool,
+    pub min_bookmark: Option<String>,
+    pub bookmark_wait_timeout_ms: Option<u64>,
+    pub causal_fallback: Option<String>,
+}
+
+thread_local! {
+    static CURRENT_QUERY_REQUEST_OPTIONS: std::cell::RefCell<Option<QueryRequestOptions>> =
+        const { std::cell::RefCell::new(None) };
+    static CURRENT_QUERY_ENVELOPE_METADATA: std::cell::RefCell<Option<QueryEnvelopeMetadata>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub fn current_query_request_options() -> Option<QueryRequestOptions> {
+    CURRENT_QUERY_REQUEST_OPTIONS.with(|cell| cell.borrow().clone())
+}
+
+pub fn record_query_range_trace(trace: crate::cluster::range_trace::QueryRangeTrace) {
+    CURRENT_QUERY_ENVELOPE_METADATA.with(|cell| {
+        if let Some(metadata) = cell.borrow_mut().as_mut() {
+            match &mut metadata.range_trace {
+                Some(existing) => existing.merge(&trace),
+                None => metadata.range_trace = Some(trace),
+            }
+        }
+    });
+}
+
+pub fn record_query_freshness(freshness: crate::cluster::scatter_partial::PartialReadReport) {
+    CURRENT_QUERY_ENVELOPE_METADATA.with(|cell| {
+        if let Some(metadata) = cell.borrow_mut().as_mut() {
+            metadata.freshness = Some(freshness);
+        }
+    });
+}
+
+pub struct QueryExecutionMetadataScope {
+    previous_options: Option<QueryRequestOptions>,
+    previous_metadata: Option<QueryEnvelopeMetadata>,
+    finished: bool,
+}
+
+impl QueryExecutionMetadataScope {
+    pub fn enter(options: QueryRequestOptions) -> Self {
+        let previous_options =
+            CURRENT_QUERY_REQUEST_OPTIONS.with(|cell| cell.borrow_mut().replace(options));
+        let previous_metadata = CURRENT_QUERY_ENVELOPE_METADATA
+            .with(|cell| cell.borrow_mut().replace(QueryEnvelopeMetadata::default()));
+        Self {
+            previous_options,
+            previous_metadata,
+            finished: false,
+        }
+    }
+
+    pub fn finish(mut self) -> QueryEnvelopeMetadata {
+        self.finished = true;
+        CURRENT_QUERY_REQUEST_OPTIONS
+            .with(|cell| *cell.borrow_mut() = self.previous_options.take());
+        let collected = CURRENT_QUERY_ENVELOPE_METADATA
+            .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.previous_metadata.take()));
+        collected.unwrap_or_default()
+    }
+}
+
+impl Drop for QueryExecutionMetadataScope {
+    fn drop(&mut self) {
+        if !self.finished {
+            CURRENT_QUERY_REQUEST_OPTIONS
+                .with(|cell| *cell.borrow_mut() = self.previous_options.take());
+            CURRENT_QUERY_ENVELOPE_METADATA
+                .with(|cell| *cell.borrow_mut() = self.previous_metadata.take());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeQueryExplain {
     pub query: String,
@@ -644,18 +727,10 @@ pub struct RuntimeQueryExplain {
     pub estimated_confidence: f64,
     pub passes_applied: Vec<String>,
     pub logical_plan: CanonicalLogicalPlan,
-    /// Names of any CTEs declared by a leading `WITH` clause. Empty
-    /// for non-CTE queries. The plan tree is built against the
-    /// post-inlining body, so each CTE's body is reachable inside
-    /// `logical_plan` as a regular `Subquery` (or, for bare refs, the
-    /// inlined Table node verbatim). This list lets renderers prepend
-    /// `CteScan` markers so operators see which CTEs were resolved.
     pub cte_materializations: Vec<String>,
 }
 
 impl RuntimeQueryExplain {
-    /// Drop the estimates: they come from the number of stored rows. Answers
-    /// show them as `null`.
     fn leave_out_estimates(&mut self) {
         fn of_node(node: &mut crate::storage::query::planner::CanonicalLogicalNode) {
             node.estimated_rows = f64::NAN;
@@ -908,10 +983,6 @@ pub struct RuntimeGraphPropertiesResult {
     pub density_directed: f64,
 }
 
-// ============================================================================
-// Context Search types
-// ============================================================================
-
 #[derive(Debug, Clone, Default)]
 pub struct ContextSearchResult {
     pub query: String,
@@ -1013,15 +1084,9 @@ struct RuntimeResultCacheEntry {
     scopes: HashSet<String>,
     range: Option<crate::storage::unified::store::ResultCacheRange>,
     data_epoch: u64,
-    // Large results need a valid memory hit before background persistence.
-    // Keep the marker on the entry so replacement or eviction resets it.
     l2_ready: std::sync::OnceLock<()>,
 }
 
-/// Stable metric names for the query/graph-analytics result cache
-/// (issue #802). Exposed under the `red.metrics` surface as
-/// `reddb_result_cache_{hit,miss,evict}_total` and readable in-process
-/// via `RedDBRuntime::result_cache_metrics`.
 pub const METRIC_RESULT_CACHE_HIT_TOTAL: &str = "result_cache_hit_total";
 pub const METRIC_RESULT_CACHE_MISS_TOTAL: &str = "result_cache_miss_total";
 pub const METRIC_RESULT_CACHE_EVICT_TOTAL: &str = "result_cache_evict_total";
@@ -1038,16 +1103,7 @@ type RmwLockShard = parking_lot::Mutex<HashMap<RmwKey, std::sync::Weak<RmwRowLoc
 
 struct RmwLockTable {
     shards: Vec<Arc<RmwLockShard>>,
-    /// Per-collection shared/exclusive lock: row-level locks acquire
-    /// `read_recursive` (never blocking each other), while uncaptured bulk
-    /// table deletes (`> 256` rows) acquire `write` in O(1) without allocating
-    /// tens of thousands of per-row lock entries.
     table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
-    /// Per-collection update gate ordered strictly BEFORE `table_locks`/`lock_row`:
-    /// single-PK autocommit `UPDATE`s acquire `read_arc` (running in parallel and
-    /// coalescing `fdatasync` across distinct PKs while per-row `lock_row` serializes
-    /// same-row RMW), whereas multi-row / scan / unique-column / `CLAIM` updates
-    /// acquire `write_arc` exclusively.
     update_table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
 }
 
@@ -1060,13 +1116,11 @@ struct RmwRowLock {
 }
 
 struct RmwRowLockGuard<'a> {
-    // Drop row mutex before releasing the shared table read guard.
     _guard: parking_lot::MutexGuard<'a, ()>,
     _table_guard: parking_lot::RwLockReadGuard<'a, ()>,
 }
 
 struct OwnedRmwRowLockGuard {
-    // Unlock row mutex before releasing the table read guard and weak shard entry.
     _guard: parking_lot::ArcMutexGuard<parking_lot::RawMutex, ()>,
     _table_guard: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     _owner: Arc<RmwRowLock>,
@@ -1117,8 +1171,6 @@ impl Drop for RmwRowLock {
             return;
         };
         let mut shard = shard.lock();
-        // A new owner may already have replaced an expired weak entry while
-        // this destructor was waiting for the shard. Preserve that new lock.
         if shard
             .get(&self.key)
             .is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self))
@@ -1221,14 +1273,11 @@ impl RmwLockTable {
         )
     }
 
-    /// Take the locks of several keys. All writers of more than one key or row
-    /// take them in the order of these names, so none waits for the other.
     fn lock_all<'k>(
         &self,
         collection: &str,
         keys: impl Iterator<Item = &'k str>,
     ) -> Vec<OwnedRmwRowLockGuard> {
-        // `lock_for` gives "row:7" and "row:07" the same lock.
         let mut names: Vec<std::borrow::Cow<'k, str>> = keys
             .map(|key| match key.strip_prefix("row:").map(str::parse) {
                 Some(Ok(id)) => Self::row_key(crate::storage::EntityId::new(id)).into(),
@@ -1356,17 +1405,10 @@ struct RuntimeInner {
     db: crate::replication::swap_db::SwapDb<RedDB>,
     layout: PhysicalLayout,
     embedded_single_file: bool,
-    /// The one memory budget this process runs under (ADR 0073 §1),
-    /// resolved once at boot and immutable for the process lifetime.
     pub(crate) memory_budget: crate::storage::memory_budget::MemoryBudget,
-    /// Boot-resolved host/container CPU, RAM, and storage envelope.
     pub(crate) hardware_envelope: crate::utils::HardwareEnvelope,
-    /// Hardware-derived concurrency, WAL, replication, and maintenance plan.
     pub(crate) auto_tuning_plan: crate::utils::AutoTuningPlan,
-    /// Live neighbor-aware runtime hardware governor (`HardwareEnvelope` v2).
     pub(crate) hardware_governor: Arc<crate::utils::HardwareGovernor>,
-    /// The one shared accounting pool (ADR 0073 §2): each big consumer's share
-    /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,
     memory_reservations: parking_lot::Mutex<memory_admission::MemoryReservations>,
     pub(crate) memory_line: memory_line::MemoryLine,
@@ -1379,16 +1421,8 @@ struct RuntimeInner {
     indices: IndexCatalog,
     pool_config: ConnectionPoolConfig,
     pool: Mutex<PoolState>,
-    /// One execution budget for every network transport attached to this
-    /// runtime. HTTP, gRPC, RedWire and PG-wire must acquire from the same
-    /// object before entering synchronous engine work; embedded calls remain
-    /// direct and synchronous.
     execution_admission:
         parking_lot::RwLock<crate::transport::execution_admission::ExecutionAdmission>,
-    /// Shared execution watchdog (staging incident 2026-11-17): an execution
-    /// that outlives its handler deadline degrades readiness on every
-    /// transport, not only HTTP. RedWire arms tickets against the same
-    /// aggregate so Kubernetes probes observe a wedged wire worker too.
     pub(crate) execution_watchdog: crate::runtime::execution_watchdog::ExecutionWatchdog,
     execution_queue_timeout_ms: AtomicU64,
     started_at_unix_ms: u128,
@@ -1410,50 +1444,30 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamInsertCacheEntry>>,
     fast_param_update_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamUpdateCacheEntry>>,
-    /// Monotonic runtime instance ID for ABA-free thread-local fast-path plan caches (`M-14`).
     runtime_cache_id: u64,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
-    // Serializes L2 promotion with result publication and invalidation,
-    // without blocking readers of the in-memory result.
     result_blob_promotion: parking_lot::Mutex<()>,
     result_blob_entries: parking_lot::RwLock<(
         HashMap<String, RuntimeResultCacheEntry>,
         std::collections::VecDeque<String>,
-        // L2 may contain entries whose dependencies are not in the map.
         bool,
-        // Detect writes or invalidations while decoding an L2 hit.
         u64,
-        // Results kept in memory while their tables are changing.
         HashSet<String>,
         Option<std::time::Instant>,
-        // Last data epoch whose table invalidation has been processed.
         u64,
     )>,
     ask_threads: ask_threads::AskThreads,
     ask_answer_cache_entries:
         parking_lot::RwLock<(HashSet<String>, std::collections::VecDeque<String>)>,
-    /// Result-cache observability counters (issue #802). Process-cumulative
-    /// hit/miss/eviction tallies surfaced under `red.metrics`.
     result_cache_hits: std::sync::atomic::AtomicU64,
     result_cache_misses: std::sync::atomic::AtomicU64,
     result_cache_evictions: std::sync::atomic::AtomicU64,
-    /// Lock-free monotonic invalidation revision (incremented on every table
-    /// write/invalidation even when the cache is empty so concurrent readers
-    /// never publish stale entries without writers taking cache/store locks).
     result_cache_revision: std::sync::atomic::AtomicU64,
-    /// Lock-free fast-path flag indicating whether any L1/L2 result-cache or
-    /// ask-cache entry (or untracked L2 namespace) may exist. When `false`,
-    /// write invalidations return in one atomic operation with zero locks.
     result_cache_populated: std::sync::atomic::AtomicBool,
     ask_daily_spend:
         parking_lot::RwLock<HashMap<String, crate::runtime::ai::cost_guard::DailyState>>,
-    /// Process-local queue message locks used to emulate `SKIP LOCKED`-style
-    /// claim semantics for concurrent queue consumers inside this runtime.
     queue_message_locks: parking_lot::RwLock<HashMap<String, Arc<parking_lot::Mutex<()>>>>,
-    /// Process-local read-modify-write locks. The table is sharded by
-    /// `(collection, key)` and each entry has its own mutex, so unrelated keys
-    /// in the same collection do not serialize behind one global lock.
     rmw_locks: RmwLockTable,
     row_reservations: row_reservation::RowReservations,
     planner_dirty_tables: parking_lot::RwLock<HashSet<String>>,
@@ -1461,108 +1475,30 @@ struct RuntimeInner {
     ec_pending_sizes: parking_lot::Mutex<HashMap<String, impl_ec::PendingSizes>>,
     config_registry: Arc<crate::auth::registry::ConfigRegistry>,
     ec_worker: crate::ec::worker::EcWorker,
-    /// Optional AuthStore — injected by server boot when auth is
-    /// enabled. Required for `Value::Secret` auto-encrypt/decrypt
-    /// because the AES key lives in the vault KV under the
-    /// `red.secret.aes_key` entry.
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
-    /// Lock-free flag indicating whether `auth_store` is `Some(...)` so
-    /// `--no-auth` hot paths skip `auth_store.read()` completely (`M-14`).
     auth_store_present: std::sync::atomic::AtomicBool,
-    /// Optional OAuth/OIDC JWT validator. Wired by server boot when
-    /// the operator configures issuer + JWKS via env / CLI. HTTP and
-    /// wire transports read this on every bearer-token request and,
-    /// when the token decodes as a JWT, validate it against the
-    /// configured issuer + audience + signature before falling back to
-    /// the local AuthStore lookup.
     oauth_validator: parking_lot::RwLock<Option<Arc<crate::auth::oauth::OAuthValidator>>>,
-    /// Browser credential layer — the hybrid-token authority (issue
-    /// #936, PRD #930). When wired (an operator opts the browser
-    /// endpoint in), the RedWire WS handshake accepts the short-lived
-    /// access JWT it mints, and the `/auth/browser/*` HTTP endpoints
-    /// issue/rotate the access+refresh pair. `None` leaves the browser
-    /// flow inert — default-deny, matching the WS endpoint itself.
     #[cfg(not(target_family = "wasm"))]
     browser_token_authority:
         parking_lot::RwLock<Option<Arc<crate::auth::browser_token::BrowserTokenAuthority>>>,
-    /// View registry (Phase 2.1 PG parity).
-    ///
-    /// Holds the parsed `SELECT` body for every view created via
-    /// `CREATE [MATERIALIZED] VIEW`. Queries that reference a view name
-    /// substitute the stored `QueryExpr` at execution time. Materialized
-    /// views additionally back onto the shared `MaterializedViewCache`
-    /// (see `RuntimeInner::materialized_views`).
-    ///
-    /// This is in-memory only in Phase 2.1 — view definitions do not
-    /// survive a restart. Persistence is a Phase 3 follow-up.
     views: lock_order::SharedViews,
     materialized_views: parking_lot::RwLock<crate::storage::cache::result::MaterializedViewCache>,
-    /// Views whose collection may have the contract of a table by mistake, and
-    /// whose rows nobody has looked at yet.
     altered_views: parking_lot::Mutex<HashSet<String>>,
-    /// Per-collection retention sweeper state (issue #584 slice 12).
-    /// Tracks `last_sweep_at_ms`, row/segment retirement totals, and
-    /// the latest pending-rows estimate that feeds `red.retention`.
-    /// In-memory only; resets across restart.
     pub(crate) retention_sweeper:
         parking_lot::RwLock<crate::runtime::retention_sweeper::RetentionSweeperState>,
-    /// Per-connection transaction contexts, local tenant overrides, and the
-    /// shared MVCC snapshot manager behind the Transaction State interface.
     transaction_state: crate::runtime::transaction_state::TransactionState,
-    /// Intent-lock hierarchy (IS/IX/S/X) used to break the implicit
-    /// global-write serialisation in write paths. Populated at boot
-    /// with `concurrency.locking.deadlock_timeout_ms` from the matrix
-    /// and wired through DML/DDL dispatch in later P1 tasks.
-    /// Dormant until P1.T3 flips the read path to `(Global,IS) →
-    /// (Collection,IS)` and P1.T4/T5 pick up writes/DDL.
     lock_manager: Arc<crate::runtime::lock_manager::LockManager>,
-    /// Perf-parity env-var overrides (`REDDB_<UP_DOTTED_KEY>`).
-    /// Populated once at boot, read by every config getter; takes
-    /// precedence over the persisted red.config value so operators
-    /// can hot-fix a bad config by restarting with a different env
-    /// var set. Keys are restricted to those declared in the matrix.
     env_config_overrides: HashMap<String, String>,
-    /// Row-level security policies (Phase 2.5 PG parity).
-    ///
-    /// Keyed by `(table_name, policy_name)`; the set of tables with RLS
-    /// enforcement toggled on lives in `rls_enabled_tables`. Filter
-    /// enforcement hooks into the read path via `collect_rls_filters()`
-    /// — see `runtime::impl_core`.
     rls_policies:
         parking_lot::RwLock<HashMap<(String, String), Arc<reddb_rql::ast::CreatePolicyQuery>>>,
     rls_enabled_tables: parking_lot::RwLock<HashSet<String>>,
-    /// Lock-free count of `rls_enabled_tables` so hot read/write paths skip
-    /// `rls_enabled_tables.read()` completely when no table uses RLS (`M-14`).
     rls_enabled_count: std::sync::atomic::AtomicUsize,
-    /// Set when a policy with a subquery is loaded, and never cleared. While it
-    /// is unset, no path looks for subqueries in policies.
     rls_subquery_policies: std::sync::atomic::AtomicBool,
-    // A dropped or not-yet-restored application policy must not grant tenant-wide access.
     rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
-    /// Dynamic PII column masking registry (`MASKED WITH`), keyed by canonical table name.
     masked_tables:
         parking_lot::RwLock<HashMap<String, Arc<crate::runtime::masking::TableMaskingPlan>>>,
-    /// Lock-free count of `masked_tables` so unmasked runtimes pay 1 relaxed atomic load (~0.5ns).
     masked_tables_count: std::sync::atomic::AtomicUsize,
-    /// Foreign Data Wrapper registry (Phase 3.2 PG parity).
-    ///
-    /// Maps server names → wrapper instances and foreign-table names →
-    /// definitions. Queries referencing a registered foreign table are
-    /// re-routed to `ForeignTableRegistry::scan` by the read-path
-    /// rewriter; reads against unknown names fall through to the native
-    /// collection lookup.
     foreign_tables: Arc<crate::storage::fdw::ForeignTableRegistry>,
-    /// Per-connection list of tuples marked for deletion by the current
-    /// transaction (Phase 2.3.2b MVCC tombstones + 2.3.2e savepoints).
-    /// Each entry is `(collection, entity_id, stamper_xid, previous_xmax,
-    /// branch_epoch, replaced)` — the xid that stamped xmax on the tuple plus
-    /// the value it replaced. For a plain transaction the
-    /// stamper equals `ctx.xid`; with savepoints the stamper equals
-    /// the innermost open sub-xid so ROLLBACK TO SAVEPOINT can revive
-    /// only the matching subset. COMMIT drains the whole conn list
-    /// and keeps the committed tombstones; ROLLBACK (whole-tx) revives them all;
-    /// ROLLBACK TO SAVEPOINT revives those with `stamper_xid >=
-    /// savepoint_xid`. Autocommit DELETE bypasses this map.
     pending_tombstones: parking_lot::RwLock<
         HashMap<
             u64,
@@ -1576,11 +1512,6 @@ struct RuntimeInner {
             )>,
         >,
     >,
-    /// Per-connection table-row UPDATE versions created by an open
-    /// transaction. Each entry is `(collection, old_entity_id,
-    /// new_entity_id, stamper_xid, previous_xmax, replaced)`. COMMIT keeps both physical
-    /// versions and drops the pending marker; ROLLBACK revives the old
-    /// version and removes the new uncommitted version.
     pending_versioned_updates: parking_lot::RwLock<
         HashMap<
             u64,
@@ -1594,19 +1525,11 @@ struct RuntimeInner {
             )>,
         >,
     >,
-    /// Per-connection push idempotency keys written by an open transaction.
-    /// COMMIT checks each of them for first-committer-wins conflicts; ROLLBACK
-    /// removes the uncommitted metadata row so later producer retries enqueue
-    /// normally.
     pending_queue_dedup: parking_lot::RwLock<HashMap<u64, Vec<mvcc_lifecycle::PushedKey>>>,
-    /// Per-connection changes to queue deliveries, each with its transaction
-    /// or savepoint. ROLLBACK undoes them, the newest first.
     pending_queue_changes:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, queue_transactions::QueueChange)>>>,
     pending_kv_watch_events:
         parking_lot::RwLock<HashMap<u64, Vec<(u64, crate::replication::cdc::KvWatchEvent)>>>,
-    /// Per-connection keys written by an open transaction, as `(xid,
-    /// collection, key)`. COMMIT looks for rows that others stored for them.
     pending_kv_keys: parking_lot::RwLock<HashMap<u64, Vec<(u64, String, String)>>>,
     pending_vault_writes: parking_lot::RwLock<HashMap<u64, Vec<impl_kv::PendingVaultWrite>>>,
     pending_store_wal_actions: parking_lot::RwLock<
@@ -1616,244 +1539,86 @@ struct RuntimeInner {
         parking_lot::Mutex<HashMap<u64, transactional_replication::PendingLogicalChanges>>,
     pending_changes: parking_lot::Mutex<HashMap<u64, transaction_changes::PendingChanges>>,
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
-    /// Gives out the positions of records and logs them in that order.
     logical_publication: parking_lot::ReentrantMutex<()>,
-    /// Held while logged records go into the log for the replicas, after the
-    /// two locks above if a thread needs them too. A writer that only logs its
-    /// rows holds `vault_publication_lock` and must not wait for this one.
     logical_sending: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
-    /// Rows of running statements that are logged and get their change event
-    /// afterwards. See `cdc_lsn_to_keep`.
     changes_to_announce: std::sync::atomic::AtomicU64,
     pending_outbox_cv: parking_lot::Condvar,
     outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
-    /// Transaction-scoped table UPDATE CLAIM ownership.
-    ///
-    /// Keyed by `(collection, logical_row_id)` and valued by connection id.
-    /// Only claim selection consults this map: ordinary DML still follows
-    /// MVCC first-committer-wins instead of waiting on claim locks.
     pending_claim_locks: parking_lot::RwLock<HashMap<(String, EntityId), u64>>,
-    /// Table-scoped tenancy registry (Phase 2.5.4).
-    ///
-    /// Maps `table_name → tenant_column`. DML auto-fill looks here to
-    /// inject `CURRENT_TENANT()` on INSERTs that omit the column, and
-    /// DDL keeps the in-memory registry in sync with the
-    /// `tenant_tables.*` keys in red.config. Read-side enforcement
-    /// piggy-backs on the existing RLS infrastructure: every entry
-    /// installs an implicit `col = CURRENT_TENANT()` policy.
     tenant_tables: parking_lot::RwLock<HashMap<String, String>>,
-    /// Monotonic epoch bumped on every DDL / schema-mutating operation
-    /// that calls `invalidate_plan_cache`. Prepared statements capture
-    /// this at PREPARE and re-check at EXECUTE — a mismatch means the
-    /// cached shape may reference dropped or renamed columns and the
-    /// client must re-PREPARE.
     ddl_epoch: std::sync::atomic::AtomicU64,
-    /// Public-mutation gate (PLAN.md W1).
-    ///
-    /// Built once at construction from the immutable subset of
-    /// `RedDBOptions` (read_only flag + replication role). Every public
-    /// mutation surface — SQL DML/DDL, gRPC mutating RPCs, HTTP/native
-    /// wire mutations, admin maintenance endpoints, serverless
-    /// lifecycle — consults `write_gate.check(WriteKind::*)` before
-    /// dispatching to storage. The replica internal apply path
-    /// (`LogicalChangeApplier`) reaches into the store directly and
-    /// bypasses the gate by construction.
     write_gate: Arc<crate::runtime::write_gate::WriteGate>,
     commit_settings: crate::replication::commit_policy::CommitSettings,
-    /// Process lifecycle state machine (PLAN.md Phase 1 — Lifecycle
-    /// Contract). Drives `/health/live`, `/health/ready`,
-    /// `/health/startup`, and `POST /admin/shutdown` so any
-    /// orchestrator (K8s preStop, Fly autostop, ECS task drain,
-    /// systemd) can coordinate without losing data.
     lifecycle: crate::runtime::lifecycle::Lifecycle,
-    /// Operator-imposed resource limits (PLAN.md Phase 4.1).
-    /// Read once at boot from `RED_MAX_*` env vars; consulted by
-    /// observability and (in follow-up commits) the per-write
-    /// enforcement points.
     resource_limits: crate::runtime::resource_limits::ResourceLimits,
     query_budget_slots: AtomicU64,
-    /// Append-only audit log for admin mutations (PLAN.md Phase
-    /// 6.5). Lives next to the primary `.rdb` file so backup +
-    /// restore flows ship it alongside the data.
     audit_log: Arc<crate::runtime::audit_log::AuditLogger>,
-    /// Durable control-plane evidence ledger. Producer slices emit
-    /// through this sink and decide fail-open/fail-closed using
-    /// `control_event_config`.
     control_event_ledger:
         parking_lot::RwLock<Arc<dyn crate::runtime::control_events::ControlEventLedger>>,
     runtime_ledger: Arc<crate::runtime::control_events::RuntimeLedger>,
     control_event_config: crate::runtime::control_events::ControlEventConfig,
-    /// Data-plane query audit stream. Kept separate from the Control
-    /// Event Ledger so scoped query metadata cannot be confused with
-    /// governance evidence.
     query_audit: Arc<crate::runtime::query_audit::QueryAuditStream>,
-    /// Serverless writer-lease state machine. `None` when the operator
-    /// did not opt into lease fencing (`RED_LEASE_REQUIRED` unset/false).
-    /// When set, owns the {acquire/refresh/release/lost} transitions and
-    /// is the single place that mutates `write_gate.set_lease_state` and
-    /// records lease/* audit entries — keeping those two side-effects
-    /// from drifting.
     lease_lifecycle: std::sync::OnceLock<Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>>,
-    /// Serverless generation + WAL archive. Set only for lease-fenced paged
-    /// stores that publish physical generations.
     serverless_wal_archive:
         std::sync::OnceLock<Arc<crate::runtime::serverless_wal_archive::ServerlessWalArchive>>,
-    /// PLAN.md Phase 11.5 — counters bumped by the replica apply
-    /// loop on `Gap` / `Divergence` / `Apply` errors so /metrics
-    /// surfaces them as `reddb_replica_apply_errors_total{kind}`.
     replica_apply_metrics: Arc<crate::replication::logical::ReplicaApplyMetrics>,
     replica_relay_materialization: parking_lot::ReentrantMutex<()>,
     routing_primary_endpoints: parking_lot::RwLock<reddb_wire::routing::RoutingEndpoints>,
     #[cfg(not(target_family = "wasm"))]
     volume_observations: parking_lot::Mutex<impl_volume_topology::Observations>,
-    /// Issue #1243 (PRD #1237 Phase B) — primary↔replica reconnect counter
-    /// bumped by the replica loop's health-persist chokepoint when the link
-    /// drops and restores. Surfaced as `reddb_replication_reconnects_total`
-    /// and in the red-ui replica status read model.
     replica_link_metrics: Arc<crate::replication::reconnect::ReplicaLinkMetrics>,
-    /// Targeted event-driven causal replay watermark & LSN waiter registry
-    /// (PostgreSQL 19 `WAIT FOR LSN` design): uses a lock-free `min_waited_lsn`
-    /// fast path on publish and a binary min-heap for O(log W) targeted wakeups
-    /// without thundering-herd `notify_all` or 5ms polling.
     replica_watermark_signal: Arc<crate::replication::lsn_wait::LsnWaitRegistry>,
     replication_state: impl_failover::RuntimeReplicationState,
-    /// PLAN.md Phase 4.4 — per-caller QPS quotas. Disabled (no-op)
-    /// when `RED_MAX_QPS_PER_CALLER` is unset.
     quota_bucket: crate::runtime::quota_bucket::QuotaBucket,
-    /// Issue #120 — token → schema entity reverse index, kept current
-    /// incrementally on DDL events. Consumed by AskPipeline (issue
-    /// #121) Stage 2 to narrow vector-search candidates before any
-    /// embedding compute. Mutated only from DDL execution paths.
     schema_vocabulary: parking_lot::RwLock<crate::runtime::schema_vocabulary::SchemaVocabulary>,
     description_enrichment: parking_lot::Mutex<collection_description_enrichment::QueueState>,
-    /// Issue #205 — dedicated slow-query sink (`red-slow.log`).
-    /// Built once at runtime startup; below-threshold calls pay only a
-    /// single relaxed atomic load. Threshold + sample-pct come from
-    /// `runtime.slow_query.threshold_ms` / `.sample_pct` (config matrix)
-    /// at construction; live tuning via the config tree is a follow-up.
     slow_query_logger: Arc<crate::telemetry::slow_query_logger::SlowQueryLogger>,
-    /// Issue #1238 — operational telemetry substrate for slow-query events
-    /// (ADR 0060, §2). Bounded ring buffer that the slow-query logger dual-
-    /// writes into alongside `red-slow.log`. Exposed to read-model consumers
-    /// via `slow_query_store()`.
     slow_query_store: Arc<crate::telemetry::slow_query_store::SlowQueryStore>,
-    /// Process-local normal-KV operation counters. These are intentionally
-    /// runtime-local; persistent accounting belongs in catalog stats.
     kv_stats: KvStatsCounters,
     metrics_ingest_stats: MetricsIngestCounters,
     last_rollups: parking_lot::Mutex<Option<metrics_sums::LastRollups>>,
     reconciled_rollups:
         parking_lot::Mutex<std::collections::HashMap<String, metrics_sums::Reconciled>>,
     metrics_tenant_activity_stats: MetricsTenantActivityCounters,
-    /// Issue #1457 — Concurrent claim counters rendered onto `/metrics`.
-    /// Process-local; counters reset on restart by design.
     claim_telemetry: std::sync::Arc<claim_telemetry::ClaimTelemetryCounters>,
-    /// Slice 10 of issue #527 — Prometheus counters for the queue
-    /// lifecycle (delivered/acked/nacked) rendered onto `/metrics`.
-    /// Process-local; counters reset on restart by design.
     queue_telemetry: std::sync::Arc<queue_telemetry::QueueTelemetryCounters>,
-    /// Issue #1241 — query latency histogram substrate (per-`kind`
-    /// `reddb_query_duration_seconds`). Process-local measurement + read
-    /// model that `/metrics`, `/cluster/status`, and the red-ui percentile
-    /// panels all consume; counters reset on restart by design.
     query_latency_telemetry: std::sync::Arc<query_latency_telemetry::QueryLatencyTelemetry>,
-    /// Issue #1244 — node CPU/RAM occupancy sampler (ADR 0060 §2 "node
-    /// samples"). Process-local measurement + current-snapshot read model
-    /// `/cluster/status` consumes; sampled on-demand from the status
-    /// handler. See `occupancy_sampler` for the overhead/interval contract.
     occupancy_sampler: std::sync::Arc<occupancy_sampler::OccupancySampler>,
-    /// Issue #1245 — per-node load telemetry (active query gauge +
-    /// connect/disconnect churn counters). Three atomics; no per-client
-    /// labels; feeds `/metrics`, `/cluster/status`, and the red-ui load
-    /// panels (ADR 0060 §2 "node samples" data class).
     node_load_telemetry: std::sync::Arc<node_load_telemetry::NodeLoadTelemetry>,
-    /// Issue #742 — consumer presence (heartbeat / lease / lifecycle
-    /// state per (queue, group, consumer)). Process-local in this
-    /// slice; durability across restart lands in the follow-up that
-    /// mirrors the registry into `red.queue.meta` rows. Independent
-    /// of pending-delivery state by design — see
-    /// `storage::queue::presence` for the contract.
     queue_presence: std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry>,
-    /// Issue #743 — vector + TurboQuant introspection registry. Red UI
-    /// vector toolbars (and `red.*` vector virtual tables) read
-    /// per-collection metadata + artifact state from here so they
-    /// never have to reach into `engine::vector_store` or
-    /// `engine::turboquant::*` internals. Engine publish points (build
-    /// start / finish, fallback toggle, drop) call into this in
-    /// follow-up slices of PRD #735; the public Rust surface lives on
-    /// the runtime and does not change when those land.
     vector_introspection:
         std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry>,
-    /// Slice C of PRD #718 — local wait registry for `QUEUE READ … WAIT`.
-    /// Producer commits notify; readers park here until wake-or-timeout
-    /// or until `cancel_all` is invoked at shutdown.
     queue_wait_registry: std::sync::Arc<queue_wait_registry::QueueWaitRegistry>,
-    /// ADR 0090 — durable stream coordinator (per-partition offset allocators,
-    /// `read_committed` LSO visibility fences, consumer group partition leases,
-    /// live tailing wait registry, and Prometheus telemetry).
     stream_coordinator: std::sync::Arc<stream_coordinator::StreamCoordinator>,
-    /// Per-queue lock-striped hot in-memory index (positions, config, groups,
-    /// ready FIFO order, and pending lease metadata).
     queue_hot_index: std::sync::Arc<queue_hot_index::QueueHotIndex>,
-    /// Per-connection list of `(scope, queue)` pairs that should be
-    /// notified through `queue_wait_registry` on COMMIT (slice C of
-    /// PRD #718). Push paths buffer here while inside a txn; the
-    /// COMMIT path drains and notifies. ROLLBACK discards — by design
-    /// rolled-back enqueues do not deliver and do not wake waiters.
     pending_queue_wakes: parking_lot::RwLock<HashMap<u64, Vec<(String, String)>>>,
-    /// Process-local normal-KV tag index used by `INVALIDATE TAGS`.
     kv_tag_index: KvTagIndex,
-    /// Issue #524 — in-memory chain-tip cache per collection. Populated lazily
-    /// by the first INSERT or `GET /chain-tip` call after restart and updated
-    /// atomically with each chain INSERT. Backed by a single mutex so a chain
-    /// INSERT serialises against concurrent submitters — the loser observes
-    /// the advanced tip and surfaces `BlockchainConflict` to its caller.
     chain_tip_cache:
         parking_lot::Mutex<HashMap<String, crate::runtime::blockchain_kind::ChainTipFull>>,
-    /// Issue #525 — in-memory mirror of the persisted `integrity` flag per
-    /// chain collection.  `true` means INSERTs must be rejected with
-    /// `ChainIntegrityBroken`.  Loaded lazily from `red.config` on first
-    /// access so the flag survives restart.
     chain_integrity_broken: parking_lot::Mutex<HashMap<String, bool>>,
-    /// Issue #765 / S6 — in-memory cache of input-stream integrity tombstone
-    /// RID ranges. Loaded lazily from `red.config` on first read so the set
-    /// survives restart (the durable list lives under
-    /// `stream.integrity.tombstones`). `integrity_tombstones_state` is the
-    /// hot-path gate: `0` = unloaded, `1` = loaded-empty (reads skip
-    /// filtering after a single relaxed load), `2` = loaded-with-tombstones.
     integrity_tombstones:
         parking_lot::Mutex<Vec<crate::runtime::integrity_tombstone::TombstoneRange>>,
     integrity_tombstones_state: std::sync::atomic::AtomicU8,
-    /// Fast-path atomic gate (`false` in standalone / primary-replica) so
-    /// non-clustered queries skip the cluster-coordinator read lock entirely.
     #[cfg(not(target_family = "wasm"))]
     has_cluster_coordinator: std::sync::atomic::AtomicBool,
-    /// Optional live multi-writer sharded cluster coordinator (Phase C).
     #[cfg(not(target_family = "wasm"))]
     cluster_coordinator:
         parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
-    /// Per-instance deterministic simulation hook for fast point lookups
-    /// (`M-18` Slice 2, `#[cfg(test)]` only — zero production overhead, zero
-    /// process-global state).
     #[cfg(all(test, not(target_family = "wasm")))]
     fast_lookup_sim_hook: parking_lot::Mutex<
         Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
     >,
-    /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
     _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
 
 #[derive(Clone)]
 pub struct RedDBRuntime {
-    // Field order matters: drain workers before dropping the foreground inner.
-    // Temporary handles used by workers do not own their own shutdown guard.
     background_tasks: Option<Arc<background_tasks::RuntimeBackgroundTasks>>,
     inner: Arc<RuntimeInner>,
 }
 
-/// Storage replay can reach the owning runtime without keeping it alive.
 #[derive(Clone)]
 pub(crate) struct WeakRuntime(std::sync::Weak<RuntimeInner>);
 
@@ -1871,27 +1636,21 @@ impl WeakRuntime {
 }
 
 impl RedDBRuntime {
-    /// Returns `true` when row-level security is currently active for `table`.
     pub(crate) fn has_rls_enabled(&self, table: &str) -> bool {
         let enabled = self.inner.rls_enabled_tables.read();
         !enabled.is_empty() && enabled.contains(table)
     }
 
-    /// Stop the periodic workers, for a test outside this module that takes
-    /// its checkpoints itself.
     #[cfg(test)]
     pub(crate) fn stop_background_tasks_for_test(&mut self) {
         drop(self.background_tasks.take());
     }
 
-    /// Run one MVCC history-reclaim burst, for a test outside `runtime`.
     #[cfg(test)]
     pub(crate) fn try_reclaim_history_burst_for_test(&self) -> usize {
         self.try_reclaim_history_burst()
     }
 
-    /// Install or clear a per-instance deterministic simulation hook for
-    /// `execute_fast_point_lookup_plan` (`M-18` Slice 2).
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn install_fast_lookup_sim_hook(
         &self,
@@ -1900,8 +1659,6 @@ impl RedDBRuntime {
         *self.inner.fast_lookup_sim_hook.lock() = hook;
     }
 
-    /// Arrive at a lock-free fast-lookup cut-point if a per-instance hook is
-    /// installed. Drops the hook mutex BEFORE waiting on the controller channel.
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn fast_lookup_sim_arrive(
         &self,
@@ -1916,7 +1673,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Checkpoints this runtime completed, for a test outside this module.
     #[cfg(test)]
     pub(crate) fn checkpoints_completed_for_test(&self) -> u64 {
         self.inner
@@ -1931,8 +1687,6 @@ impl RedDBRuntime {
         self.inner.execution_admission.read().clone()
     }
 
-    /// Shared execution watchdog: HTTP and RedWire tickets land on the same
-    /// aggregate so one transport's wedged workers count for all.
     pub(crate) fn execution_watchdog(
         &self,
     ) -> &crate::runtime::execution_watchdog::ExecutionWatchdog {
@@ -1974,9 +1728,6 @@ impl RedDBRuntime {
             admission.attach_dashboard_dedupe(dedupe_coord);
             *slot = admission.clone();
         }
-        // If no live reserve policy was active on the previous gate (e.g., runtime boot
-        // had a narrower auto-tuned active_max before server limits widened it), re-apply
-        // any persisted `red.config` reserve policy against the new active_max.
         if !admission.analytics_reserve_policy().is_enabled() {
             self.apply_execution_admission_reserve_config();
         }
@@ -2020,14 +1771,11 @@ impl RedDBRuntime {
         self.execution_admission().set_gate_disabled(disabled);
     }
 
-    /// Attach a live sharded cluster coordinator to this runtime (Phase C).
     #[cfg(not(target_family = "wasm"))]
     pub fn attach_cluster_coordinator(
         &self,
         coordinator: Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>,
     ) {
-        // Resolve the current coordinator after any detach/reattach. The store
-        // must not keep the runtime alive through its checkpoint hook.
         let weak = Arc::downgrade(&self.inner);
         let _ = self
             .db()
@@ -2043,9 +1791,6 @@ impl RedDBRuntime {
             .store(true, AtomicOrdering::Release);
     }
 
-    /// Detach the live sharded cluster coordinator on shutdown, breaking the
-    /// `RedDBRuntime <-> LiveClusterCoordinator` reference cycle so file locks
-    /// and storage handles release cleanly.
     #[cfg(not(target_family = "wasm"))]
     pub fn detach_cluster_coordinator(&self) {
         self.inner
@@ -2054,8 +1799,6 @@ impl RedDBRuntime {
         *self.inner.cluster_coordinator.write() = None;
     }
 
-    /// Return the attached live sharded cluster coordinator, if running in
-    /// multi-writer cluster mode.
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub fn cluster_coordinator(
@@ -2070,9 +1813,6 @@ impl RedDBRuntime {
         }
         self.inner.cluster_coordinator.read().clone()
     }
-
-    /// Return whether a live sharded cluster coordinator is attached without
-    /// pulling in cluster transport types on WASM targets.
     #[inline]
     pub(crate) fn has_cluster_coordinator(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
@@ -2151,9 +1891,6 @@ impl RedDBRuntime {
 
 fn has_causal_historical_source(query: &str) -> bool {
     use reddb_rql::lexer::{Lexer, Spanned, Token};
-
-    // Skip tokenizing simple SELECTs twice. Check the tokens for nested AS OF
-    // clauses and for clauses split with whitespace or SQL comments.
     if !query
         .as_bytes()
         .windows(2)
@@ -2448,8 +2185,6 @@ pub mod locking;
 pub(crate) mod masking;
 mod masking_writes;
 pub(crate) mod materialization_limit;
-/// Samples every governed pool's live usage into the shared accounting
-/// (ADR 0073 §2).
 pub mod memory_accounting;
 pub(crate) mod memory_admission;
 pub(crate) mod memory_buffers;
@@ -2583,8 +2318,6 @@ use self::query_exec::*;
 use self::record_search::*;
 pub use self::statement_frame::EffectiveScope;
 
-/// Page hit counters include all threads and all databases in the process.
-/// Run the named test alone so its workers still share the same counters.
 #[cfg(test)]
 fn ran_page_counter_test_in_child() -> bool {
     const CHILD: &str = "REDDB_PAGE_COUNTER_TEST";
@@ -2602,7 +2335,6 @@ fn ran_page_counter_test_in_child() -> bool {
         .expect("run page counter test");
     let stdout = String::from_utf8_lossy(&child.stdout);
     let stderr = String::from_utf8_lossy(&child.stderr);
-    // An unmatched libtest filter also exits successfully.
     assert!(
         child.status.success() && stdout.contains("test result: ok. 1 passed;"),
         "{name} exited with {}\n{stdout}{stderr}",
@@ -2612,11 +2344,6 @@ fn ran_page_counter_test_in_child() -> bool {
     true
 }
 
-/// Re-exports for transports + tests that need per-connection
-/// isolation, tenant / auth thread-locals, and MVCC snapshot
-/// utilities. Mirrors what PG-wire / gRPC / HTTP middleware already
-/// call, and is enough to emulate independent connections in
-/// integration tests.
 pub mod mvcc {
     pub use super::impl_core::{
         capture_current_snapshot, clear_current_auth_identity, clear_current_connection_id,
@@ -2628,7 +2355,6 @@ pub mod mvcc {
     };
 }
 
-/// Public helpers re-exported for use by the presentation layer.
 pub mod record_search_helpers {
     use crate::storage::query::UnifiedRecord;
     use crate::storage::UnifiedEntity;
@@ -2640,11 +2366,109 @@ pub mod record_search_helpers {
         super::record_search::runtime_entity_type_and_capabilities(entity)
     }
 
-    /// Materialise any entity kind (TableRow, Node, Edge, Vector,
-    /// TimeSeriesPoint, QueueMessage) into a `UnifiedRecord` whose
-    /// `values` carry the native fields. Used by the RLS evaluator
-    /// when a non-table collection matches a `CompareExpr` policy.
     pub fn any_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRecord> {
         super::record_search::runtime_any_record_from_entity(entity)
+    }
+}
+
+#[cfg(test)]
+mod query_envelope_metadata_tests {
+    use super::*;
+    use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
+    use crate::cluster::scatter_partial::{build_scatter_report, RegionFreshnessStatus};
+    use std::collections::BTreeMap;
+
+    fn sample_touch(range_id: u64, owner: &str) -> RangeTouch {
+        RangeTouch {
+            collection: "orders".to_string(),
+            logical_partition_id: Some("eu:0".to_string()),
+            range_id,
+            owner_id: owner.to_string(),
+            ownership_epoch: 3,
+            kind: RangeTouchKind::PrunedScan,
+        }
+    }
+
+    #[test]
+    fn scope_propagates_options_merges_traces_and_restores_nested_and_unwind_state() {
+        assert!(current_query_request_options().is_none());
+        let mut stray = QueryRangeTrace::new();
+        stray.record(sample_touch(99, "eu-9"));
+        record_query_range_trace(stray);
+
+        let outer_opts = QueryRequestOptions {
+            operation_id: Some("op-outer".to_string()),
+            operation_created_at_ms: Some(1_700_000_000_000),
+            allow_partial_regions: true,
+            range_trace: true,
+            min_bookmark: Some("rbm2:outer".to_string()),
+            bookmark_wait_timeout_ms: Some(5_000),
+            causal_fallback: Some("wait_then_forward".to_string()),
+        };
+        let outer_scope = QueryExecutionMetadataScope::enter(outer_opts.clone());
+        assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
+
+        let mut trace_a = QueryRangeTrace::new();
+        trace_a.record(sample_touch(10, "eu-1"));
+        record_query_range_trace(trace_a);
+        let inner_opts = QueryRequestOptions {
+            operation_id: Some("op-inner".to_string()),
+            ..QueryRequestOptions::default()
+        };
+        let inner_scope = QueryExecutionMetadataScope::enter(inner_opts.clone());
+        assert_eq!(current_query_request_options(), Some(inner_opts));
+        let mut inner_trace = QueryRangeTrace::new();
+        inner_trace.record(sample_touch(20, "us-1"));
+        record_query_range_trace(inner_trace);
+        let inner_meta = inner_scope.finish();
+        assert_eq!(
+            inner_meta
+                .range_trace
+                .as_ref()
+                .map(QueryRangeTrace::touched_range_ids),
+            Some(vec![20])
+        );
+        assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _panic_scope = QueryExecutionMetadataScope::enter(QueryRequestOptions {
+                operation_id: Some("op-panic".to_string()),
+                ..QueryRequestOptions::default()
+            });
+            assert_eq!(
+                current_query_request_options().and_then(|o| o.operation_id),
+                Some("op-panic".to_string())
+            );
+            panic!("simulated panic during query execution");
+        }));
+        assert!(unwind_result.is_err());
+        assert_eq!(current_query_request_options(), Some(outer_opts));
+        let mut trace_b = QueryRangeTrace::new();
+        trace_b.record(sample_touch(12, "eu-2"));
+        record_query_range_trace(trace_b);
+
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            "eu-west".to_string(),
+            RegionFreshnessStatus::Present {
+                applied_lsn: 42,
+                lag_ms: 3,
+                max_event_ts_ns: Some(1_700_000_000_000_000_000),
+            },
+        );
+        let report =
+            build_scatter_report(false, 7, regions, Vec::new()).expect("complete scatter report");
+        record_query_freshness(report.clone());
+
+        let outer_meta = outer_scope.finish();
+        assert!(current_query_request_options().is_none());
+        assert!(!outer_meta.is_empty());
+        assert_eq!(
+            outer_meta
+                .range_trace
+                .as_ref()
+                .map(QueryRangeTrace::touched_range_ids),
+            Some(vec![10, 12])
+        );
+        assert_eq!(outer_meta.freshness, Some(report));
     }
 }

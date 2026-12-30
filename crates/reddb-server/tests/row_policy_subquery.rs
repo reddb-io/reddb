@@ -1,5 +1,3 @@
-//! Row policies whose condition reads another table. Every statement must see
-//! the rows that a SELECT with the same condition would return.
 use reddb_server::application::EntityUseCases;
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
@@ -10,7 +8,7 @@ use reddb_types::Value;
 const BLOCKED: &str = "id NOT IN (SELECT b_id FROM block)";
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         &[
@@ -30,7 +28,6 @@ fn root(runtime: &RedDBRuntime, statements: &[&str]) {
     }
 }
 
-/// `items` protected by one policy for every action.
 fn protected(using: &str) -> RedDBRuntime {
     runtime(&[
         &format!("CREATE POLICY p ON items USING ({using})"),
@@ -69,7 +66,6 @@ fn integers(result: RedDBResult<RuntimeQueryResult>, column: &str) -> Vec<i64> {
     values
 }
 
-/// Every stored row, read with the policies off.
 fn stored(runtime: &RedDBRuntime, table: &str, condition: &str, column: &str) -> Vec<i64> {
     root(
         runtime,
@@ -111,7 +107,6 @@ fn select_update_and_delete_follow_a_policy_with_a_subquery() {
             visible,
             "UPDATE: {using}"
         );
-        // The caller's own condition cannot widen the policy.
         as_clerk(
             &runtime,
             "UPDATE items SET val = 2 WHERE id IN (SELECT id FROM items) OR id > 0",
@@ -430,7 +425,6 @@ fn a_list_without_values_protects_every_row() {
     for sql in ["UPDATE items SET val = 1", "DELETE FROM items"] {
         assert_eq!(as_clerk(&runtime, sql).expect(sql).affected_rows, 0);
     }
-    // Only the row without a value is left.
     root(&runtime, &["DELETE FROM block WHERE b_id > 0"]);
     let misspelled = protected("id NOT IN (SELECT b_idd FROM block)");
     let documents = self::runtime(&[
@@ -593,7 +587,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
     }
     acting("outsider", || {
         assert!(search(Some(vec!["people".to_string()])).is_err());
-        // A policy that fails on one table does not stop a wider search.
         let found = search(None).expect("search every collection");
         assert_eq!(found.matches.len(), 1);
         assert_eq!(found.matches[0].entity.kind.collection(), "plain");
@@ -604,8 +597,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
     assert_eq!(stored(&runtime, "items", "val = 1", "id"), [2, 4]);
 }
 
-/// A graph stores an added column under its name, not by position. A
-/// policy reads its value, also for `IS NULL`.
 #[test]
 fn a_policy_on_an_added_graph_column_shows_only_its_nodes() {
     for (using, visible) in [

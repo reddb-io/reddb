@@ -249,7 +249,6 @@ pub(super) fn plan(
                     continue;
                 }
                 let mut fields: BTreeMap<_, _> = final_fields[index].iter().cloned().collect();
-                // All RHS expressions see the same row pre-image.
                 for (name, expression) in &update.assignment_exprs {
                     let value = context.evaluate(expression, original)?;
                     enforcer
@@ -284,7 +283,6 @@ pub(super) fn plan(
                     });
                 }
             }
-            // Deletion cannot introduce a uniqueness conflict.
             return Ok(actions);
         }
         QueryExpr::Insert(_) => unreachable!("INSERT returns through its bounded planner"),
@@ -382,8 +380,6 @@ fn check_insert_uniqueness(
     if rules.is_empty() {
         return Ok(());
     }
-
-    // Keep only incoming keys in memory. Each existing row is visited once.
     let incoming_keys: Vec<HashMap<Vec<String>, usize>> = rules
         .iter()
         .map(|rule| {
@@ -435,7 +431,6 @@ fn check_insert_uniqueness(
                 })?;
                 Some((*keys.get(&key)?, rule))
             })
-            // Preserve the original input-row order when more than one rule conflicts.
             .min_by_key(|(index, _)| *index);
         if let Some((_, rule)) = matching_rule {
             conflict = Some(contract_error(row_uniqueness_error(rule, table)));

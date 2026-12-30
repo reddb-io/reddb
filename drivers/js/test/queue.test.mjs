@@ -69,17 +69,14 @@ test('queue readWait builds QUEUE READ … WAIT SQL and returns payloads', async
     return { rows: [{ payload: 'x' }] }
   })
 
-  // Timeout returns empty list (same shape as an empty pop).
   assert.deepEqual(
     await queue.readWait('jobs', 'worker1', { waitMs: 0 }),
     [],
   )
-  // Available message returns payloads.
   assert.deepEqual(
     await queue.readWait('jobs', 'worker1', { waitMs: 30000 }),
     ['x'],
   )
-  // GROUP + COUNT both flow into the SQL.
   await queue.readWait('jobs', 'worker1', { waitMs: 5000, group: 'g', count: 4 })
 
   assert.deepEqual(calls.map((c) => c.params.sql), [

@@ -1,6 +1,3 @@
-//! In-memory access-path experiment for the earliest overlap in one visible room.
-//! Run with cargo test -j 1 --profile release-fast -p reddb-io-types
-//! --test cron_conflict_index -- --include-ignored --nocapture --test-threads=1.
 use reddb_types::cron::CronSchedule;
 use std::hint::black_box;
 use std::ops::Range;
@@ -8,7 +5,7 @@ use std::time::Instant;
 
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 1_440 * MINUTE;
-const SATURDAY: i64 = 1_795_824_000_000; // 2026-11-28 00:00 UTC
+const SATURDAY: i64 = 1_795_824_000_000;
 const HORIZON_END: i64 = SATURDAY + 7 * DAY;
 
 struct Rule {
@@ -23,7 +20,6 @@ struct Slot {
     id: usize,
 }
 
-// Input order breaks equal starts by rule ID, just like ORDER BY begins_at, id.
 fn increasing_ends(slots: &[Slot]) -> Vec<Slot> {
     let mut index = Vec::new();
     let mut latest = i64::MIN;
@@ -44,7 +40,6 @@ fn indexed_first(index: &[Slot], window: &Range<i64>) -> Option<Slot> {
         .filter(|slot| !window.is_empty() && slot.start < window.end)
 }
 
-// Model an ordered seek on start with a known maximum duration for this room.
 fn ordered_first(slots: &[Slot], longest: i64, window: &Range<i64>) -> Option<Slot> {
     if window.is_empty() {
         return None;
@@ -83,7 +78,6 @@ fn from_rules(rules: &[Rule], window: &Range<i64>) -> Option<Slot> {
 fn materialize(rules: &[Rule]) -> Vec<Slot> {
     let mut slots = Vec::new();
     for (id, rule) in rules.iter().enumerate() {
-        // Include starts before Saturday if their occupancy enters the horizon.
         let instants = rule
             .schedule
             .occurrences(SATURDAY - rule.duration + 1, HORIZON_END)
@@ -173,7 +167,6 @@ fn earliest_overlap_preserves_ties_boundaries_and_carry_in() {
         }
     }
     assert_eq!(indexed_first(&[], &(0..1)), None);
-    // Removing the first booking exposes a row the old summary had discarded.
     let remaining = &slots[1..];
     assert!(!index.contains(&remaining[0]));
     assert_eq!(
@@ -194,8 +187,6 @@ fn earliest_overlap_preserves_ties_boundaries_and_carry_in() {
     );
 }
 
-// Median of seven warm batch averages. Batch short index lookups to avoid
-// interpreting timer resolution as individual-query latency.
 fn ns_per_query(
     windows: &[Range<i64>],
     repeats: usize,
@@ -247,8 +238,6 @@ fn first_conflict_hot_room() {
             summary_times.sort_unstable();
             let mut occupied = Vec::new();
             let mut free = Vec::new();
-            // One 15-minute request in each hour of the week, on a fixed,
-            // non-chronological permutation so the lookup keys are repeatable.
             for i in 0..168 {
                 let hour = (i * 97) % 168;
                 let start = SATURDAY + (hour * 60 + (hour * 17) % 45) * MINUTE;
@@ -263,8 +252,6 @@ fn first_conflict_hot_room() {
                     free.push(window);
                 }
             }
-            // On a miss the start-ordered path inspects every interval in
-            // its lookback range. Count these payloads outside the timing.
             let examined: usize = free
                 .iter()
                 .map(|w| {

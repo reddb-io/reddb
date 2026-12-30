@@ -1,9 +1,3 @@
-//! Validated keyed reads shared by runtime and application ports.
-//!
-//! Callers choose their existing validation policy at construction. Only typed
-//! owned results leave this module; projection callbacks cannot be supplied by
-//! callers or re-enter storage while the segment read guard is held.
-
 use super::rls_injection::{entity_passes_rls_action, rls_is_enabled};
 use crate::catalog::CollectionModel;
 use crate::storage::transaction::snapshot::SnapshotRetentionGuard;
@@ -38,23 +32,19 @@ enum FastKeyedOutcome<T> {
     Live(T),
 }
 
-/// What the caller finds under a key.
 enum KeyLookup {
     Absent,
-    /// The key has rows, and the caller may see none of them.
     Hidden,
     Admitted(UnifiedEntity),
 }
 
 thread_local! {
-    /// The collections whose policies `KV()` is testing on this thread.
     static TESTING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 struct TestingPolicies;
 
 impl TestingPolicies {
-    /// A policy may call `KV()` itself, so stop when it reads its own rows.
     fn enter(collection: &str) -> RedDBResult<Self> {
         TESTING.with(|testing| {
             let mut testing = testing.borrow_mut();
@@ -141,8 +131,6 @@ impl<'a> KvReadResolver<'a> {
         self.visible(key, |entity| entity.id)
     }
 
-    /// Read a key as SELECT would: a row that the caller's row policies or
-    /// tenant hide does not exist for them.
     fn visible<T>(
         &self,
         key: &str,
@@ -160,8 +148,6 @@ impl<'a> KvReadResolver<'a> {
         })
     }
 
-    /// Find the row of `key` that the caller may SELECT. The policies must be
-    /// prepared. They are tested outside of the segment lock.
     fn lookup(&self, key: &str) -> RedDBResult<KeyLookup> {
         let newest = self.project(key, Clone::clone)?;
         let mut found = newest.is_some();
@@ -170,8 +156,6 @@ impl<'a> KvReadResolver<'a> {
                 return Ok(KeyLookup::Admitted(entity));
             }
         }
-        // A key can have more than one row. The newest one must not hide the
-        // caller's own.
         for entity in self.live_rows(key)? {
             found = true;
             if self.admits(PolicyAction::Select, &entity)? {
@@ -197,8 +181,6 @@ impl<'a> KvReadResolver<'a> {
         store.read_keyed(self.collection, key, manager.has_backing(), || {
             let (mut snapshot, _retention) =
                 read_snapshot(self.runtime, super::impl_core::capture_current_snapshot())?;
-            // As in `project_from_manager`, an autocommit command that waited
-            // for the key must see what the previous one stored.
             if self.runtime.current_xid().is_none()
                 && !self.runtime.inner.db.snapshot().is_replica_role()
                 && snapshot.branch.is_none()
@@ -211,8 +193,6 @@ impl<'a> KvReadResolver<'a> {
         })
     }
 
-    /// The rows of `key` that a write by the caller removes, newest first: all
-    /// that they see and may change. An older server could store a key twice.
     pub(super) fn rows_to_remove(
         &self,
         key: &str,
@@ -234,16 +214,10 @@ impl<'a> KvReadResolver<'a> {
         Ok(rows)
     }
 
-    /// Refuse a write to a key when the caller may see none of its rows or,
-    /// when `replaces`, may not change the one they see. A write never
-    /// replaces a hidden row and never adds a second one beside it. The
-    /// error is the one of a refused insert, so it does not say that the key
-    /// exists.
     pub(super) fn check_write(&self, key: &str, replaces: bool) -> RedDBResult<()> {
         if !rls_is_enabled(self.runtime, self.collection) {
             return Ok(());
         }
-        // Without the permission the answer must not depend on the key.
         self.runtime
             .check_collection_privilege(PolicyAction::Insert, self.collection)?;
         let actions: &[PolicyAction] = if replaces {
@@ -308,7 +282,6 @@ impl<'a> KvReadResolver<'a> {
     }
 }
 
-/// The snapshot of the running statement, or a new one outside of a statement.
 fn read_snapshot(
     runtime: &RedDBRuntime,
     current: Option<super::impl_core::SnapshotContext>,
@@ -323,8 +296,6 @@ fn read_snapshot(
     Ok((snapshot, Some(retention)))
 }
 
-/// The rows of `key` that `snapshot` sees and that have not expired, newest
-/// first.
 fn live_rows(
     manager: &crate::storage::SegmentManager,
     key: &str,
@@ -339,9 +310,6 @@ fn live_rows(
         .collect())
 }
 
-/// `KV(collection, key)` in SQL: the value of the newest row that the caller
-/// may SELECT. It runs while a statement reads its own rows. A write that waits
-/// for those can hold `vault_publication_lock`, so this never waits for it.
 pub(super) fn sql_function_value(
     runtime: &RedDBRuntime,
     collection: &str,
@@ -401,10 +369,6 @@ fn project_from_manager<T>(
                     && !ctx.requires_index_fallback
             });
         if fast_probe_eligible {
-            // Fast lock-free probe for idle autocommit plain KV (`B-83`).
-            // Falls back to full MVCC snapshot-validated selection whenever
-            // an entity has a non-visible/aborted `xmin`, nonzero `xmax`,
-            // expired TTL metadata, or a concurrent transaction becomes active.
             match manager.try_project_key_entity_with_metadata(
                 key,
                 None,
@@ -466,7 +430,6 @@ mod tests {
                 row_id: 0,
             },
             crate::storage::EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(
                     [
                         ("key".to_string(), Value::text(key)),
@@ -475,7 +438,7 @@ mod tests {
                     .into_iter()
                     .collect(),
                 )),
-                schema: None,
+                ..Default::default()
             }),
         )
     }
@@ -526,9 +489,6 @@ mod tests {
             .expect("config collection")
             .has_backing());
         assert_eq!(store.get_config("probe.flag"), Some(Value::text("on")));
-
-        // A checkpoint or a long index read holds this fence in production,
-        // and every statement reads configuration.
         let fence = store.vault_publication_lock.lock();
         let (sender, receiver) = std::sync::mpsc::channel();
         let reader_store = std::sync::Arc::clone(&store);
@@ -543,13 +503,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("a config read must not wait for the publication fence");
         assert_eq!(read.0, Some(Value::text("on")));
-        // The first read of a setting comes from the rows on disk.
         assert_eq!(read.1, Some(Value::text("first")));
         assert_eq!(read.2, None);
         drop(fence);
         reader.join().expect("reader");
-
-        // A write, an added key and an absent key are all seen on the next read.
         assert_eq!(store.get_config("probe.absent"), None);
         store.set_config_tree(
             "probe",
@@ -574,9 +531,7 @@ mod tests {
             )
             .expect("profile");
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("KV PUT cold_keys.item = 7")
-            .expect("seed");
+        runtime.exec("KV PUT cold_keys.item = 7");
         let expected = runtime
             .get_kv("cold_keys", "item")
             .expect("resident REST read");
@@ -602,7 +557,6 @@ mod tests {
             expected
         );
         assert_eq!(runtime.get_kv("cold_keys", "absent").expect("absent"), None);
-        // This must fail explicitly rather than report a missing key.
         manager.install_backing(base, root, store.format_version(), 1, count);
         assert!(runtime.get_kv("cold_keys", "item").is_err());
         assert!(runtime.execute_query("KV GET cold_keys.item").is_err());
@@ -632,12 +586,8 @@ mod tests {
         runtime
             .vcs_set_versioned("versioned_keys", true)
             .expect("retain history");
-        runtime
-            .execute_query("KV PUT versioned_keys.item = 7")
-            .expect("first version");
-        runtime
-            .execute_query("KV PUT versioned_keys.item = 9")
-            .expect("second version");
+        runtime.exec("KV PUT versioned_keys.item = 7");
+        runtime.exec("KV PUT versioned_keys.item = 9");
         let expected = runtime
             .get_kv("versioned_keys", "item")
             .expect("resident value");
@@ -671,9 +621,7 @@ mod tests {
                 .expect("cold latest version"),
             expected
         );
-        let result = runtime
-            .execute_query("KV LIST versioned_keys")
-            .expect("cold keyed list");
+        let result = runtime.exec("KV LIST versioned_keys");
         assert_eq!(result.result.records.len(), 1);
         let manager = store
             .get_collection(vcs_collections::SETTINGS)
@@ -709,9 +657,7 @@ mod tests {
     #[test]
     fn kv_read_resolver_requires_validation_and_preserves_legacy_policy_difference() {
         let runtime = RedDBRuntime::in_memory().expect("runtime");
-        runtime
-            .execute_query("KV PUT shared.item = 7")
-            .expect("seed");
+        runtime.exec("KV PUT shared.item = 7");
         let mut contract = runtime
             .db()
             .collection_contract("shared")
@@ -747,22 +693,13 @@ mod tests {
         let options = crate::RedDBOptions::persistent(dir.path().join("b67_kv_read.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .execute_query("CREATE KV ttl_bench")
-            .expect("create kv");
+        runtime.exec("CREATE KV ttl_bench");
 
         let now_ms = current_unix_ms();
         let past_ms = now_ms.saturating_sub(5_000);
         let future_ms = now_ms.saturating_add(600_000);
-
-        // Seed via KV PUT and stamp explicit authoritative ms deadlines directly
-        // so this test is 100% deterministic and never depends on background sweep.
-        runtime
-            .execute_query("KV PUT ttl_bench.k_exp = 'gone'")
-            .expect("put expired");
-        runtime
-            .execute_query("KV PUT ttl_bench.k_live = 'stay'")
-            .expect("put live");
+        runtime.exec("KV PUT ttl_bench.k_exp = 'gone'");
+        runtime.exec("KV PUT ttl_bench.k_live = 'stay'");
         let store = runtime.db().store();
         let (_, exp_id) = runtime
             .get_kv("ttl_bench", "k_exp")
@@ -784,8 +721,6 @@ mod tests {
         store
             .set_metadata("ttl_bench", live_id, live_meta)
             .expect("set live meta");
-
-        // 1. Resident path (no sweeper): KV GET AND SQL SELECT both hide `k_exp` and return `k_live`.
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_exp")
@@ -800,17 +735,12 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
-        let sql_res = runtime
-            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
-            .expect("resident sql select");
+        let sql_res = runtime.exec("SELECT key, value FROM ttl_bench ORDER BY key");
         assert_eq!(sql_res.result.records.len(), 1);
         assert_eq!(
             sql_res.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-
-        // 2. Backed cold-page path (`backing.rs:1231`): persist + install paged backing so
-        // records decode straight from B-tree pages and verify TTL metadata is preserved.
         store.persist().expect("persist");
         let manager = store.get_collection("ttl_bench").expect("manager");
         let root = store.collection_root_page("ttl_bench").expect("root");
@@ -839,21 +769,13 @@ mod tests {
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
-        let sql_backed = runtime
-            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
-            .expect("backed sql select");
+        let sql_backed = runtime.exec("SELECT key, value FROM ttl_bench ORDER BY key");
         assert_eq!(sql_backed.result.records.len(), 1);
         assert_eq!(
             sql_backed.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-
-        // 3. Rewriting an expired key before background sweep removes the old physical row
-        // must immediately expose the new live value instead of shadowing it behind the
-        // older expired physical row.
-        runtime
-            .execute_query("KV PUT ttl_bench.k_exp = 'reborn'")
-            .expect("rewrite expired key");
+        runtime.exec("KV PUT ttl_bench.k_exp = 'reborn'");
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_exp")

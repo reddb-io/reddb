@@ -11,7 +11,6 @@ from urllib.request import Request
 
 from api import LOCAL_HTTP, Problem, query, request
 
-
 def check_rate_limit(origin, sessions, db, admin):
     statuses = []
     def send(token, method="GET", path="leads", body=None):
@@ -30,7 +29,6 @@ def check_rate_limit(origin, sessions, db, admin):
                      "role": "read", "name": "rest-check", "expires_in_secs": 600}, admin)
     reader, writer, worker = (sessions["acme." + name] for name in ("reader", "capture", "worker"))
     tokens = [reader, key["key"]]
-    # Choose a real UTC window with enough time left for all concurrent calls.
     seconds = next(n for n in (3600, 4001, 86401) if n - int(time.time()) % n > 30)
     query(db, admin, f"SET CONFIG rest.rate_limit.window_seconds = {seconds}")
     query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 2")
@@ -44,7 +42,6 @@ def check_rate_limit(origin, sessions, db, admin):
     assert send(writer, "POST", body={"form_id": "site", "email": "blocked@example.test"})[0] == 429
     assert send(worker) == send(worker) == (403, 0)
     assert send(worker, "POST", "crm/deliveries")[0] == 429
-    # Rejected attempts also increment the fixed-window counter.
     query(db, admin, "SET CONFIG rest.rate_limit.max_requests = 4")
     assert send(writer) == (403, 0)
     query(db, admin, "SET CONFIG rest.rate_limit.window_seconds = 0")
@@ -62,7 +59,6 @@ def check_rate_limit(origin, sessions, db, admin):
     assert send(reader) == (200, 0)
     assert request(origin, "GET", "/rest/v1/leads?email=eq.blocked%40example.test", token=reader)[1] == []
     return len(statuses) + 1
-
 
 def check(origin, sessions, db, admin):
     checks = 0
@@ -152,7 +148,6 @@ def check(origin, sessions, db, admin):
         assert [row["id"] for row in rows] == ids and link
         assert cached_get(actor, path) == ("hit", rows, link)
     call(other, "GET", joined, 404)
-    # Change dependencies through native SQL, independently of the REST handler.
     def acme_sql(sql):
         query(db, sessions["acme.maintainer"], sql)
 
@@ -165,7 +160,6 @@ def check(origin, sessions, db, admin):
     acme_sql("UPDATE forms SET name='Site' WHERE id='site'")
     acme_sql("UPDATE tags SET label='VIP' WHERE id='vip'")
     acme_sql("INSERT INTO lead_tags (lead_id,tag_id,org) VALUES ('L42','vip','acme')")
-    # Grant just the bridge, warm it, then revoke it on the same live session.
     bridge_policy = {"id": "cache_bridge", "version": 1, "statements": [
         {"effect": "allow", "actions": ["select"], "resources": ["table:lead_tags"],
          "condition": {"tenant_match": True}}]}
@@ -369,7 +363,6 @@ def check(origin, sessions, db, admin):
     assert call(sales, "GET", "owned_notes/n1")["owner"] == "sales"
     print(f"Passed {checks} HTTP checks.")
 
-
 def check_visitor(db, sessions, admin):
     def send(method, path, status, body=None, headers=None):
         req = Request(db + path, method=method,
@@ -392,7 +385,6 @@ def check_visitor(db, sessions, admin):
         return request(db, "GET", leads + "?email=eq.visitor%40example.test",
                        token=sessions[user])[1]
 
-    # All workers target a previously unseen key. Compare their receipts to a known repeat.
     with ThreadPoolExecutor(max_workers=4) as pool:
         receipts = list(pool.map(lambda _: send("POST", leads, 201, submission,
                                                 {"X-RedDB-Tenant": "orbit"}), range(4)))
@@ -448,7 +440,6 @@ def check_visitor(db, sessions, admin):
     send("POST", leads, 201, submission, {"X-Forwarded-For": "192.0.2.1"})
     send("POST", leads, 429, submission, {"X-Forwarded-For": "192.0.2.2"})
     print("Visitor INSERT passed for duplicate receipts, form tenancy, revocation, warm includes and SQL.", flush=True)
-
 
 def check_publications(db, sessions, admin, exe):
     """Exercise the public CLI and server on a catalog created by SET CONFIG."""
@@ -553,7 +544,6 @@ def check_publications(db, sessions, admin, exe):
     assert publication("forms") == legacy_forms
     print("REST CLI publication, concurrent edits, validation, visitor policies and revocation passed.", flush=True)
 
-
 def check_policy_restart(database, seed, exe):
     route = "/rest/v1/leads"
     data = {"form_id": "site", "email": "cold@example.test"}
@@ -572,7 +562,6 @@ def check_policy_restart(database, seed, exe):
             query(db, admin, "SET CONFIG rest.enabled = true")
             query(db, admin, "CREATE POLICY intake ON leads FOR INSERT TO visitor USING (form_id='site')")
             assert request(db, "POST", route, data) == (201, None)
-            # The fixture exits the process without a graceful shutdown.
         with database(exe, directory=directory) as (db, admin, _):
             assert request(db, "POST", route, data) == (201, None)
             assert request(db, "POST", route, {**data, "email": "new@example.test"}) == (201, None)
@@ -585,9 +574,7 @@ def check_policy_restart(database, seed, exe):
             rejected(db, "POST", route, 403, {**data, "email": "after-drop@example.test"})
     print("Cold REST workers restored visitor row policies and their revocation.", flush=True)
 
-
 def check_shared_meter(database, exe, writer, admin):
-    # Two independent native listeners represent one logical quota domain.
     query(writer, admin, "CREATE KV rest_counters")
     rule = {"effect": "allow", "actions": ["select", "insert"], "resources": ["collection:rest_counters"]}
     request(writer, "POST", "/auth/users", {"username": "meter", "password": secrets.token_urlsafe(32),

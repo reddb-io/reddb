@@ -17,7 +17,6 @@ import rql
 import run
 import server_libc
 
-
 def fixture(smoke=False):
     rows = []
     for tier, rate, block in itertools.product(("l1", "l2"), (0, 1536), range(1 if smoke else 18)):
@@ -46,7 +45,6 @@ def fixture(smoke=False):
             )
     return rows
 
-
 class ServerLibc(unittest.TestCase):
     def test_mixed_clients_cover_every_post_restart_key_once(self):
         inserts, reads = [], []
@@ -68,7 +66,6 @@ class ServerLibc(unittest.TestCase):
         with patch.object(server_libc, "query", return_value={"records": [{"values": {"value": "v9"}}]}):
             with self.assertRaises(RuntimeError):
                 server_libc.lookup(None, 8)
-
 
 class Series(unittest.TestCase):
     def test_http_counters_ignore_other_transports_and_check_cache_tier(self):
@@ -198,10 +195,8 @@ http_handler_duration_seconds_sum{transport="http"} 0.008
             row["ops_s"] = {"A": [1, 2, 10], "B": [8, 1, 20], "C": [1, 2, 10]}[row["arm"]][
                 row["block"] % 3
             ]
-        # Median of ratios is 2. Ratio of medians is 4.
         stats = report.summarize(dict(smoke=False, control="A"), rows)
         self.assertEqual(stats["l1-0"]["ops_s"]["paired_pct"], 100)
-
 
 class Sweep(unittest.TestCase):
     def run_sweep(self, smoke):
@@ -293,7 +288,6 @@ class Sweep(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Expected 3"):
                 measure.counters(Mock(), "l1", workers=3)
 
-
 class Kubernetes(unittest.TestCase):
     def test_failed_create_never_deletes_anything(self):
         k = Mock(side_effect=subprocess.CalledProcessError(1, "create"))
@@ -363,7 +357,6 @@ class Kubernetes(unittest.TestCase):
                     measure.install("A", {"name": "example", "sha256": "0" * 64})
                 execute.assert_not_called()
 
-
 class Parser(unittest.TestCase):
     def setUp(self):
         rows = [
@@ -426,7 +419,6 @@ class Parser(unittest.TestCase):
         suite["rows"].pop()
         with self.assertRaises(ValueError):
             list(rql.compare(self.a, self.b))
-
 
 if __name__ == "__main__":
     unittest.main()

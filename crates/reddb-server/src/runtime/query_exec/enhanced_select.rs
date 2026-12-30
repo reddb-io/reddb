@@ -18,7 +18,6 @@ use super::{
 use crate::runtime::index_store::IndexStore;
 use crate::runtime::join_filter::ExistsEvaluator;
 
-/// The rows that `FROM` and `WHERE` give.
 pub(super) fn relational_inputs(
     db: &RedDB,
     query: &TableQuery,
@@ -53,8 +52,7 @@ fn result(records: Vec<UnifiedRecord>, columns: Vec<String>) -> UnifiedResult {
     UnifiedResult {
         columns,
         records,
-        stats: Default::default(),
-        pre_serialized_json: None,
+        ..Default::default()
     }
 }
 

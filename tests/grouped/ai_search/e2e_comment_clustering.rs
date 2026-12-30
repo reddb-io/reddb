@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{CreateRowInput, EntityUseCases, ExecuteQueryInput};
 use reddb::json::{from_str, to_string, Map, Value as JsonValue};
 use reddb::server::RedDBServer;
@@ -116,9 +117,7 @@ fn seed_comments(rt: &RedDBRuntime) {
                         ("author".into(), Value::text(format!("user-{index}"))),
                         ("category_id".into(), Value::Null),
                     ],
-                    metadata: vec![],
-                    node_links: vec![],
-                    vector_links: vec![],
+                    ..Default::default()
                 })
                 .expect("comment insert should succeed");
             inserted += 1;
@@ -391,8 +390,6 @@ fn check_comment_pipeline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("local HTTP listener");
     let http_base = format!("http://{}", listener.local_addr().unwrap());
     let server = RedDBServer::new(rt.clone_runtime());
-    // Use the normal server deadline and original client budget when measuring.
-    // In the concurrent suite both ends use only a deadlock watchdog.
     let (server, request_limit) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         (server, Duration::from_secs(15))
     } else {
@@ -405,8 +402,6 @@ fn check_comment_pipeline() {
         .timeout_global(Some(request_limit))
         .build()
         .into();
-    // Use the same real HTTP connection for readiness and all three requests.
-    // Server startup must finish before the embedding request starts.
     let mut ready = agent
         .get(format!("{http_base}/health/ready"))
         .call()
@@ -529,10 +524,7 @@ fn check_comment_pipeline() {
     }
 
     let grouped = query
-        .execute(ExecuteQueryInput {
-            query: "SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC".into(),
-        })
-        .expect("grouped category query should succeed");
+        .exec("SELECT category_id, count(*) AS total FROM comments GROUP BY category_id ORDER BY category_id ASC");
 
     assert_eq!(grouped.result.records.len(), TOPIC_COUNT);
     for record in &grouped.result.records {

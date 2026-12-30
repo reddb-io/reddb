@@ -1,4 +1,3 @@
-//! Fallible ledger reads, with scoped filtering and a bounded sort window.
 use super::*;
 use crate::runtime::memory_admission::QueryBufferReservation;
 use crate::storage::unified::memory_size::value_heap_bytes;
@@ -33,8 +32,6 @@ impl Snapshot {
     }
 
     fn bytes(&self, record: &UnifiedRecord) -> usize {
-        // Account for retained values and the simultaneously live projection /
-        // ordinary ordering keys. Decode scratch has its own reservation.
         CONTROL_EVENT_COLUMNS
             .iter()
             .filter_map(|column| record.get(column))
@@ -55,7 +52,6 @@ impl Snapshot {
         if self.records.len() == self.records.capacity() {
             let old_capacity = self.records.capacity();
             let capacity = old_capacity.saturating_mul(2).max(8);
-            // Admit old and new vectors together before a possible realloc.
             self.grow(runtime, capacity.saturating_mul(size_of::<UnifiedRecord>()))?;
             self.records
                 .try_reserve_exact(capacity - self.records.len())
@@ -83,8 +79,6 @@ impl Snapshot {
             .iter()
             .map(|row| self.bytes(row))
             .fold(0, usize::saturating_add);
-        // The ordering helper replaces the vector with one sized to its length.
-        // Return the old spare capacity as well as the discarded row payloads.
         self.charged -=
             old_capacity.saturating_sub(self.records.capacity()) * size_of::<UnifiedRecord>();
         self.charged -= self.row_bytes - retained;
@@ -120,8 +114,6 @@ pub(super) fn read(
     else {
         return Ok(result);
     };
-    // Encoded input plus decoded row share this allowance. A second allowance
-    // covers the temporary schema projection while the source row is alive.
     let read_bytes = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
         .unwrap_or(usize::MAX)
         .clamp(1, 16 * 1024 * 1024);
@@ -144,8 +136,6 @@ pub(super) fn read(
         .map(|limit| offset.saturating_add(limit))
         .unwrap_or(usize::MAX);
     let cap = crate::runtime::materialization_limit::max_materialized_rows(db.as_ref())?;
-    // Issue #2900 — hide rows past the retention window before the sweeper
-    // reclaims them.
     let retention_cutoff = db
         .collection_contract_arc(super::super::control_events::CONTROL_EVENTS_COLLECTION)
         .and_then(|contract| contract.retention_duration_ms)
@@ -198,8 +188,6 @@ pub(super) fn read(
             });
         }
         result.push(runtime, record)?;
-        // Keep at most two windows (or a small batch), independent of the
-        // total ledger length. Stable sorting preserves ties across batches.
         if ordered && result.records.len() >= keep.saturating_mul(2).max(64).min(cap) {
             result.prune(query, db.as_ref(), keep)?;
         }

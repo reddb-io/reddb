@@ -1,25 +1,10 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, rt as runtime, text};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::RedDBRuntime;
 use reddb_types::Value;
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn text<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> &'a str {
-    match row.get(field) {
-        Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
-    }
-}
 
 fn float(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
     match row.get(field) {
@@ -59,12 +44,7 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
     assert_eq!(text(row, "path"), "infra.api.availability");
     assert_eq!(text(row, "metric"), "infra.api.success_ratio");
     assert!((float(row, "target") - 0.999).abs() < f64::EPSILON);
-    // 30 days in ms.
     assert_eq!(integer(row, "window_ms"), 30 * 86_400_000);
-
-    // Durable through checkpoint + reopen — the catalog write goes
-    // through `red.config` so it inherits the same WAL behaviour the
-    // metric descriptor catalog has.
     let reopened = checkpoint_and_reopen(&path, rt);
     let persisted = exec(
         &reopened,
@@ -83,10 +63,9 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
 fn create_slo_descriptor_rejects_unknown_metric() {
     let rt = runtime();
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE SLO infra.api.availability ON infra.api.missing TARGET 0.99 WINDOW 7 DAYS",
         )
-        .expect_err("unknown metric should fail")
         .to_string();
     assert!(
         err.contains("does not exist"),
@@ -101,16 +80,12 @@ fn create_slo_descriptor_rejects_unknown_metric() {
 #[test]
 fn create_slo_descriptor_rejects_non_sli_metric() {
     let rt = runtime();
-    // Metric exists but its role is operational, not sli — the SLO
-    // contract is only meaningful over SLI metrics, so this is a hard
-    // error rather than a silent cast.
     exec(
         &rt,
         "CREATE METRIC infra.api.qps TYPE counter ROLE operational",
     );
     let err = rt
-        .execute_query("CREATE SLO infra.api.qps_slo ON infra.api.qps TARGET 0.99 WINDOW 7 DAYS")
-        .expect_err("non-sli metric should fail")
+        .exec_err("CREATE SLO infra.api.qps_slo ON infra.api.qps TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
     assert!(
         err.contains("expected 'sli'"),
@@ -158,10 +133,9 @@ fn create_slo_descriptor_rejects_duplicate_path() {
         "CREATE SLO infra.api.availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS",
     );
     let err = rt
-        .execute_query(
+        .exec_err(
             "CREATE SLO infra.api.availability ON infra.api.success TARGET 0.95 WINDOW 7 DAYS",
         )
-        .expect_err("duplicate SLO should fail")
         .to_string();
     assert!(
         err.contains("already exists"),
@@ -173,10 +147,8 @@ fn create_slo_descriptor_rejects_duplicate_path() {
 fn create_slo_descriptor_rejects_invalid_path_shape() {
     let rt = runtime();
     exec(&rt, "CREATE METRIC infra.api.success TYPE ratio ROLE sli");
-    // Single-segment path (no dot) should fail like CREATE METRIC.
     let err = rt
-        .execute_query("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
-        .expect_err("single-segment SLO path should fail")
+        .exec_err("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
     assert!(
         err.contains("SLO descriptor"),

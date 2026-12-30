@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::Arc;
@@ -115,7 +118,6 @@ fn child_replica_cycle() {
     let expected_state = std::env::var(EXPECTED_STATE_ENV).ok();
 
     let mut replication = ReplicationConfig::replica(endpoint);
-    // Exercise singleton publication in phase 2 and multi-record replay in phase 1.
     replication.max_batch_size = if phase == 2 { 1 } else { 2 };
     replication.poll_interval_ms = 20;
     let replica = RedDBRuntime::with_options(
@@ -332,9 +334,6 @@ fn assert_persisted_replica(path: &Path, phase: u8, first_replayed_lsn: u64, tar
     assert_eq!(manifest.received_lsn, target_lsn);
     assert_eq!(manifest.flushed_lsn, target_lsn);
     assert_eq!(manifest.applied_lsn, target_lsn);
-    // The number of segments is not part of the contract: a replica may persist
-    // several received batches as one. Every replayed position must be in
-    // exactly one of them, and the stored bytes must match the manifest.
     let mut next_lsn = first_replayed_lsn;
     for segment in &manifest.segments {
         assert_eq!(
@@ -368,12 +367,8 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         RedDBOptions::persistent(primary_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE cycle_items (id TEXT, value INTEGER)")
-        .expect("create cycle table");
-    primary
-        .execute_query("INSERT INTO cycle_items (id, value) VALUES ('before', 1)")
-        .expect("seed primary snapshot");
+    primary.exec("CREATE TABLE cycle_items (id TEXT, value INTEGER)");
+    primary.exec("INSERT INTO cycle_items (id, value) VALUES ('before', 1)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -430,12 +425,10 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
         "phase 1 writes must start only after snapshot bootstrap"
     );
     for index in 0..5 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO cycle_items (id, value) VALUES ('phase1-{index}', {})",
-                index + 10
-            ))
-            .expect("write phase 1 mutation");
+        primary.exec(&format!(
+            "INSERT INTO cycle_items (id, value) VALUES ('phase1-{index}', {})",
+            index + 10
+        ));
     }
     assert_eq!(
         primary.primary_logical_head_lsn(),
@@ -463,19 +456,13 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
     join_child(recovery_child, "1 recovery", 0).await;
     assert_persisted_replica(&replica_path, 1, phase1_baseline + 1, phase1_target);
 
-    primary
-        .execute_query("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'")
-        .expect("phase 2 update");
-    primary
-        .execute_query("DELETE FROM cycle_items WHERE id = 'before'")
-        .expect("phase 2 delete");
+    primary.exec("UPDATE cycle_items SET value = 100 WHERE id = 'phase1-0'");
+    primary.exec("DELETE FROM cycle_items WHERE id = 'before'");
     for index in 0..3 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO cycle_items (id, value) VALUES ('phase2-{index}', {})",
-                index + 20
-            ))
-            .expect("write phase 2 insert");
+        primary.exec(&format!(
+            "INSERT INTO cycle_items (id, value) VALUES ('phase2-{index}', {})",
+            index + 20
+        ));
     }
     let phase2_target = primary.primary_logical_head_lsn();
     assert_eq!(
@@ -551,7 +538,6 @@ async fn native_binary_replica_resumes_after_process_restart_with_durable_cursor
             .with_replication(ReplicationConfig::primary()),
     )
     .expect("behind primary runtime");
-    // A primary sends its access rules when it opens, so its log is not empty.
     let behind_head = behind_primary.primary_logical_head_lsn();
     assert!(behind_head < phase2_target);
     let behind_listener =

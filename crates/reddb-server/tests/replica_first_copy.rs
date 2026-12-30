@@ -1,5 +1,6 @@
-//! The first start of a new replica, with more data than fits in one gRPC message.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -14,7 +15,6 @@ use reddb_server::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntim
 
 const ROWS: usize = 40;
 
-/// About half a megabyte that doesn't compress well.
 fn body(row: usize) -> String {
     let mut state = row as u64 + 1;
     (0..32_768)
@@ -36,20 +36,14 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE big (id INTEGER, body TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE big (id INTEGER, body TEXT)");
     for row in 0..ROWS {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
     }
     primary.checkpoint().expect("checkpoint");
-    // The whole image in one message needs two characters for each byte, and
-    // the default limit of a message is 32 MiB.
     let size = std::fs::metadata(&primary_path).expect("data file").len();
     assert!(
         size > 16 * 1024 * 1024,
@@ -67,8 +61,6 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
         Arc::new(AuthStore::new(AuthConfig::default())),
     );
     let server = tokio::spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
-
-    // What a replica leaves behind when it is stopped during the copy.
     let part = directory.path().join("replica.rdb.first-copy-abc123");
     std::fs::write(&part, vec![7u8; 1024 * 1024]).expect("write part");
 
@@ -81,8 +73,7 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
             )
             .expect("the new replica starts");
             replica
-                .execute_query("SELECT id, body FROM big")
-                .expect("read the replica")
+                .exec("SELECT id, body FROM big")
                 .result
                 .records
                 .iter()
@@ -108,8 +99,6 @@ async fn a_new_replica_copies_more_than_one_message_can_hold() {
     server.abort();
 }
 
-/// Forwards connections to `target` at about 8 MB per second, so that a copy of
-/// 40 MB takes about five seconds.
 fn slow_line(target: SocketAddr) -> SocketAddr {
     fn forward(mut from: TcpStream, mut to: TcpStream, delay: bool) {
         let mut buffer = vec![0; 64 * 1024];
@@ -140,8 +129,7 @@ fn slow_line(target: SocketAddr) -> SocketAddr {
 
 fn counters(runtime: &RedDBRuntime) -> BTreeMap<String, String> {
     runtime
-        .execute_query("SELECT id, n FROM counters")
-        .expect("read counters")
+        .exec("SELECT id, n FROM counters")
         .result
         .records
         .iter()
@@ -152,16 +140,11 @@ fn counters(runtime: &RedDBRuntime) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// What the replica says about its connection to the primary.
 fn replication_status(runtime: &RedDBRuntime) -> String {
-    let status = runtime
-        .execute_query("SHOW CONFIG replication")
-        .expect("read the status");
+    let status = runtime.exec("SHOW CONFIG replication");
     format!("{:?}", status.result.records)
 }
 
-/// Write all the time while a new replica makes its first copy over a slow
-/// line, and let the primary remove every change that it doesn't have to keep.
 async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDeployPreset) {
     let directory = tempfile::tempdir().expect("test directory");
     let primary = RedDBRuntime::with_options(
@@ -175,18 +158,14 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         "CREATE TABLE big (id INTEGER, body TEXT)",
         "CREATE TABLE counters (id INTEGER, n INTEGER)",
     ] {
-        primary.execute_query(sql).expect("create table");
+        primary.exec(sql);
     }
     for row in 0..ROWS {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
-        primary
-            .execute_query(&format!("INSERT INTO counters (id, n) VALUES ({row}, 0)"))
-            .expect("insert counter");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
+        primary.exec(&format!("INSERT INTO counters (id, n) VALUES ({row}, 0)"));
     }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
     let address = listener.local_addr().expect("listener address");
@@ -217,7 +196,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
                     ),
                     format!("DELETE FROM counters WHERE id = {}", 990 + writes),
                 ] {
-                    primary.execute_query(&sql).expect("write during the copy");
+                    primary.exec(&sql);
                 }
                 if writes % 5 == 0 {
                     replication
@@ -249,11 +228,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         "the copy was too fast for this test: {:?}, {writes} writes",
         started.elapsed()
     );
-
-    // A last write has to arrive too.
-    primary
-        .execute_query("INSERT INTO counters (id, n) VALUES (999999, 1)")
-        .expect("last write");
+    primary.exec("INSERT INTO counters (id, n) VALUES (999999, 1)");
     let expected = counters(&primary);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -270,9 +245,7 @@ async fn write_during_a_slow_copy(config: ReplicationConfig, storage: StorageDep
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    let big = replica
-        .execute_query("SELECT id, body FROM big")
-        .expect("read the large rows");
+    let big = replica.exec("SELECT id, body FROM big");
     assert_eq!(big.result.records.len(), ROWS);
     tokio::task::spawn_blocking(move || drop(replica))
         .await
@@ -285,7 +258,6 @@ async fn writes_during_a_slow_first_copy_reach_the_replica() {
     write_during_a_slow_copy(ReplicationConfig::primary(), StorageDeployPreset::Embedded).await;
 }
 
-/// Forwards connections to `target` and counts the bytes that come back.
 fn counting_line(target: SocketAddr) -> (SocketAddr, Arc<AtomicU64>) {
     fn forward(mut from: TcpStream, mut to: TcpStream, count: Option<Arc<AtomicU64>>) {
         let mut buffer = vec![0; 64 * 1024];
@@ -317,7 +289,6 @@ fn counting_line(target: SocketAddr) -> (SocketAddr, Arc<AtomicU64>) {
     (address, received)
 }
 
-/// Make the primary offer a copy that only a newer release can read.
 fn publish_a_copy_of_a_newer_release(primary: &RedDBRuntime) {
     let piece = 4 * 1024 * 1024;
     let plan = primary.primary_replica_file_plan().expect("file plan");
@@ -333,7 +304,6 @@ fn publish_a_copy_of_a_newer_release(primary: &RedDBRuntime) {
     let backup =
         reddb_file::BaseBackupPlan::new(copy.timeline, copy.start_lsn, copy.checkpoint_lsn);
     let path = plan.basebackup_path(&backup);
-    // The pieces of a published copy are never replaced.
     std::fs::remove_file(&path).expect("remove the manifest");
     plan.write_basebackup_snapshot_parts(backup, &bytes, piece)
         .expect("write the pieces")
@@ -341,8 +311,6 @@ fn publish_a_copy_of_a_newer_release(primary: &RedDBRuntime) {
         .expect("write the manifest");
 }
 
-/// A copy of a newer release can never be opened, so a replica fetches one
-/// piece of it and then waits for an update with the rows that it has (B-845).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_stops_copying_when_it_needs_an_update() {
     let directory = tempfile::tempdir().expect("test directory");
@@ -359,7 +327,7 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
         "CREATE TABLE counters (id INTEGER, n INTEGER)",
         "INSERT INTO counters (id, n) VALUES (1, 1)",
     ] {
-        primary.execute_query(sql).expect("prepare the primary");
+        primary.exec(sql);
     }
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC listener");
     let address = listener.local_addr().expect("listener address");
@@ -400,19 +368,13 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
     }
     assert_eq!(counters(&replica), old);
     stop(replica).await.expect("stop the replica");
-
-    // While it is away, the primary drops the changes that it needs.
     let replication = primary.primary_replication().expect("primary");
     for row in 0..60 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO big (id, body) VALUES ({row}, '{}')",
-                body(row)
-            ))
-            .expect("insert");
-        primary
-            .execute_query(&format!("UPDATE counters SET n = {row} WHERE id = 1"))
-            .expect("update");
+        primary.exec(&format!(
+            "INSERT INTO big (id, body) VALUES ({row}, '{}')",
+            body(row)
+        ));
+        primary.exec(&format!("UPDATE counters SET n = {row} WHERE id = 1"));
     }
     replication
         .prune_retained_wal_through(replication.current_logical_lsn())
@@ -422,8 +384,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
     for start_number in 1..=2 {
         received.store(0, Ordering::Relaxed);
         let replica = start().await.expect("replica thread");
-        // The replica stores its state, so the second start shows it at once.
-        // Wait for this start's own copy, and until nothing more arrives.
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let before = received.load(Ordering::Relaxed);
@@ -435,7 +395,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
                 && status.contains("update_required")
             {
                 assert!(status.contains("needs an update"), "{status}");
-                // One piece of the copy and one of the image, both as hex.
                 assert!(
                     total < 20 * 1024 * 1024,
                     "start {start_number}: {total} bytes"
@@ -458,8 +417,6 @@ async fn a_replica_stops_copying_when_it_needs_an_update() {
     server.abort();
 }
 
-/// The primary may drop the changes of a replica that is too far behind. Then
-/// the replica copies everything again and doesn't continue with a gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_starts_over_when_the_changes_since_its_copy_are_gone() {
     let config = ReplicationConfig::primary().with_slot_retention_max_lag_lsn(20);

@@ -1,8 +1,3 @@
-//! Issue gh-475: `<data>.shm` shared-memory file provisioning + crash
-//! detection substrate. Covers happy path (create + reattach), multi-
-//! reader coexistence, and crash recovery when the prior owner pid is
-//! dead. Mmap wiring + tier auto-enable are deferred — see ADR-0018.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -112,21 +107,13 @@ fn multiple_readers_can_attach_concurrently() {
 fn crash_of_prior_owner_is_detected_and_state_cleaned() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-crash");
-
-    // Bootstrap a valid shm with a fabricated dead-pid owner.
     let mut handle = provision_shm(&data).expect("seed shm");
     handle.attach_reader().expect("seed reader count");
     drop(handle);
-
-    // Forge a dead owner pid + non-zero reader count.
     let shm_path = shm_path_for(&data);
     let mut bytes = std::fs::read(&shm_path).expect("read seed");
-    // `i32::MAX as u32` is above the Linux pid_max ceiling so the
-    // liveness probe sees ESRCH (definitely dead) without aliasing
-    // the kill(2) broadcast semantics that `-1`/`u32::MAX` would.
     let dead_pid: u32 = i32::MAX as u32;
     bytes[12..16].copy_from_slice(&dead_pid.to_le_bytes());
-    // Recompute checksum so the header still validates.
     let mut acc: u64 = 0xcbf29ce484222325;
     for &b in &bytes[..56] {
         acc ^= b as u64;
@@ -134,17 +121,12 @@ fn crash_of_prior_owner_is_detected_and_state_cleaned() {
     }
     bytes[56..64].copy_from_slice(&acc.to_le_bytes());
     std::fs::write(&shm_path, &bytes).expect("rewrite header");
-
-    // Sanity: header now reports a dead owner with stale reader_count.
     let pre = read_shm_header(&data)
         .expect("read forged")
         .expect("header present");
     assert_eq!(pre.owner_pid, dead_pid);
     assert!(pre.reader_count >= 1);
     let prior_gen = pre.generation;
-
-    // Recovery path: provisioning must detect the dead owner, take
-    // ownership, clear reader_count, and bump generation.
     let recovered = provision_shm(&data).expect("recover from crash");
     assert_eq!(
         recovered.state,
@@ -167,8 +149,6 @@ fn crash_of_prior_owner_is_detected_and_state_cleaned() {
 fn corrupt_header_is_healed_in_place() {
     let _g = crate::config_tier_shared::tier_state_lock();
     let data = support::temp_db_file("shm-corrupt");
-
-    // Plant a file that exists but has no valid magic.
     let shm_path = shm_path_for(&data);
     std::fs::write(&shm_path, b"not-a-valid-shm-header").expect("plant corrupt");
 

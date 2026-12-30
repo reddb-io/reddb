@@ -16,8 +16,6 @@ const DEFAULT_BUCKETS: usize = 100;
 const DEFAULT_MCV_SIZE: usize = 100;
 const MAX_STAT_VALUE_BYTES: usize = 4096;
 const MAX_HISTOGRAM_SAMPLE_BYTES: usize = 1024 * 1024;
-/// How many columns one read of the rows covers. Each one keeps samples, so this
-/// bounds the memory, and the number of reads stays small for wide documents.
 const COLUMNS_PER_READ: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -40,16 +38,13 @@ pub(crate) struct AnalyzedTableStats {
     pub columns: Vec<AnalyzedColumnStats>,
 }
 
-/// What the planner knows of one table. The two maps go by column.
 #[derive(Default)]
 pub(crate) struct PersistedTableStats {
-    /// `None` if the table does not exist and `ANALYZE` never saw it.
     pub table: Option<TableStats>,
     pub histograms: HashMap<String, Histogram>,
     pub mcvs: HashMap<String, MostCommonValues>,
 }
 
-/// Reads every stored row, also those that a restart left only on disk.
 pub(crate) fn analyze_collection(
     store: &UnifiedStore,
     table: &str,
@@ -243,18 +238,9 @@ pub(crate) fn persist_table_stats(store: &UnifiedStore, stats: &AnalyzedTableSta
             .as_ref()
             .map(mcv_arrays)
             .unwrap_or_else(|| (Vec::new(), Vec::new()));
-
-        // Cap each array to a per-array byte budget so the serialised
-        // stats row never exceeds the B-tree's `MAX_VALUE_SIZE`. Wide
-        // columns (long TEXT MCVs, JSON histogram bounds) used to
-        // overflow on bulk rebuild — see the storage engine's
-        // `B-tree bulk rebuild error: Value too large`. Truncating
-        // is loss-tolerant: planner accuracy degrades gracefully but
-        // the engine stays sound.
         const PER_ARRAY_BYTE_BUDGET: usize = 256;
         let hist_bounds = truncate_array_values_to_fit(hist_bounds, PER_ARRAY_BYTE_BUDGET);
         let mcv_values = truncate_array_values_to_fit(mcv_values, PER_ARRAY_BYTE_BUDGET);
-        // mcv_freqs stays in lock-step with mcv_values — drop the same tail.
         let mcv_freqs = if mcv_freqs.len() > mcv_values.len() {
             mcv_freqs.into_iter().take(mcv_values.len()).collect()
         } else {
@@ -299,7 +285,6 @@ pub(crate) fn clear_table_stats(store: &UnifiedStore, table: &str) {
     clear_existing_table_stats(store, table);
 }
 
-/// The number of rows is the present one, the rest is what `ANALYZE` stored.
 pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTableStats {
     let rows = store
         .get_collection(table)
@@ -350,8 +335,6 @@ pub(crate) fn load_table_stats(store: &UnifiedStore, table: &str) -> PersistedTa
                 let max_value = row.get_field("max_value").and_then(non_null_value);
 
                 let entry = loaded.table.get_or_insert_with(TableStats::default);
-                // An `ANALYZE` after a restart used to add a second set of
-                // entries. The newest one counts.
                 entry.columns.retain(|column| column.name != column_name);
                 entry.columns.push(ColumnStats {
                     name: column_name.to_string(),
@@ -398,9 +381,6 @@ fn analyze_column(
     })
 }
 
-/// Reads the rows once for every [`COLUMNS_PER_READ`] of the `names`. `visit`
-/// gets a row and some of the names, and reports the value of each one by its
-/// position. It returns false for an entity that is not a row.
 pub(crate) fn analyze_columns(
     manager: &reddb_engine::storage::manager::SegmentManager,
     names: &[String],
@@ -850,10 +830,6 @@ fn clear_existing_table_stats(store: &UnifiedStore, table: &str) {
     }
 }
 
-/// Conservative byte-size estimator for a `Value` — overcounts is
-/// fine, undercount would defeat the purpose. Used by
-/// `truncate_array_values_to_fit` to keep stats arrays within the
-/// engine's per-value budget.
 fn estimate_value_bytes(value: &Value) -> usize {
     match value {
         Value::Null | Value::Boolean(_) => 1,
@@ -874,18 +850,12 @@ fn estimate_value_bytes(value: &Value) -> usize {
         Value::Blob(b) | Value::Json(b) => b.len() + 4,
         Value::Vector(v) => v.len() * 4 + 4,
         Value::Array(items) => 4 + items.iter().map(estimate_value_bytes).sum::<usize>(),
-        // Pessimistic upper bound for the long tail of compact
-        // variants (Uuid, Color, Money, Cidr, GeoPoint, …). Cheap
-        // insurance — over-counting just truncates a touch sooner.
         _ => 32,
     }
 }
 
-/// Drop trailing entries until the array's estimated serialised size
-/// fits inside `byte_budget`. Lossy by design — callers (planner stats
-/// MCVs / histograms) prefer reduced fidelity over engine errors.
 fn truncate_array_values_to_fit(mut values: Vec<Value>, byte_budget: usize) -> Vec<Value> {
-    let mut total = 4usize; // outer Array overhead
+    let mut total = 4usize;
     for (idx, v) in values.iter().enumerate() {
         total += estimate_value_bytes(v);
         if total > byte_budget {
@@ -904,9 +874,8 @@ fn insert_stats_row(store: &UnifiedStore, fields: Vec<(String, Value)>) {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields.into_iter().collect())),
-            schema: None,
+            ..Default::default()
         }),
     );
     let _ = store.insert_auto(STATS_COLLECTION, entity);

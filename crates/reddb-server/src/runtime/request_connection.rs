@@ -1,19 +1,9 @@
-//! A connection number for each HTTP request and each gRPC call.
-//!
-//! Transactions, savepoints and advisory locks belong to a connection number.
-//! These requests have no session, so each one gets a number of its own. The
-//! writes of one request then never join the transaction of another, and a
-//! `ROLLBACK` removes only its own.
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::execution_context::{current_connection_id, set_current_connection_id};
 use super::RedDBRuntime;
 use crate::{RedDBError, RedDBResult};
 
-/// No other kind of connection uses this range: pooled and stdio connections
-/// count up from small numbers, PostgreSQL ones from `0x5047 << 48`, and batch
-/// transactions count down from `u64::MAX`.
 const FIRST: u64 = 0x5251 << 48;
 const LAST: u64 = FIRST | (u64::MAX >> 16);
 
@@ -22,9 +12,6 @@ const LEFT_OPEN: &str = "rolled back: this request ended with an open transactio
      Send BEGIN ... COMMIT in one gRPC BatchQuery or MCP batch, \
      or use RedWire or the PostgreSQL port";
 
-/// Runs one request under its own connection number. When the request ends, also
-/// after an error or a panic, its open transaction is rolled back and its
-/// advisory locks are released.
 pub(crate) struct RequestConnection<'a> {
     runtime: &'a RedDBRuntime,
     id: u64,
@@ -57,12 +44,8 @@ impl Drop for RequestConnection<'_> {
     }
 }
 
-/// All HTTP, gRPC and MCP requests, for state that outlives a transaction.
 pub(crate) const SHARED: u64 = 0;
 
-/// The connection for state that outlives a transaction, such as the
-/// checked-out branch. A request cannot keep any for the next one, so all
-/// requests share one connection.
 pub(crate) fn lasting_connection_id() -> u64 {
     match current_connection_id() {
         FIRST..=LAST => SHARED,
@@ -71,17 +54,11 @@ pub(crate) fn lasting_connection_id() -> u64 {
 }
 
 impl RedDBRuntime {
-    /// Forget what belongs to a connection that closes: its advisory locks and
-    /// its branch position, with the merge that waits on it. Call it before
-    /// anyone else can get the number.
     pub(crate) fn end_connection(&self, connection: u64) {
         crate::auth::locks::global().release_all(connection);
         self.db().store().open_positions.lock().remove(&connection);
     }
 
-    /// A request must not answer "ok" for a transaction that ends with it. Call
-    /// this once all its statements have run, inside its [`RequestConnection`]:
-    /// it rolls back a transaction that is still open and returns the error.
     pub(crate) fn refuse_open_transaction(&self) -> RedDBResult<()> {
         let connection = current_connection_id();
         if !self.connection_in_transaction(connection) {
@@ -98,10 +75,8 @@ mod tests {
     use crate::api::RedDBOptions;
 
     fn runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE orders (id INTEGER PRIMARY KEY)")
-            .expect("table");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)");
         runtime
     }
 
@@ -116,17 +91,13 @@ mod tests {
         let before = current_connection_id();
         {
             let _request = RequestConnection::enter(&runtime);
-            runtime.execute_query("BEGIN").expect("begin");
-            runtime
-                .execute_query("INSERT INTO orders (id) VALUES (1)")
-                .expect("own row");
+            runtime.exec("BEGIN");
+            runtime.exec("INSERT INTO orders (id) VALUES (1)");
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let _other = RequestConnection::enter(&runtime);
                     assert_eq!(ids(&runtime), 0, "the row is not committed");
-                    runtime
-                        .execute_query("INSERT INTO orders (id) VALUES (2)")
-                        .expect("row of another request");
+                    runtime.exec("INSERT INTO orders (id) VALUES (2)");
                     runtime.refuse_open_transaction().expect("autocommit");
                 });
             });
@@ -162,9 +133,7 @@ mod tests {
         let locks = crate::auth::locks::global();
         {
             let _request = RequestConnection::enter(&runtime);
-            runtime
-                .execute_query(&format!("SELECT pg_advisory_lock({key})"))
-                .expect("lock");
+            runtime.exec(&format!("SELECT pg_advisory_lock({key})"));
             assert!(!locks.try_acquire(key, 1), "another client must wait");
         }
         assert!(locks.try_acquire(key, 1));
@@ -178,7 +147,7 @@ mod tests {
         let try_lock = |id: u64, key: i64| {
             set_current_connection_id(id);
             let sql = format!("SELECT pg_try_advisory_lock({key}) AS got");
-            let answer = runtime.execute_query(&sql).expect("lock").result;
+            let answer = runtime.exec(&sql).result;
             set_current_connection_id(previous);
             answer.records[0].get("got").cloned() == Some(reddb_types::Value::Boolean(true))
         };
@@ -193,7 +162,6 @@ mod tests {
         }
         drop(connection);
         assert!(try_lock(other, keys[0]), "the connection is closed");
-        // The next one gets the number, not the lock.
         let connection = runtime.acquire().expect("connection");
         assert_eq!(connection.id(), first);
         assert!(!try_lock(first, keys[0]));
@@ -214,7 +182,6 @@ mod tests {
         crate::auth::locks::global().release_all(other);
     }
 
-    /// A client that leaves while it waits must not get the lock later.
     #[test]
     fn a_cancelled_statement_stops_waiting_for_its_lock() {
         use super::super::query_budget::RequestCancellation;
@@ -243,14 +210,10 @@ mod tests {
     #[test]
     fn requests_share_one_checkout() {
         let runtime = runtime();
-        runtime
-            .execute_query("ALTER TABLE orders SET VERSIONED = true")
-            .expect("versioned");
+        runtime.exec("ALTER TABLE orders SET VERSIONED = true");
         let in_request = |sql: &str| {
             let _request = RequestConnection::enter(&runtime);
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+            runtime.exec(sql)
         };
         in_request("INSERT INTO orders (id) VALUES (1)");
         in_request("CHECKPOINT 'first'");
@@ -284,7 +247,6 @@ mod tests {
             in_request(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
         let drop = "DROP BRANCH 'draft'";
-        // Also from a connection of its own.
         let previous = current_connection_id();
         let connection = runtime.acquire().expect("connection");
         let on_it = |sql: &str| {
@@ -364,8 +326,6 @@ mod tests {
                 ok(&runtime, first, sql);
             }
             drop(connection);
-
-            // The next one gets the number, not the branch.
             let connection = runtime.acquire().expect("connection");
             assert_eq!(connection.id(), first);
             let main = notes(&runtime, SHARED);
@@ -373,8 +333,6 @@ mod tests {
             ok(&runtime, first, "UPDATE orders SET note = 'main'");
             ok(&runtime, first, "CHECKPOINT 'on main'");
             let main = notes(&runtime, SHARED);
-
-            // A merge that waits for its conflicts ends with its connection.
             ok(&runtime, first, "MERGE draft");
             let write = "INSERT INTO orders (id, note) VALUES (3, 'new')";
             let conflicts = ok(&runtime, first, "SELECT id FROM red.conflicts").result;
@@ -394,16 +352,12 @@ mod tests {
             ok(&runtime, SHARED, write);
             ok(&runtime, SHARED, "DELETE FROM orders WHERE id = 3");
             ok(&runtime, SHARED, "CHECKPOINT 'after it'");
-            // Requests keep their branch.
             ok(&runtime, SHARED, "CHECKOUT kept");
-
-            // The same merge asks for both conflicts again.
             let connection = runtime.acquire().expect("connection");
             ok(&runtime, first, "MERGE draft");
             assert!(run(&runtime, first, "CHECKPOINT 'merged'").is_err());
             let again = ok(&runtime, first, "SELECT id FROM red.conflicts").result;
             assert_eq!(again.records.len(), 2);
-            // The files of a server that stops with both open.
             copy_files(directory.path(), stopped.path());
             drop(connection);
             first
@@ -425,8 +379,6 @@ mod tests {
         );
     }
 
-    /// A writer who may merge can also give the merge up, without reading its
-    /// conflicts. Nothing of it stays.
     #[test]
     fn a_waiting_merge_can_be_given_up() {
         use super::super::masking::tests::{as_user, setup_auth_runtime};
@@ -493,8 +445,6 @@ mod tests {
             assert_eq!(state(), before, "{who}");
             assert!(in_request(who, "MERGE ABORT").is_err(), "nothing waits");
         }
-
-        // The option gives it up at once.
         let outcome = as_user("writer", Role::Write, || {
             runtime.vcs_merge(MergeInput {
                 connection_id: SHARED,
@@ -548,8 +498,6 @@ mod tests {
         let refused = refused.to_string();
         assert!(refused.contains("administrator"), "{refused}");
         assert_eq!(branch(), main);
-
-        // A connection of its own keeps its own branch.
         let previous = current_connection_id();
         let connection = runtime.acquire().expect("connection");
         set_current_connection_id(connection.id());

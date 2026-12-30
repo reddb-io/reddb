@@ -1,20 +1,9 @@
-/**
- * Mock-server tests for the cache API in @reddb-io/client.
- *
- * No binary or live server required — a tiny in-process HTTP stub
- * verifies the correct HTTP method, URL, and body for each cache call.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 
 import { connect } from '../src/index.js'
-
-// ---------------------------------------------------------------------------
-// Mock server helper
-// ---------------------------------------------------------------------------
 
 async function startMockServer(handlers) {
   const defaultHandlers = {
@@ -66,10 +55,6 @@ function readinessOk() {
 function b64(str) {
   return Buffer.from(str).toString('base64')
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 test('cache.get returns Uint8Array on hit', async () => {
   const stub = await startMockServer({

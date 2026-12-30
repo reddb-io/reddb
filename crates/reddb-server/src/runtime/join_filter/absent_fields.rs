@@ -1,11 +1,6 @@
-//! Fields inside an object that a row does not have.
 use super::*;
 use std::borrow::Cow;
 
-/// `record` of one table with a NULL for each field that `visit` names, when
-/// that field is inside an object and the row has no such object. The lookup by
-/// name then ends there. Without the name of a table, as after a join, the
-/// record stays as it is.
 pub(in crate::runtime) fn with_absent_fields<'a>(
     db: Option<&RedDB>,
     record: &'a UnifiedRecord,
@@ -16,9 +11,6 @@ pub(in crate::runtime) fn with_absent_fields<'a>(
     add_absent_fields(db, record, table, alias, &|_, _| true, false, visit)
 }
 
-/// [`with_absent_fields`] for the values that a `SELECT` shows. In a table the
-/// object has to be a declared column. Any other name before the dot keeps the
-/// meaning it had.
 pub(in crate::runtime) fn with_absent_shown_fields<'a>(
     db: Option<&RedDB>,
     record: &'a UnifiedRecord,
@@ -79,8 +71,6 @@ fn add_absent_fields<'a>(
         if inside.is_empty() {
             return;
         }
-        // A function of a `SELECT` does not know the name of its table. It takes
-        // a field of the row with the same last name before it looks inside.
         let present = seen.get(object).is_some();
         if present && !(shown && seen.get(&inside.join(".")).is_some()) {
             return;
@@ -89,7 +79,6 @@ fn add_absent_fields<'a>(
         if !present && value.is_none() {
             return;
         }
-        // The properties of a node or an edge are fields of its record.
         let kind = seen.get("rkind").and_then(Value::as_text);
         if object == "properties" && matches!(kind, Some("node" | "edge")) {
             return;
@@ -107,7 +96,6 @@ fn add_absent_fields<'a>(
     seen
 }
 
-/// Every field that `filter` reads.
 pub(in crate::runtime) fn visit_filter_fields(filter: &Filter, visit: &mut dyn FnMut(&FieldRef)) {
     match filter {
         Filter::Compare { field, .. }
@@ -135,7 +123,6 @@ pub(in crate::runtime) fn visit_filter_fields(filter: &Filter, visit: &mut dyn F
     }
 }
 
-/// Every field that `projection` reads from a record.
 pub(in crate::runtime) fn visit_projection_fields(
     projection: &Projection,
     visit: &mut dyn FnMut(&FieldRef),
@@ -153,12 +140,10 @@ pub(in crate::runtime) fn visit_projection_fields(
             }
         }
         Projection::Expression(filter, _) => visit_filter_fields(filter, visit),
-        // The value of a window function is already in the record.
         Projection::All | Projection::Window { .. } => {}
     }
 }
 
-/// Every field that `expr` reads.
 pub(in crate::runtime) fn visit_expr_fields(
     expr: &reddb_rql::ast::Expr,
     visit: &mut dyn FnMut(&FieldRef),

@@ -86,8 +86,6 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
         }
         access = await file.createSyncAccessHandle()
         if (kind === 'embedded') {
-          // Keep the paged engine's native WAL in a separate OPFS namespace.
-          // It shares the database Web Lock, including restore and recovery.
           journalDirectory = await root.getDirectoryHandle('reddb-browser-journals', { create: true })
           for (const segment of filePath.slice(0, -1)) journalDirectory = await journalDirectory.getDirectoryHandle(segment, { create: true })
           const journalFile = await journalDirectory.getFileHandle(filename, { create: true })
@@ -144,16 +142,12 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
         databaseName = undefined
         try { if (journal) synchronous(journal.close()) }
         finally { try { if (access) synchronous(access.close()) } finally { access = undefined } }
-        // Reject through ownership.catch only after cleanup, before the SDK can
-        // terminate this Worker. An interrupted restore may leave a new file;
-        // existing destinations are always preserved.
         if ((restoring || kind === 'embedded') && created && !opened) {
           await directory.removeEntry(filename)
         }
         if (journal && (emptyJournal || (created && !opened))) await journalDirectory.removeEntry(filename)
       }
     })
-    // Observe early lock/open failures, including ifAvailable returning null.
     ownership.catch(reject)
   })
 }
@@ -187,7 +181,6 @@ function exportBackup() {
   return backup
 }
 
-// Some WebViews expose OPFS but deny access or provide only asynchronous handles.
 async function probeStorage() {
   if (!navigator.locks?.request || !navigator.storage?.getDirectory ||
       !globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle) return 'STORAGE_UNSUPPORTED'
@@ -238,8 +231,6 @@ async function execute(method, params) {
   if (method === 'clearAskSession' && embedded) return embedded.clearAskSession()
   if (method === 'exportBackup' && embedded) {
     if (!access) throw error('INVALID_ARGUMENT', 'Export requires a named OPFS database')
-    // Paged files may still have committed frames in their journal. The worker
-    // serializes checkpoint and copy with every operation on the exclusive owner.
     try { embedded.invoke('checkpoint', {}); return exportBackup() }
     catch (failure) {
       if (failure.code === 'BACKUP_SIZE_LIMIT') throw failure
@@ -291,7 +282,6 @@ async function execute(method, params) {
       }
       if (method === 'vaultUnlock') {
         if (typeof params.password !== 'string' || typeof params.create !== 'boolean') throw error('INVALID_ARGUMENT', 'Expected a Vault password and explicit creation option')
-        // Drop an earlier key even on failed unlock; never keep a stale unlocked state.
         vaultKeys.get(databaseName)?.free(); vaultKeys.delete(databaseName)
         const key = database.vaultUnlock(params.password, params.create)
         params.password = undefined
@@ -362,7 +352,6 @@ self.onmessage = ({ data }) => {
     self.postMessage({ abiVersion: RUNTIME_ABI_VERSION, id, error: { code: 'VERSION_MISMATCH', message: 'SDK runtime ABI does not match this worker' } })
     return
   }
-  // Opening is asynchronous; all following operations wait for ownership.
   queue = queue.then(async () => {
     try {
       const result = await execute(method, params)

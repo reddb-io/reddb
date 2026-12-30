@@ -9,10 +9,8 @@ from time import perf_counter_ns
 import psycopg
 from psycopg import pq
 
-
 SELECT = b"SELECT id, title, active, score FROM pg_latency_items "
 CASES = {"lookup": SELECT + b"WHERE id = 42", "scan": SELECT + b"ORDER BY id"}
-
 
 @contextmanager
 def fixture(port):
@@ -32,12 +30,10 @@ def fixture(port):
         finally:
             db.execute("DROP TABLE pg_latency_items")
 
-
 def check(result, status):
     if result.status != status:
         raise RuntimeError(result.error_message.decode() or str(result.status))
     return result
-
 
 def statement(conn, case, mode):
     sql = CASES[case]
@@ -52,7 +48,6 @@ def statement(conn, case, mode):
     name = (case + mode).encode()
     check(conn.prepare(name, sql, types), pq.ExecStatus.COMMAND_OK)
     return lambda: conn.exec_prepared(name, args, result_format=int(mode == "binary"))
-
 
 def validate(res, case, binary):
     check(res, pq.ExecStatus.TUPLES_OK)
@@ -79,14 +74,12 @@ def validate(res, case, binary):
         assert actual == expected, (case, row, actual, expected)
     return oids
 
-
 def measure(connections, case, mode, groups, reverse):
     runs = [statement(conn, case, mode) for conn in connections]
     types = [validate(run(), case, mode == "binary") for run in runs]
     assert types.count(types[0]) == len(runs)
     rows, reps = (1, 96) if case == "lookup" else (256, 20)
     samples = [[] for _ in runs]
-    # Two warmup groups. Alternate which server runs first in each pair.
     for group in range(-2, groups):
         for j in range(len(runs)):
             k = (j + group + int(reverse)) % len(runs)
@@ -102,7 +95,6 @@ def measure(connections, case, mode, groups, reverse):
     for run in runs:
         validate(run(), case, mode == "binary")
     return dict(reps=reps, ns=samples, oids=types[0])
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -129,7 +121,6 @@ def main():
     report = dict(ports=args.ports, psycopg=psycopg.__version__, libpq=pq.version(),
                   reverse=args.reverse, cases=cases)
     args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
 
 if __name__ == "__main__":
     main()

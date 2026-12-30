@@ -1,4 +1,3 @@
-//! Bound PostgreSQL catalog projections used by drivers and migrators.
 use super::*;
 use crate::runtime::query_request::ParamValue;
 use reddb_rql::{Lexer, Token};
@@ -32,8 +31,6 @@ pub(in crate::wire::postgres) enum MetadataQuery {
 
 impl MetadataQuery {
     pub(in crate::wire::postgres) fn parse(sql: &str) -> Option<Self> {
-        // Every driver probe below calls a function (count, current_schema,
-        // to_regclass, etc.). Ordinary point lookups need no normalization.
         if !sql.contains('(') {
             return None;
         }
@@ -332,8 +329,6 @@ impl MetadataQuery {
             }
             let name = text_value(&row, "name");
             if matches!(self, Self::Constraints | Self::UniqueNames) {
-                // The information_schema join emits one row per participating
-                // column, including when a column belongs to several constraints.
                 let mut emit = |key: &str, kind: &str| {
                     if matches!(self, Self::Constraints) {
                         output.push(record(
@@ -470,8 +465,6 @@ impl MetadataQuery {
     }
 }
 
-// Match catalog query shapes independently of whitespace, comments and the
-// case of unquoted identifiers. Preserve quoted identifiers and string values.
 fn metadata_tokens(sql: &str) -> Option<Vec<Token>> {
     let mut tokens = Lexer::new(sql).tokenize().ok()?;
     while tokens

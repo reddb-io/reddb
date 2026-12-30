@@ -1,9 +1,7 @@
-//! Row policies on nested fields of a table. A row without the object of such a
-//! field has no value to test, and no statement may reach it.
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 fn root(runtime: &RedDBRuntime, sql: &str) {
@@ -24,7 +22,6 @@ fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<RuntimeQueryResult
     runtime.execute_query(sql)
 }
 
-/// The numbers in the column `id`. A refused statement reaches no row.
 fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
     let records = result.map_or_else(|_| Vec::new(), |answer| answer.result.records);
     let mut ids: Vec<_> = records
@@ -39,8 +36,6 @@ fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
     ids
 }
 
-/// The rows 2 and 4 have no object `deep`, and the row 3 has the number that the
-/// policies refuse. No row has an object `body`.
 fn table(runtime: &RedDBRuntime, name: &str, deep: &str, using: &str) {
     root(
         runtime,
@@ -66,7 +61,7 @@ fn table(runtime: &RedDBRuntime, name: &str, deep: &str, using: &str) {
 
 #[test]
 fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let mut wrong = Vec::new();
     let kinds = [", deep JSON", ""];
     for (kind, deep) in kinds.into_iter().enumerate() {
@@ -97,7 +92,6 @@ fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
                 format!("UPDATE {name} SET owner = owner WHERE id > 0 RETURNING id"),
                 format!("DELETE FROM {name} WHERE id > 0 RETURNING id"),
             ] {
-                // The count before the statement, because the last one removes rows.
                 let count = format!("SELECT COUNT(*) AS id FROM {name}");
                 let count = ids(as_clerk(&runtime, &count));
                 let reached = ids(as_clerk(&runtime, &sql));
@@ -113,11 +107,9 @@ fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The rule takes nothing from a row that has the object, or from a policy that
-/// reads only columns.
 #[test]
 fn a_row_with_the_object_stays_reachable() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for (number, (using, expected)) in [
         ("deep.n NOT IN (10)", vec![1]),
         ("NOT (deep.n = 10)", vec![1]),

@@ -1,4 +1,3 @@
-//! Canonical collection definitions and their runtime semantics.
 pub use reddb_types::catalog::*;
 mod types;
 pub use types::*;

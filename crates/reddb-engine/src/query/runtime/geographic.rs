@@ -1,6 +1,3 @@
-//! Native legacy geographic argument resolution over admitted records.
-//! POINT sentinels and column/document reads retain their direct lookup behavior;
-//! other projections and numeric arguments use the host input/evaluation policy.
 use super::{
     field_resolution::resolve_runtime_document_path,
     numeric::{value_as_number, NumOperand},
@@ -9,8 +6,6 @@ use crate::query::unified::UnifiedRecord;
 use reddb_rql::ast::Projection;
 use reddb_types::Value;
 
-/// Resolve two geographic points from function arguments.
-/// Supports: (column, POINT(lat, lon)) or (col1, col2)
 pub fn resolve_two_geo_points(
     args: &[Projection],
     source: &UnifiedRecord,
@@ -38,7 +33,6 @@ pub fn resolve_two_geo_points(
     }
 }
 
-/// Resolve a single geo argument — either a column (GeoPoint/Latitude/Longitude) or POINT literal.
 pub fn resolve_geo_arg(
     arg: &Projection,
     source: &UnifiedRecord,
@@ -46,7 +40,6 @@ pub fn resolve_geo_arg(
 ) -> Option<(f64, f64)> {
     match arg {
         Projection::Column(col) => {
-            // POINT:lat:lon literal
             if let Some(rest) = col.strip_prefix("POINT:") {
                 let parts: Vec<&str> = rest.splitn(2, ':').collect();
                 if parts.len() == 2 {
@@ -55,11 +48,9 @@ pub fn resolve_geo_arg(
                     return Some((lat, lon));
                 }
             }
-            // The text of a constant is not a column, also if it looks like a path.
             if col.starts_with("LIT:") {
                 return None;
             }
-            // Column reference → look up in record values
             let val = source
                 .get(col.as_str())
                 .cloned()
@@ -69,7 +60,6 @@ pub fn resolve_geo_arg(
                     crate::geo::recognize_geo_value(value)
                 }
                 Value::Float(f) => {
-                    // Could be a lat or lon — check for "lat"/"lon" sibling columns
                     let lat_keys = ["lat", "latitude"];
                     let lon_keys = ["lon", "longitude", "lng"];
                     if lat_keys.contains(&col.as_str()) {

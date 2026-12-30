@@ -1,4 +1,3 @@
-//! Canonical GROUP BY metadata and host admission, executed natively and in WASM.
 use super::*;
 use reddb_engine::query::{planning::aggregation::*, runtime::aggregate_results::*};
 use reddb_rql::{

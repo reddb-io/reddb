@@ -1,22 +1,7 @@
-//! Legacy RedDB binary protocol vocabulary.
-//!
-//! This is the pre-RedWire frame shape still used by the direct TCP
-//! handlers and fast paths:
-//!
-//! ```text
-//! [total_len: u32 LE][msg_type: u8][payload...]
-//! ```
-//!
-//! The crate owns the byte-level contract. The conversions between the
-//! engine `Value` (now in the keystone crate `reddb-io-types`, below wire)
-//! and `WireValue` live here: the orphan rule pins `From`/`TryFrom` impls
-//! that mention `WireValue` to this, its home crate (ADR 0052, #1061).
-
 use std::fmt;
 
 use reddb_types::Value;
 
-// Message type constants.
 pub const MSG_QUERY: u8 = 0x01;
 pub const MSG_RESULT: u8 = 0x02;
 pub const MSG_ERROR: u8 = 0x03;
@@ -39,7 +24,6 @@ pub const MSG_FETCH: u8 = 0x13;
 pub const MSG_CURSOR_BATCH: u8 = 0x14;
 pub const MSG_CLOSE_CURSOR: u8 = 0x15;
 
-// Value type tags.
 pub const VAL_NULL: u8 = 0;
 pub const VAL_I64: u8 = 1;
 pub const VAL_F64: u8 = 2;
@@ -58,12 +42,6 @@ pub enum WireValue {
     Bytes(Vec<u8>),
     Timestamp(u64),
 }
-
-// Conversions between the engine `Value` (keystone crate `reddb-io-types`)
-// and the legacy `WireValue`. Re-homed from `reddb-server`'s
-// `wire::protocol` (ADR 0052, #1061): once `Value` moved below wire, the
-// orphan rule required these impls to live in `WireValue`'s home crate.
-// Bodies are byte-faithful relocations; the byte contract is unchanged.
 
 impl From<&Value> for WireValue {
     fn from(value: &Value) -> Self {
@@ -97,7 +75,6 @@ impl From<Value> for WireValue {
     }
 }
 
-/// The types that the JSON answer writes as a signed integer.
 #[inline]
 fn signed_integer(value: &Value) -> Option<i64> {
     match value {
@@ -116,11 +93,6 @@ fn degrees(microdegrees: i32) -> f64 {
     f64::from(microdegrees) / 1_000_000.0
 }
 
-/// Write a value that has no tag of its own as text, as the JSON answer shows
-/// it. Lists and objects are JSON.
-///
-/// Every type is named here. A new one must not compile before somebody has
-/// decided whether an answer may show it.
 fn write_text(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
     match value {
         Value::Secret(_) | Value::Password(_) => out.write_str("***"),
@@ -144,57 +116,18 @@ fn write_text(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
                 if index > 0 {
                     out.write_char(',')?;
                 }
-                // Without the sign of `-0`, as in JSON.
                 let number = if *number == 0.0 { 0.0 } else { *number };
                 write!(out, "{}", f64::from(number))?;
             }
             out.write_char(']')
         }
-        Value::Null
-        | Value::Integer(_)
-        | Value::UnsignedInteger(_)
-        | Value::Float(_)
-        | Value::Boolean(_)
-        | Value::Timestamp(_)
-        | Value::Duration(_)
-        | Value::IpAddr(_)
-        | Value::MacAddr(_)
-        | Value::Json(_)
-        | Value::VectorRef(..)
-        | Value::RowRef(..)
-        | Value::Color(_)
-        | Value::Phone(_)
-        | Value::Semver(_)
-        | Value::Cidr(..)
-        | Value::Date(_)
-        | Value::Time(_)
-        | Value::EnumValue(_)
-        | Value::TimestampMs(_)
-        | Value::Ipv4(_)
-        | Value::Ipv6(_)
-        | Value::Subnet(..)
-        | Value::Port(_)
-        | Value::Latitude(_)
-        | Value::Longitude(_)
-        | Value::GeoPoint(..)
-        | Value::Country2(_)
-        | Value::Country3(_)
-        | Value::Lang2(_)
-        | Value::Lang5(_)
-        | Value::Currency(_)
-        | Value::Money(_)
-        | Value::ColorAlpha(_)
-        | Value::BigInt(_)
-        | Value::KeyRef(_)
-        | Value::DocRef(..)
-        | Value::PageRef(_) => match value.to_json() {
+        _ => match value.to_json() {
             reddb_types::json::Value::String(text) => out.write_str(&text),
             json => out.write_str(&json.to_string_compact()),
         },
     }
 }
 
-/// The items of a list. JSON has no number for `NaN` and the infinities.
 fn write_json(out: &mut impl fmt::Write, value: &Value) -> fmt::Result {
     match value {
         Value::Array(items) => {
@@ -225,7 +158,6 @@ fn write_hex(out: &mut impl fmt::Write, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// Counts bytes without storing them.
 struct TextLength(usize);
 
 impl fmt::Write for TextLength {
@@ -244,7 +176,6 @@ impl fmt::Write for TextBytes<'_> {
     }
 }
 
-/// A text value whose length is known only after `write` has run.
 fn encode_text(buf: &mut Vec<u8>, write: impl FnOnce(&mut TextBytes<'_>) -> fmt::Result) {
     buf.push(VAL_TEXT);
     let start = buf.len() + 4;
@@ -274,10 +205,9 @@ impl TryFrom<WireValue> for Value {
     }
 }
 
-/// Write a legacy frame header: [total_len: u32 LE][msg_type: u8].
 #[inline]
 pub fn write_frame_header(buf: &mut Vec<u8>, msg_type: u8, payload_len: u32) {
-    let total = payload_len + 1; // +1 for msg_type
+    let total = payload_len + 1;
     buf.extend_from_slice(&total.to_le_bytes());
     buf.push(msg_type);
 }
@@ -293,9 +223,6 @@ pub fn build_legacy_result_frame(payload: &[u8]) -> Vec<u8> {
     build_legacy_frame(MSG_RESULT, payload)
 }
 
-/// Encode a result payload directly into its final frame allocation. The
-/// callback must append after the reserved header without modifying it.
-/// Capacity is a hint, not an admission limit.
 pub fn build_legacy_result_frame_with(
     payload_capacity: usize,
     encode: impl FnOnce(&mut Vec<u8>),
@@ -312,8 +239,6 @@ pub fn build_legacy_result_frame_with(
     out
 }
 
-/// Finish a result in caller-owned, already admitted capacity. The first five
-/// bytes are reserved for the legacy envelope; no payload copy or growth occurs.
 pub fn build_legacy_result_frame_in_place(out: &mut [u8]) -> Result<(), &'static str> {
     if out.len() < 5 {
         return Err("truncated legacy result buffer");
@@ -352,7 +277,6 @@ pub fn build_legacy_cursor_batch_frame(payload: &[u8]) -> Vec<u8> {
 pub fn encode_value(buf: &mut Vec<u8>, value: &WireValue) {
     match value {
         WireValue::Null => buf.push(VAL_NULL),
-        // This format has no tag for bytes. JSON has none either.
         WireValue::Bytes(bytes) => encode_text(buf, |out| write_hex(out, bytes)),
         WireValue::I64(n) => {
             buf.push(VAL_I64);
@@ -379,9 +303,6 @@ pub fn encode_value(buf: &mut Vec<u8>, value: &WireValue) {
     }
 }
 
-/// Encode borrowed engine values without constructing owned WireValue text/blob
-/// copies. Types without a tag of their own are written as the JSON answer shows
-/// them. Installed clients refuse a tag that they don't know.
 #[inline]
 pub fn encode_native_value(buf: &mut Vec<u8>, value: &Value) {
     match value {
@@ -408,7 +329,6 @@ pub fn encode_native_value(buf: &mut Vec<u8>, value: &Value) {
     }
 }
 
-/// The exact length of what [`encode_native_value`] writes.
 #[inline]
 pub fn native_value_encoded_len(value: &Value) -> usize {
     match value {
@@ -586,7 +506,6 @@ mod tests {
         }
     }
 
-    /// What the JSON answer shows, as a value of this format.
     fn shown(value: &Value) -> WireValue {
         use reddb_types::json::Value as Json;
         match value.to_json() {
@@ -609,7 +528,6 @@ mod tests {
         }
     }
 
-    /// B-658: types without a tag of their own came back as NULL.
     #[test]
     fn every_type_has_the_value_of_the_json_answer() {
         let values = [
@@ -689,8 +607,6 @@ mod tests {
             };
             assert_eq!(position, bytes.len(), "{value:?}");
             assert_eq!(decoded, shown(&value), "{value:?}");
-
-            // Cursors convert each value first.
             let mut converted = Vec::new();
             encode_value(&mut converted, &WireValue::from(&value));
             assert_eq!(converted, bytes, "{value:?}");
@@ -707,10 +623,6 @@ mod tests {
         );
     }
 
-    // Pins the WireValue<->Value field mapping re-homed here from
-    // reddb-server's wire::protocol (ADR 0052, #1061). The conversion is a
-    // byte-faithful relocation, so this round-trips every losslessly-mapped
-    // variant and locks the supported tag correspondence.
     #[test]
     fn value_wirevalue_field_mapping_round_trips() {
         let cases = [
@@ -724,10 +636,8 @@ mod tests {
             (Value::Timestamp(42), WireValue::Timestamp(42)),
         ];
         for (value, wire) in cases {
-            // Value -> WireValue (owned and borrowed paths agree).
             assert_eq!(WireValue::from(value.clone()), wire);
             assert_eq!(WireValue::from(&value), wire);
-            // WireValue -> Value round-trips back to the original.
             assert_eq!(Value::try_from(wire.clone()), Ok(value));
         }
     }
@@ -833,12 +743,7 @@ mod tests {
 
         assert_eq!(
             bytes,
-            [
-                2, 0, // ncols
-                2, 0, b'i', b'd', // "id"
-                4, 0, b'n', b'a', b'm', b'e', // "name"
-                3, 0, 0, 0, // nrows
-            ]
+            [2, 0, 2, 0, b'i', b'd', 4, 0, b'n', b'a', b'm', b'e', 3, 0, 0, 0,]
         );
         assert_eq!(row_count_offset, bytes.len() - 4);
         set_result_payload_row_count(&mut bytes, row_count_offset, 5).unwrap();

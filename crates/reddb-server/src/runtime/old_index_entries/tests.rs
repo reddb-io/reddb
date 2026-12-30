@@ -11,7 +11,6 @@ pub(in crate::runtime) fn write_old_trees() -> bool {
     WRITE_OLD_TREES.with(std::cell::Cell::get)
 }
 
-/// Runs `work` as a server that gives a row without a column no entry.
 pub(in crate::runtime) fn before_the_change<T>(work: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
@@ -59,7 +58,6 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult 
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// The rows of `sql`, which begins with `SELECT id` or `SELECT COUNT(*) AS id`.
 fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = run(runtime, sql)
         .result
@@ -77,7 +75,6 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> Vec<i64> {
     ids
 }
 
-/// How many rows the B-trees name, `None` if they leave it to the table.
 fn found(runtime: &RedDBRuntime, table: &str, filter: &Filter) -> Option<usize> {
     runtime
         .index_store_ref()
@@ -98,7 +95,6 @@ fn compare(table: &str, column: &str, op: CompareOp, value: i64) -> Filter {
     }
 }
 
-/// The tree on disk has exactly the entries that the rows on disk ask for.
 fn assert_tree(runtime: &RedDBRuntime, table: &str, index: &str) {
     let finding = runtime
         .db()
@@ -172,8 +168,6 @@ const QUESTIONS: [&str; 19] = [
     "SELECT COUNT(n) AS id FROM t",
 ];
 
-/// Fills `table`: rows 1 and 8 have an `n`. `NULL` is written in rows 3, 6 and
-/// 7, and rows 2, 4 and 5 leave the column out.
 fn fill(runtime: &RedDBRuntime, table: &str) {
     for values in [
         "(id, a, b, n) VALUES (1, 1, 'k', 5)",
@@ -240,7 +234,6 @@ fn an_index_finds_the_rows_that_lack_its_column() {
         );
         let a = compare("on_a_n", "a", CompareOp::Eq, 1);
         assert_eq!(found(runtime, "on_a_n", &a), Some(8), "{when}");
-        // The rows without a value don't keep a comparison from the index.
         let n = compare("on_n", "n", CompareOp::Lt, 9);
         assert_eq!(found(runtime, "on_n", &n), Some(1), "{when}");
     };
@@ -317,7 +310,6 @@ fn a_row_without_any_indexed_column_keeps_one_entry() {
     );
     let nulls = is_null("t", "n");
     for round in 0..3 {
-        // A column without an index, then one of two indexed ones.
         run(&runtime, "UPDATE t SET note = 'b' WHERE id = 1");
         run(&runtime, "UPDATE t SET note = 'c'");
         run(&runtime, "UPDATE t SET m = 7 WHERE id = 2");
@@ -369,7 +361,6 @@ fn a_column_added_later_is_found_as_missing() {
     check(&store.open());
 }
 
-/// `gaps` has rows without `n`, `whole` has none.
 fn old_store() -> Store {
     let store = Store::new();
     before_the_change(|| {
@@ -427,10 +418,7 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     assert_eq!(found(&runtime, "whole", &prefix("whole")), Some(2));
     assert_eq!(found(&runtime, "whole", &is_null("whole", "n")), Some(1));
     same_answers(&runtime, "checked");
-    // Not built again.
     assert_eq!(root_page(&runtime, "whole", "whole_a_n"), root);
-
-    // Rows without the column, now also in the table that had none.
     for table in ["gaps", "whole"] {
         run(
             &runtime,
@@ -457,7 +445,6 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     same_answers(&runtime, "after a restart");
 }
 
-/// Older versions did not look at the rows that are there before `SET NOT NULL`.
 #[test]
 fn an_older_tree_over_not_null_columns_is_checked_too() {
     let store = Store::new();
@@ -491,7 +478,6 @@ fn an_older_tree_over_not_null_columns_is_checked_too() {
     });
     let runtime = store.open();
     let prefix = |table: &str| compare(table, "a", CompareOp::Eq, 1);
-    // Before the check the columns are taken as they are declared.
     assert_eq!(found(&runtime, "whole", &prefix("whole")), Some(2));
     check_old_indexes(&runtime);
     let check = |runtime: &RedDBRuntime, when: &str| {
@@ -514,15 +500,12 @@ fn an_older_tree_over_not_null_columns_is_checked_too() {
     let runtime = store.open();
     check_old_indexes(&runtime);
     check(&runtime, "after a restart");
-    // Made again, the index has the row.
     run(&runtime, "DROP INDEX gaps_i ON gaps");
     run(&runtime, "CREATE INDEX gaps_i ON gaps (a, n) USING BTREE");
     assert!(!is_old(&runtime, "gaps", "gaps_i"));
     assert_eq!(found(&runtime, "gaps", &prefix("gaps")), Some(2));
 }
 
-/// A server from before the change does not know the tree that counts as
-/// complete: it builds its own, and the next newer one checks that again.
 #[test]
 fn a_tree_that_an_older_server_made_after_the_check_is_checked_again() {
     let store = old_store();
@@ -565,7 +548,6 @@ fn a_change_of_an_older_tree_is_saved_without_a_new_one() {
     };
     builds(&runtime);
     assert!(is_old(&runtime, "gaps", "gaps_n"));
-    // Made again, the index has an entry for every row.
     run(&runtime, "DROP INDEX gaps_n ON gaps");
     run(&runtime, "CREATE INDEX gaps_n ON gaps (n) USING BTREE");
     assert!(!is_old(&runtime, "gaps", "gaps_n"));
@@ -586,7 +568,6 @@ fn a_row_saved_during_the_check_is_noticed() {
         .collections
         .retain(|indexes| indexes[0].collection == "whole");
     {
-        // A save that copies trees began before the check was done.
         let _copies = runtime.index_store_ref().tree_copies.read();
         assert!(matches!(check.step(&runtime), Progress::SaveRuns));
         run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
@@ -607,7 +588,6 @@ fn a_kill_after_the_check_leaves_right_answers() {
     let runtime = store.open();
     check_old_indexes(&runtime);
     run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
-    // Without a save: the next start reads what the disk has.
     let copy = tempfile::tempdir().expect("copy");
     let from = store.options.data_path.clone().expect("path");
     let folder = from.parent().expect("folder");
@@ -632,7 +612,6 @@ fn a_kill_after_the_check_leaves_right_answers() {
     same_answers(&runtime, "after a kill");
 }
 
-/// A point keeps its metric, time, value and tags outside of its other fields.
 #[test]
 fn an_index_of_a_time_series_changes_no_answer() {
     const COLUMNS: [&str; 10] = [

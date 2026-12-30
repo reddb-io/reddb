@@ -1,8 +1,3 @@
-// Repro 5: padrão exato do svc-api — sessão RedWire longeva (como
-// reddb-runtime), KV PUT com TAGS, payloads de tamanho real do worker
-// (~300 bytes), sessão com transação pendente e multiplex, e o próprio
-// padrão de gravação do park-usage-export (worker loop com receipt).
-// O wedge do stg aconteceu nesse caminho com o holder preso 31 min.
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
 
 const host = process.argv[2] ?? '127.0.0.1'
@@ -15,7 +10,6 @@ const KEY = `${ENV}:${POD}:${NAME}`
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
-// Worker do svc-api: sessão longeva, receipt a cada execução.
 async function svcWorker(id, stats, deadline) {
   let client
   try { client = await connectRedwire({ host, port, clientName: `svc${id}` }) }
@@ -34,8 +28,6 @@ async function svcWorker(id, stats, deadline) {
       const t0 = Date.now()
       await client.call('query', { sql })          // PUT com transação pendente
       stats.putMs.push(Date.now() - t0); stats.puts++
-      // desconecta abruptamente de vez em quando com a transação ABERTA
-      // (pod morto em OOMKilled/evicted) — como no incidente.
       if (run % 25 === 0) {
         stats.sessionDrops++
         client.socket.destroy()
@@ -48,7 +40,6 @@ async function svcWorker(id, stats, deadline) {
   }
 }
 
-// Concorrência de leitura (o app faz listing enquanto o worker escreve)
 async function readerLoop(stats, deadline) {
   let client
   try { client = await connectRedwire({ host, port, clientName: 'reader' }) }

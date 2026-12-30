@@ -1,19 +1,3 @@
-//! Bitmap Index using Roaring Bitmaps
-//!
-//! Extremely efficient for low-cardinality columns (status, type, boolean fields).
-//! Each distinct column value gets a roaring bitmap of entity offsets, enabling
-//! fast AND/OR/NOT operations and instant COUNT queries.
-//!
-//! # Example
-//!
-//! For a column `status` with values `["active", "inactive", "pending"]`:
-//! - `"active"` → bitmap {0, 1, 5, 7, 12, ...}
-//! - `"inactive"` → bitmap {2, 8, 9, ...}
-//! - `"pending"` → bitmap {3, 4, 6, 10, 11, ...}
-//!
-//! `SELECT COUNT(*) WHERE status = 'active'` → `bitmap["active"].len()` — O(1)
-//! `WHERE status = 'active' AND role = 'admin'` → `bitmap_and(status_active, role_admin)`
-
 use std::collections::HashMap;
 
 use parking_lot::RwLock;
@@ -42,27 +26,16 @@ impl std::fmt::Display for BitmapIndexError {
 
 impl std::error::Error for BitmapIndexError {}
 
-/// A bitmap index for a single column.
-///
-/// Maps each distinct value to a `RoaringBitmap` of entity offsets (u32).
-/// Entity IDs are mapped to u32 offsets via the `id_to_offset` mapping.
 pub struct BitmapColumnIndex {
-    /// value → bitmap of entity offsets
     bitmaps: HashMap<Vec<u8>, RoaringBitmap>,
-    /// EntityId → u32 offset (for bitmap position)
     id_to_offset: HashMap<EntityId, u32>,
-    /// u32 offset → EntityId (reverse mapping)
     offset_to_id: Vec<EntityId>,
-    /// Column name
     pub column: String,
-    /// Next available offset
     next_offset: u32,
-    /// Estimated keys, serialized bitmaps and map-entry bytes.
     bitmap_memory_bytes: usize,
 }
 
 impl BitmapColumnIndex {
-    /// Create a new bitmap column index
     pub fn new(column: impl Into<String>) -> Self {
         Self {
             bitmaps: HashMap::new(),
@@ -74,7 +47,6 @@ impl BitmapColumnIndex {
         }
     }
 
-    /// Insert an entity with a given column value
     pub fn insert(&mut self, entity_id: EntityId, value: &[u8]) {
         let offset = *self.id_to_offset.entry(entity_id).or_insert_with(|| {
             let off = self.next_offset;
@@ -91,7 +63,6 @@ impl BitmapColumnIndex {
         self.bitmap_memory_bytes = self.bitmap_memory_bytes - before + bitmap.serialized_size();
     }
 
-    /// Remove an entity from the index (removes from all value bitmaps)
     pub fn remove(&mut self, entity_id: EntityId) {
         if let Some(offset) = self.id_to_offset.remove(&entity_id) {
             self.bitmaps.retain(|key, bitmap| {
@@ -109,7 +80,6 @@ impl BitmapColumnIndex {
         }
     }
 
-    /// Get entity IDs matching an exact value
     pub fn get(&self, value: &[u8]) -> Vec<EntityId> {
         self.bitmaps
             .get(value)
@@ -121,17 +91,14 @@ impl BitmapColumnIndex {
             .unwrap_or_default()
     }
 
-    /// Get the bitmap for a value (for combining with AND/OR)
     pub fn get_bitmap(&self, value: &[u8]) -> Option<&RoaringBitmap> {
         self.bitmaps.get(value)
     }
 
-    /// Count entities matching an exact value — O(1)
     pub fn count(&self, value: &[u8]) -> u64 {
         self.bitmaps.get(value).map(|bm| bm.len()).unwrap_or(0)
     }
 
-    /// Get all distinct values and their counts
     pub fn value_counts(&self) -> Vec<(Vec<u8>, u64)> {
         self.bitmaps
             .iter()
@@ -139,17 +106,14 @@ impl BitmapColumnIndex {
             .collect()
     }
 
-    /// Number of distinct values (cardinality)
     pub fn cardinality(&self) -> usize {
         self.bitmaps.len()
     }
 
-    /// Total number of indexed entities
     pub fn entity_count(&self) -> usize {
         self.id_to_offset.len()
     }
 
-    /// Approximate memory usage in bytes
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.bitmap_memory_bytes
@@ -158,38 +122,19 @@ impl BitmapColumnIndex {
     }
 }
 
-/// AND two bitmaps, returning entity IDs from the intersection
 pub fn bitmap_and(a: &RoaringBitmap, b: &RoaringBitmap) -> RoaringBitmap {
     a & b
 }
 
-/// OR two bitmaps, returning entity IDs from the union
 pub fn bitmap_or(a: &RoaringBitmap, b: &RoaringBitmap) -> RoaringBitmap {
     a | b
 }
 
-/// NOT a bitmap against a universe bitmap
-pub fn bitmap_not(universe: &RoaringBitmap, a: &RoaringBitmap) -> RoaringBitmap {
-    universe - a
-}
-
-/// Resolve bitmap offsets back to EntityIds
-pub fn resolve_offsets(bitmap: &RoaringBitmap, offset_to_id: &[EntityId]) -> Vec<EntityId> {
-    bitmap
-        .iter()
-        .filter_map(|off| offset_to_id.get(off as usize).copied())
-        .collect()
-}
-
-/// Manager for bitmap indices across collections
 pub struct BitmapIndexManager {
-    /// (collection, column) → BitmapColumnIndex
     indices: RwLock<HashMap<(String, String), BitmapColumnIndex>>,
 }
 
 impl BitmapIndexManager {
-    /// Publish a fully built collection under the runtime topology fence.
-    /// Moving the backing preserves the old indexes if preparation fails.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let mut indices = self.indices.write();
         indices.retain(|(table, _), _| table != collection);
@@ -200,14 +145,12 @@ impl BitmapIndexManager {
         self.indices.write().clear();
     }
 
-    /// Create a new manager
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Create a bitmap index for a column
     pub fn create_index(&self, collection: &str, column: &str) {
         let mut indices = self.indices.write();
         let key = (collection.to_string(), column.to_string());
@@ -216,7 +159,6 @@ impl BitmapIndexManager {
             .or_insert_with(|| BitmapColumnIndex::new(column));
     }
 
-    /// Drop a bitmap index
     pub fn drop_index(&self, collection: &str, column: &str) -> bool {
         let mut indices = self.indices.write();
         indices
@@ -224,7 +166,6 @@ impl BitmapIndexManager {
             .is_some()
     }
 
-    /// Insert a value into the index
     pub fn insert(
         &self,
         collection: &str,
@@ -244,7 +185,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Remove an entity from the index
     pub fn remove(
         &self,
         collection: &str,
@@ -263,7 +203,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Count entities matching a value — O(1)
     pub fn count(
         &self,
         collection: &str,
@@ -281,7 +220,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Get entity IDs matching a value
     pub fn lookup(
         &self,
         collection: &str,
@@ -299,7 +237,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Get value distribution for a column (for GROUP BY optimization)
     pub fn value_counts(
         &self,
         collection: &str,
@@ -316,7 +253,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Get stats for a specific bitmap index
     pub fn index_stats(
         &self,
         collection: &str,
@@ -339,8 +275,6 @@ impl BitmapIndexManager {
         }
     }
 
-    /// Approximate resident bytes across every bitmap index — this manager's
-    /// contribution to the `index_memory` pool (ADR 0073 §2).
     pub fn memory_bytes(&self) -> u64 {
         self.indices
             .read()
@@ -356,16 +290,12 @@ impl Default for BitmapIndexManager {
     }
 }
 
-/// Statistics for a bitmap index
 #[derive(Debug, Clone)]
 pub struct BitmapIndexStats {
     pub column: String,
     pub collection: String,
-    /// Number of distinct values
     pub cardinality: usize,
-    /// Total indexed entities
     pub entity_count: usize,
-    /// Memory usage in bytes
     pub memory_bytes: usize,
 }
 
@@ -467,16 +397,12 @@ mod tests {
         role_idx.insert(EntityId::new(1), b"admin");
         role_idx.insert(EntityId::new(2), b"user");
         role_idx.insert(EntityId::new(3), b"admin");
-
-        // active AND admin = entity 1
         let active_bm = status_idx.get_bitmap(b"active").unwrap();
         let admin_bm = role_idx.get_bitmap(b"admin").unwrap();
         let result = bitmap_and(active_bm, admin_bm);
-        assert_eq!(result.len(), 1); // Only entity 1 (offset 0)
-
-        // active OR admin
+        assert_eq!(result.len(), 1);
         let union = bitmap_or(active_bm, admin_bm);
-        assert_eq!(union.len(), 3); // entities 1,2,3
+        assert_eq!(union.len(), 3);
     }
 
     #[test]

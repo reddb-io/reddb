@@ -1,4 +1,3 @@
-//! Canonical storage errors shared by native and browser hosts.
 use super::entity::EntityId;
 #[cfg(feature = "full")]
 use super::segment::SegmentError;
@@ -46,37 +45,25 @@ impl fmt::Display for StorageIntegrityError {
     }
 }
 
-/// Errors from UnifiedStore operations
 #[derive(Debug)]
 pub enum StoreError {
-    /// Collection already exists
     CollectionExists(String),
-    /// Collection not found
     CollectionNotFound(String),
-    /// Entity not found
     EntityNotFound(EntityId),
-    /// Too many cross-references
     TooManyRefs(EntityId),
-    /// Segment error
     #[cfg(feature = "full")]
     Segment(SegmentError),
-    /// I/O error
     Io(std::io::Error),
-    /// Checksummed storage bytes failed validation.
     StorageIntegrity(StorageIntegrityError),
-    /// Serialization error
     Serialization(String),
-    /// A read must be rejected before allocating beyond its allowance.
     ReadLimitExceeded {
         required_bytes: usize,
         limit_bytes: usize,
     },
-    /// The entity cannot be sent to a replica in one message.
     TooLargeToReplicate {
         entity_bytes: usize,
         limit_bytes: usize,
     },
-    /// Internal error (lock poisoning, invariant violation)
     Internal(String),
 }
 

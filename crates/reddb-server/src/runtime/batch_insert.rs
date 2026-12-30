@@ -1,21 +1,3 @@
-//! Issue #582 — Analytics slice 4: `BatchInsertEndpoint` HTTP support.
-//!
-//! Owns the config + durable idempotency receipts that the
-//! `POST /collections/:name/batch` handler uses to:
-//!
-//! * reject batches exceeding `red.batch.max_rows` with `413
-//!   BatchTooLarge` before any storage work,
-//! * deduplicate requests carrying the same `Idempotency-Key` within
-//!   `red.batch.idempotency_window_secs`, returning the previously
-//!   committed response body verbatim across process failover,
-//! * report row-level validation failures by index so the caller can
-//!   pinpoint the row that broke the all-or-nothing commit.
-//!
-//! The actual commit + AnalyticsSchemaRegistry validation runs in the
-//! handler (`server::handlers_entity::handle_batch_insert`). This
-//! module only owns the pieces that need to be unit-testable without
-//! booting a full HTTP server.
-
 use reddb_types::encoding::hex;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -72,9 +54,6 @@ impl Drop for BatchTransaction<'_> {
     }
 }
 
-/// Knobs for the batch endpoint. Read from `RED_BATCH_*` env vars at
-/// process start; the `red.batch.*` config keys in the brief route to
-/// the same defaults until the broader config-overlay binding lands.
 #[derive(Debug, Clone, Copy)]
 pub struct BatchInsertConfig {
     pub max_rows: usize,
@@ -99,7 +78,6 @@ impl BatchInsertConfig {
     }
 }
 
-/// A committed response for a `(collection, idempotency-key)` pair.
 #[derive(Debug, Clone)]
 pub struct DurableReceipt {
     pub status: u16,
@@ -280,9 +258,8 @@ pub(crate) fn insert_receipt_by_digest(
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(fields)),
-            schema: None,
+            ..Default::default()
         }),
     );
     if let Some(xid) = runtime.write_xid(RECEIPT_COLLECTION) {
@@ -312,13 +289,9 @@ pub(crate) fn insert_receipt_by_digest(
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchInsertError {
-    /// Body did not deserialize to a JSON array.
     BodyNotJsonArray,
-    /// `rows.len() > config.max_rows`.
     BatchTooLarge { limit: usize, got: usize },
-    /// Parse / shape failure for row `index`.
     RowParseFailure { index: usize, reason: String },
-    /// AnalyticsSchemaRegistry rejected the row at `index`.
     RowSchemaRejected { index: usize, reason: String },
 }
 

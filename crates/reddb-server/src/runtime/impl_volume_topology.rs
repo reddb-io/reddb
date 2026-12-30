@@ -1,4 +1,3 @@
-//! Operator observations only. No slot registration, heartbeat, ACK or routing decisions.
 use super::RedDBRuntime;
 use crate::grpc::proto::{red_db_client::RedDbClient, ReplicaVolume, ReplicaVolumes};
 use crate::json::Value;
@@ -120,7 +119,6 @@ impl RedDBRuntime {
     ) {
         let mut client = client_rx.borrow_and_update().clone();
         loop {
-            // Keep filesystem calls off the WAL executor. A legacy primary may not implement this RPC.
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 changed = client_rx.changed() => {
@@ -152,8 +150,6 @@ impl RedDBRuntime {
                 }
                 Err(status) if status.code() == tonic::Code::Unimplemented => return,
                 Err(_) => {
-                    // Pick up a rotated channel from the WAL loop or re-dial fresh DNS
-                    // if the primary Pod IP changed (`B-49`).
                     if client_rx.has_changed().unwrap_or(false) {
                         client = client_rx.borrow_and_update().clone();
                     } else if let Ok(fresh) =

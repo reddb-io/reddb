@@ -1,16 +1,3 @@
-//! HTTP OAuth-JWT smoke test — exercises the bearer-extraction
-//! branching that hands JWT-shaped tokens to `OAuthValidator` before
-//! falling back to AuthStore.
-//!
-//! Coverage:
-//!   * Valid JWT (correct issuer + audience + signature + future exp)
-//!     authenticates and reaches /auth/whoami.
-//!   * Expired JWT → 401.
-//!   * Wrong-issuer JWT → 401.
-//!   * Wrong-audience JWT → 401.
-//!   * Unknown-kid JWT → 401.
-//!   * Opaque AuthStore session token still works (fallback path).
-
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -32,10 +19,8 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// Base64url-encode without padding.
 fn b64url(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    // Minimal, dependency-free base64url encoder.
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len() * 4 / 3 + 4);
     let mut i = 0;
@@ -58,13 +43,10 @@ fn b64url(bytes: &[u8]) -> String {
         out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
         out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
     }
-    let _ = write!(out, ""); // placate unused import
+    let _ = write!(out, "");
     out
 }
 
-/// Build a JWT compact serialization. Signature is opaque (the test
-/// validator's verifier closure unconditionally accepts) — we just
-/// need the parser to produce a valid `DecodedJwt`.
 fn make_jwt(header: &str, payload: &str) -> String {
     let h = b64url(header.as_bytes());
     let p = b64url(payload.as_bytes());
@@ -319,8 +301,6 @@ fn opaque_api_key_still_works_with_oauth_configured() {
 
 #[test]
 fn jwt_shaped_token_falls_back_to_authstore_when_no_oauth_configured() {
-    // No OAuthValidator wired. JWT-shaped token must be tried against
-    // AuthStore (where it doesn't exist) → 401.
     let (_db, rt, auth_store) = build_runtime_with_oauth(None);
     let addr = spawn_http(rt, auth_store);
 

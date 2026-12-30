@@ -1,4 +1,3 @@
-//! Cascading B-tree merges must fit the maintenance worker's ordinary stack.
 use std::process::Command;
 use std::sync::Arc;
 
@@ -83,8 +82,6 @@ fn cascading_deletes_fit_a_two_mib_worker_stack() {
             .expect("small-stack worker completes");
         return;
     }
-    // A regression aborts only its child, so the parent can report the failure
-    // and remove its own temporary fixture instead of leaving test databases.
     for order in ["ascending", "descending"] {
         let directory = tempfile::tempdir().expect("isolated fixture directory");
         std::fs::write(

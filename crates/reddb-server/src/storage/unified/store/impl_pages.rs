@@ -2,20 +2,13 @@ use super::*;
 use parking_lot::RwLock;
 
 pub(super) const CHECKPOINT_BATCH_BYTES: usize = 1024 * 1024;
-// Spread large tree writes over the build instead of pushing the entire
-// collection to the device just before publishing the catalog.
 const CHECKPOINT_WRITEBACK_BYTES: usize = 16 * CHECKPOINT_BATCH_BYTES;
-/// As many pages as one write back.
 const REPLAY_CACHE_PAGES: usize =
     CHECKPOINT_WRITEBACK_BYTES / crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES as usize;
 pub(super) const CHECKPOINT_BATCH_ROWS: usize = 512;
 
-/// A checkpoint that held writers for at least this long logs where the time
-/// went. Shorter ones, such as the second pass of a flush, are not worth a line.
 pub(super) const CHECKPOINT_PHASES_REPORTED_FROM_MS: u64 = 200;
 
-/// Keep starts visible at debug level even if shutdown stalls. Report slow
-/// phases at info level, including early returns from the collection loop.
 pub(super) struct CheckpointPhase<'a> {
     phase: &'static str,
     collection: &'a str,
@@ -46,24 +39,13 @@ impl Drop for CheckpointPhase<'_> {
     }
 }
 
-/// The map of published trees, as the save that replaces it holds it.
-///
-/// A point read asks the map for one tree and leaves it again. Held for
-/// writing from the first collection to the end, the map made every such read
-/// wait for the whole save, on the network threads as well (B-1083).
 enum PublishedTrees<'a> {
-    /// Reads look trees up while the save works. Nobody else can change the
-    /// map, and the save shuts reads out where it changes a tree in place and
-    /// where it replaces the map.
     OpenToReads(parking_lot::RwLockUpgradableReadGuard<'a, HashMap<String, Arc<BTree>>>),
-    /// A store that keeps every row in memory: its writers put rows into the
-    /// published trees themselves, under the read side of this lock.
     Closed(parking_lot::RwLockWriteGuard<'a, HashMap<String, Arc<BTree>>>),
 }
 
 impl<'a> PublishedTrees<'a> {
     fn hold(trees: &'a RwLock<HashMap<String, Arc<BTree>>>, open_to_reads: bool) -> Self {
-        // For writing first: whoever is reading the map has left it.
         let held = trees.write();
         if open_to_reads {
             Self::OpenToReads(parking_lot::RwLockWriteGuard::downgrade_to_upgradable(held))
@@ -72,9 +54,6 @@ impl<'a> PublishedTrees<'a> {
         }
     }
 
-    /// Run `change` while no read can take a tree out of the map. A change in
-    /// place first makes sure that no reader has the tree: one that came
-    /// after that would read pages while they are written.
     fn without_reads<R>(&mut self, change: impl FnOnce(&HashMap<String, Arc<BTree>>) -> R) -> R {
         match self {
             Self::OpenToReads(trees) => trees.with_upgraded(|trees| change(trees)),
@@ -82,7 +61,6 @@ impl<'a> PublishedTrees<'a> {
         }
     }
 
-    /// Shut reads out from here on, to replace the map.
     fn close(self) -> parking_lot::RwLockWriteGuard<'a, HashMap<String, Arc<BTree>>> {
         match self {
             Self::OpenToReads(trees) => parking_lot::RwLockUpgradableReadGuard::upgrade(trees),
@@ -102,7 +80,6 @@ impl std::ops::Deref for PublishedTrees<'_> {
     }
 }
 
-/// Says that a save holds the writers, for as long as it lives.
 struct WritersHeld<'a>(&'a std::sync::atomic::AtomicBool);
 
 impl<'a> WritersHeld<'a> {
@@ -130,8 +107,6 @@ enum RepackScope<'a> {
     HighPagesAtOrAbove(u32),
 }
 
-/// Only a sealed image of this exact generation can stand in for the manager.
-/// In particular a removal can leave both the root and resident revisions unchanged.
 fn clean_published_cut(
     manager: &SegmentManager,
     tree: &BTree,
@@ -187,10 +162,6 @@ fn merge_shared_alias_resume(
         return None;
     }
     let mut merged = legacy.clone();
-    // The shared roots bind the exact durable data and derived indexes. Resume
-    // counters are advisory allocation state; retaining each high-water mark
-    // prevents identity reuse after an interrupted name migration. The exact
-    // entity count is read from the shared data tree while loading.
     merged.entities = legacy.entities.max(canonical.entities);
     merged.entity_id_next = legacy.entity_id_next.max(canonical.entity_id_next);
     merged.row_id_next = legacy.row_id_next.max(canonical.row_id_next);
@@ -210,8 +181,6 @@ fn shared_alias_resume_matches(
     )
 }
 
-/// Keep encoded payload memory proportional to a small batch, not a collection.
-/// A single large value retains the existing B-tree value-size contract.
 struct CheckpointTreeBuilder<'a> {
     tree: Arc<BTree>,
     pager: Arc<Pager>,
@@ -237,8 +206,6 @@ impl<'a> CheckpointTreeBuilder<'a> {
                     | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
             )
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
-        // Leave space for tree splits and other writers. Snapshot the target
-        // once per build so pressure changes cannot split an in-flight batch.
         let cache_bytes = pager
             .cache_target()
             .saturating_mul(reddb_file::PAGED_PAGE_SIZE);
@@ -291,8 +258,6 @@ impl<'a> CheckpointTreeBuilder<'a> {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         self.bytes_since_writeback = self.bytes_since_writeback.saturating_add(self.bytes);
         if self.bytes_since_writeback >= self.writeback_bytes {
-            // Encoded bytes exclude slack and index pages. Allow up to twice
-            // that budget, leaving the remaining pages for the final sync.
             self.pager
                 .flush_some_dirty(2 * self.writeback_bytes / reddb_file::PAGED_PAGE_SIZE)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -320,32 +285,20 @@ impl<'a> CheckpointTreeBuilder<'a> {
     }
 }
 
-/// The collections this thread's checkpoints copied whole since the last
-/// call, each with the reason.
 #[cfg(test)]
 pub(crate) fn take_republished_collections() -> Vec<String> {
     CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
-/// The collections this thread's checkpoints left unpublished for a reader
-/// since the last call, each with the reason.
 #[cfg(test)]
 pub(crate) fn take_deferred_collections() -> Vec<String> {
     CHECKPOINT_DEFERRED_COLLECTIONS.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
 
-/// A point of `persist_inner` at which a test kills its own process with
-/// SIGKILL, the way an OOM kill or a node loss stops a store.
 #[cfg(test)]
 static CHECKPOINT_KILL_POINT: parking_lot::Mutex<Option<&'static str>> =
     parking_lot::Mutex::new(None);
 
-/// Arm (or, with `None`, disarm) the kill at `point` of the next checkpoint:
-/// `collections` once every collection is written and before the catalog
-/// is published, `published` once it is and before the WAL is cut (or kept),
-/// `cut` after that. `compared:<collection>` comes before them, once a delta
-/// has compared the rows of the collection with the log and before it writes
-/// the first page.
 #[cfg(test)]
 pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
     *CHECKPOINT_KILL_POINT.lock() = point;
@@ -354,8 +307,6 @@ pub(crate) fn arm_checkpoint_kill(point: Option<&'static str>) {
 #[cfg(test)]
 type AtCheckpointPoint = Box<dyn FnMut(&str)>;
 
-/// Call `watch` at every point of the checkpoints of this thread, before the
-/// kill there, until it is called with `None`.
 #[cfg(test)]
 pub(crate) fn at_checkpoint_points(watch: Option<AtCheckpointPoint>) {
     AT_CHECKPOINT_POINT.with(|slot| *slot.borrow_mut() = watch);
@@ -370,7 +321,6 @@ pub(super) fn checkpoint_kill_point(point: &str) {
     });
     if *CHECKPOINT_KILL_POINT.lock() == Some(point) {
         eprintln!("checkpoint killed at {point}");
-        // SAFETY: sends a signal to this process; touches no memory.
         #[cfg(unix)]
         unsafe {
             libc::kill(libc::getpid(), libc::SIGKILL);
@@ -380,27 +330,20 @@ pub(super) fn checkpoint_kill_point(point: &str) {
     }
 }
 
-// Like the deferral observations, a hook belongs only to the checkpoint
-// initiated on this test thread. Concurrent stores must not consume it.
 #[cfg(test)]
 thread_local! {
     static AT_CHECKPOINT_POINT: std::cell::RefCell<Option<AtCheckpointPoint>> = const { std::cell::RefCell::new(None) };
     static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    /// Runs when this thread's next checkpoint has shut reads out of the map
-    /// of the trees, before it replaces the map and the versions.
     pub(super) static TREES_CLOSED_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static AFTER_REGISTRY_ROOTS: std::cell::Cell<Option<fn(&UnifiedStore)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Run after the collections are written, before locking bases for installation.
 #[cfg(test)]
 pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + 'static) {
     assert!(CHECKPOINT_HOOK.replace(Some(Box::new(hook))).is_none());
 }
 
 impl UnifiedStore {
-    /// Forget what the last checkpoint published of `collection`, as a store
-    /// just opened may not know it: the next checkpoint cannot defer it.
     #[cfg(test)]
     pub(crate) fn forget_checkpoint_version_for_test(&self, collection: &str) {
         self.checkpoint_versions.write().remove(collection);
@@ -414,8 +357,6 @@ fn run_checkpoint_hook() {
     }
 }
 
-/// A copy of a whole collection staged ahead of the checkpoint counts as a
-/// copy too.
 #[cfg(test)]
 pub(super) fn note_staged_copy(collection: &str) {
     CHECKPOINT_REPUBLISHED_COLLECTIONS.with(|log| {
@@ -434,7 +375,6 @@ pub(crate) fn last_checkpoint_lock_hold_ms() -> u64 {
 
 #[cfg(test)]
 thread_local! {
-    // Opt-in per-thread observation of raw backing copies and secondary builds.
     pub(super) static REOPEN_WORK: std::cell::Cell<Option<(&'static str, u64, usize)>> = const { std::cell::Cell::new(None) };
     static CHECKPOINT_SERIALIZED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CHECKPOINT_REPUBLISHED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -453,24 +393,6 @@ fn checkpoint_visibility_matches(
         && previous.pending_vault == current.pending_vault
 }
 
-// ── Pager-meta overflow chain (gh-477) ──────────────────────────────────────
-// When the serialized collection registry + cross-refs exceed a single page,
-// page 1 carries a native metadata-overflow header pointing at an overflow chain of
-// `PageType::Overflow` pages. Single-page metadata keeps the historical
-// bit-identical layout (`METADATA_MAGIC = "RDM2"` written directly at the
-// content offset).
-//
-// Page 1 (overflow form), starting at `HEADER_SIZE`:
-//   [0..4]   native metadata-overflow magic
-//   [4..8]   format_version (u32, mirrors inner payload version for debug)
-//   [8..12]  total_payload_bytes (u32)
-//   [12..16] next_overflow_page_id (u32, > 0)
-//   [16..]   first payload chunk (up to META_V3_FIRST_PAYLOAD_CAP bytes)
-//
-// Overflow continuation page, starting at `HEADER_SIZE`:
-//   [0..4]   next_overflow_page_id (u32, 0 if last)
-//   [4..8]   chunk_bytes (u32)
-//   [8..]    chunk payload (up to META_V3_OVERFLOW_PAYLOAD_CAP bytes)
 const META_PAGE_CONTENT_CAP: usize =
     crate::storage::engine::PAGE_SIZE - crate::storage::engine::HEADER_SIZE;
 const META_V3_PAGE1_HEADER: usize = reddb_file::METADATA_OVERFLOW_HEADER_BYTES;
@@ -543,9 +465,6 @@ fn publish_paged_metadata(pager: &Pager, meta_data: &[u8]) -> Result<(), PagerEr
     Ok(())
 }
 
-// Caller holds the pager ownership fence until the old pages have been freed.
-// The old catalog, replaced trees and deferred pages all lose their references
-// at the same durable root switch. Journal the complete set before that switch.
 fn switch_paged_catalog(
     pager: &Pager,
     meta_data: &[u8],
@@ -563,7 +482,6 @@ fn switch_paged_catalog(
     if !retired.is_empty() {
         pager.record_retirement_intent(&retired)?;
     }
-    // The deferred-reclamation ledger returns its pages to the allocator.
     retired.truncate(non_deferred);
     pager.fence_required_capabilities(reddb_file::FILE_CAPABILITY_CATALOG_ROOT)?;
     let root = pager
@@ -578,7 +496,6 @@ fn switch_paged_catalog(
             prefix.parse().expect("catalog home prefix"),
         );
     }
-    // Publish only after all children, data pages and proof paths are durable.
     let started = std::time::Instant::now();
     let prepare_ms = started.duration_since(preparing).as_millis() as u64;
     pager.sync()?;
@@ -620,17 +537,12 @@ fn build_meta_page1_with_overflow(
     let cs = HEADER_SIZE;
 
     if meta_data.len() <= META_PAGE_CONTENT_CAP {
-        // Single-page: bit-identical to the historical layout.
         let buf = page1.as_bytes_mut();
         buf[cs..cs + meta_data.len()].copy_from_slice(meta_data);
         page1.update_checksum();
         let digest = reddb_file::page_proof::page_digest(page1.as_bytes());
         return Ok((page1, digest));
     }
-
-    // Multi-page overflow form. Split the inner payload into the first chunk
-    // (held on page 1) followed by zero-or-more continuation chunks chained
-    // through `PageType::Overflow` pages.
     let first_chunk = &meta_data[..META_V3_FIRST_PAYLOAD_CAP];
     let mut tail = &meta_data[META_V3_FIRST_PAYLOAD_CAP..];
     let mut chunks: Vec<&[u8]> = Vec::new();
@@ -666,8 +578,6 @@ fn build_meta_page1_with_overflow(
         .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
         buf[cs + 8..cs + 8 + chunks[i].len()].copy_from_slice(chunks[i]);
     }
-
-    // Mirror the inner format_version for debug-friendly hex dumps.
     let format_version = reddb_file::decode_native_paged_metadata_header(meta_data)
         .ok()
         .flatten()
@@ -716,17 +626,6 @@ fn page_integrity(
     storage_integrity("page", page_id.to_string(), collection, detail)
 }
 
-/// Assemble the full metadata payload from the internal manifest zone: page 1
-/// plus its overflow chain when the native overflow wrapper is present. Returns
-/// the bytes that the metadata parser would see starting from the content
-/// offset of page 1. Single-page metadata returns the raw page content
-/// (including trailing zero-pad), so the legacy parser sees the same bytes it
-/// always saw.
-///
-/// The zone is rooted by the superblock and checksummed per ADR 0074 §2: a
-/// failing checksum surfaces the didactic manifest-zone integrity error
-/// directly — there is no sidecar copy to fall back to since ADR 0038 §4
-/// phase 1 retired the shadows.
 fn read_meta_payload(pager: &Pager) -> Result<Option<Vec<u8>>, StoreError> {
     let _ownership = pager.lock_ownership_mutations();
     let cs = crate::storage::engine::HEADER_SIZE;
@@ -863,8 +762,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Offline reconstruction uses the same catalog-chain proof and publication
-    /// ordering as the live store, with an exclusively owned destination pager.
     pub(crate) fn publish_native_catalog(pager: &Pager, metadata: &[u8]) -> Result<(), PagerError> {
         publish_paged_metadata(pager, metadata)
     }
@@ -890,9 +787,6 @@ impl UnifiedStore {
             .swap(value, Ordering::AcqRel)
     }
 
-    /// Compare and encode one borrowed row at a time. Begin a new tree only at
-    /// the first difference, copying its already-verified prefix in bounded
-    /// batches. Unchanged trees require no replacement allocation.
     fn checkpoint_tree(
         &self,
         pager: &Arc<Pager>,
@@ -981,11 +875,6 @@ impl UnifiedStore {
         Ok((builder.tree, Some(builder.count)))
     }
 
-    /// Publication first, reuse second. The immediately preceding generation
-    /// stays in the durable ledger for one more publication. Cursors and cloned
-    /// tree handles defer retirement further without holding the writer fence.
-    /// `reserved`: bases this checkpoint holds locked until it installs their
-    /// replacement; what is read of them is read through the reservation.
     fn publish_reclaimable_trees(
         &self,
         pager: &Pager,
@@ -996,8 +885,6 @@ impl UnifiedStore {
         reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
         known_counts: &HashMap<String, u64>,
     ) -> Result<(), StoreError> {
-        // Publication is most of what a checkpoint costs the writers on a store
-        // with many collections; its own steps say where that time goes.
         let mut lap_started = std::time::Instant::now();
         let mut lap = || {
             let elapsed = lap_started.elapsed().as_millis() as u64;
@@ -1035,9 +922,6 @@ impl UnifiedStore {
                 && Arc::strong_count(&entry.tree) == 1
                 && !entry.tree.has_retirement_readers()
             {
-                // Deliberately unsafe experimental control: keep the old
-                // root in the catalog while releasing its pages. Never enable
-                // this outside the isolated recovery test.
                 #[cfg(test)]
                 if std::env::var_os("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT").is_some() {
                     let root = entry.tree.root_page_id();
@@ -1066,9 +950,6 @@ impl UnifiedStore {
         reddb_file::encode_native_paged_retired_trees(metadata, &roots)
             .map_err(|e| StoreError::Serialization(e.to_string()))?;
         let retired_ms = lap();
-        // Sealing writes the proof entries a generation set, which copies its
-        // proof nodes and frees the ones they replace. Seal before reading the
-        // deferred pages below, or those freed nodes would belong to nobody.
         let mut proofs = reddb_file::page_proof::CatalogProofs::new();
         if publishes_proofs {
             let mut ordered_live: Vec<(&String, &Arc<BTree>)> = live.iter().collect();
@@ -1176,10 +1057,6 @@ impl UnifiedStore {
             let xid_high_water_mark =
                 self.base_xid_high_water_mark(collections, reserved)
                     .map(|mut high| {
-                        // Ordinary metadata flushes retain the old immutable-base
-                        // bound; WAL overlays are observed at boot. Only replacement
-                        // data roots require a borrowed visit over resident headers.
-                        // The publication fence excludes concurrent header mutations.
                         if publishes_rows {
                             for manager in collections.values() {
                                 manager.for_each_entity(|entity| {
@@ -1197,10 +1074,6 @@ impl UnifiedStore {
                 let tree = live.get(name);
                 let (entity_next, row_id_next) = manager.identity_counters();
                 let normalized_entity_next = if cluster_prefix != 0 {
-                    // In cluster mode, `ResidentStore.next_entity_id` holds the
-                    // clean 48-bit local sequence. Never let a higher-tagged
-                    // remote peer's raw ID (`node-3 << 48 | small_seq`) from a
-                    // collection manager overwrite `CatalogResume.entity_id_next`.
                     let tag = entity_next >> 48;
                     if tag == 0 || tag == cluster_prefix {
                         entity_next
@@ -1223,8 +1096,6 @@ impl UnifiedStore {
                 } {
                     count
                 } else {
-                    // Changed projections may exclude pending/aborted rows. Count
-                    // published physical keys, not the live manager's cardinality.
                     let mut cursor = tree
                         .expect("invariant: nonzero root has a tree")
                         .cursor_first_frozen()
@@ -1323,9 +1194,6 @@ impl UnifiedStore {
         let reclaim = switch_paged_catalog(pager, metadata, reclaim, &released_pages)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let catalog_switch_ms = lap();
-        // PAGE_RESULT_CACHE_FILE_VERSION predates the disk-resident cache
-        // catalog. Publish the complete resume metadata first, then promote
-        // the header so the next boot may trust and reuse its derived roots.
         if self.config.resident_memory_bytes_max.is_some()
             && pager
                 .header()
@@ -1431,9 +1299,6 @@ impl UnifiedStore {
         }
     }
 
-    /// A completed inline insert already made this tree match its manager.
-    /// Advance the reuse proof only for that single, fenced mutation. Any
-    /// untracked edit or segment publication keeps the full comparison path.
     pub(crate) fn note_paged_insert(
         &self,
         collection: &str,
@@ -1474,9 +1339,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Successful physical deletes already changed both the manager and tree.
-    /// Reuse remains valid only when their exact revision delta accounts for
-    /// this batch, with no intervening edits or segment replacement.
     pub(crate) fn note_paged_delete(
         &self,
         collection: &str,
@@ -1535,18 +1397,12 @@ impl UnifiedStore {
             if pending.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
                 return;
             }
-            // GC already applied its deletes to the tree. Carry earlier dirty
-            // IDs forward instead of spending their journal on these deletes.
-            // Sparse projection still requires exact WAL proof for every
-            // differing row, so an unlogged manager edit cannot be concealed.
             previous.has_unprojected_rows = !pending.is_empty();
             previous.deferred_rows = Some(Arc::new(pending.into_iter().collect()));
         }
         previous.segments = after;
     }
 
-    /// A verified resident tree must change together with its catalog proof.
-    /// Cold trees have additional posting lists and use the checkpoint delta.
     pub(super) fn project_resident_gc(
         &self,
         collection: &str,
@@ -1579,7 +1435,6 @@ impl UnifiedStore {
                     break;
                 }
             }
-            // Rollback usually reclaims a version that never reached this tree.
             if !present {
                 return Ok(true);
             }
@@ -1593,8 +1448,6 @@ impl UnifiedStore {
         }
         let mut projected = false;
         self.flush_paged_registry_with(|| {
-            // Prevent a reader from taking this generation between checking its
-            // pins and removing the rows. The publication fence keeps its identity.
             let indices = self.btree_indices.write();
             let tree = &indices[collection];
             if Arc::strong_count(tree) == 1 && !tree.has_retirement_readers() {
@@ -1614,11 +1467,6 @@ impl UnifiedStore {
         self.resident.mark_paged_registry_dirty()
     }
 
-    /// Get (or lazily create) the per-collection B-tree under a *read*
-    /// lock whenever possible. Returns a cloned `Arc<BTree>` so callers
-    /// can mutate the tree without holding the outer map's RwLock —
-    /// previously every insert serialised on `btree_indices.write()`,
-    /// costing ~60% of the concurrent-insert throughput ceiling.
     pub(crate) fn get_or_create_btree(&self, collection: &str) -> Option<Arc<BTree>> {
         let collection = Self::canonical_collection(collection);
         let pager = self.pager.as_ref()?;
@@ -1654,10 +1502,6 @@ impl UnifiedStore {
         self.flush_paged_registry_with(|| Ok(()))
     }
 
-    /// End the ownership epoch of a checkpoint in preparation, so that the
-    /// caller can begin its own. That checkpoint then writes its large rows
-    /// itself. Call it with the publication lock and before taking the pager's
-    /// ownership lock.
     pub(super) fn end_prewrite_epoch(&self) -> Result<(), StoreError> {
         if self.volume_deltas.is_prewrite_idle() {
             return Ok(());
@@ -1676,9 +1520,6 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
-        // First the preparation, then the lock: it takes the lock for every
-        // page it writes, and would wait for this thread while this thread
-        // waits for it. The publication lock keeps another from starting.
         let reclaimed_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
         let _ownership_guard = pager.lock_ownership_mutations();
         struct RegistryPublication<'a> {
@@ -1750,8 +1591,6 @@ impl UnifiedStore {
 
         let format_version = self.format_version().max(STORE_VERSION_V11);
         self.set_format_version(format_version);
-
-        // The graph projection takes its own collections read lock.
         let excluded = self
             .snapshot_manager
             .get()
@@ -1761,9 +1600,6 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&Default::default(), &excluded);
-
-        // Lazy creation does not take the DDL publication lock. Keep one
-        // generation for the roots and resume trailer, including empty trees.
         let collections = self.resident.collections.read();
         let btree_indices = self.btree_indices.read();
         let mut meta_data = Vec::with_capacity(4096);
@@ -1780,7 +1616,6 @@ impl UnifiedStore {
                 .map_or(0, |btree| btree.root_page_id());
             reddb_file::encode_native_paged_collection_root(&mut meta_data, name, root_page);
         }
-
         let cross_refs = self.resident.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -1834,14 +1669,12 @@ impl UnifiedStore {
                 .map_err(StoreError::Io)?;
             publication.active = false;
         }
-        // A waiting creator must be able to mark the next generation dirty.
         self.resident
             .paged_registry_dirty
             .store(false, Ordering::Release);
         Ok(())
     }
 
-    /// Get a reference to the underlying pager (if in paged mode).
     pub fn pager(&self) -> Option<&Arc<Pager>> {
         self.pager.as_ref()
     }
@@ -1860,12 +1693,10 @@ impl UnifiedStore {
             .is_some_and(|pager| pager.is_read_only())
     }
 
-    /// Give back the memory of all pages that are saved. The next read loads them again.
     pub(crate) fn empty_page_cache(&self) {
         let Some(pager) = &self.pager else { return };
         let target = pager.cache_target();
         let mut before = u64::MAX;
-        // One call looks at a limited number of pages.
         while self.page_cache_bytes_in_use() < before {
             before = self.page_cache_bytes_in_use();
             pager.retarget_cache(0);
@@ -1873,29 +1704,19 @@ impl UnifiedStore {
         pager.retarget_cache(target);
     }
 
-    /// Bytes of page-cache memory currently occupied by resident pages
-    /// (ADR 0073 §2). Slots are fixed size, so occupancy times the page size
-    /// *is* the footprint; a store without a pager occupies none.
     pub fn page_cache_bytes_in_use(&self) -> u64 {
         self.pager.as_ref().map_or(0, |pager| {
             pager.cache_len() as u64 * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES
         })
     }
 
-    /// Bytes of WAL buffer memory held by this store's group-commit
-    /// coordinator: queued records plus the writer's fixed append buffer.
     pub fn wal_buffer_bytes_in_use(&self) -> u64 {
         self.commit
             .as_ref()
             .map_or(0, |commit| commit.buffered_bytes())
     }
 
-    /// Approximate resident bytes across every collection's segment arena
-    /// (ADR 0073 §2). Same number `stats().total_memory_bytes` reports, without
-    /// building the per-collection stats map a sampler would throw away.
     pub fn segment_memory_bytes(&self) -> u64 {
-        // Accounting samples this from inside statements that may already hold
-        // the collection map; it must not park behind a queued DDL.
         let managers: Vec<Arc<SegmentManager>> = self
             .resident
             .collections
@@ -1910,16 +1731,11 @@ impl UnifiedStore {
             .fold(0, u64::saturating_add)
     }
 
-    /// Borrow the immutable store configuration. Runtime hooks (e.g. the
-    /// `auto_index_id` first-insert hook in `MutationEngine`) read knobs
-    /// off this struct without going through the legacy global config tree.
     pub fn config(&self) -> &UnifiedStoreConfig {
         &self.config
     }
 
     pub fn with_config(mut config: UnifiedStoreConfig) -> Self {
-        // Non-paged (embedded / in-memory) stores never run incremental paged
-        // delta checkpoints, so per-segment dirty-ID tracking is pure overhead.
         config.manager_config.track_checkpoint_mutations = false;
         Self {
             config,
@@ -1983,24 +1799,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Open or create a page-based database
-    ///
-    /// This uses the page engine for ACID durability with B-tree indices.
-    /// The database file uses 16 KiB pages with checksums and efficient caching.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the database file (e.g., "data.rdb")
-    ///
-    /// # Example
-    ///
-    /// ```no_run
-    /// use reddb_server::storage::UnifiedStore;
-    /// let store = UnifiedStore::open("security.rdb")?;
-    /// store.create_collection("hosts")?;
-    /// store.persist()?; // Flush to disk
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_config(path, UnifiedStoreConfig::default())
     }
@@ -2012,8 +1810,6 @@ impl UnifiedStore {
         Self::open_with_config_for_recovery(path, config, None)
     }
 
-    /// Recover a native database into a private read view. No WAL writer,
-    /// checkpoint, manifest publication or allocator reclamation is attached.
     pub fn open_read_only_with_config(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
@@ -2075,8 +1871,6 @@ impl UnifiedStore {
         Ok(store)
     }
 
-    /// Physical collections under a spelling this engine no longer migrates
-    /// (see `system_collection_names::RETIRED_NAMES`). They are left untouched.
     pub fn retired_collections_present(&self) -> Vec<&'static str> {
         reddb_engine::storage::system_collection_names::RETIRED_NAMES
             .iter()
@@ -2084,11 +1878,6 @@ impl UnifiedStore {
             .map(|(retired, _, _)| *retired)
             .collect()
     }
-
-    /// Boot is loud, never silent, about a retired physical collection: it is
-    /// neither migrated nor merged, so its rows are invisible to the canonical
-    /// collection until the store is upgraded through the named release.
-    /// Kept out of line so the open path's stack frame does not grow.
     #[cold]
     #[inline(never)]
     fn report_retired_collections(&self, path: &Path) {
@@ -2110,8 +1899,6 @@ impl UnifiedStore {
         }
     }
 
-    /// Open a paged store. Recovery copies use this too; it never retires an
-    /// identity on its own.
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
         mut config: UnifiedStoreConfig,
@@ -2123,19 +1910,9 @@ impl UnifiedStore {
                 || config.automatic_resident_bytes.is_some(),
             ..PagerConfig::default()
         };
-        // ADR 0073 §2 — the page cache is pre-sized from its budget share.
-        // The pager's own `cache_size` default survives only for direct
-        // library callers who never resolved a budget.
         if let Some(slots) = config.page_cache_slots {
             pager_config.cache_size = slots;
         }
-        // Tunables via env — experimental, used by the benchmark harness
-        // to compare durability profiles head-to-head with Postgres.
-        // REDDB_DOUBLE_WRITE=0 requests skipping the double-write buffer,
-        // which otherwise adds two fsyncs per pager flush (one on DWB, one
-        // on the main file). The pager honors this only when the actual
-        // data file is proven to live on a CoW filesystem with atomic page
-        // writes; otherwise it fails closed and keeps DWB enabled.
         if matches!(
             std::env::var("REDDB_DOUBLE_WRITE").ok().as_deref(),
             Some("0") | Some("false") | Some("off")
@@ -2149,10 +1926,6 @@ impl UnifiedStore {
         pager
             .enable_deferred_reclamation()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        // Brand-new paged stores start with proof-verified immutable bases from
-        // row #1 so bulk/OLTP inserts go straight through the durable WAL
-        // instead of mutating a throwaway unverified B-tree in PageCache that
-        // would later trigger an 80-fsync guarded DWB flush on first checkpoint.
         if !existed_before && !pager_config.read_only && pager_config.double_write {
             pager
                 .fence_required_capabilities(
@@ -2171,8 +1944,6 @@ impl UnifiedStore {
                 config.resident_memory_bytes_max = Some(limit);
             }
         }
-        // A crash before the first catalog publication must reopen with
-        // the same residency policy, even if only WAL records exist.
         if !existed_before && config.resident_memory_bytes_max.is_some() {
             pager
                 .fence_required_capabilities(reddb_file::FILE_CAPABILITY_DISK_RESIDENCY)
@@ -2184,8 +1955,6 @@ impl UnifiedStore {
         }
 
         let wal_path = reddb_file::layout::unified_wal_path(path);
-        // Explicit transactions and WAL-only vault versions need committed
-        // batches in every durability mode, including Strict's inline fsync.
         let commit = Some(Arc::new(
             StoreCommitCoordinator::open_with_options(
                 wal_path,
@@ -2263,9 +2032,6 @@ impl UnifiedStore {
             replicated_entity_limit: Default::default(),
             pending_vault_versions: RwLock::new(std::collections::HashSet::new()),
         };
-
-        // An interrupted structural edit may have reached home pages without
-        // publishing its catalog. Restore those pages before following roots.
         let checkpoint_recovery_started = std::time::Instant::now();
         if let Some(commit) = &store.commit {
             commit
@@ -2277,7 +2043,6 @@ impl UnifiedStore {
             "paged_checkpoint_recovery",
             checkpoint_recovery_started,
         );
-        // Load existing data from pages if database exists
         let page_load_started = std::time::Instant::now();
         let catalog_load = store.load_from_pages(catalog_plan)?;
         trace_startup_phase(path, "paged_catalog_and_roots", page_load_started);
@@ -2302,8 +2067,6 @@ impl UnifiedStore {
         trace_startup_phase(path, "paged_wal_replay", wal_replay_started);
         store.report_retired_collections(path);
         if catalog_load.migrated {
-            // Publish only the renamed catalog keys. Existing row, key and
-            // secondary-index roots remain attached and are not rebuilt.
             store.mark_paged_registry_dirty();
             store.flush_paged_state()?;
         }
@@ -2332,15 +2095,10 @@ impl UnifiedStore {
         Ok(store)
     }
 
-    /// Replay changes the authoritative managers first. Build replacement trees
-    /// only for changed collections, leaving every published tree untouched until
-    /// all replacement pages are durable. Retain the WAL for auxiliary recovery.
     pub(crate) fn reconcile_replayed_btrees(&self) -> Result<(), StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(());
         };
-        // Here all rows are in memory, and nobody reads the new pages back. Keep
-        // few of them: this is the moment a start needs the most memory.
         struct SmallCache<'a>(&'a Pager, usize);
         impl Drop for SmallCache<'_> {
             fn drop(&mut self) {
@@ -2383,11 +2141,6 @@ impl UnifiedStore {
                         {
                             reusable = Some(Arc::clone(tree));
                         } else {
-                            // The replay ownership epoch protects in-place
-                            // changes with the same undo/publication protocol
-                            // used by normal sparse checkpoints. Missing WAL
-                            // proof, old formats and exhausted journals retain
-                            // the full comparison/rebuild path below.
                             reusable = self.sparse_checkpoint_tree(
                                 name,
                                 manager,
@@ -2453,8 +2206,6 @@ impl UnifiedStore {
             eprintln!("experimental replay exit after manifest");
             std::process::exit(182);
         }
-        // Opening has no concurrent writers. Replay has now durably reconciled
-        // these raw trees; do not immediately rebuild them at the first flush.
         if self.snapshot_manager.get().is_none() && self.pending_vault_versions.read().is_empty() {
             let collections = self.resident.collections.read();
             let mut versions = self.checkpoint_versions.write();
@@ -2505,8 +2256,6 @@ impl UnifiedStore {
         let Some(pending) = self.legacy_pending_collection_drops()? else {
             return Ok(());
         };
-        // Consume legacy drop intents once, without rewriting their manifest.
-        // WAL replay restores both the drops and this marker after a crash.
         for name in pending {
             if !collisions.iter().any(|collision| collision.loser == name)
                 && self.get_collection(&name).is_some()
@@ -2521,7 +2270,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Read the commit boundary before following potentially interrupted trees.
     pub(super) fn published_ownership_epoch(&self) -> Result<u64, StoreError> {
         let Some(pager) = &self.pager else {
             return Ok(0);
@@ -2534,17 +2282,14 @@ impl UnifiedStore {
             .map_err(|error| StoreError::Serialization(error.to_string()))
     }
 
-    /// Read the B-tree indices and reconstruct collections from pages.
     fn load_from_pages(
         &self,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<CatalogLoadOutcome, StoreError> {
         let pager = match &self.pager {
             Some(p) => p,
-            None => return Ok(CatalogLoadOutcome::default()), // No pager, nothing to load
+            None => return Ok(CatalogLoadOutcome::default()),
         };
-
-        // Get page count
         let page_count = pager.page_count().map_err(|e| {
             StoreError::Io(std::io::Error::other(format!(
                 "failed to read page count: {}",
@@ -2552,14 +2297,8 @@ impl UnifiedStore {
             )))
         })?;
         if page_count <= 1 {
-            // Empty database (only header page)
             return Ok(CatalogLoadOutcome::default());
         }
-
-        // Read metadata starting from page 1 (collections registry). The
-        // helper transparently follows the `RDM3` overflow chain when the
-        // metadata blob spans multiple pages and falls back to the legacy
-        // `<data>-meta` shadow when page 1 itself is corrupted.
         if let Some(content_vec) = read_meta_payload(pager)? {
             let content: &[u8] = &content_vec;
             let header = pager
@@ -2620,8 +2359,6 @@ impl UnifiedStore {
                         legacy_state.entities == 0,
                         canonical_state.entities == 0,
                     ) {
-                        // Only an operator-selected recovery copy carries a
-                        // proof that both populated catalogs reconcile.
                         _ if catalog_plan.is_some_and(|plan| plan.retires(legacy, canonical)) => {
                             (canonical, legacy)
                         }
@@ -2797,9 +2534,6 @@ impl UnifiedStore {
                 }
 
                 if resume.is_none() {
-                    // Old native catalogs have no advisory entity counters. A
-                    // zero root is the only proof that an alias owns no rows;
-                    // two nonzero roots still require explicit reconciliation.
                     let mut roots = std::collections::HashMap::new();
                     let mut root_pos = pos;
                     for _ in 0..collection_count {
@@ -2841,9 +2575,6 @@ impl UnifiedStore {
                 let mut source_names = std::collections::HashMap::<String, String>::new();
                 let mut migrated_catalog = !outcome.collisions.is_empty();
                 let mut empty_duplicate_roots = std::collections::HashSet::new();
-                // Older catalogs have no resume state, so the bounded loader
-                // must already decode every physical entity to restore IDs.
-                // Reuse that complete pass for the transaction floor too.
                 let mut scanned_xid_high_water_mark = 0u64;
                 let mut count_seed_bytes_remaining = self
                     .config
@@ -2851,12 +2582,9 @@ impl UnifiedStore {
                     .and_then(|limit| usize::try_from(limit).ok())
                     .unwrap_or(0)
                     / 2;
-
-                // Read collection names and their B-tree root pages
                 for _ in 0..collection_count {
                     let root = reddb_file::decode_native_paged_collection_root(content, &mut pos)
                         .map_err(|err| page_integrity(1, None, err.to_string()))?;
-                    // Root page ID for this collection's B-tree
                     let root_page = root.root_page;
                     let stored_name = root.collection;
                     if ignored_collections.contains(&stored_name) {
@@ -2905,10 +2633,6 @@ impl UnifiedStore {
                         }
                     }
                     migrated_catalog |= name != stored_name;
-
-                    // Hydrate the collection in memory only. Loading must
-                    // not emit WAL entries or rewrite the on-disk registry
-                    // before the existing B-tree roots are attached.
                     let _ = self.create_collection_in_memory(&name);
 
                     let shared_alias = outcome.collisions.iter().find(|collision| {
@@ -2952,11 +2676,8 @@ impl UnifiedStore {
                                 .is_some_and(|resume| resume.metadata_expiry_prepared),
                         );
                     }
-                    // Load B-tree with root page if it exists
                     if root_page > 0 || counters.is_some() {
                         let btree = restore_published_tree(pager, root_page, proofs.as_ref())?;
-
-                        // Load all entities from B-tree into the collection
                         let mut cursor = btree.cursor_first_frozen().map_err(|err| {
                             page_integrity(root_page, Some(name.clone()), err.to_string())
                         })?;
@@ -2982,7 +2703,6 @@ impl UnifiedStore {
                                 break;
                             };
                             persisted_entities += 1;
-                            // Deserialize entity from value bytes
                             let key_bytes: [u8; 8] = key.as_slice().try_into().map_err(|_| {
                                 page_integrity(
                                     root_page,
@@ -3059,8 +2779,6 @@ impl UnifiedStore {
                                 count_seed_bytes_remaining.saturating_sub(seed.bytes());
                             self.remember_count_projection_seed(&name, root_page, seed);
                         }
-
-                        // Store the B-tree for future lookups
                         let btree = Arc::new(btree);
                         if shared_alias.is_some_and(|collision| collision.resume_counter_drift) {
                             persisted_entities = u64::try_from(btree.count().map_err(|err| {
@@ -3123,16 +2841,10 @@ impl UnifiedStore {
                         ) {
                             manager.remember_verified_uuid(*signature);
                         }
-                        // A fully hydrated, proof-verified operational tree also
-                        // has a known baseline on newer codecs. Capture it before
-                        // WAL replay so replayed changes invalidate the baseline.
                         let hydrated = format_version > STORE_VERSION_V11
                             && counters.is_none()
                             && self.config.resident_memory_bytes_max.is_none()
                             && btree.has_page_proofs();
-                        // A bounded reopen installs the verified tree as the manager's
-                        // immutable base. Record that cut now, before replay can add
-                        // resident changes. Never infer a baseline from an empty overlay.
                         let clean_paged = format_version > STORE_VERSION_V11
                             && shared_alias.is_none()
                             && counters.is_some_and(|state| state.root_page == root_page)
@@ -3320,7 +3032,6 @@ impl UnifiedStore {
         Ok(CatalogLoadOutcome::default())
     }
 
-    /// Deserialize an entity from binary bytes
     pub(crate) fn deserialize_entity(
         data: &[u8],
         format_version: u32,
@@ -3330,12 +3041,7 @@ impl UnifiedStore {
             .map_err(|e| StoreError::Serialization(e.to_string()))
     }
 
-    /// Serialize an entity to binary bytes
     pub(crate) fn serialize_entity(entity: &UnifiedEntity, format_version: u32) -> Vec<u8> {
-        // Pre-allocate ~256 bytes to cover the typical 15-column
-        // typed row without any Vec growth. Bulk insert calls this
-        // millions of times per bench run; saving 2-3 reallocs per
-        // entity amortises.
         let mut buf = Vec::with_capacity(256);
         Self::write_entity_binary(&mut buf, entity, format_version);
         buf
@@ -3371,10 +3077,6 @@ impl UnifiedStore {
             .map_err(StoreError::Serialization)
     }
 
-    /// Persist all data to page-based storage
-    ///
-    /// Writes all entities to B-tree pages and flushes to disk.
-    /// This provides ACID durability guarantees.
     pub fn persist(&self) -> Result<(), StoreError> {
         self.persist_checkpoint(
             false,
@@ -3385,18 +3087,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Full crash-safe storage compaction for `VACUUM FULL`:
-    /// 1. Flushes any dirty state and reclaims pending retired CoW trees into
-    ///    the pager's freelist.
-    /// 2. Reclaims any immediately contiguous free tail from the `.rdb` file.
-    /// 3. Performs an explicit repacking checkpoint for `target` (or `"*"` for
-    ///    all collections) even when the freelist starts empty—so upgrading a
-    ///    legacy `.rdb` with ~50%-full B-tree leaves rewrites them into dense
-    ///    95%-packed leaves—and if interior holes remain below newly written
-    ///    high pages, runs a second pass to relocate live trees into the lowest
-    ///    free page IDs before truncating the freed tail off disk.
-    ///
-    /// Returns the net number of physical 16 KiB pages truncated from disk.
     pub fn vacuum_full_compact(&self, target: Option<&str>) -> Result<u32, StoreError> {
         let pages_at_entry = self
             .pager
@@ -3405,11 +3095,6 @@ impl UnifiedStore {
             .transpose()
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
             .unwrap_or(0);
-
-        // When compacting the whole database with no pending unpublished retired
-        // trees, pass 0 immediately calls `persist_checkpoint(..., Some("*"))`,
-        // which flushes every dirty collection, reclaims any already-published
-        // retired trees, and builds compact proof-verified trees in one epoch.
         let need_entry_persist = target.is_some()
             || self
                 .retired_btrees
@@ -3451,12 +3136,6 @@ impl UnifiedStore {
         if self.is_read_only() {
             return Ok(0);
         }
-
-        // Two-epoch retirement: a retired tree published on checkpoint N has its
-        // pages freed into the freelist on checkpoint N+1 once no live superblock
-        // can still reference the old root. Drain both `retired_btrees` and any
-        // pending/published deferred reclamation pages so no stale low pages
-        // stay pinned across compaction passes.
         for _ in 0..2 {
             let has_retired = !self.retired_btrees.lock().is_empty();
             let has_deferred = pager
@@ -3497,27 +3176,9 @@ impl UnifiedStore {
             let frontier = pages_before
                 .saturating_sub(free_before)
                 .max(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
-
-            // On pass >= 2 (tail-only relocation), if no movable collection
-            // owns any page at or above the compact frontier, further passes
-            // cannot lower `page_count` (only immovable metadata remains).
             if pass >= 2 && target.is_none() && !self.has_collection_pages_at_or_above(frontier) {
                 break;
             }
-
-            // When fewer than half of the allocatable pages are free on pass 0
-            // (e.g. a clean reopened DB or a fragmented DB with < 50% free),
-            // allocating into low free holes creates a 2-cycle where pass 1
-            // must reuse the same high slots. Evacuating pass 0 to the tail
-            // (never on a fresh store with <= 4 allocatable pages where pass 0
-            // already packs tightly at the front) frees 100% of low slots so
-            // pass 1 packs live trees at the front.
-            //
-            // Similarly, if a straddling tail collection still leaves a small
-            // gap after pass 2, pass 3 evacuates ONLY the collections owning
-            // pages >= `frontier` to the tail (opening `S + M` free slots
-            // strictly below `frontier`), and pass 4 packs them straight down
-            // so the entire tail truncates to 0 holes.
             let tail_evacuate_pass = pass == 3 && target.is_none();
             let evacuate_pass = (pass == 0
                 && allocatable_before > 4
@@ -3532,10 +3193,6 @@ impl UnifiedStore {
             } else {
                 RepackScope::All
             };
-
-            // Order in-memory free pages lowest-first so repacked live trees and
-            // the new catalog manifest relocate into the lowest free slots,
-            // freeing high-page-ID tails for physical truncation.
             if !evacuate_pass {
                 let _ = pager.sort_in_memory_freelist_lowest_first();
             }
@@ -3565,11 +3222,6 @@ impl UnifiedStore {
             let _ = pager
                 .consolidate_and_truncate_free_pages()
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
-            // If the catalog manifest root (or its short overflow chain) ended
-            // up pinned at the tail of the file while lower free pages exist,
-            // one lightweight persist relocates the manifest downward and
-            // unlocks the contiguous tail for truncation.
             if !evacuate_pass {
                 let page_count = pager
                     .page_count()
@@ -3604,14 +3256,6 @@ impl UnifiedStore {
             let allocatable_after =
                 pages_after.saturating_sub(reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE);
             let live_after = allocatable_after.saturating_sub(free_after);
-
-            // After pass 0 evacuation, if almost no free holes opened (<= 2
-            // pages, or fewer free holes than live pages with < 12.5% free),
-            // stop immediately: the file is already packed at the front (e.g. a
-            // fresh store whose first flush filled pass 0) and another full
-            // repack would only spill live pages past the tail.
-            // Never stop early on pass 3 (`tail_evacuate_pass`), whose sole
-            // purpose is to open `S + M` low free slots for pass 4's final pack.
             let already_tightly_packed = !still_has_free
                 || (pass == 0
                     && evacuate_pass
@@ -3686,14 +3330,10 @@ impl UnifiedStore {
         })
     }
 
-    /// Whether a save holds the writers now. A read on a network thread that
-    /// met one of its locks would keep every connection of that thread
-    /// waiting, so it goes to a thread that may wait instead.
     pub(crate) fn save_holds_writers(&self) -> bool {
         self.save_holds_writers.load(Ordering::Acquire)
     }
 
-    /// A tree is about to be changed in place: no read may be able to take it.
     fn assert_trees_shut(&self) {
         debug_assert!(
             self.btree_indices.try_read().is_none(),
@@ -3724,11 +3364,6 @@ impl UnifiedStore {
         )
     }
 
-    /// Incremental recovery checkpoint used during bounded streaming WAL
-    /// replay (`resident_memory_bytes_max.is_some()`). Publishes dirty
-    /// collections to paged B-trees and evicts their resident segments
-    /// (`publish_checkpoint_backing`), while retaining the WAL uncut so a
-    /// crash before replay finishes can re-replay idempotently.
     pub(super) fn persist_replay_checkpoint(&self) -> Result<(), StoreError> {
         self.persist_checkpoint_scoped(
             false,
@@ -3756,24 +3391,15 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
-        // A save that fails in the middle ends all writes until a restart. One in
-        // the middle of the replay keeps the log, so the next start repeats it,
-        // and without a start nobody could delete anything.
         if truncate_wal {
             self.check_disk_room_for_save(deferral, |name| match repack_scope {
                 RepackScope::All => Some(true),
                 RepackScope::Collection(target) if target == name => Some(true),
-                // Its copy is on the disk already.
                 _ => prepared
                     .is_some_and(|copies| copies.get(name).is_some())
                     .then_some(false),
             })?;
         }
-        // When invoked directly without a caller-supplied `PreparedPrimary`
-        // (for example `store.persist()`) and the caller does not already hold
-        // `vault_publication_lock`, run the off-lock staging phase before
-        // acquiring the global publication lock so foreground writers are not
-        // stalled by large collection or index rebuilds.
         let auto_prepared = if prepared.is_none()
             && matches!(repack_scope, RepackScope::None)
             && row_blocks.is_empty()
@@ -3801,8 +3427,6 @@ impl UnifiedStore {
         let _writers_held = WritersHeld::from_here(&self.save_holds_writers);
         self.volume_deltas.begin_checkpoint_phase_accum();
         drop(timing);
-        // Writers wait from here to the end. Each lap is one phase of that
-        // wait, reported below when the whole of it was long enough to feel.
         let held = std::time::Instant::now();
         let mut lap = held;
         let mut phase = move || {
@@ -3815,7 +3439,6 @@ impl UnifiedStore {
         let pager = match &self.pager {
             Some(p) => p,
             None => {
-                // No pager attached - use binary file fallback if path available
                 if let Some(path) = &self.db_path {
                     return self
                         .save_to_file(path)
@@ -3826,11 +3449,8 @@ impl UnifiedStore {
                 )));
             }
         };
-        // In this order: a preparation takes the lock for every page it writes.
         let timing = CheckpointPhase::start("ownership_and_prewrite_wait", "");
         let ready_prewrite = self.volume_deltas.take_ready_prewrite_waiting()?;
-        // Prevent unrelated allocations or frees from being attributed to
-        // this checkpoint's ownership epoch.
         let ownership_guard = pager.lock_ownership_mutations();
         drop(timing);
 
@@ -3906,8 +3526,6 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&pending_vault_versions, &excluded);
-        // Only the full copy filters references to a record it hides. Every
-        // other collection keeps the cheaper paths.
         let references_hidden = self.resident.collections_referencing_excluded(
             &hidden_graph_ids,
             &pending_vault_versions,
@@ -3919,38 +3537,22 @@ impl UnifiedStore {
             self.config.resident_memory_bytes_max.is_some(),
         );
         drop(timing);
-
-        // Collect collection names and their B-tree root pages
         let mut collection_roots: Vec<(String, u32)> = Vec::new();
-
-        // Build unpublished replacements. Deleting from the current trees here
-        // would destroy the last checkpoint if a write fails before publication.
         let mut rebuilt_indices = HashMap::with_capacity(collections.len());
         let mut prepared_keys: HashMap<String, PublishedKeyIndex> = HashMap::new();
         let mut known_entity_counts: HashMap<String, u64> = HashMap::new();
         let previous_versions = self.checkpoint_versions.read();
         let mut checkpoint_versions = HashMap::with_capacity(collections.len());
         let mut unchanged_bases = HashMap::new();
-        // Collections left where the previous checkpoint published them
-        // because a reader holds them; the WAL is kept for their changes.
         let mut deferred_for_readers: Vec<String> = Vec::new();
-        // The bases of collections this checkpoint copied, locked for writing
-        // until the copy is installed: a reader that arrived in between would
-        // keep the writers waiting for as long as it reads.
         let mut reservations: HashMap<
             String,
             reddb_engine::storage::manager::BackingReservation<'_>,
         > = HashMap::new();
-        // Collections this checkpoint gives a new tree, whose base it locks
-        // after every copy is made and before the catalog is published (and
-        // defers if a reader keeps the lock): whether the tree is a staged
-        // copy, owned by the retired-tree ledger already.
         let mut pending_installs: Vec<(String, bool)> = Vec::new();
         let wal_has_room = self.reader_wal_has_room();
         let may_defer = self.may_defer_for_reader(deferral);
         let due = may_defer && self.deferral_due();
-        // Every wait for a reader below comes out of one budget, so that a
-        // checkpoint with many collections held stays within its caller's.
         let reader_waits = may_defer.then(|| super::checkpoint_delta::ReaderWaits::new(due));
         let backing_wait = || {
             reader_waits
@@ -3959,10 +3561,6 @@ impl UnifiedStore {
         };
         let pending_vault = Arc::new(pending_vault_versions.clone());
         let excluded = Arc::new(excluded);
-        // Visit collections in deterministic order (largest collections first
-        // during full repack so large B-trees pack at the lowest free page IDs
-        // and any tail overflow belongs only to tiny metadata collections that
-        // drop down in a single micro-pass).
         let mut ordered_collections: Vec<(&String, &Arc<SegmentManager>)> =
             collections.iter().collect();
         if matches!(repack_scope, RepackScope::All) {
@@ -4015,8 +3613,6 @@ impl UnifiedStore {
                 has_unprojected_rows: false,
                 publication_deferral: None,
             };
-            // An empty declared projection still needs a source generation
-            // so reopen can distinguish a proven empty result from a miss.
             if manager.count() == 0
                 && !manager.has_backing()
                 && !self.secondary_index_specs.read().contains_key(name)
@@ -4041,8 +3637,6 @@ impl UnifiedStore {
                     && !previous.has_unprojected_rows
                     && checkpoint_visibility_matches(previous, &version)
                 {
-                    // Revalidate under the publication fence. Physical GC removals
-                    // live in the backing, outside the segment revision journal.
                     let backed = version.segments.is_empty() && manager.has_backing();
                     let cut = backed.then(|| clean_published_cut(manager, tree)).flatten();
                     if !backed || cut.is_some() {
@@ -4113,8 +3707,6 @@ impl UnifiedStore {
                             prepared_delta,
                             adopted_prewrite.as_mut().map(|(e, pages)| (*e, pages)),
                         )?;
-                        // A reader that left between the delta's wait and the
-                        // question why it gave up leaves the delta possible now.
                         if sparse.is_none() {
                             if let Some(declined) = super::checkpoint_delta::take_declined() {
                                 if declined.reason
@@ -4151,32 +3743,12 @@ impl UnifiedStore {
                         checkpoint_versions.insert(name.clone(), version);
                         continue;
                     }
-                    // The delta found a reader of the collection in its way
-                    // and nothing else. Copying the collection instead costs
-                    // every row with the writers held (a 3.6-second scan of a
-                    // 308,000-row table held them for 75 seconds that way).
-                    // Leave it where the previous checkpoint published it: its
-                    // changes stay in the WAL, which is not cut, and the next
-                    // checkpoint writes them as one delta.
                     let declined = super::checkpoint_delta::take_declined();
                     let by_reader = declined.is_some_and(|declined| declined.reader);
                     let reason = declined.map_or("", |declined| declined.reason);
-                    // A delta refused for another reason leaves a copy, and
-                    // installing the copy as the collection's base waits for
-                    // a reader of the old one with the writers held, for as
-                    // long as the reader runs. Deferred, the collection is
-                    // copied by a checkpoint that finds no reader.
-                    // A copy is installed as the base, which only a reader of
-                    // the base's lock keeps from happening (a handle on the
-                    // old source does not). A reader holding it now is a
-                    // reason to defer without copying. The copy itself is made
-                    // without the lock; a reader that arrives meanwhile is
-                    // found when the lock is taken, before publication.
                     let copy_waits_for_reader = !by_reader
                         && backing_wait()
                             .is_some_and(|wait| manager.reserve_backing(wait).is_none());
-                    // A copy that uses up the disk ends all writes until a
-                    // restart. Without room it waits like one for a reader.
                     let no_room = deferral == super::checkpoint_delta::ReaderDeferral::Allowed
                         && self.commit.is_some()
                         && !by_reader
@@ -4204,9 +3776,6 @@ impl UnifiedStore {
                         && deferral == super::checkpoint_delta::ReaderDeferral::Allowed
                         && !wal_has_room
                     {
-                        // Deferral was asked for and a reader was all that
-                        // stood in the way, but the WAL kept for deferrals is
-                        // at its bound: the old copy, with the writers held.
                         self.note_forced_publication();
                         tracing::warn!(
                             collection = %name,
@@ -4318,10 +3887,6 @@ impl UnifiedStore {
                 .get(name)
                 .is_some_and(|published| !Arc::ptr_eq(published, &btree));
             if repack && btree.has_page_proofs() {
-                // Seal proofs immediately alongside each repacked tree so data
-                // pages and their proof nodes allocate contiguously instead of
-                // letting proof pages spill onto the tail after all collections
-                // finish building.
                 let _ = btree.seal_page_proofs().map_err(|error| {
                     page_integrity(btree.root_page_id(), None, error.to_string())
                 })?;
@@ -4340,17 +3905,6 @@ impl UnifiedStore {
         checkpoint_kill_point("collections");
         #[cfg(test)]
         run_checkpoint_hook();
-        // Lock the base of every collection that gets a new tree, from here
-        // to its installation: no reader can start in between, and the
-        // installation does not wait for one with the writers held. A reader
-        // that holds the lock past the bounded wait leaves the collection
-        // where the previous checkpoint published it.
-        //
-        // A collection that can be neither locked nor deferred (no version of
-        // it was published since the store opened) is installed whatever it
-        // waits for, as without deferral. No base stays locked then: a reader
-        // of that collection may be waiting for another base this loop
-        // locked, and holding that one through the wait would be a cycle.
         if reader_waits.is_some() {
             let mut install_blocking = false;
             for (name, staged) in std::mem::take(&mut pending_installs) {
@@ -4358,8 +3912,6 @@ impl UnifiedStore {
                     .get(&name)
                     .expect("collection in this checkpoint");
                 if !manager.has_backing() {
-                    // A first base is installed after publication if no
-                    // reader holds the collection then, or left for later.
                     continue;
                 }
                 let wait = backing_wait().unwrap_or_default();
@@ -4385,8 +3937,6 @@ impl UnifiedStore {
                     due,
                 );
                 if let Some(copy) = rebuilt_indices.insert(name.clone(), Arc::clone(published)) {
-                    // Always retire an unpublished copy (deduplicated if already
-                    // registered in `retired_btrees` during staging).
                     let _ = staged;
                     self.retire_btree(copy);
                 }
@@ -4409,8 +3959,6 @@ impl UnifiedStore {
                 reservations.clear();
             }
         }
-        // Collections whose published tree this checkpoint replaces: their
-        // base must be installed, or the collection deferred.
         let replaced: std::collections::HashSet<String> = rebuilt_indices
             .iter()
             .filter(|(name, tree)| {
@@ -4420,8 +3968,6 @@ impl UnifiedStore {
             })
             .map(|(name, _)| name.clone())
             .collect();
-
-        // Write collection metadata to page 1
         let mut meta_data = Vec::with_capacity(4096);
 
         let format_version = self.format_version().max(STORE_VERSION_V11);
@@ -4434,13 +3980,9 @@ impl UnifiedStore {
                 collection_count: collection_roots.len() as u32,
             },
         );
-
-        // Write each collection's name and B-tree root page
         for (name, root_page) in &collection_roots {
             reddb_file::encode_native_paged_collection_root(&mut meta_data, name, *root_page);
         }
-
-        // Write cross-reference metadata
         let cross_refs = self.resident.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -4493,11 +4035,6 @@ impl UnifiedStore {
         let rebuilt_keys = if prepared_keys.is_empty() {
             self.checkpoint_key_indices(pager, &rebuilt_indices)?
         } else {
-            // Only pass collections not already covered by off-lock staged
-            // key & secondary indexes into `checkpoint_key_indices`. Old index
-            // trees of replaced staged collections are retired by
-            // `checkpoint_key_indices` automatically because they are absent
-            // from `remaining_live`.
             let mut valid_prepared = HashMap::with_capacity(prepared_keys.len());
             for (name, key_idx) in prepared_keys {
                 if rebuilt_indices
@@ -4528,11 +4065,6 @@ impl UnifiedStore {
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             std::process::exit(196);
         }
-        // Reclaim any prewritten overflow pages that were NOT attached to a
-        // live B-tree (e.g., superseded rows, aborted/declined sparse delta, or
-        // reader-deferred collection) BEFORE encoding the deferred-free ledger
-        // in `publish_reclaimable_trees` so zero pages are ever left
-        // unclassified (`B-114b-2`).
         if let Some((_, unused_prewritten)) = adopted_prewrite.take() {
             if !unused_prewritten.is_empty() {
                 let mut unused: Vec<u32> = unused_prewritten.into_iter().collect();
@@ -4565,9 +4097,6 @@ impl UnifiedStore {
         if std::env::var_os("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION").is_some() {
             std::process::exit(195);
         }
-
-        // Only the now-durable catalog may replace the live tree handles. The
-        // previous generation is retained in the manifest retirement ledger.
         for (name, version) in &mut checkpoint_versions {
             if let Some(changes) = version
                 .primary_changes
@@ -4591,8 +4120,6 @@ impl UnifiedStore {
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);
         *self.checkpoint_versions.write() = checkpoint_versions;
-        // Every collection starts a new delta here, except those left
-        // unpublished: their delta goes on.
         self.maintenance_spent
             .lock()
             .retain(|name, _| deferred_for_readers.contains(name));
@@ -4602,12 +4129,6 @@ impl UnifiedStore {
                 .finish_page_ownership_epoch(self, epoch)
                 .map_err(StoreError::Io)?;
             ownership.active = false;
-            // A deferred collection's changes since its last publication are
-            // in the WAL only. Cutting nothing keeps them there, and keeps
-            // the WAL references of its delta valid: recovery replays the
-            // whole WAL over the catalog published here, as it does after a
-            // crash between that publication and the cut. The next
-            // checkpoint that publishes every collection cuts it.
             if truncate_wal && deferred_for_readers.is_empty() {
                 let timing = CheckpointPhase::start("wal_truncate", "");
                 commit
@@ -4634,10 +4155,6 @@ impl UnifiedStore {
         let wal_truncation_ms = phase();
         #[cfg(test)]
         checkpoint_kill_point("cut");
-
-        // The epoch is finished and nothing below allocates. Installing a base
-        // waits for its readers, and a reader that has to load a page waits for
-        // the epoch while holding the base: release it before waiting for them.
         drop(ownership_guard);
         if let Some(limit) = self.config.resident_memory_bytes_max {
             let mut versions = self.checkpoint_versions.write();
@@ -4665,18 +4182,12 @@ impl UnifiedStore {
                         let root = tree.root_page_id();
                         let read_max = usize::try_from(limit).unwrap_or(usize::MAX);
                         let installed = if version.has_unprojected_rows {
-                            // Full scans and paced catch-up both record an exact projected
-                            // count and revisit every deferred ID at the publication cut.
-                            // Reused trees, sparse deltas and overflow cannot prove that.
                             let (Some(&projected), Some(inserts)) = (
                                 known_entity_counts.get(name),
                                 version.deferred_rows.as_deref(),
                             ) else {
                                 continue;
                             };
-                            // Keep the deferred set for the next visibility change. A
-                            // normalized version still has a key in the tree, so only
-                            // unmodified, hidden inserts may enter this overlay.
                             manager.publish_first_backing_with_inserts(
                                 source,
                                 root,
@@ -4708,17 +4219,9 @@ impl UnifiedStore {
                                 self.format_version(),
                                 read_max,
                             )
-                        } else if let Some(wait) = backing_wait().filter(|_| {
-                            // A base may be left as it is when this checkpoint
-                            // changed it in place (it already reads what was
-                            // published), or when the collection has none yet
-                            // (its rows are all resident; a delta is refused
-                            // until it has one, see `sparse_checkpoint_tree`).
-                            // A replaced tree over an existing base was locked
-                            // above or deferred; one that was not is installed
-                            // whatever it waits for.
-                            !manager.has_backing() || !replaced.contains(name)
-                        }) {
+                        } else if let Some(wait) = backing_wait()
+                            .filter(|_| !manager.has_backing() || !replaced.contains(name))
+                        {
                             match manager.publish_checkpoint_backing_within(
                                 wait,
                                 cut,
@@ -4802,8 +4305,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Leave `name` where the previous checkpoint published it, for a reader:
-    /// the version kept, with the deferral recorded and reported.
     fn defer_for_reader(
         &self,
         name: &str,
@@ -4844,13 +4345,10 @@ impl UnifiedStore {
         kept
     }
 
-    /// Check if the store is using page-based persistence
     pub fn is_paged(&self) -> bool {
         self.pager.is_some()
     }
 
-    /// Current root page for a collection's primary B-tree, if one has
-    /// been materialized in this store.
     pub(crate) fn collection_root_page(&self, collection: &str) -> Option<u32> {
         self.btree_indices
             .read()
@@ -4859,8 +4357,6 @@ impl UnifiedStore {
             .filter(|root| *root != 0)
     }
 
-    /// Keep the journal replay baseline for the lifetime of this store, including
-    /// persistent resident layouts whose paged `db_path` is absent.
     pub(crate) fn operational_manifest_for_path(
         &self,
         path: &Path,
@@ -4876,7 +4372,6 @@ impl UnifiedStore {
         manifest
     }
 
-    /// Get the database file path (if using paged mode)
     pub fn db_path(&self) -> Option<&Path> {
         self.db_path.as_deref()
     }
@@ -4925,19 +4420,16 @@ mod checkpoint_work_tests {
 
     fn seed_reopen_table(path: &Path) {
         let rt = open_bounded(path);
-        rt.execute_query("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)")
-            .unwrap();
-        rt.execute_query("CREATE INDEX reopen_by_amount ON reopen_items (amount) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE TABLE reopen_items (id BIGINT PRIMARY KEY, amount BIGINT)");
+        rt.exec("CREATE INDEX reopen_by_amount ON reopen_items (amount) USING BTREE");
         for first in (0..10_000).step_by(500) {
             let values = (first..first + 500)
                 .map(|n| format!("({n}, {n})"))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO reopen_items (id, amount) VALUES {values}"
-            ))
-            .unwrap();
+            ));
         }
         rt.checkpoint().unwrap();
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
@@ -4956,8 +4448,7 @@ mod checkpoint_work_tests {
 
     fn assert_reopen_rows(rt: &crate::RedDBRuntime, deleted: bool, amount_at_nine: i64) {
         let rows = rt
-            .execute_query("SELECT id, amount FROM reopen_items ORDER BY id")
-            .unwrap()
+            .exec("SELECT id, amount FROM reopen_items ORDER BY id")
             .result
             .records;
         assert_eq!(rows.len(), if deleted { 9_999 } else { 10_000 });
@@ -4973,12 +4464,11 @@ mod checkpoint_work_tests {
     fn disk_preflight_checks_pending_and_deferred_points_before_counting_on_an_append() {
         let dir = tempfile::tempdir().unwrap();
         let rt = open_bounded(&dir.path().join("preflight.rdb"));
-        rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+        rt.exec("CREATE TIMESERIES ticks");
         let append = |time| {
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO ticks (metric, value, tags, timestamp) VALUES ('cpu', 1.0, {{host: 's'}}, {time})"
-            ))
-            .unwrap();
+            ));
         };
         append(1_700_000_000_000_000_000u64);
         rt.checkpoint().unwrap();
@@ -5026,17 +4516,13 @@ mod checkpoint_work_tests {
                 .map(|n| format!("('cpu', {n}.0, {{host: 's'}}, {})", END - n))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO ticks (metric, value, tags, timestamp) VALUES {values}"
-            ))
-            .unwrap();
+            ));
         };
         let verify = |rt: &crate::RedDBRuntime, count: usize| {
             let rows = rt
-                .execute_query(
-                    "SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC",
-                )
-                .unwrap()
+                .exec("SELECT value FROM ticks WHERE tags.host = 's' ORDER BY timestamp DESC")
                 .result
                 .records;
             assert_eq!(rows.len(), count);
@@ -5062,7 +4548,7 @@ mod checkpoint_work_tests {
         let path = dir.path().join("ticks.rdb");
         {
             let rt = open_bounded(&path);
-            rt.execute_query("CREATE TIMESERIES ticks").unwrap();
+            rt.exec("CREATE TIMESERIES ticks");
             append(&rt, 0..1);
             rt.checkpoint().unwrap();
             append(&rt, 1..513);
@@ -5142,8 +4628,7 @@ mod checkpoint_work_tests {
             assert_eq!(images(), expected);
             REOPEN_WORK.with(|work| work.set(Some((REOPEN_TABLE, 0, 0))));
             if read {
-                rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                    .unwrap();
+                rt.exec("SET CONFIG runtime.result_cache.enabled = false");
                 assert_reopen_rows(&rt, false, 9);
             }
             if flush {
@@ -5175,36 +4660,32 @@ mod checkpoint_work_tests {
         let path = dir.path().join("dirty.rdb");
         seed_reopen_table(&path);
         let rt = open_bounded(&path);
-        rt.execute_query("BEGIN").unwrap();
-        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
-            .unwrap();
-        rt.execute_query("ROLLBACK").unwrap();
+        rt.exec("BEGIN");
+        rt.exec("DELETE FROM reopen_items WHERE id = 7");
+        rt.exec("ROLLBACK");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, false, 9);
-        rt.execute_query("DELETE FROM reopen_items WHERE id = 7")
-            .unwrap();
+        rt.exec("DELETE FROM reopen_items WHERE id = 7");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 9);
-        rt.execute_query("UPDATE reopen_items SET amount = 41000 WHERE id = 9")
-            .unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 41000 WHERE id = 9");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 41_000);
-        rt.execute_query("UPDATE reopen_items SET amount = 42000 WHERE id = 9")
-            .unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 42000 WHERE id = 9");
         assert!(rt.db().store().wal_bytes() > 0);
-        drop(rt); // Reopen without a checkpoint to exercise pending WAL replay.
+        drop(rt);
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 42_000);
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
@@ -5213,9 +4694,8 @@ mod checkpoint_work_tests {
 
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, true, 42_000);
-        rt.execute_query("UPDATE reopen_items SET amount = 43000 WHERE id = 9")
-            .unwrap();
-        rt.execute_query("VACUUM reopen_items").unwrap();
+        rt.exec("UPDATE reopen_items SET amount = 43000 WHERE id = 9");
+        rt.exec("VACUUM reopen_items");
         assert!(rt.graceful_shutdown(false).unwrap().final_checkpoint);
         drop(rt);
         scrub_reopened(&path);
@@ -5239,8 +4719,7 @@ mod checkpoint_work_tests {
         let original = store.btree_indices.read()[REOPEN_TABLE]
             .sealed_primary_image()
             .unwrap();
-        rt.execute_query("CREATE INDEX reopen_by_id ON reopen_items (id) USING BTREE")
-            .unwrap();
+        rt.exec("CREATE INDEX reopen_by_id ON reopen_items (id) USING BTREE");
         rt.checkpoint().unwrap();
         assert!(store.key_indices.read()[REOPEN_TABLE]
             .secondary
@@ -5263,7 +4742,7 @@ mod checkpoint_work_tests {
             store.btree_indices.read()[REOPEN_TABLE].sealed_primary_image(),
             Some(original)
         );
-        let indexes = rt.execute_query("SHOW INDEXES ON reopen_items").unwrap();
+        let indexes = rt.exec("SHOW INDEXES ON reopen_items");
         assert!(indexes
             .result
             .records
@@ -5286,9 +4765,7 @@ mod checkpoint_work_tests {
         scrub_reopened(&path);
         let rt = open_bounded(&path);
         assert_reopen_rows(&rt, false, 9);
-        let result = rt
-            .execute_query("SELECT id FROM reopen_items WHERE amount = 9")
-            .unwrap();
+        let result = rt.exec("SELECT id FROM reopen_items WHERE amount = 9");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(result.result.records[0].get("id"), Some(&Value::BigInt(9)));
     }
@@ -5397,7 +4874,6 @@ mod checkpoint_work_tests {
                     manager.update(row(id, 9)).expect("update version");
                 }
                 let entity = manager.get(EntityId::new(id)).expect("changed entity");
-                // Sparse publication verifies the exact paged image against the WAL.
                 actions.push(StoreWalAction::UpsertEntityRecord {
                     collection: "rows".to_owned(),
                     record: UnifiedStore::serialize_entity_record(
@@ -5716,9 +5192,7 @@ mod checkpoint_work_tests {
         {
             let runtime = crate::RedDBRuntime::with_options(options.clone())
                 .expect("prepare bounded runtime");
-            runtime
-                .execute_query("CREATE TABLE payloads (value TEXT)")
-                .expect("payload table");
+            runtime.exec("CREATE TABLE payloads (value TEXT)");
             let store = runtime.db().store();
             let baseline = (1..=BASE_ROWS)
                 .map(|id| {
@@ -5760,9 +5234,7 @@ mod checkpoint_work_tests {
         let runtime =
             crate::RedDBRuntime::with_options(options.clone()).expect("cold bounded reopen");
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
-        runtime
-            .execute_query("CREATE TABLE ddl_probe (id INTEGER)")
-            .expect("small DDL after cold WAL replay");
+        runtime.exec("CREATE TABLE ddl_probe (id INTEGER)");
         let serialized = CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get());
         assert_eq!(
             serialized, 0,
@@ -5816,9 +5288,7 @@ mod checkpoint_work_tests {
                 .columns,
             vec![Value::text("w".repeat(PAYLOAD_BYTES))]
         );
-        reopened
-            .execute_query("INSERT INTO ddl_probe (id) VALUES (1)")
-            .expect("reopened DDL contract accepts writes");
+        reopened.exec("INSERT INTO ddl_probe (id) VALUES (1)");
     }
 
     #[test]
@@ -5849,7 +5319,6 @@ mod checkpoint_work_tests {
             None,
             STORE_VERSION_V11,
         );
-        // The acknowledged WAL image has not reached its home B-tree yet.
         store
             .commit
             .as_ref()
@@ -5929,8 +5398,6 @@ mod checkpoint_work_tests {
         let store = UnifiedStore::open(&path).unwrap();
         store.insert_auto("rows", row(1, 1)).unwrap();
         store.persist().unwrap();
-
-        // Stage durable rows without eagerly updating the published tree.
         let manager = store.get_collection("rows").unwrap();
         let payload = replay_test_payload(4 * PAGE_SIZE);
         let mut actions = Vec::new();
@@ -5955,9 +5422,6 @@ mod checkpoint_work_tests {
             .unwrap();
         store.remember_checkpoint_rows(actions, references);
         drop(manager);
-
-        // Each value spans five verified overflow pages. Two bounded batches
-        // share one leaf, so their tree walks should cost less than a read per row.
         BATCH_PAGE_READS.with(|reads| reads.set(Some(0)));
         store.persist().unwrap();
         let reads = BATCH_PAGE_READS.with(|reads| reads.take().unwrap());
@@ -5989,8 +5453,6 @@ mod checkpoint_work_tests {
             store.insert_auto("rows", row(id, 1)).unwrap();
         }
         store.persist().unwrap();
-        // Too long for the kept row proof, and in the last row: the replay
-        // compares all rows with the saved ones, then copies all but this one.
         let payload = replay_test_payload(64 * 1024);
         let changed = UnifiedEntity::table_row(
             EntityId::new(ROWS),
@@ -6039,7 +5501,6 @@ mod checkpoint_work_tests {
             store.insert_auto("rows", row(id, 1)).unwrap();
         }
         store.persist().unwrap();
-        // Larger than the retained-image allowance, so replay must fall back.
         let payload = replay_test_payload(64 * 1024);
         let changed =
             UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text(payload)]);
@@ -6254,9 +5715,6 @@ mod checkpoint_work_tests {
             store.insert_auto("rows", row(id, 1)).expect("seed");
         }
         store.persist().expect("baseline");
-
-        // More rows than a store kept WAL proofs for while it budgeted them as
-        // if it had no page cache.
         change(&store, 1..=1_000, 9);
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
         CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
@@ -6267,13 +5725,9 @@ mod checkpoint_work_tests {
             "a thousand changed rows republished the collection: {:?}",
             CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone())
         );
-
-        // A burst beyond the old journal limit must still use verified WAL rows.
         change(&store, 1..=16_000, 8);
         store.persist().expect("burst checkpoint");
         assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
-
-        // More rows than the mutation journal holds republish, and say so.
         let overflow = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
         change(&store, 1..=overflow, 7);
         store.persist().expect("republishing checkpoint");
@@ -6318,9 +5772,6 @@ mod checkpoint_work_tests {
             );
         }
         store.persist().expect("baseline");
-
-        // A keyed write removes the row it replaces while its WAL actions are
-        // still being captured, and appends them afterwards.
         let replacement = store
             .write_keyed_row("rows", row(1, 2), None, Some(ids[0]))
             .expect("replace");
@@ -6363,9 +5814,6 @@ mod checkpoint_work_tests {
                 .expect("seed");
         }
         store.persist().expect("baseline");
-
-        // Declared on a collection that already has rows on disk, the
-        // projection is left to the background worker, which is not running.
         store
             .register_count_index_deferred("rows")
             .expect("declare the projection");
@@ -6398,8 +5846,6 @@ mod checkpoint_work_tests {
             !again.contains(&"an index of the collection is still being built"),
             "the projection republished its collection again: {again:?}"
         );
-        // This fixture's rows make every checkpoint a republish. The
-        // projection published by one is still there after the next.
         assert!(published(), "a republish dropped the projection");
     }
 
@@ -6413,8 +5859,6 @@ mod checkpoint_work_tests {
         };
         let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
         store.get_or_create_collection("first");
-        // A lazy creation can bypass the DDL publication lock. Try it exactly
-        // between the header and trailer without blocking the publishing thread.
         AFTER_REGISTRY_ROOTS.set(Some(|store| {
             if store.resident.collections.try_write().is_some() {
                 store.get_or_create_collection("late");
@@ -6572,10 +6016,6 @@ mod checkpoint_work_tests {
                 .expect("published secondary index")
                 .root_page_id();
         }
-
-        // Recreate a pre-migration catalog and operational manifest. The two
-        // spellings are deliberately equal-length so the test can preserve
-        // every root and checksum-protected page layout except the name.
         {
             let pager = Pager::open(
                 &path,
@@ -6605,9 +6045,6 @@ mod checkpoint_work_tests {
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
             .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore legacy operational name");
-
-        // Append an acknowledged transaction written by a legacy binary. Its
-        // payload must replay into the canonical manager during migration.
         let wal_upsert = reddb_file::encode_store_wal_action_frame(
             &reddb_file::StoreWalActionFrame::UpsertEntityRecord {
                 collection: "red_queue_meta".to_string(),
@@ -6680,9 +6117,6 @@ mod checkpoint_work_tests {
                 .expect("page count");
             (root, pages)
         };
-
-        // Simulate a crash/import boundary where the catalog rename is
-        // durable but the operational manifest still has the legacy key.
         crate::storage::operational_manifest::OperationalManifest::for_db_path(&path)
             .rename_collections(&[("red.queue.meta", "red_queue_meta")])
             .expect("restore stale manifest identity");
@@ -6727,9 +6161,6 @@ mod checkpoint_work_tests {
         legacy_secondary_root: Option<u32>,
         index_identity: super::super::secondary_index::SecondaryIndexIdentity,
     }
-
-    // The fixture pair has equal-length spellings, so roots and checksummed
-    // page layouts stay unchanged while only the catalog identities move.
     const FIXTURE_LEGACY: &str = "red_queue_meta";
     const FIXTURE_CANONICAL: &str = "red.queue.meta";
     const FIXTURE_LEGACY_SOURCE: &str = "qm_legacy_name";
@@ -6810,9 +6241,6 @@ mod checkpoint_work_tests {
                     .root_page_id()
             });
         }
-
-        // Recreate the production shape: a legacy collection and a canonical
-        // collection published side by side by an intermediate binary.
         let names = [
             (FIXTURE_LEGACY_SOURCE, FIXTURE_LEGACY),
             (FIXTURE_CANONICAL_SOURCE, FIXTURE_CANONICAL),
@@ -6870,9 +6298,6 @@ mod checkpoint_work_tests {
             index_identity,
         }
     }
-
-    /// Every still-migrating runtime catalog pair, each populated on both
-    /// sides. Spellings have equal lengths so only catalog identities move.
     const RUNTIME_CATALOG_PAIRS: [(&str, &str, &str, &str); 4] = [
         (
             "old_stats",
@@ -6982,11 +6407,10 @@ mod checkpoint_work_tests {
                             row_id: id,
                         },
                         EntityData::Row(RowData {
-                            columns: vec![],
                             named: Some(Box::new(
                                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
                             )),
-                            schema: None,
+                            ..Default::default()
                         }),
                     );
                     store.insert_auto(name, entity).unwrap();
@@ -7023,7 +6447,6 @@ mod checkpoint_work_tests {
                 }
                 assert!(replacements >= 1, "catalog must contain the source name");
             }
-            // Re-encode the resume trailer so its own framing covers the new names.
             let resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
                 .unwrap()
                 .unwrap();
@@ -7535,16 +6958,14 @@ mod checkpoint_work_tests {
             .map(|i| format!(r#"([1,0], 'item-{i:02}', '{{"category":"batch"}}')"#))
             .collect::<Vec<_>>()
             .join(",");
-        rt.execute_query(&format!(
+        rt.exec(&format!(
             "INSERT INTO emb VECTOR (embedding, content, metadata) VALUES {values}"
-        ))
-        .unwrap();
+        ));
     }
 
     fn b145_visible(rt: &crate::RedDBRuntime, expected: usize) {
         let rows = rt
-            .execute_query("SELECT content FROM emb ORDER BY content")
-            .unwrap()
+            .exec("SELECT content FROM emb ORDER BY content")
             .result
             .records;
         assert_eq!(rows.len(), expected);
@@ -7555,10 +6976,7 @@ mod checkpoint_work_tests {
             );
         }
         let hits = rt
-            .execute_query(
-                "VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64",
-            )
-            .unwrap()
+            .exec("VECTOR SEARCH emb SIMILAR TO [1,0] WHERE category = 'batch' MODE EXACT LIMIT 64")
             .result
             .records;
         assert_eq!(hits.len(), expected, "metadata-filtered vector search");
@@ -7570,14 +6988,11 @@ mod checkpoint_work_tests {
         const CHILD: &str = "REDDB_TEST_B145_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
             let rt = open_bounded(Path::new(&path));
-            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
-                .unwrap();
-            rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
-                .unwrap();
+            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+            rt.exec("CREATE VECTOR emb DIM 2 METRIC cosine");
             b145_batch(&rt, 0);
             set_current_connection_id(301);
-            rt.execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-                .unwrap();
+            rt.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
             b145_visible(&rt, 16);
             let mode = std::env::var("REDDB_TEST_B145_MODE").unwrap();
             if mode == "control" {
@@ -7588,7 +7003,7 @@ mod checkpoint_work_tests {
             }
             for (connection, start) in [(302, 16), (303, 32)] {
                 set_current_connection_id(connection);
-                rt.execute_query("BEGIN").unwrap();
+                rt.exec("BEGIN");
                 b145_batch(&rt, start);
             }
             set_current_connection_id(304);
@@ -7614,15 +7029,14 @@ mod checkpoint_work_tests {
                 std::process::exit(73);
             }
             set_current_connection_id(302);
-            rt.execute_query("COMMIT").unwrap();
+            rt.exec("COMMIT");
             set_current_connection_id(303);
-            rt.execute_query("ROLLBACK").unwrap();
+            rt.exec("ROLLBACK");
             set_current_connection_id(301);
             b145_visible(&rt, 16);
-            rt.execute_query("COMMIT").unwrap();
+            rt.exec("COMMIT");
             set_current_connection_id(304);
             b145_visible(&rt, 32);
-            // No shutdown checkpoint. Only the committed batch may replay.
             std::process::exit(74);
         }
         let mut control_pages = None;
@@ -7659,8 +7073,6 @@ mod checkpoint_work_tests {
                 report.trees.findings
             );
             assert!(report.assets_verified);
-            // Interrupted vector stores can already have unclassified pages.
-            // Compare against an identical crash without pending writers.
             let baseline = *control_pages.get_or_insert(report.unclassified_pages);
             assert!(
                 report.unclassified_pages <= baseline,
@@ -7674,12 +7086,11 @@ mod checkpoint_work_tests {
     fn b145_rollback_alone_does_not_block_the_first_base() {
         let dir = tempfile::tempdir().unwrap();
         let rt = open_bounded(&dir.path().join("rollback.rdb"));
-        rt.execute_query("CREATE VECTOR emb DIM 2 METRIC cosine")
-            .unwrap();
+        rt.exec("CREATE VECTOR emb DIM 2 METRIC cosine");
         b145_batch(&rt, 0);
-        rt.execute_query("BEGIN").unwrap();
+        rt.exec("BEGIN");
         b145_batch(&rt, 16);
-        rt.execute_query("ROLLBACK").unwrap();
+        rt.exec("ROLLBACK");
         rt.checkpoint().unwrap();
         let manager = rt.db().store().get_collection("emb").unwrap();
         manager
@@ -7702,8 +7113,7 @@ mod checkpoint_work_tests {
         let rt = open_bounded(&path);
         let run = |id, sql: &str| {
             set_current_connection_id(id);
-            rt.execute_query(sql)
-                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            rt.exec(sql);
         };
         for sql in [
             "SET CONFIG runtime.result_cache.enabled = false",
@@ -7737,8 +7147,7 @@ mod checkpoint_work_tests {
                 ("SELECT key, value FROM scratch ORDER BY key", "value"),
             ] {
                 let mut actual = runtime
-                    .execute_query(sql)
-                    .unwrap()
+                    .exec(sql)
                     .result
                     .records
                     .iter()
@@ -8163,17 +7572,13 @@ mod checkpoint_work_tests {
     fn b88a_new_paged_db_persists_timeseries_fields_across_checkpoint_and_reopen() {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b88a_paged.rdb");
         let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
 
         let check_queries = |runtime: &RedDBRuntime, phase: &str| {
             let rows = runtime
-                .execute_query(
-                    "SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC",
-                )
-                .expect("select ticks");
+                .exec("SELECT rid, id, metric, region, units, value FROM ticks ORDER BY id ASC");
             let recs = &rows.result.records;
             assert_eq!(recs.len(), 2, "{phase}: expected 2 rows");
             assert_eq!(
@@ -8213,10 +7618,9 @@ mod checkpoint_work_tests {
             );
 
             let grouped = runtime
-                .execute_query(
+                .exec(
                     "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
-                )
-                .expect("group by region");
+                );
             let grecs = &grouped.result.records;
             assert_eq!(grecs.len(), 2, "{phase}: expected 2 region groups");
             assert_eq!(
@@ -8258,21 +7662,15 @@ mod checkpoint_work_tests {
                 "new paged db must initialize on >= V12 codec"
             );
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
-            runtime
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            runtime.exec("CREATE TIMESERIES ticks");
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
-                )
-                .expect("insert 1");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            );
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
-                )
-                .expect("insert 2");
+            );
 
             check_queries(&runtime, "pre-checkpoint");
             runtime.checkpoint().expect("checkpoint");
@@ -8293,10 +7691,6 @@ mod checkpoint_work_tests {
         use crate::storage::StorageDeployPreset;
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
-        // 1. Paged bounded-disk-residency WAL crash recovery (close WITHOUT calling
-        //    checkpoint — `RedDB::drop` never checkpoints paged mode, so the WAL stays
-        //    untruncated and reopen recovers strictly from WAL replay!).
         let dir = tempfile::tempdir().expect("tempdir");
         let live_path = dir.path().join("live_crash.rdb");
         let live_opts = RedDBOptions::persistent(&live_path).with_bounded_disk_residency(true);
@@ -8305,21 +7699,15 @@ mod checkpoint_work_tests {
         {
             let runtime = RedDBRuntime::with_options(live_opts.clone()).expect("open live db");
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_CURRENT);
-            runtime
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("create timeseries");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            runtime.exec("CREATE TIMESERIES ticks");
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 1.0, 1700000000000000000, 900001, 'a', 40)",
-                )
-                .expect("insert 1");
-            runtime
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            );
+            runtime.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.0, 1700000000000000001, 900002, 'b', 41)",
-                )
-                .expect("insert 2");
+            );
         }
         assert!(
             live_wal.exists() && std::fs::metadata(&live_wal).expect("wal metadata").len() > 0,
@@ -8331,9 +7719,7 @@ mod checkpoint_work_tests {
             recovered.db().store().format_version(),
             STORE_VERSION_CURRENT
         );
-        let rows = recovered
-            .execute_query("SELECT id, region, units FROM ticks ORDER BY id ASC")
-            .expect("select after crash");
+        let rows = recovered.exec("SELECT id, region, units FROM ticks ORDER BY id ASC");
         assert_eq!(rows.result.records.len(), 2);
         assert_eq!(
             rows.result.records[0].get("id"),
@@ -8360,10 +7746,9 @@ mod checkpoint_work_tests {
             Some(&Value::Integer(41))
         );
         let grouped = recovered
-            .execute_query(
+            .exec(
                 "SELECT region, COUNT(*) AS n, AVG(units) AS a FROM ticks GROUP BY region ORDER BY region ASC",
-            )
-            .expect("group by after crash");
+            );
         assert_eq!(grouped.result.records.len(), 2);
         assert_eq!(
             grouped.result.records[0].get("region"),
@@ -8373,9 +7758,6 @@ mod checkpoint_work_tests {
             grouped.result.records[1].get("region"),
             Some(&Value::text("b"))
         );
-
-        // 2. Serverless, Cluster, PrimaryReplica Replica, and new Embedded `.rdb`
-        //    all initialize on `STORE_VERSION_CURRENT` (>= V12).
         let serverless_opts = RedDBOptions::persistent(dir.path().join("serverless.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
             .expect("serverless profile");
@@ -8407,22 +7789,16 @@ mod checkpoint_work_tests {
                 embedded.db().store().format_version(),
                 STORE_VERSION_CURRENT
             );
-            embedded
-                .execute_query("CREATE TIMESERIES ticks")
-                .expect("embedded create ts");
-            embedded
-                .execute_query(
-                    "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
+            embedded.exec("CREATE TIMESERIES ticks");
+            embedded.exec(
+                "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 3.0, 1700000000000000002, 777, 'eu', 99)",
-                )
-                .expect("embedded insert ts");
+            );
         }
         let embedded_reopened =
             RedDBRuntime::with_options(RedDBOptions::persistent(&embedded_path))
                 .expect("embedded reopen");
-        let emb_rows = embedded_reopened
-            .execute_query("SELECT id, region, units FROM ticks")
-            .expect("embedded select");
+        let emb_rows = embedded_reopened.exec("SELECT id, region, units FROM ticks");
         assert_eq!(emb_rows.result.records.len(), 1);
         assert_eq!(
             emb_rows.result.records[0].get("id"),
@@ -8442,11 +7818,8 @@ mod checkpoint_work_tests {
     fn b88a_legacy_v11_file_stays_readable_and_fails_closed_before_side_effects() {
         use crate::{RedDBOptions, RedDBRuntime};
         use reddb_types::Value;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("legacy_v11.rdb");
-
-        // Build an authentic legacy V11 paged database via UnifiedStore::open.
         let seeded_id = {
             let store = UnifiedStore::open(&path).expect("create legacy v11 store");
             let id = store
@@ -8456,8 +7829,6 @@ mod checkpoint_work_tests {
             assert_eq!(store.format_version(), STORE_VERSION_V11);
             id
         };
-
-        // Reopen through RedDBRuntime: header MUST stay V11 (never silently bumped!).
         let opts = RedDBOptions::persistent(&path);
         {
             let runtime = RedDBRuntime::with_options(opts.clone()).expect("open legacy v11");
@@ -8474,42 +7845,25 @@ mod checkpoint_work_tests {
                     .is_some(),
                 "existing V11 rows must stay readable"
             );
-
-            // Plain TimeSeries point WITHOUT extra `fields` still works on legacy V11.
-            runtime
-                .execute_query("CREATE TIMESERIES legacy_ts")
-                .expect("create ts on v11");
-            runtime
-                .execute_query(
-                    "INSERT INTO legacy_ts (metric, value, timestamp) \
+            runtime.exec("CREATE TIMESERIES legacy_ts");
+            runtime.exec(
+                "INSERT INTO legacy_ts (metric, value, timestamp) \
                      VALUES ('cpu', 1.5, 1700000000000000000)",
-                )
-                .expect("plain timeseries without extra fields works on v11");
-
-            // Inserting TimeSeries point WITH extra `fields` MUST fail closed BEFORE any
-            // in-memory or WAL side effect!
-            let err = runtime
-                .execute_query(
-                    "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
+            );
+            let err = runtime.exec_err(
+                "INSERT INTO legacy_ts (metric, value, timestamp, id, region, units) \
                      VALUES ('cpu', 2.5, 1700000000000000001, 900001, 'a', 40)",
-                )
-                .expect_err("legacy V11 must reject TimeSeriesData.fields fail-closed");
+            );
             let msg = err.to_string();
             assert!(
                 msg.contains("format version") || msg.contains("legacy"),
                 "unexpected error message: {msg}"
             );
-
-            // Verify ZERO side effects in live memory!
-            let cnt = runtime
-                .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
-                .expect("count after rejected insert");
+            let cnt = runtime.exec("SELECT COUNT(*) AS n FROM legacy_ts");
             assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
             assert_eq!(runtime.db().store().format_version(), STORE_VERSION_V11);
             runtime.checkpoint().expect("checkpoint v11");
         }
-
-        // Reopen again and verify legacy V11 codec stayed V11 and only the 1 valid point exists!
         let reopened = RedDBRuntime::with_options(opts).expect("reopen legacy v11");
         assert_eq!(reopened.db().store().format_version(), STORE_VERSION_V11);
         assert!(reopened
@@ -8517,9 +7871,7 @@ mod checkpoint_work_tests {
             .store()
             .get("legacy_items", seeded_id)
             .is_some());
-        let cnt = reopened
-            .execute_query("SELECT COUNT(*) AS n FROM legacy_ts")
-            .expect("count after reopen");
+        let cnt = reopened.exec("SELECT COUNT(*) AS n FROM legacy_ts");
         assert_eq!(cnt.result.records[0].get("n"), Some(&Value::Integer(1)));
     }
 }

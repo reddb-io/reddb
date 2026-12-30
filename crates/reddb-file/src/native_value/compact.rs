@@ -2,7 +2,6 @@ use super::{invalid, write_native_value, NativeReader, RdbFileResult, Value};
 use crate::native_store::{write_native_varu32, write_native_varu64};
 use std::collections::HashMap;
 
-/// Only used for checkpoint values on the opted-in second mirror.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplicaCompression {
     Dense,
@@ -10,14 +9,10 @@ pub enum ReplicaCompression {
 }
 
 fn write_dense(out: &mut Vec<u8>, value: &Value, tag: u8, bytes: &[u8], mode: ReplicaCompression) {
-    // Large fields may already use Zstd level 3. Keep the smaller spelling,
-    // including both length prefixes, even when level 15 does worse.
     let start = out.len();
     write_native_value(out, value);
     let level = match mode {
         ReplicaCompression::Dense => 15,
-        // While a writer waits, never compress a large value twice. The
-        // existing native writer has already attempted level 3 on it.
         ReplicaCompression::Fast if bytes.len() >= super::NATIVE_COMPRESS_THRESHOLD => return,
         ReplicaCompression::Fast => 6,
     };
@@ -35,22 +30,13 @@ fn write_dense(out: &mut Vec<u8>, value: &Value, tag: u8, bytes: &[u8], mode: Re
     }
 }
 
-/// Stack-inline vocabulary capacity (exceeds the 127-byte compact record
-/// vocabulary budget so ordinary table rows allocate zero heap bytes).
 const INLINE_VOCAB_BYTES: usize = 160;
-/// Stack-inline lookup slot count (covers all common tables up to 16 distinct
-/// interned table/column/reference names with zero `HashMap` or `String` allocs).
 const INLINE_NAME_SLOTS: usize = 16;
 
-/// One logical record owns its vocabulary. Ordinary rows (<= 16 distinct names
-/// and <= 160 vocabulary bytes) stay 100% stack-resident with zero `HashMap`,
-/// `String`, or `Vec` heap allocations, spilling transparently for wider rows.
-/// Offsets are local to this record, including during WAL replay.
 pub struct StorageValueWriter {
     inline_names: [u8; INLINE_VOCAB_BYTES],
     inline_names_len: u16,
     heap_names: Vec<u8>,
-    /// `(vocab_offset, text_start, text_len)` inside the active names buffer.
     inline_slots: [(u32, u32, u16); INLINE_NAME_SLOTS],
     inline_slot_len: u8,
     other: Option<HashMap<String, u32>>,
@@ -72,17 +58,12 @@ impl Default for StorageValueWriter {
 }
 
 impl StorageValueWriter {
-    /// Spend more CPU on text and blobs at checkpoint time. Both encodings
-    /// use the existing native value tags and the same bounded decoder.
     pub fn for_replica(mode: ReplicaCompression) -> Self {
         Self {
             compression: Some(mode),
             ..Self::default()
         }
     }
-
-    /// Reset this writer's per-record vocabulary in O(1) without re-zeroing
-    /// the inline stack buffer or dropping heap capacity across rows in a batch.
     #[inline]
     pub fn reset(&mut self) {
         self.inline_names_len = 0;
@@ -92,7 +73,6 @@ impl StorageValueWriter {
             other.clear();
         }
     }
-
     #[inline]
     pub fn names(&self) -> &[u8] {
         if self.heap_names.is_empty() {
@@ -102,9 +82,6 @@ impl StorageValueWriter {
         }
     }
 
-    /// Intern a short identifier (table/column/property name) only if the
-    /// resulting record vocabulary stays within `max_vocab_bytes` (e.g. 127 B
-    /// so `RER2` leaf dictionaries and `RER3` snapshot slots stay eligible).
     pub fn intern_name_bounded(&mut self, name: &str, max_vocab_bytes: usize) -> Option<u32> {
         self.intern_with_limit(name, max_vocab_bytes.min(u16::MAX as usize))
     }
@@ -133,7 +110,6 @@ impl StorageValueWriter {
                 return Some(offset);
             }
         }
-        // Very large row-local vocabularies keep the established inline spelling.
         let len_prefix = var_len(name_len as u64);
         let cur_len = self.names().len();
         let needed = cur_len.checked_add(len_prefix)?.checked_add(name_len)?;
@@ -249,8 +225,6 @@ impl StorageValueWriter {
     }
 
     fn write_array(&mut self, out: &mut Vec<u8>, items: &[Value]) {
-        // One type tag for a homogeneous sequence. Compare all three lengths
-        // so a large outlier cannot force a wider encoding for the whole array.
         if let Some((signed, _, _)) = items.first().and_then(number) {
             let mut variable = 0usize;
             let mut individual = 0usize;
@@ -427,7 +401,6 @@ mod tests {
 
     #[test]
     fn storage_value_writer_inline_and_spill_vocab_round_trip() {
-        // 1. Common table row (<= 16 names, <= 160 B): stays 100% stack-inline.
         let mut w = StorageValueWriter::default();
         let mut seen = Vec::new();
         for name in ["items", "id", "org_id", "score", "title", "payload"] {
@@ -449,8 +422,6 @@ mod tests {
             .value()
             .expect("decode inline rowref");
         assert_eq!(decoded, Value::RowRef("items".into(), 42));
-
-        // 2. Wide row (> 16 distinct names & > 160 B): spills transparently to heap + HashMap.
         let mut wide = StorageValueWriter::default();
         let mut wide_offsets = Vec::new();
         for i in 0..24 {

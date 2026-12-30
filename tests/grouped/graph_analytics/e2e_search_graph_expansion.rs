@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::{SearchContextInput, VcsUseCases};
 use reddb::runtime::{ContextSearchResult, DiscoveryMethod};
 use reddb::storage::{EntityData, EntityKind};
@@ -5,26 +6,21 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn execute(runtime: &RedDBRuntime, query: &str) {
-    runtime
-        .execute_query(query)
-        .unwrap_or_else(|error| panic!("{query}: {error}"));
+    runtime.exec(query);
 }
 
 fn input(query: &str) -> SearchContextInput {
     SearchContextInput {
         query: query.into(),
-        field: None,
-        vector: None,
-        collections: None,
         limit: Some(50),
         graph_depth: Some(3),
         graph_max_edges: Some(20),
-        max_cross_refs: None,
         follow_cross_refs: Some(false),
         expand_graph: Some(true),
         global_scan: Some(true),
         reindex: Some(false),
         min_score: Some(0.0),
+        ..Default::default()
     }
 }
 
@@ -382,9 +378,7 @@ fn search_graph_edge_versions_follow_reader_snapshot() {
     execute(&runtime, "BEGIN");
     set_current_connection_id(75012);
     execute(&runtime, "BEGIN");
-    let changed = runtime
-        .execute_query("UPDATE links EDGES SET visible=false WHERE label='step'")
-        .expect("update edges");
+    let changed = runtime.exec("UPDATE links EDGES SET visible=false WHERE label='step'");
     assert_eq!(
         changed.affected_rows, 2,
         "fixture writer updated both edges"

@@ -1,18 +1,13 @@
-//! Driver-backed `red` data-command contract (issue #2124).
-
+use crate::runtime_ext::red_binary;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 
 use reddb_client::{format_query_result, QueryResult, Reddb, RowFormat};
 
 use crate::support;
-
-fn red_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_red"))
-}
 
 fn file_uri(path: &Path) -> String {
     format!("file://{}", path.display())
@@ -84,7 +79,6 @@ fn query_output_matches_driver_row_format_goldens() {
     }
 }
 
-/// B-654: `red delete` answered `ok` and deleted nothing.
 #[test]
 fn delete_removes_the_item_or_fails() {
     let path = support::temp_db_file("cli-delete");
@@ -128,7 +122,6 @@ fn delete_removes_the_item_or_fails() {
     assert_eq!(count(), rows[1..]);
 }
 
-/// B-642: an insert into a database in memory said "ok" and stored nothing.
 #[test]
 fn data_commands_without_a_database_fail() {
     for args in [
@@ -171,7 +164,6 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
         } else if request.starts_with("GET /v1/topology?") {
             ("200 OK", "{}", false)
         } else if request.starts_with("GET /cluster/topology ") {
-            // The driver asks this first. A server outside a cluster has no such route.
             ("404 Not Found", "{}", false)
         } else if request.starts_with("POST /query ") {
             (
@@ -359,8 +351,6 @@ fn admin_query_output_matches_driver_row_format_golden() {
     server.join().expect("mock HTTP server");
 }
 
-/// Serve `bodies` in order as `200 OK` JSON responses on a throwaway port.
-/// The handle returns the start of each request.
 fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
     let address = listener
@@ -396,8 +386,6 @@ fn run_red_admin(args: &[&str]) -> std::process::Output {
         .expect("spawn red admin")
 }
 
-/// The operator client is built at first request, so the usage envelope is
-/// reachable with nothing listening on `--bind`.
 #[test]
 fn admin_indices_without_subcommand_emits_json_envelope_without_a_server() {
     for group in ["indices", "policies"] {
@@ -414,7 +402,6 @@ fn admin_indices_without_subcommand_emits_json_envelope_without_a_server() {
     }
 }
 
-/// A missing argument must fail on argv, not on connectivity.
 #[test]
 fn admin_collections_drop_usage_error_does_not_require_a_server() {
     let output = run_red_admin(&["admin", "collections", "drop", "--bind", "127.0.0.1:1"]);
@@ -430,7 +417,6 @@ fn admin_collections_drop_usage_error_does_not_require_a_server() {
     );
 }
 
-/// B-278: `red auth create-user` printed its help, said "ok" and created nothing.
 #[test]
 fn auth_commands_reach_the_server_or_fail() {
     let (address, server) = mock_http_server(vec![
@@ -469,7 +455,6 @@ fn auth_commands_reach_the_server_or_fail() {
     assert!(run_red_admin(&["auth"]).status.success());
 }
 
-/// B-643: `red status --bind` showed an empty database in memory.
 #[test]
 fn status_asks_the_server_that_bind_names() {
     let (address, server) = mock_http_server(vec![
@@ -514,7 +499,6 @@ fn admin_cache_stats_renders_the_aligned_metric_value_table() {
     server.join().expect("mock HTTP server");
 }
 
-/// B-677: the parser refused these flags of `red admin cache`.
 #[test]
 fn admin_cache_accepts_its_documented_flags() {
     let value = support::temp_db_file("cli-cache-value");

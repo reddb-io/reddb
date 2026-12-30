@@ -7,10 +7,6 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// zstd codec — pooled encoder + decoder so the framing layer stays sync. We
-// init lazily; if a peer sends a COMPRESSED frame and init failed for any
-// reason the decoder returns ErrCompressedButNoZstd.
-
 var (
 	zstdInitOnce sync.Once
 	zstdEncoder  *zstd.Encoder
@@ -18,14 +14,10 @@ var (
 	zstdInitErr  error
 )
 
-// ErrCompressedButNoZstd is returned when a COMPRESSED frame arrives but the
-// local zstd codec failed to initialise.
 var ErrCompressedButNoZstd = errors.New("redwire: COMPRESSED frame but zstd codec unavailable")
 
 func ensureZstd() error {
 	zstdInitOnce.Do(func() {
-		// Encoder: level 1 by default. Matches the engine's default in
-		// src/wire/redwire/codec.rs which honours RED_REDWIRE_ZSTD_LEVEL.
 		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
 		if err != nil {
 			zstdInitErr = err

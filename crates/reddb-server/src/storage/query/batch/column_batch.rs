@@ -1,20 +1,7 @@
-//! Columnar batch representation.
-//!
-//! A [`ColumnBatch`] is an immutable slice of up to [`BATCH_SIZE`]
-//! rows stored as one typed [`ColumnVector`] per column. Compared
-//! with the row-at-a-time `Binding` trail the Volcano iterators
-//! produce, the columnar layout unlocks tight inner loops the
-//! compiler can auto-vectorise and, eventually, explicit SIMD.
-
 use std::sync::Arc;
 
-/// Default vector width. Matches ClickHouse's `max_block_size`
-/// lower bound and fits comfortably in L2 cache for f64 columns
-/// (2048 × 8 B = 16 KiB per column).
 pub const BATCH_SIZE: usize = 2048;
 
-/// Column type markers. Kept deliberately small — the batch layer
-/// doesn't need the full `schema::Value` enum to execute arithmetic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColumnKind {
     Int64,
@@ -27,8 +14,6 @@ pub enum ColumnKind {
 pub struct Field {
     pub name: String,
     pub kind: ColumnKind,
-    /// `true` when `ColumnVector` slots of this column may contain
-    /// `None`. False lets the operator layer skip null checks.
     pub nullable: bool,
 }
 
@@ -72,8 +57,6 @@ impl Schema {
     }
 }
 
-/// Typed column storage. Nullable columns carry the validity bits
-/// alongside the payload so `Option` isn't materialised row-by-row.
 #[derive(Debug, Clone)]
 pub enum ColumnVector {
     Int64 {
@@ -187,8 +170,6 @@ impl ColumnVector {
     }
 }
 
-/// Value pulled out of a batch at `(column, row)` — kept tiny so
-/// operator predicates can consume it without allocating.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueRef<'a> {
     Int64(i64),
@@ -297,7 +278,6 @@ impl ColumnBatch {
         self.len == 0
     }
 
-    /// Fetch a single cell. Used by predicates that aren't SIMD-able.
     pub fn value(&self, row: usize, column: usize) -> ValueRef<'_> {
         if row >= self.len || column >= self.columns.len() {
             return ValueRef::Null;
@@ -314,7 +294,6 @@ impl ColumnBatch {
         }
     }
 
-    /// Build a new batch keeping only the rows at `indices`.
     pub fn take(&self, indices: &[usize]) -> ColumnBatch {
         let columns = self
             .columns
@@ -328,7 +307,6 @@ impl ColumnBatch {
         }
     }
 
-    /// Project a subset of columns (by index) into a narrower batch.
     pub fn project(&self, indices: &[usize]) -> ColumnBatch {
         let new_schema = Arc::new(self.schema.with_subset(indices));
         let columns = indices

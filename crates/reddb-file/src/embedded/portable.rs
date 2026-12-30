@@ -1,23 +1,13 @@
-//! Single-owner embedded I/O, independent of paths, OS locks, and clocks.
-
 use super::*;
 
-/// An exclusively owned `.rdb` handle. The host must hold its writer fence for
-/// the entire lifetime of this object (for OPFS, an exclusive sync access
-/// handle). File formats and publication barriers are shared with native I/O.
-///
-/// An I/O failure makes publication ambiguous. This handle then refuses further
-/// operations; the caller must reopen and recover before attempting more work.
 pub struct EmbeddedRdbFile<F: VfsFile> {
     file: F,
     path: PathBuf,
     failed: bool,
-    /// Generation and WAL length that this handle knows to be durable.
     confirmed: (u64, u64),
 }
 
 impl<F: VfsFile> EmbeddedRdbFile<F> {
-    /// Initialize an empty file. Never truncates an existing database.
     pub fn create(
         mut file: F,
         name: impl Into<PathBuf>,
@@ -40,10 +30,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         })
     }
 
-    /// Recover an existing file through its newest valid published root.
-    ///
-    /// An interrupted last commit is left out and reported by
-    /// [`EmbeddedRdbOpen::ignored_wal_tail`] until the next commit.
     pub fn open(mut file: F, name: impl Into<PathBuf>) -> RdbFileResult<Self> {
         let path = name.into();
         let open = EmbeddedRdbArtifact::open_inner_with_file(&mut file, &path, true)?;
@@ -91,7 +77,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         self.finish(result)
     }
 
-    /// Publish a batch only after both WAL and root barriers succeed.
     pub fn append_wal_payloads(&mut self, payloads: &[Vec<u8>]) -> RdbFileResult<EmbeddedRdbOpen> {
         let open = self.state()?;
         if payloads.is_empty() {
@@ -113,8 +98,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         self.finish_publication(result)
     }
 
-    /// Checkpoint a complete native store snapshot, optionally growing the WAL.
-    /// The caller is responsible for folding all committed WAL into the image.
     pub fn write_snapshot(
         &mut self,
         snapshot: &[u8],

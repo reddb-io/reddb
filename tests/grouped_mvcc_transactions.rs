@@ -2,6 +2,8 @@
 
 #[path = "grouped/mvcc_transactions/docs_transaction_guarantees.rs"]
 mod docs_transaction_guarantees;
+#[path = "support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "grouped/mvcc_transactions/e2e_commit_time_effect_invariant.rs"]
 mod e2e_commit_time_effect_invariant;

@@ -1,17 +1,3 @@
-//! RedWire Express Binary Durable Streams & Continuous Push Streaming (ADR 0090).
-//!
-//! Handles:
-//! - `MessageKind::StreamAppend` (`0x37`): zero-RQL-parser binary single/batch
-//!   append for arbitrary typed payloads (vectors, raw binary blobs, JSON rows,
-//!   strings, numbers, booleans, null).
-//! - `MessageKind::StreamFetch` (`0x38`): zero-RQL-parser binary range fetch
-//!   with optional `WAIT` live tailing and `AUTO_COMMIT`.
-//! - `MessageKind::StreamCommitOffset` (`0x39`): monotonic consumer-group offset
-//!   commit with optional atomic credit replenishment on `frame.stream_id`.
-//! - `MessageKind::StreamSubscribe` (`0x3A`): persistent continuous push/prefetch
-//!   subscription delivering compact binary `MessageKind::StreamEventPush` (`0x3B`)
-//!   batches over `stream_id` with zero client polling round trips.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -38,10 +24,8 @@ use crate::auth::Role;
 use crate::runtime::queue_wait_registry::WaitOutcome;
 use crate::runtime::RedDBRuntime;
 
-/// Idle wake-recheck horizon for an active `StreamSubscribe` task.
 const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
-/// Per-subscription shared credit & cancellation control block.
 pub(crate) struct StreamSubscriptionState {
     credit_paced: bool,
     credits: AtomicU32,
@@ -115,7 +99,6 @@ impl StreamSubscriptionState {
     }
 }
 
-/// Connection-scoped registry of active `StreamSubscribe` push streams.
 #[derive(Default)]
 pub(crate) struct StreamSubscriptionRegistry {
     active: Mutex<HashMap<u16, Arc<StreamSubscriptionState>>>,
@@ -238,7 +221,6 @@ fn row_to_wire_event(
     }
 }
 
-/// Execute `MessageKind::StreamAppend` (`0x37`) directly without RQL lexing/parsing.
 pub(crate) fn run_stream_append(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     super::session::reply_after_commit_policy(runtime, frame, || stream_append(runtime, frame))
 }
@@ -291,7 +273,6 @@ fn stream_append(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
 }
 
-/// Execute `MessageKind::StreamFetch` (`0x38`) directly without RQL lexing/parsing.
 pub(crate) fn run_stream_fetch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let req = match decode_stream_fetch(&frame.payload) {
         Ok(req) => req,
@@ -335,8 +316,6 @@ pub(crate) fn run_stream_fetch(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     build_dispatch_reply_frame(frame.correlation_id, MessageKind::Result, payload)
 }
 
-/// Execute `MessageKind::StreamCommitOffset` (`0x39`) directly without RQL
-/// lexing/parsing, atomically refilling prefetch credits on `frame.stream_id`.
 pub(crate) fn run_stream_commit_offset(
     runtime: &RedDBRuntime,
     frame: &Frame,
@@ -391,7 +370,6 @@ fn stream_commit_offset(
     reply
 }
 
-/// Spawn a persistent continuous push/prefetch durable stream subscription task.
 pub(crate) async fn run_stream_subscribe_task(
     runtime: Arc<RedDBRuntime>,
     out_tx: FrameTx,
@@ -440,9 +418,6 @@ pub(crate) async fn run_stream_subscribe_task(
         }
         return;
     }
-
-    // Validate the stream exists and resolve initial per-partition cursors
-    // inside the caller's auth/tenant context.
     let init_runtime = Arc::clone(&runtime);
     let init_ctx = operation_context.clone();
     let init_req = req.clone();
@@ -531,8 +506,6 @@ pub(crate) async fn run_stream_subscribe_task(
             }
             continue;
         }
-
-        // Snapshot wake generation BEFORE probing so concurrent commits never miss a wake.
         let (wait_slot, observed_generation) = coordinator
             .wait_registry
             .snapshot_generation(&wait_scope, &req.stream);

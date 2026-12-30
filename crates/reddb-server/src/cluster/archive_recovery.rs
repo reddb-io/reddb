@@ -1,11 +1,3 @@
-//! Archive-backed range recovery for disaster failover.
-//!
-//! A compressed archive copy is not a hot mirror and cannot become a range owner
-//! directly. This module models the explicit recovery path in between: restore
-//! the archive payload, validate its checksum, prove which range commit
-//! watermark the restored copy covers, and only then delegate the ownership move
-//! to the forced-transition path that records the disaster-recovery audit.
-
 use super::identity::NodeIdentity;
 use super::ownership::{CollectionId, RangeId, ShardOwnershipCatalog};
 use super::ownership_force::{
@@ -14,19 +6,12 @@ use super::ownership_force::{
 };
 use super::ownership_transition::CommitWatermark;
 
-/// Whether archive recovery must prove full watermark coverage or may proceed
-/// while reporting an RPO gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveRecoveryMode {
-    /// Refuse recovery unless the restored archive covers the latest committed
-    /// watermark. Successful recovery is zero-RPO.
     RequireFullWatermark,
-    /// Proceed through the forced ownership path even when the restored archive
-    /// is behind, but report the skipped committed range as RPO evidence.
     ForceWithEvidence,
 }
 
-/// Compressed archive data for one range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedRangeReplica {
     collection: CollectionId,
@@ -56,8 +41,6 @@ impl ArchivedRangeReplica {
         }
     }
 
-    /// Restore the compressed payload and validate the checksum before it can be
-    /// used as a recovered range seed.
     pub fn restore(&self) -> Result<RestoredArchiveReplica, ArchiveRecoveryError> {
         let seed_bytes = zstd::stream::decode_all(self.compressed_bytes.as_slice())
             .map_err(|err| ArchiveRecoveryError::RestoreFailed(err.to_string()))?;
@@ -80,8 +63,6 @@ impl ArchivedRangeReplica {
     }
 }
 
-/// A range seed that exists only after an explicit restore and checksum
-/// validation step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredArchiveReplica {
     collection: CollectionId,
@@ -110,8 +91,6 @@ impl RestoredArchiveReplica {
     }
 }
 
-/// Request to recover a range from a restored archive seed and move ownership to
-/// the recovered target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveRecoveryRequest {
     collection: CollectionId,
@@ -159,8 +138,6 @@ impl ArchiveRecoveryRequest {
     }
 }
 
-/// The RPO gap proved by a forced archive recovery whose restored watermark is
-/// behind the latest committed watermark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SkippedDataEvidence {
     pub restored_watermark: CommitWatermark,
@@ -168,8 +145,6 @@ pub struct SkippedDataEvidence {
     pub skipped_lsn: u64,
 }
 
-/// Operator-facing RPO evidence: the restored archive watermark, latest known
-/// committed watermark, and any forced recovery gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArchiveRecoveryRpoEvidence {
     pub restored_watermark: CommitWatermark,
@@ -187,8 +162,6 @@ impl ArchiveRecoveryRpoEvidence {
     }
 }
 
-/// A successful archive recovery: the validated seed that may initialize the
-/// recovered range, the ownership-force audit, and the RPO evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveRecoveryOutcome {
     pub seed: RestoredArchiveReplica,
@@ -208,31 +181,24 @@ impl ArchiveRecoveryOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArchiveRecoveryError {
-    /// Ownership recovery was attempted without first attaching a restored seed.
     RestoreRequired,
-    /// The compressed archive payload could not be decompressed.
     RestoreFailed(String),
-    /// The restored bytes do not match the archive manifest checksum.
     ChecksumMismatch {
         archive_id: String,
         expected: u32,
         computed: u32,
     },
-    /// The restored seed belongs to a different range than the recovery request.
     RestoredRangeMismatch {
         expected_collection: CollectionId,
         expected_range_id: RangeId,
         restored_collection: CollectionId,
         restored_range_id: RangeId,
     },
-    /// The restored archive is behind the latest committed watermark and the
-    /// request did not opt into forced RPO evidence.
     WatermarkGap {
         restored_watermark: CommitWatermark,
         latest_commit_watermark: CommitWatermark,
         skipped_lsn: u64,
     },
-    /// The underlying forced ownership transition was denied or failed.
     ForcedOwnership(ForcedTransitionAudit),
 }
 
@@ -277,13 +243,6 @@ impl std::fmt::Display for ArchiveRecoveryError {
 
 impl std::error::Error for ArchiveRecoveryError {}
 
-/// Recover a range from a validated archive seed and move ownership to `target`.
-///
-/// The request must carry a [`RestoredArchiveReplica`], which can only be
-/// obtained from [`ArchivedRangeReplica::restore`]. A restored seed that does not
-/// cover the latest committed watermark is refused unless the caller explicitly
-/// opts into [`ArchiveRecoveryMode::ForceWithEvidence`], in which case the
-/// returned outcome reports the RPO gap.
 pub fn recover_archive_replica(
     catalog: &mut ShardOwnershipCatalog,
     request: &ArchiveRecoveryRequest,

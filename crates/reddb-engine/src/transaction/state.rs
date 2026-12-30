@@ -1,10 +1,3 @@
-//! Per-connection transaction state and lifecycle transitions.
-//!
-//! This module owns the connection-to-transaction and transaction-local
-//! tenant maps. Runtime dispatch supplies commit-time validation and pending
-//! write finalization, while transaction and savepoint state changes stay
-//! behind this interface.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -16,7 +9,6 @@ use crate::transaction::snapshot::{
 };
 use crate::transaction::IsolationLevel;
 
-/// A requested savepoint is absent from the active transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavepointError {
     pub name: String,
@@ -35,20 +27,11 @@ pub struct RollbackToSavepoint {
     pub aborted_xids: Vec<Xid>,
 }
 
-/// Volatile connection state for a host transaction dispatcher.
-///
-/// The host serializes lifecycle calls per connection and validates transaction
-/// control before calling this layer. Commit preparation supplies write-conflict
-/// validation and durable publication; this state machine performs neither I/O
-/// nor recovery, and its visibility transitions alone do not acknowledge a write.
 pub struct TransactionState {
     snapshot_manager: Arc<SnapshotManager>,
     contexts: RwLock<HashMap<u64, TxnContext>>,
-    /// Lock-free count of active explicit transactions (`contexts.len()`) so
-    /// autocommit queries skip `contexts.read()` on every statement (`M-14`).
     contexts_count: AtomicUsize,
     local_tenants: RwLock<HashMap<u64, Option<String>>>,
-    /// Lock-free count of `local_tenants.len()` (`M-14`).
     local_tenants_count: AtomicUsize,
 }
 
@@ -125,9 +108,6 @@ impl TransactionState {
         let Some(context) = context else {
             return Ok(None);
         };
-
-        // A writer can return its publication guard after validation and WAL
-        // append. Keep it through the transaction's visibility transition.
         let _publication = match prepare(&context) {
             Ok(publication) => publication,
             Err(error) => {
@@ -232,8 +212,6 @@ impl TransactionState {
             .map(|rollback| rollback.map(|(rollback, ())| rollback))
     }
 
-    /// SQL rollback keeps the target available for another rollback or release.
-    /// Restart it only after undo has finished and the old XIDs are aborted.
     pub fn restart_savepoint_with<T, E: From<SavepointError>>(
         &self,
         connection_id: u64,
@@ -247,8 +225,6 @@ impl TransactionState {
         Ok(undone)
     }
 
-    /// Keep subtransactions active while the host restores rows and indexes.
-    /// Failed undo still aborts their visibility before returning the error.
     pub fn rollback_to_savepoint_with<T, E: From<SavepointError>>(
         &self,
         connection_id: u64,
@@ -273,8 +249,6 @@ impl TransactionState {
             .into_iter()
             .map(|(_, xid)| xid)
             .collect::<Vec<_>>();
-        // RELEASE removes the name, but the enclosing savepoint still owns
-        // the child's changes, including its deferred physical and logical WAL.
         context.released_sub_xids.retain(|&xid| {
             if xid < savepoint_xid {
                 return true;
@@ -307,9 +281,6 @@ impl TransactionState {
         self.contexts_count.load(Ordering::Acquire) != 0
     }
 
-    /// Whether `xid` belongs to an explicit transaction that waits for its
-    /// next statement or runs one. A transaction that is committing or rolling
-    /// back is no longer open, although its writes are still active.
     pub fn is_open(&self, xid: Xid) -> bool {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return false;

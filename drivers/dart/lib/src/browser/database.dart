@@ -21,8 +21,6 @@ extension type _Failure(JSObject _) implements JSObject {
   external JSString get message;
 }
 
-/// Retains one locally bundled Rust/WASM Worker between database operations.
-/// Close each database before opening another; close the session when finished.
 class BrowserDatabaseSession {
   final _Bridge _bridge;
   BrowserDatabaseSession._(this._bridge);
@@ -50,7 +48,6 @@ class BrowserDatabaseSession {
     return response.result?.dartify();
   }
 
-  /// Open an OPFS database. Creation is explicit and never replaces corruption.
   Future<BrowserDatabase> openDatabase({
     required String name,
     bool create = false,
@@ -62,12 +59,9 @@ class BrowserDatabaseSession {
     return BrowserDatabase._(this, (handle as num).toInt());
   }
 
-  /// Releases the current file, discards uncommitted changes and stops the Worker.
   Future<void> close() async => _invoke('close');
 }
 
-/// Local table SQL, positional parameters and BEGIN/COMMIT/ROLLBACK.
-/// Exact query results keep RedDB's tagged JSON values, as in BrowserRuntime.
 class BrowserDatabase {
   final BrowserDatabaseSession _session;
   final int _handle;
@@ -77,9 +71,6 @@ class BrowserDatabase {
         await _session._invoke('info', {'handle': _handle}) as Map,
       );
 
-  /// Parameters support null, bool, safe JS numbers and String values.
-  /// Serialize transactions on this handle; use an application Web Lock to
-  /// coordinate the complete open/read/change/commit/close cycle across tabs.
   Future<Map<String, Object?>> query(
     String sql, {
     List<Object?> params = const [],
@@ -92,7 +83,6 @@ class BrowserDatabase {
         }) as Map,
       );
 
-  /// Releases file ownership, retaining the session's initialized Worker.
   Future<void> close() async => _session._invoke('closeDatabase', {
         'handle': _handle,
       });

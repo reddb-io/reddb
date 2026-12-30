@@ -1,42 +1,6 @@
 #!/usr/bin/env node
 'use strict'
 
-/**
- * Syncs the version from root package.json across every publishable
- * artifact in this repo.
- *
- * Runs automatically via the npm "version" lifecycle hook:
- *   pnpm version patch
- *     1. pnpm bumps package.json (e.g. 0.2.4 → 0.2.5)
- *     2. pnpm runs this script
- *     3. We update every manifest + lockfile to match
- *     4. We stage the changed files so pnpm includes them in the
- *        version commit
- *     5. pnpm commits + creates the git tag
- *
- * After this, `git push --follow-tags` triggers the release workflow
- * and the engine + driver versions stay locked in sync.
- *
- * Files updated:
- *   - package.json                    (@reddb-io/cli npm — source of truth)
- *   - Cargo.toml                      (engine crate)
- *   - Cargo.lock                      (workspace package versions)
- *   - crates/reddb-* Cargo.toml       (publishable workspace crates)
- *   - crates/reddb-mcu/firmware/nano-esp32 (standalone firmware and path packages)
- *   - drivers/js/package.json         (@reddb-io/sdk npm)
- *   - packages/browser/package.json   (@reddb-io/browser npm)
- *   - drivers/js-client/package.json  (@reddb-io/client npm — optional, Lane T #136)
- *   - drivers/bun/package.json        (@reddb-io/client-bun npm)
- *   - packages/internal-*.package.json (private npm workspace support packages)
- *   - drivers/node/Cargo.toml         (reddb-io-node addon)
- *   - drivers/node/Cargo.lock         (path package versions)
- *   - drivers/python/Cargo.toml       (reddb-io-python internal name)
- *   - drivers/python/Cargo.lock       (path package versions)
- *   - drivers/python/pyproject.toml   (reddb PyPI)
- *
- * Source of truth: the root npm manifest's `version` field.
- */
-
 const { execSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -63,9 +27,6 @@ const targets = [
     file: path.join(root, 'Cargo.toml'),
     type: 'cargo-toml',
   },
-  // Publishable workspace members stay at the same version as the
-  // umbrella reddb crate so the release workflow can publish them in
-  // dependency order without version drift.
   {
     label: 'crates/reddb-types/Cargo.toml',
     file: path.join(root, 'crates', 'reddb-types', 'Cargo.toml'),
@@ -152,19 +113,11 @@ const targets = [
     type: 'package-json',
   },
   {
-    // The chart's `appVersion` is the image tag `helm install` pulls. It was
-    // not synced, drifted to 0.1.2 — a tag that does not exist on ghcr — and
-    // installs fell back to `latest` or failed outright. Bumping it by hand
-    // only resets the clock; syncing it is what stops the drift.
     label: 'charts/reddb/Chart.yaml (appVersion)',
     file: path.join(root, 'charts', 'reddb', 'Chart.yaml'),
     type: 'helm-chart',
   },
   {
-    // Lane T (#136) introduces drivers/js-client/. Until that lane
-    // merges, the file may not exist on this branch — `optional: true`
-    // makes the sync step a no-op skip instead of failing the version
-    // bump.
     label: 'drivers/js-client/package.json',
     file: path.join(root, 'drivers', 'js-client', 'package.json'),
     type: 'package-json',
@@ -220,9 +173,6 @@ if (failed > 0) {
   process.exit(1)
 }
 
-// Keep path package versions in Cargo.lock aligned without refreshing the
-// dependency graph. `cargo generate-lockfile` can upgrade transitive crates;
-// release version bumps should not do that.
 syncCargoLock(path.join(root, 'Cargo.lock'), [
   'reddb-io',
   'reddb-io-types',
@@ -273,7 +223,6 @@ syncCargoLock(path.join(root, 'drivers', 'python', 'Cargo.lock'), [
   'reddb-io-python',
 ])
 
-// Bun's exact workspace dependency must also match in the pnpm importer.
 const pnpmLockPath = path.join(root, 'pnpm-lock.yaml')
 const pnpmLock = fs.readFileSync(pnpmLockPath, 'utf8')
 const updatedPnpmLock = pnpmLock.replace(
@@ -282,8 +231,6 @@ const updatedPnpmLock = pnpmLock.replace(
 )
 if (updatedPnpmLock !== pnpmLock) fs.writeFileSync(pnpmLockPath, updatedPnpmLock)
 
-// Stage every file that the version bump touches so pnpm's
-// version commit picks them up in one atomic commit.
 const stageList = [
   'package.json',
   'Cargo.toml',
@@ -308,8 +255,6 @@ const stageList = [
   'packages/internal-bin-resolver/package.json',
   'packages/mcp/package.json',
   'charts/reddb/Chart.yaml',
-  // drivers/js-client/package.json comes from Lane T (#136); the
-  // .filter() below drops it from the stage list when absent.
   'drivers/js-client/package.json',
   'drivers/bun/package.json',
   'drivers/node/Cargo.toml',

@@ -1,12 +1,9 @@
-//! Public contract coverage for statement execution context and DML
-//! routing. These tests intentionally drive `execute_query` and the
-//! application use case surface instead of private frame modules.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt as runtime};
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::auth::Role;
 use reddb::runtime::mvcc::{
     clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
@@ -14,10 +11,6 @@ use reddb::runtime::mvcc::{
 };
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime")
-}
 
 fn persistent_runtime(path: &support::TempDbFile) -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("persistent runtime")
@@ -27,8 +20,6 @@ fn temp_db_path(label: &str) -> support::TempDbFile {
     support::temp_db_file(label)
 }
 
-// A read deliberately skips caching when a writer owns the publication
-// fence. Warm one identity at a time and check every result, including misses.
 fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     let before = rt.result_blob_cache().stats().insertions();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -43,8 +34,6 @@ fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     assert_eq!(rt.result_blob_cache().stats().insertions(), before + 1);
 }
 
-// A read whose result was not cached leaves nothing to publish, so the query
-// runs again while waiting.
 fn wait_for_result_blob_insertions(
     rt: &RedDBRuntime,
     sql: &str,
@@ -67,23 +56,12 @@ fn wait_for_result_blob_insertions(
     );
 }
 
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
-
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-        .result
-        .records
-        .len()
+    rt.exec(sql).result.records.len()
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     result
         .result
         .records
@@ -103,9 +81,7 @@ fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
 }
 
 fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -125,8 +101,7 @@ fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
 }
 
 fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    rt.exec(sql)
         .result
         .records
         .iter()
@@ -138,9 +113,7 @@ fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
 }
 
 fn uint_value(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -154,9 +127,7 @@ fn uint_value(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
 }
 
 fn bool_value(rt: &RedDBRuntime, sql: &str, column: &str) -> bool {
-    let result = rt
-        .execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let result = rt.exec(sql);
     let record = result
         .result
         .records
@@ -188,12 +159,8 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
     seed_target_scan_fixture(&update_rt);
     seed_target_scan_fixture(&delete_rt);
 
-    let updated = update_rt
-        .execute_query(&format!("UPDATE items SET touched = 1 WHERE {predicate}"))
-        .unwrap_or_else(|err| panic!("UPDATE predicate {predicate}: {err:?}"));
-    let deleted = delete_rt
-        .execute_query(&format!("DELETE FROM items WHERE {predicate}"))
-        .unwrap_or_else(|err| panic!("DELETE predicate {predicate}: {err:?}"));
+    let updated = update_rt.exec(&format!("UPDATE items SET touched = 1 WHERE {predicate}"));
+    let deleted = delete_rt.exec(&format!("DELETE FROM items WHERE {predicate}"));
 
     assert_eq!(updated.affected_rows, expected_ids.len() as u64);
     assert_eq!(deleted.affected_rows, expected_ids.len() as u64);
@@ -470,9 +437,7 @@ fn show_config_as_json_reconstructs_config_subtree() {
     );
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = true");
 
-    let result = rt
-        .execute_query("SHOW CONFIG runtime.result_cache AS JSON")
-        .expect("SHOW CONFIG AS JSON");
+    let result = rt.exec("SHOW CONFIG runtime.result_cache AS JSON");
     assert_eq!(result.result.columns, vec!["key", "value"]);
     let record = result.result.records.first().expect("config json row");
     assert!(matches!(
@@ -591,7 +556,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
         exec(&rt, "INSERT INTO items (id) VALUES (1)");
         let before = rt.result_blob_cache().stats().insertions();
         assert_eq!(selected_ids(&rt, query), vec![1]);
-        let result = rt.execute_query(query).expect("cached result");
+        let result = rt.exec(query);
         let fields = result.result.records[0]
             .iter_fields()
             .map(|(name, value)| (name.to_string(), value.clone()))
@@ -609,7 +574,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_cache_metrics();
-        let result = rt.execute_query(query).expect("rehydrated result");
+        let result = rt.exec(query);
         let fields = result.result.records[0]
             .iter_fields()
             .map(|(name, value)| (name.to_string(), value.clone()))
@@ -763,7 +728,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
     runtime.checkpoint().expect("checkpoint setup");
     let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
     let empty = "SELECT id FROM range_orders WHERE store_id > 25";
-    let read = |sql| runtime.execute_query(sql).expect("cached or uncached read");
+    let read = |sql| runtime.exec(sql);
     assert_eq!(read(low).result.records.len(), 1);
     assert!(read(empty).result.records.is_empty());
     let hits_of_both = || {
@@ -772,25 +737,20 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         assert!(read(empty).result.records.is_empty());
         runtime.result_cache_metrics().0 - before
     };
-    // The server itself can empty the cache now and then, so once is enough.
     let kept = (0..10).any(|round| {
         let warm = hits_of_both() == 2;
         update("amount", 250 + round, 2);
         hits_of_both() == 2 && warm
     });
-    // A primary may forget more: its writes also change its replication log.
     assert!(
         primary || kept,
         "an update outside of both ranges, parameters: {with_parameters}"
     );
-
-    // The row stays in its range, but the kept answer shows the changed column.
     update("amount", 150, 1);
     assert_eq!(
         read(low).result.records[0].get("amount"),
         Some(&Value::Integer(150))
     );
-    // It moves from one range to the other.
     update("store_id", 30, 1);
     assert!(read(low).result.records.is_empty());
     assert_eq!(
@@ -798,9 +758,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         Some(&reddb_types::Value::Integer(1))
     );
 
-    runtime
-        .execute_query("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)")
-        .expect("insert");
+    runtime.exec("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)");
     assert_eq!(
         read(low).result.records[0].get("id"),
         Some(&reddb_types::Value::Integer(3))
@@ -971,34 +929,19 @@ fn collection_contract_enforces_insert_and_mutation_paths_through_application_ap
     let rt = runtime();
     let q = &rt;
 
-    q.execute(ExecuteQueryInput {
-        query: "CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY".into(),
-    })
-    .unwrap();
-    let inserted = q
-        .execute(ExecuteQueryInput {
-            query: "INSERT INTO audit_log (id, body) VALUES (1, 'created')".into(),
-        })
-        .unwrap();
+    q.exec("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY");
+    let inserted = q.exec("INSERT INTO audit_log (id, body) VALUES (1, 'created')");
     assert_eq!(inserted.affected_rows, 1);
 
-    let update = q.execute(ExecuteQueryInput {
-        query: "UPDATE audit_log SET body = 'mutated' WHERE id = 1".into(),
-    });
+    let update = q.execute_query("UPDATE audit_log SET body = 'mutated' WHERE id = 1");
     let update_err = update.expect_err("APPEND ONLY should reject UPDATE");
     assert!(update_err.to_string().contains("APPEND ONLY"));
 
-    let delete = q.execute(ExecuteQueryInput {
-        query: "DELETE FROM audit_log WHERE id = 1".into(),
-    });
+    let delete = q.execute_query("DELETE FROM audit_log WHERE id = 1");
     let delete_err = delete.expect_err("APPEND ONLY should reject DELETE");
     assert!(delete_err.to_string().contains("APPEND ONLY"));
 
-    let surviving = q
-        .execute(ExecuteQueryInput {
-            query: "SELECT id FROM audit_log".into(),
-        })
-        .unwrap();
+    let surviving = q.exec("SELECT id FROM audit_log");
     assert_eq!(surviving.result.records.len(), 1);
 }
 

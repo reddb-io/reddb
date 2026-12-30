@@ -1,6 +1,3 @@
-//! Cross-version byte contract for the public row and value codecs.
-//! The fixture was written by Row::to_bytes from aedc001ce (1.60.4).
-//! Preserve it across refactors. A deliberate format change needs a migration.
 use reddb_types::{Row, Value};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

@@ -1,12 +1,3 @@
-//! Chaos test: restore against an empty / missing backend
-//! (PLAN.md Phase 8 slice).
-//!
-//! Validates the fail-closed contract: when no snapshot manifest is
-//! published under the configured prefix, `PointInTimeRecovery` must
-//! return `BackendError::NotFound` with a structured message — not
-//! crash, not silently produce an empty DB. This is the exact case
-//! a freshly-rotated bucket or misconfigured `RED_BACKEND` would hit.
-
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -21,9 +12,6 @@ fn temp_dir(tag: &str) -> support::TempDataDir {
 
 #[test]
 fn restore_against_empty_backend_fails_with_not_found() {
-    // Spin up an empty work tree — `snapshots/` and `wal/` exist but
-    // contain nothing. Whoever booted this misconfigured the
-    // backend (typo in RED_REMOTE_KEY, fresh bucket, deleted state).
     let work = temp_dir("backend-empty");
     let snapshot_dir = work.join("snapshots");
     let wal_dir = work.join("wal");
@@ -57,10 +45,6 @@ fn restore_against_empty_backend_fails_with_not_found() {
 
 #[test]
 fn restore_against_missing_prefix_fails_with_not_found_or_transport() {
-    // A prefix that doesn't even exist on the backend (no
-    // snapshots/ folder created). LocalBackend treats this as
-    // empty list; the recovery wrapper must still surface a clean
-    // error, not panic.
     let work = temp_dir("missing-prefix");
     let restore_path = work.join("restore").join("data.rdb");
 

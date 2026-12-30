@@ -1,4 +1,3 @@
-//! Physical candidates only: MVCC and RLS belong to the read boundary.
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
 use super::segment::GraphEntityKind;
 use std::collections::BTreeSet;
@@ -69,8 +68,6 @@ impl SegmentGraphIndex {
     }
 
     pub(super) fn memory_bytes(&self) -> u64 {
-        // Conservative estimate for 16-byte pairs plus B-tree occupancy slack
-        // and node headers. This is accounting, not a hard allocation limit.
         (self.nodes.len() + self.edges.len()) as u64 * 64
     }
 

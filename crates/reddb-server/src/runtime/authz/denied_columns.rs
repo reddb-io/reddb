@@ -1,13 +1,3 @@
-//! Which column of a collection do the caller's policies deny? One answer for
-//! every reader, and above all for the readers that hand out whole rows or
-//! documents, where nobody names the column.
-//!
-//! A denial can be written as `column:docs.email`, `column:docs.body.email`
-//! or `column:*.email`. All three mean the field `email` of `docs`.
-//!
-//! A read that would return a denied column is refused. It is not returned
-//! with the column left out: the caller would take the rest for the whole row.
-
 use super::super::*;
 use super::policy_columns::{
     column_access_request_for_table_select, column_access_request_for_table_update,
@@ -21,48 +11,30 @@ use crate::catalog::CollectionModel;
 use reddb_engine::query::runtime::field_resolution::parse_runtime_document_path;
 use reddb_types::types::DataType;
 
-/// Starts every refusal, so that a transport may show the message.
 pub(crate) const DENIED_COLUMN: &str = "permission denied: a policy denies you ";
 
-/// Prefixes that a statement can put before a field of any collection.
 const CONTAINERS: [&str; 2] = ["body", "properties"];
 
-/// The fields that the server reads a row's `rtenant` from. A row without a
-/// field `tenant` shows it under that name too.
 const TENANT_FIELDS: [&str; 2] = ["tenant_id", "tenant"];
 
-/// What the policies of the current caller deny inside one collection.
 pub(crate) struct DeniedColumns {
-    /// The right that the policies deny: `select`, `insert` or `update`.
     action: &'static str,
     collection: String,
-    /// The names that policies know the collection by.
     resources: Vec<String>,
-    /// `body` for a document and `properties` for a graph: the field that
-    /// holds all the others.
     container: Option<&'static str>,
     policies: Arc<[Arc<Policy>]>,
     context: EvalContext,
-    /// Fields that a policy names for this very collection. Present or not,
-    /// they refuse a whole row.
     named: Vec<String>,
-    /// Only the stored rows tell where a denied field is: a pattern can match
-    /// it at any depth, and a policy can name a tag without `tags`.
     in_rows: bool,
-    /// Generated columns that show a denied one.
     generated: Vec<String>,
     decided: std::cell::RefCell<HashMap<String, bool>>,
 }
 
 impl RedDBRuntime {
-    /// `None` when no policy can deny the current caller a column of
-    /// `collection`: always so for the server itself, for embedded use and
-    /// while the server has no login.
     pub(crate) fn denied_columns(&self, collection: &str) -> Option<DeniedColumns> {
         self.denied_columns_for("select", collection)
     }
 
-    /// Whether a policy denies the caller a column of `collection` for anything.
     pub(crate) fn caller_has_denied_columns(&self, collection: &str) -> bool {
         ["select", "insert", "update"]
             .iter()
@@ -98,7 +70,6 @@ impl RedDBRuntime {
         let container = match model {
             Some(CollectionModel::Document) => Some("body"),
             Some(CollectionModel::Graph(_)) => {
-                // `column:graph.<property>` is the documented form.
                 resources.push("graph".to_string());
                 Some("properties")
             }
@@ -118,13 +89,10 @@ impl RedDBRuntime {
         };
         let mut anywhere = false;
         for pattern in patterns {
-            // Before the first `*` the name is literal.
             let literal = pattern.split('*').next().unwrap_or_default();
             for resource in &denied.resources {
                 let own = pattern.strip_prefix(resource.as_str());
                 if let Some(written) = own.and_then(|field| field.strip_prefix('.')) {
-                    // Asked for its own text, a pattern matches: what is left
-                    // to decide is its tenant and its conditions.
                     let field = denied.field(written).to_string();
                     if denied.refuses(written) {
                         denied.named.push(field);
@@ -141,7 +109,6 @@ impl RedDBRuntime {
         }
         denied.in_rows |= anywhere || denied.named.iter().any(|field| field.contains('*'));
         if matches!(model, Some(CollectionModel::TimeSeries(_))) {
-            // A point has only the number of its series, which has the tags.
             match series_tags(&self.inner.db.snapshot().store(), collection) {
                 Ok(tags) => {
                     for tag in tags.iter() {
@@ -151,11 +118,9 @@ impl RedDBRuntime {
                         }
                     }
                 }
-                // Which tags there are is unknown, so none can be shown.
                 Err(_) => denied.named.push("tags".to_string()),
             }
         }
-        // One generated column can read another.
         while let Some(name) = contract.iter().find_map(|contract| {
             let mut columns = contract.declared_columns.iter();
             columns.find_map(|column| {
@@ -173,9 +138,6 @@ impl RedDBRuntime {
         Some(denied)
     }
 
-    /// Refuse a read that returns whole rows of `collection` if a policy names
-    /// a column of it. With `Some`, the policies can also deny a column by a
-    /// pattern: pass every row to [`DeniedColumns::check_entity`].
     pub(crate) fn check_whole_rows(&self, collection: &str) -> RedDBResult<Option<DeniedColumns>> {
         let denied = self.denied_columns(collection);
         match denied
@@ -187,11 +149,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Refuse a statement that reads `names` of `collection` if that returns
-    /// or tests a denied column. A name comes without its table or alias, as
-    /// `email`, `body.email` or `body`. `*` is the whole row, and can come with
-    /// the columns it stands for. Any other name in front, like `zz.email`,
-    /// counts as the field too, see [`readable_names`].
     pub(crate) fn check_columns_read(
         &self,
         collection: &str,
@@ -202,8 +159,6 @@ impl RedDBRuntime {
         self.check_names_read(collection, &names, &[])
     }
 
-    /// [`Self::check_columns_read`] with the names in `exact`, which cannot
-    /// mean one of their endings.
     pub(super) fn check_names_read(
         &self,
         collection: &str,
@@ -237,8 +192,6 @@ impl RedDBRuntime {
                 }
             }
             if let Some(column) = denied.by_name(name) {
-                // `payload` can hold a denied `payload.secret`. The statement
-                // named only the first, so the refusal does too.
                 let typed = name
                     .to_ascii_lowercase()
                     .contains(&column.to_ascii_lowercase());
@@ -252,7 +205,6 @@ impl RedDBRuntime {
                 None => Ok(()),
             };
         }
-        // `payload` can hold a `payload.secret` that only a row shows.
         let holders: Vec<_> = names
             .iter()
             .map(|name| (*name, denied.holders(self, name)))
@@ -270,13 +222,10 @@ impl RedDBRuntime {
     }
 }
 
-/// Whether the tenant that the server shows with each row of `collection` is
-/// one that a policy denies the caller: it is read from the row's own fields.
 pub(crate) fn hides_tenant(collection: &str) -> bool {
     if crate::runtime::execution_context::current_auth_identity().is_none() {
         return false;
     }
-    // Without the runtime the rights are unknown.
     crate::runtime::execution_context::statement_runtime().is_none_or(|runtime| {
         runtime.denied_columns(collection).is_some_and(|denied| {
             TENANT_FIELDS
@@ -286,10 +235,6 @@ pub(crate) fn hides_tenant(collection: &str) -> bool {
     })
 }
 
-/// Every field that a statement can read as `name`. If a row has no field with
-/// the first part of a name, the executor drops that part, so `zz.email` reads
-/// `email`. Where `holds_body` tells that each row has a `body`, a path in it
-/// reads nothing else.
 pub(in crate::runtime) fn readable_names(name: &str, holds_body: bool) -> Vec<String> {
     let parts = parse_runtime_document_path(name);
     let ends = if holds_body && name.starts_with("body.") {
@@ -302,13 +247,11 @@ pub(in crate::runtime) fn readable_names(name: &str, holds_body: bool) -> Vec<St
         .collect()
 }
 
-/// Whether `name` is a path, and not a plain name.
 pub(in crate::runtime) fn is_path(name: &str) -> bool {
     name.contains(['.', '['])
 }
 
 impl DeniedColumns {
-    /// Whether a read of the column `name` can show a denied field.
     pub(in crate::runtime) fn may_deny(&self, runtime: &RedDBRuntime, name: &str) -> bool {
         self.by_name(name).is_some()
             || !self.holders(runtime, name).is_empty()
@@ -318,8 +261,6 @@ impl DeniedColumns {
                     .any(|field| self.by_name(field).is_some()))
     }
 
-    /// Whether `name` is the tenant that the server reads from a row, and not a
-    /// column of the collection.
     fn shows_tenant(&self, runtime: &RedDBRuntime, name: &str) -> bool {
         if name.eq_ignore_ascii_case("rtenant") {
             return true;
@@ -336,8 +277,6 @@ impl DeniedColumns {
             })
     }
 
-    /// Refuse a row that holds a denied field at any depth. `schema` names the
-    /// fields of a row that is stored without names.
     pub(crate) fn check_entity(
         &self,
         entity: &UnifiedEntity,
@@ -349,13 +288,10 @@ impl DeniedColumns {
         }
     }
 
-    /// Whether the reply to a write may show the row it changed. The write
-    /// itself stands: it needs no right to read.
     pub(crate) fn may_show(&self, entity: &UnifiedEntity) -> bool {
         self.named.is_empty() && self.in_entity(entity, None, None).is_none()
     }
 
-    /// [`Self::check_entity`] for fields that are not in an entity.
     pub(crate) fn check_fields<'a>(
         &self,
         fields: impl IntoIterator<Item = (&'a str, &'a Value)>,
@@ -367,8 +303,6 @@ impl DeniedColumns {
         }
     }
 
-    /// The denied column that a read of `name` shows: the field, one that
-    /// holds it, or one inside it.
     fn by_name(&self, name: &str) -> Option<String> {
         self.paths(name).iter().find_map(|path| {
             path.match_indices('.')
@@ -384,17 +318,13 @@ impl DeniedColumns {
         })
     }
 
-    /// The fields that a statement can mean by `name`.
     fn paths(&self, name: &str) -> Vec<String> {
-        // Items of a list have the path of the list, so `items[0].email` and
-        // `items.0.email` read `items.email`.
         let mut segments = parse_runtime_document_path(name);
         segments.retain(|segment| segment.parse::<usize>().is_err());
         let mut paths = Vec::new();
         for name in [name, segments.join(".").as_str()] {
             let field = self.field(name);
             paths.push(field.to_string());
-            // A table can have a `body` column of its own, so there both count.
             if field.len() < name.len() && self.container.is_none() {
                 paths.push(name.to_string());
             }
@@ -404,8 +334,6 @@ impl DeniedColumns {
         paths
     }
 
-    /// The [`Self::paths`] of `name` that can hold a denied field which only
-    /// the stored rows show.
     fn holders(&self, runtime: &RedDBRuntime, name: &str) -> Vec<String> {
         if !self.in_rows {
             return Vec::new();
@@ -437,7 +365,6 @@ impl DeniedColumns {
         paths
     }
 
-    /// The first denied field that the whole rows of the collection show.
     fn in_collection(&self, runtime: &RedDBRuntime) -> RedDBResult<Option<String>> {
         if let Some(column) = self.named.first() {
             return Ok(Some(column.clone()));
@@ -451,7 +378,6 @@ impl DeniedColumns {
         if let Some(column) = declared.into_iter().find_map(|name| self.by_name(name)) {
             return Ok(Some(column));
         }
-        // A strict table has no other columns.
         if contract.is_some_and(|contract| {
             contract.schema_mode == crate::catalog::SchemaMode::Strict
                 && types_hold(&contract)
@@ -466,8 +392,6 @@ impl DeniedColumns {
         self.in_stored_rows(runtime, None)
     }
 
-    /// The first denied field in the rows that the statement can see. With
-    /// `within`, only one of these fields or a field inside them.
     fn in_stored_rows(
         &self,
         runtime: &RedDBRuntime,
@@ -482,8 +406,6 @@ impl DeniedColumns {
         let read_bytes = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
-        // It can be a long read, and rights are checked before the statement
-        // starts its time limit, so start one here.
         let _budget = runtime.query_budget_scope()?;
         let mut found = Ok(None);
         manager.try_for_each_entity(read_bytes, |entity| {
@@ -497,7 +419,6 @@ impl DeniedColumns {
         found
     }
 
-    /// The first denied field of a row, at any depth.
     fn in_entity(
         &self,
         entity: &UnifiedEntity,
@@ -521,7 +442,6 @@ impl DeniedColumns {
             EntityData::Row(row) if row.named.is_none() && row.schema.is_none() => {
                 let schema = schema.unwrap_or_default();
                 if within.is_none() && schema.len() < row.columns.len() {
-                    // What has no name cannot be cleared.
                     return Some("?".to_string());
                 }
                 schema
@@ -561,7 +481,6 @@ impl DeniedColumns {
         if !holds_all && self.shows(name, within) {
             return Some(name.to_string());
         }
-        // Whether the statement asked for this field or for one inside it.
         let asked = |field: &str| {
             asks_for(field, within)
                 || within.is_some_and(|paths| paths.iter().any(|path| is_inside(path, field)))
@@ -580,7 +499,6 @@ impl DeniedColumns {
                 return as_json(value).and_then(|json| self.in_json(path, &json, within));
             }
         };
-        // A document can be read without its other fields.
         if let Some(fields) = (holds_all && within.is_some())
             .then(|| crate::document_body::container_field_names(bytes))
             .flatten()
@@ -599,7 +517,6 @@ impl DeniedColumns {
         }
     }
 
-    /// Items of a list have the path of the list: `contacts.email`.
     fn in_json(&self, path: &str, json: &JsonValue, within: Within<'_>) -> Option<String> {
         match json {
             JsonValue::Object(fields) => fields.iter().find_map(|(name, value)| {
@@ -624,12 +541,10 @@ impl DeniedColumns {
         }
     }
 
-    /// Whether the statement asked for the field `path` and may not have it.
     fn shows(&self, path: &str, within: Within<'_>) -> bool {
         asks_for(path, within) && self.refuses(path)
     }
 
-    /// `name` without the prefix that means "a field of this row".
     fn field<'a>(&self, name: &'a str) -> &'a str {
         match name.split_once('.') {
             Some((first, field)) if CONTAINERS.iter().any(|c| first.eq_ignore_ascii_case(c)) => {
@@ -649,7 +564,6 @@ impl DeniedColumns {
         }
     }
 
-    /// Whether a policy allows this column by its own name, not by a pattern.
     fn allowed_by_name(&self, column: &str) -> bool {
         let mut policies: Vec<Policy> = self.policies.iter().map(|p| (**p).clone()).collect();
         for statement in policies.iter_mut().flat_map(|p| &mut p.statements) {
@@ -664,8 +578,6 @@ impl DeniedColumns {
         columns.any(|column| matches!(column.raw_decision, Decision::Allow { .. }))
     }
 
-    /// Whether the policies deny exactly this field. Statements find a column
-    /// in any case, so its lowercase name counts too.
     fn refuses(&self, field: &str) -> bool {
         if self
             .generated
@@ -702,8 +614,6 @@ impl DeniedColumns {
     }
 }
 
-/// The JSON in a value. A statement reads the fields of a text with JSON in it
-/// too, see `resolve_runtime_document_path_from_value`.
 fn as_json(value: &Value) -> Option<JsonValue> {
     match value {
         Value::Json(bytes) | Value::Blob(bytes) => {
@@ -725,15 +635,12 @@ fn looks_like_json(text: &str) -> bool {
     text.trim_start().starts_with(['{', '['])
 }
 
-/// The fields that a statement asks for; `None` for whole rows.
 type Within<'a> = Option<&'a [&'a String]>;
 
-/// Whether a statement that asks for `within` gets the field `path`.
 fn asks_for(path: &str, within: Within<'_>) -> bool {
     within.is_none_or(|fields| fields.iter().any(|field| is_inside(path, field)))
 }
 
-/// Whether `path` is the field `holder` or one inside it.
 fn is_inside(path: &str, holder: &str) -> bool {
     path.split_at_checked(holder.len())
         .is_some_and(|(start, rest)| {
@@ -741,16 +648,10 @@ fn is_inside(path: &str, holder: &str) -> bool {
         })
 }
 
-/// Whether the declared columns tell what the stored rows hold. `ALTER TABLE`
-/// leaves the rows alone, so a dropped column is still in them, and a new one
-/// with its name shows the old values.
 fn types_hold(contract: &crate::physical::CollectionContract) -> bool {
     contract.version <= 1
 }
 
-/// The names of all tags in a time series. A search asks once per row, so the
-/// last answer is kept until the list of series changes. It is the same for
-/// every caller: what a policy says about a tag is not in it.
 fn series_tags(
     store: &crate::storage::UnifiedStore,
     collection: &str,
@@ -770,8 +671,6 @@ fn series_tags(
     let Some(manager) = store.get_collection("red.timeseries.series") else {
         return Ok(Default::default());
     };
-    // In this order: a checkpoint empties the list first and then raises the
-    // number, both under one lock.
     let in_memory = manager.checkpoint_revisions();
     let revisions = (in_memory, manager.backing_revision());
     let kept = LAST.with_borrow(|last| {
@@ -798,16 +697,11 @@ fn series_tags(
     Ok(names)
 }
 
-/// Whether a value of this declared type can have fields of its own. A `TEXT`
-/// column can hold JSON too, but to look for it here every read of such a column
-/// would read the whole table.
 fn can_hold_fields(data_type: &str) -> bool {
     !DataType::from_sql_name(data_type)
         .is_some_and(|known| !matches!(known, DataType::Json | DataType::Array))
 }
 
-/// `column` is the one that the caller named. A read of whole rows names none,
-/// and then the refusal doesn't either: the caller may not know the name.
 fn refusal(collection: &str, column: Option<&str>) -> RedDBError {
     let denied = match column {
         Some(column) => format!("column `{column}`"),
@@ -827,7 +721,6 @@ fn denies(statement: &Statement, wanted: &str) -> bool {
         })
 }
 
-/// `<collection>.<column>` as a policy writes it, without its tenant.
 fn column_pattern(resource: &ResourcePattern) -> Option<&str> {
     let name = match resource {
         ResourcePattern::Exact { kind, name } if kind == "column" => name.as_str(),

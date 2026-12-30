@@ -1,50 +1,3 @@
-//! Pratt-style parser for the Fase 2 `Expr` AST.
-//!
-//! This module is the Week 2 deliverable of the parser v2 refactor
-//! tracked in `/home/cyber/.claude/plans/squishy-mixing-honey.md`.
-//! It produces `ast::Expr` trees with proper operator precedence,
-//! `Span` tracking from the lexer, and support for the full set of
-//! unary / binary / postfix operators the existing hand-rolled
-//! projection climb covers in Fase 1.3 — plus the missing pieces
-//! (CASE, CAST, parenthesised subexprs, IS NULL, IN, BETWEEN).
-//!
-//! # Design notes
-//!
-//! The parser is now the canonical entry point for SQL expression
-//! parsing in the table-query flow:
-//! - `SELECT` projections parse through `Parser::parse_expr`
-//! - `WHERE` / `HAVING` operands parse through `Parser::parse_expr`
-//! - `ORDER BY` expressions parse through `Parser::parse_expr`
-//!
-//! Some legacy AST slots are still adapter-based (`Projection`,
-//! `Filter`, `GROUP BY` strings), so statement parsing still lowers
-//! `Expr` trees into those older shapes at the boundary.
-//!
-//! # Precedence table (matches PG gram.y modulo features we don't have)
-//!
-//! ```text
-//! prec  operators
-//! ----  ----------------------------------
-//!  10   OR
-//!  20   AND
-//!  25   NOT                      (prefix)
-//!  28   IS [NOT] DISTINCT FROM
-//!  30   = <> < <= > >=           (comparison)
-//!  32   IS NULL / IS NOT NULL    (postfix)
-//!  33   BETWEEN … AND …          (postfix)
-//!  34   IN (…)                   (postfix)
-//!  40   ||                       (string concat)
-//!  50   + -                      (additive)
-//!  60   * / %                    (multiplicative)
-//!  70   -                        (unary negation)
-//!  80   ::type  CAST(…AS type)   (explicit type coercion)
-//! ```
-//!
-//! Higher precedence binds tighter. The climb uses the classic
-//! "min-precedence" algorithm — `parse_expr_prec(min)` loops consuming
-//! any infix operator whose precedence is ≥ `min`, recursing with
-//! `prec + 1` on the right-hand side for left-associativity.
-
 use super::error::ParseError;
 use super::Parser;
 use super::PlaceholderMode;
@@ -52,7 +5,7 @@ use crate::ast::{BinOp, Expr, ExprSubquery, FieldRef, QueryExpr, Span, TableSour
 use crate::lexer::Token;
 use reddb_types::types::{DataType, Value};
 
-fn is_duration_unit(unit: &str) -> bool {
+pub(super) fn is_duration_unit(unit: &str) -> bool {
     matches!(
         unit.to_ascii_lowercase().as_str(),
         "ms" | "msec"
@@ -79,8 +32,6 @@ fn is_duration_unit(unit: &str) -> bool {
     )
 }
 
-// The array-backed projection is equivalent to quantified membership as
-// long as it has no clauses that change the generated rows.
 fn json_text_array_subquery(query: &QueryExpr) -> Option<Expr> {
     let QueryExpr::Table(table) = query else {
         return None;
@@ -143,15 +94,9 @@ fn keyword_function_name(token: &Token) -> Option<&'static str> {
     }
 }
 
-/// Whether `name` may appear as the function in `fn(...) OVER (...)`.
-/// Window-only functions plus the standard aggregates (which behave as
-/// window aggregates when an OVER clause is attached). Mirrored loosely
-/// from PG's pg_proc catalog — slice 7a only validates lexical eligibility,
-/// runtime support arrives with the analytics executor.
 fn is_window_eligible_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        // Window-only.
         "LAG"
             | "LEAD"
             | "ROW_NUMBER"
@@ -163,7 +108,6 @@ fn is_window_eligible_function(name: &str) -> bool {
             | "FIRST_VALUE"
             | "LAST_VALUE"
             | "NTH_VALUE"
-            // Aggregates valid in window position.
             | "COUNT"
             | "SUM"
             | "AVG"
@@ -186,6 +130,8 @@ fn is_window_eligible_function(name: &str) -> bool {
             | "HLL_MERGE"
             | "TDIGEST_STATE"
             | "TDIGEST_MERGE"
+            | "HISTOGRAM_STATE"
+            | "HISTOGRAM_MERGE"
     )
 }
 
@@ -209,8 +155,6 @@ fn sql_local_timestamp_result(expression: &Expr) -> bool {
 }
 
 impl<'a> Parser<'a> {
-    /// Parse a complete expression at the lowest precedence level.
-    /// Entry point for every caller that wants an `Expr` tree.
     pub fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         self.parse_expr_prec(0)
     }
@@ -239,13 +183,8 @@ impl<'a> Parser<'a> {
         }
         Ok(expression)
     }
-
-    /// Continue parsing an expression after the caller has already
-    /// materialized the left-hand side atom.
     #[inline]
     pub(crate) fn continue_expr(&mut self, left: Expr, min_prec: u8) -> Result<Expr, ParseError> {
-        // A complete atom at a list, projection or statement boundary
-        // needs no suffix parsing. Keep this check at the caller.
         if matches!(
             self.peek(),
             Token::Comma | Token::RParen | Token::From | Token::Semi | Token::Eof
@@ -255,13 +194,7 @@ impl<'a> Parser<'a> {
         self.parse_expr_suffix(left, min_prec)
     }
 
-    /// Pratt climb: parse a unary atom then consume any infix operators
-    /// whose precedence meets or exceeds `min_prec`.
     fn parse_expr_prec(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
-        // Depth guard: every recursive descent point in the expr
-        // grammar bottoms out here, so checking once is enough to
-        // catch deeply nested literals like `((((((1))))))` and
-        // boolean chains like `NOT NOT NOT NOT … x`.
         self.enter_depth()?;
         let result = (|| {
             let left = self.parse_expr_unary()?;
@@ -275,8 +208,6 @@ impl<'a> Parser<'a> {
         let max_infix_chain = self.depth.max_depth.saturating_mul(8).max(1);
         let mut infix_chain = 0usize;
         loop {
-            // PostgreSQL casts bind tighter than unary operators. Regex uses
-            // the same generic operator precedence as concatenation.
             let regex_precedence = BinOp::Concat.precedence();
             const AT_TIME_ZONE_PRECEDENCE: u8 = 65;
             let is_cast = self.check(&Token::DoubleColon);
@@ -366,7 +297,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 } else if is_time_zone {
-                    self.advance()?; // TIME
+                    self.advance()?;
                     if !self.consume_ident_ci("ZONE")? {
                         return Err(ParseError::new(
                             "expected ZONE after AT TIME",
@@ -421,7 +352,6 @@ impl<'a> Parser<'a> {
                 .map(|op| (op, op.precedence()))
                 .or_else(|| self.peek_binop());
             let Some((op, prec)) = operator else {
-                // Not a standard infix op — check for postfix forms.
                 if min_prec <= 32 {
                     let (node, consumed_postfix) = self.try_parse_postfix(left)?;
                     left = node;
@@ -446,7 +376,7 @@ impl<'a> Parser<'a> {
                 left = self.parse_is_predicate(left)?;
                 continue;
             }
-            self.advance()?; // consume the operator token
+            self.advance()?;
             let start_span = self.span_start_of(&left);
             let rhs = self.parse_comparison_rhs(prec + 1, op == BinOp::Eq)?;
             let end_span = self.span_end_of(&rhs);
@@ -460,8 +390,6 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
-    /// Parse a unary-prefix expression or drop through to the atomic
-    /// factor. Handles `NOT`, unary `-`, and `+` (no-op sign).
     fn parse_expr_unary(&mut self) -> Result<Expr, ParseError> {
         match self.peek() {
             Token::Not => {
@@ -487,7 +415,6 @@ impl<'a> Parser<'a> {
                 })
             }
             Token::Plus => {
-                // Unary plus is a no-op. Consume and recurse.
                 self.advance()?;
                 self.parse_expr_prec(70)
             }
@@ -495,8 +422,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse a single atomic expression factor: literal, column ref,
-    /// parenthesised subexpression, CAST, CASE, or function call.
     fn parse_expr_factor(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
 
@@ -519,8 +444,6 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-
-        // Parenthesised subexpression: `( expr )`
         if self.consume(&Token::LParen)? {
             if self.check(&Token::Select) {
                 let query = self.parse_select_query()?;
@@ -536,8 +459,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             return Ok(inner);
         }
-
-        // Literal: true / false / null
         if self.consume(&Token::True)? {
             return Ok(Expr::Literal {
                 value: Value::Boolean(true),
@@ -556,10 +477,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
-        // Numeric literals — with optional duration-unit suffix (e.g. `5m`, `10s`, `2h`).
-        // Duration literals are emitted as Value::Text so downstream code sees "5m" verbatim
-        // (matching the legacy Projection::Column("LIT:5m") path used by time_bucket).
         if let Token::Integer(n) = *self.peek() {
             self.advance()?;
             if let Token::Ident(ref unit) = *self.peek() {
@@ -614,11 +531,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
-        // JSON object `{…}` and array `[…]` literals — delegate to the DML literal parser
-        // which already handles the full JSON value grammar including nested objects.
-        // `JsonLiteral` is the strict-JSON variant emitted by the lexer's sub-mode
-        // when `{` is followed by `"`; both shapes route through `parse_literal_value`.
         if matches!(
             self.peek(),
             Token::LBrace | Token::LBracket | Token::JsonLiteral(_)
@@ -629,20 +541,12 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
-        // `?` positional placeholder — auto-numbered left-to-right.
-        // Immediate `?N` uses an explicit 1-based index. Mixing with
-        // `$N` in one statement is rejected.
         if self.check(&Token::Question) {
             let (index, span) = self.parse_question_param_index()?;
             return Ok(Expr::Parameter { index, span });
         }
 
         if self.consume(&Token::Dollar)? {
-            // `$N` positional parameter placeholder (1-based in source,
-            // 0-based in the AST so it matches `Vec<Value>` indexing).
-            // Rejected at parse time when N < 1; gaps and arity are
-            // validated by the binder once the full statement is parsed.
             if let Token::Integer(n) = *self.peek() {
                 if n < 1 {
                     return Err(ParseError::new(
@@ -696,9 +600,6 @@ impl<'a> Parser<'a> {
                 .strip_prefix("kv.")
                 .or_else(|| path_lc.strip_prefix("red.kv."))
             {
-                // `$kv.<path>` resolves a plain (non-encrypted) user KV
-                // entry — sibling to `$secret.*`, distinct backing store
-                // (#1602). Desugars to `__KV_REF("red.kv/<path>")`.
                 ("__KV_REF", format!("red.kv/{rest}"))
             } else {
                 return Err(ParseError::new(
@@ -720,22 +621,12 @@ impl<'a> Parser<'a> {
 
         if let Some(name) = keyword_function_name(self.peek()) {
             if matches!(self.peek_next()?, Token::LParen) {
-                self.advance()?; // consume the keyword token
+                self.advance()?;
                 return self.parse_function_call_expr_with_name(start, name.to_string());
             }
         }
-
-        // Identifier-led constructs: function call, CAST, CASE, column.
-        //
-        // We commit to consuming the identifier immediately and then
-        // inspect the NEXT token to decide shape. This avoids needing
-        // two-token lookahead on the parser. If the next token is `(`
-        // it's a function call; if `.` it's a qualified column ref;
-        // otherwise it's a bare column ref.
         if let Token::Ident(ref name) | Token::QuotedIdent(ref name) = *self.peek() {
             let quoted = matches!(self.peek(), Token::QuotedIdent(_));
-            // Preserve Unicode case mappings for unquoted keywords without
-            // allocating uppercase copies of ordinary ASCII column names.
             let folded = (!quoted && !name.is_ascii()).then(|| name.to_uppercase());
             let keyword = folded.as_deref().unwrap_or(name);
             if !quoted && keyword.eq_ignore_ascii_case("CASE") {
@@ -768,8 +659,6 @@ impl<'a> Parser<'a> {
                     });
                 }
             }
-
-            // Function call / CAST: IDENT (
             if matches!(self.peek(), Token::LParen) {
                 return self.parse_function_call_expr_with_name(start, saved_name);
             }
@@ -785,8 +674,6 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 });
             }
-
-            // Qualified column or dotted function: IDENT.IDENT[.IDENT …]
             if self.consume(&Token::Dot)? {
                 let column = self.parse_field_ref_tail()?;
                 if matches!(self.peek(), Token::LParen) {
@@ -805,8 +692,6 @@ impl<'a> Parser<'a> {
                     span: Span::new(start, end),
                 });
             }
-
-            // Bare column reference with empty table name.
             let field = FieldRef::TableColumn {
                 table: String::new(),
                 column: saved_name,
@@ -817,11 +702,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
-        // Default: column reference (optionally qualified: table.column).
-        // Reached only when the leading token is not an Ident. Falls
-        // through to parse_field_ref which handles keyword-shaped
-        // column names.
         let field = self.parse_field_ref()?;
         let end = self.position();
         Ok(Expr::Column {
@@ -897,11 +777,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(filter_start, self.position()),
             });
         }
-        // Issue #589 slice 7a: `fn(args) OVER (...)` lifts a plain
-        // FunctionCall into a WindowFunctionCall carrying the OVER
-        // clause. CAST and other shapes that don't return a
-        // FunctionCall are rejected by `parse_over_clause_for` so the
-        // user gets a clear error rather than silent acceptance.
         if matches!(self.peek(), Token::Over) {
             if matches!(&call, Expr::FunctionCall { name, args, .. }
                 if name.eq_ignore_ascii_case("ARRAY_AGG") && args.len() > 1)
@@ -937,7 +812,6 @@ impl<'a> Parser<'a> {
             return json_text_array_subquery(&query)
                 .ok_or_else(|| ParseError::new("unsupported ARRAY SELECT projection", start));
         }
-
         if function_name.eq_ignore_ascii_case("EXTRACT")
             && matches!(self.peek(), Token::Ident(_) | Token::String(_))
             && matches!(self.peek_next()?, Token::From)
@@ -956,9 +830,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
-        // Keep the field name: the first positional argument of PostgreSQL
-        // make_interval is years, whereas secs measures elapsed time.
         if function_name.eq_ignore_ascii_case("make_interval")
             && matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("secs"))
             && matches!(self.peek_next()?, Token::FatArrow)
@@ -973,7 +844,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, self.position()),
             });
         }
-
         if function_name.eq_ignore_ascii_case("CAST") {
             let inner = self.parse_expr_prec(0)?;
             self.expect(Token::As)?;
@@ -984,12 +854,6 @@ impl<'a> Parser<'a> {
             }
             return Ok(expression);
         }
-
-        // `GEO_WITHIN(<geo-column>, POLYGON(...))` — the composable form
-        // of the `SEARCH SPATIAL WITHIN POLYGON` verb. The first argument
-        // names a geo column and is captured through the spatial-column
-        // segment reader so a document field spelled `current` survives
-        // the window-frame keyword token instead of folding to `CURRENT`.
         if function_name.eq_ignore_ascii_case("GEO_WITHIN") {
             let column = self.parse_geo_column_expr()?;
             self.expect(Token::Comma)?;
@@ -1002,13 +866,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
-        // `POLYGON((lat lon), (lat lon), …)` — vertices are space-separated
-        // pairs, matching the verb's spelling. The generic expression
-        // grammar would read `(38.70 -77.20)` as the subtraction
-        // `38.70 - 77.20`, so each coordinate parses at a precedence above
-        // the additive operators: an atom, optionally sign-prefixed, and
-        // nothing more.
         if function_name.eq_ignore_ascii_case("POLYGON") {
             let args = self.parse_polygon_vertex_args()?;
             self.expect(Token::RParen)?;
@@ -1019,7 +876,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("TRIM") {
             let (name, args) = self.parse_trim_expr_args()?;
             self.expect(Token::RParen)?;
@@ -1030,7 +886,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("POSITION") {
             let args = self.parse_position_expr_args()?;
             self.expect(Token::RParen)?;
@@ -1041,7 +896,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("SUBSTRING") {
             let args = self.parse_substring_expr_args()?;
             self.expect(Token::RParen)?;
@@ -1052,7 +906,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
         if function_name.eq_ignore_ascii_case("ARRAY_AGG") {
             let distinct = self.consume(&Token::Distinct)?;
             let input = self.parse_expr_prec(0)?;
@@ -1126,17 +979,6 @@ impl<'a> Parser<'a> {
                 span: Span::new(start, end),
             });
         }
-
-        // CONFIG()/KV() take bare dotted config paths as arguments
-        // (e.g. `CONFIG(ai.default.provider, openai)`,
-        // `KV(cfg, default.role, guest)`). Parsed through the generic
-        // expression grammar these become column references — and a
-        // keyword segment like `default` would be folded to `DEFAULT`,
-        // breaking the case-sensitive config-key lookup, while a
-        // source-free `SELECT CONFIG(...)` would fail with "unknown
-        // column". Capture each path-shaped argument as a lowercased
-        // string literal instead so it matches stored keys (which
-        // `SET CONFIG` also lowercases) and never resolves as a column.
         if function_name.eq_ignore_ascii_case("CONFIG") || function_name.eq_ignore_ascii_case("KV")
         {
             let mut args = Vec::new();
@@ -1218,7 +1060,6 @@ impl<'a> Parser<'a> {
 
         let sql_type = self.parse_sql_base_type_name()?;
         let target = DataType::from_sql_type_name(&sql_type).ok_or_else(|| {
-            // Quote caller-controlled type names in wire and log diagnostics.
             let type_name = sql_type.to_string();
             ParseError::new(
                 format!("unknown type name {type_name:?} in CAST"),
@@ -1229,7 +1070,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::RBracket)?;
             let span = Span::new(start, self.position());
             let element_type = Expr::lit(Value::Integer(i64::from(target.to_byte())));
-            // A target type resolves the otherwise ambiguous empty constructor.
             if let Expr::FunctionCall {
                 name,
                 args,
@@ -1275,11 +1115,6 @@ impl<'a> Parser<'a> {
         Ok(name)
     }
 
-    /// Parse the geo-column argument of `GEO_WITHIN`: one or more
-    /// dot-separated word-shaped segments, each captured in the spelling
-    /// the user typed. The leading segment becomes the qualifier so
-    /// `body.location.gps` resolves the same way it does for
-    /// `GEO_DISTANCE`.
     fn parse_geo_column_expr(&mut self) -> Result<Expr, ParseError> {
         let start = self.position();
         let mut segments = vec![self.expect_spatial_column_segment()?];
@@ -1300,11 +1135,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse `POLYGON`'s vertex list into a flat `[lat0, lon0, lat1, lon1, …]`
-    /// argument vector. When every coordinate is a numeric literal the
-    /// polygon is validated here against the same input rules the
-    /// `SEARCH SPATIAL WITHIN POLYGON` verb enforces; a polygon built
-    /// from columns or other runtime expressions is left to the executor.
     fn parse_polygon_vertex_args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let pos = self.position();
         let mut args = Vec::new();
@@ -1328,18 +1158,6 @@ impl<'a> Parser<'a> {
         Ok(args)
     }
 
-    /// One `POLYGON` coordinate.
-    ///
-    /// A number-shaped coordinate — with or without a leading sign — is
-    /// read as a single `f64` literal, exactly as the `SEARCH SPATIAL
-    /// WITHIN POLYGON` verb reads it. That matters beyond spelling: left
-    /// to the generic grammar, `-77.20` would become a negation *node*
-    /// wrapping a literal, and the planner's constant-polygon test would
-    /// reject every western-hemisphere polygon as non-constant.
-    ///
-    /// Anything else is a runtime expression (a column, a parameter). It
-    /// parses above the additive precedence so the space-separated
-    /// `(lat lon)` pair cannot collapse into one subtraction node.
     fn parse_polygon_coordinate(&mut self) -> Result<Expr, ParseError> {
         const ABOVE_ADDITIVE: u8 = 70;
         let start = self.position();
@@ -1366,17 +1184,7 @@ impl<'a> Parser<'a> {
         Ok(false)
     }
 
-    /// Parse a single CONFIG()/KV() argument. A bare identifier or
-    /// dotted path (including keyword-shaped segments) becomes a
-    /// lowercased string literal — the config-key form. Anything else
-    /// (quoted string, number, `?`/`$N` placeholder, parenthesised
-    /// expression) falls through to the normal expression grammar so
-    /// dynamic defaults still work.
     fn parse_config_kv_arg(&mut self, start: crate::lexer::Position) -> Result<Expr, ParseError> {
-        // Literals, placeholders and parenthesised sub-expressions are
-        // real expressions (dynamic defaults); everything else that can
-        // open an argument here is an identifier or keyword that forms a
-        // bare config path.
         let mut is_expression_start = matches!(
             self.peek(),
             Token::String(_)
@@ -1386,8 +1194,6 @@ impl<'a> Parser<'a> {
                 | Token::Question
                 | Token::LParen
         );
-        // A bare identifier immediately followed by `(` is a nested
-        // function call (e.g. a dynamic default), not a config path.
         if matches!(self.peek(), Token::Ident(_)) && matches!(self.peek_next()?, Token::LParen) {
             is_expression_start = true;
         }
@@ -1406,12 +1212,6 @@ impl<'a> Parser<'a> {
         self.parse_expr_prec(0)
     }
 
-    /// Wrap a freshly-parsed `Expr::FunctionCall` in
-    /// `Expr::WindowFunctionCall` by consuming the trailing `OVER (...)`
-    /// clause. The caller has already confirmed the next token is
-    /// `OVER`. Rejects:
-    /// - CAST(...) OVER (...) and other non-FunctionCall shapes.
-    /// - Function names that are neither window-only nor aggregates.
     fn lift_to_window_call(
         &mut self,
         start: crate::lexer::Position,
@@ -1450,8 +1250,6 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parse the `OVER ( [PARTITION BY ...] [ORDER BY ...] [frame] )`
-    /// clause. The leading `OVER` keyword is consumed here.
     fn parse_over_clause(&mut self) -> Result<crate::ast::WindowSpec, ParseError> {
         self.expect(Token::Over)?;
         self.expect(Token::LParen)?;
@@ -1478,8 +1276,6 @@ impl<'a> Parser<'a> {
                     self.consume(&Token::Asc)?;
                     true
                 };
-                // NULLS FIRST / LAST defaults mirror PG: nulls last for
-                // ASC, nulls first for DESC. Explicit clause overrides.
                 let mut nulls_first = !ascending;
                 if self.consume(&Token::Nulls)? {
                     if self.consume(&Token::First)? {
@@ -1561,7 +1357,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::Row)?;
             return Ok(WindowFrameBound::CurrentRow);
         }
-        // Numeric / expression offset: `N PRECEDING` / `N FOLLOWING`.
         let offset = self.parse_expr_prec(0)?;
         if self.consume(&Token::Preceding)? {
             return Ok(WindowFrameBound::Preceding(Box::new(offset)));
@@ -1575,20 +1370,8 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    /// Parse both CASE forms:
-    /// - searched: `CASE WHEN cond THEN val [WHEN …] [ELSE val] END`
-    /// - simple:   `CASE expr WHEN val THEN val [WHEN …] [ELSE val] END`
-    ///
-    /// The simple form is desugared into the searched form: each
-    /// `WHEN <value>` becomes the equality condition `<selector> = <value>`,
-    /// which preserves SQL's three-valued comparison semantics (a NULL
-    /// selector never matches a WHEN value) without growing the `Expr::Case`
-    /// AST or the executor.
-    ///
-    /// Assumes the caller has already peeked `CASE`.
     fn parse_case_expr(&mut self, start: crate::lexer::Position) -> Result<Expr, ParseError> {
-        self.advance()?; // consume CASE
-                         // Simple CASE: a selector expression precedes the first WHEN.
+        self.advance()?;
         let selector = if matches!(self.peek(), Token::Ident(id) if id.eq_ignore_ascii_case("WHEN"))
         {
             None
@@ -1601,8 +1384,6 @@ impl<'a> Parser<'a> {
                 break;
             }
             let when_val = self.parse_expr_prec(0)?;
-            // Searched form keeps the WHEN expression as the condition;
-            // simple form rewrites it to `selector = when_val`.
             let cond = match &selector {
                 None => when_val,
                 Some(sel) => {
@@ -1680,13 +1461,7 @@ impl<'a> Parser<'a> {
         Ok((function_name, vec![first]))
     }
 
-    /// PostgreSQL-style `POSITION(substr IN string)` or plain
-    /// `POSITION(substr, string)` lowered to the ordinary two-argument
-    /// function form.
     fn parse_position_expr_args(&mut self) -> Result<Vec<Expr>, ParseError> {
-        // `IN` is also a postfix operator in the main expression grammar, so
-        // parse the first operand above postfix-IN precedence and then consume
-        // the function's `IN` keyword explicitly.
         let needle = self.parse_expr_prec(35)?;
         if !self.consume(&Token::Comma)? {
             self.expect(Token::In)?;
@@ -1695,13 +1470,6 @@ impl<'a> Parser<'a> {
         Ok(vec![needle, haystack])
     }
 
-    /// PostgreSQL-style `SUBSTRING` syntax:
-    /// - `SUBSTRING(expr FROM start [FOR count])`
-    /// - `SUBSTRING(expr FOR count [FROM start])`
-    /// - plain function-call form `SUBSTRING(expr, start[, count])`
-    ///
-    /// The SQL-syntax variants are desugared to the comma-arg form so the
-    /// rest of the stack sees the same `Expr::FunctionCall` shape.
     fn parse_substring_expr_args(&mut self) -> Result<Vec<Expr>, ParseError> {
         let source = self.parse_expr_prec(0)?;
 
@@ -1737,15 +1505,6 @@ impl<'a> Parser<'a> {
         Ok(vec![source])
     }
 
-    /// Try to consume a postfix operator on top of the already-parsed
-    /// `left` expression: `IS [NOT] NULL`, `[NOT] BETWEEN … AND …`,
-    /// `[NOT] IN (…)`, or `[NOT] LIKE …`. Returns whether a postfix was consumed.
-    ///
-    /// NOT at this position is unambiguous — prefix `NOT` is always
-    /// consumed at `parse_expr_unary` level before reaching postfix.
-    /// So seeing `NOT` here means the user wrote `x NOT BETWEEN …`
-    /// or `x NOT IN …`; we consume it eagerly and require BETWEEN,
-    /// IN, LIKE or ILIKE to follow.
     fn try_parse_postfix(&mut self, left: Expr) -> Result<(Expr, bool), ParseError> {
         let start = self.span_start_of(&left);
 
@@ -1891,7 +1650,6 @@ impl<'a> Parser<'a> {
         start: crate::lexer::Position,
         negated: bool,
     ) -> Result<(Expr, bool), ParseError> {
-        // BETWEEN low AND high
         if self.consume(&Token::Between)? {
             let low = self.parse_expr_prec(34)?;
             self.expect(Token::And)?;
@@ -1908,8 +1666,6 @@ impl<'a> Parser<'a> {
                 true,
             ));
         }
-
-        // IN (v1, v2, …)
         if self.consume(&Token::In)? {
             self.expect(Token::LParen)?;
             let mut values = Vec::new();
@@ -1942,9 +1698,6 @@ impl<'a> Parser<'a> {
         }
 
         if negated {
-            // Unreachable because the caller already validated NOT is followed
-            // by BETWEEN or IN. Guarded to keep callers loud if the grammar
-            // grows later.
             return Err(ParseError::new(
                 "internal: NOT consumed without BETWEEN/IN follow".to_string(),
                 self.position(),
@@ -1953,9 +1706,6 @@ impl<'a> Parser<'a> {
         Ok((left, false))
     }
 
-    /// Peek the current token and translate it into a `BinOp` plus
-    /// its precedence. Returns `None` if the token is not a recognised
-    /// infix operator — the caller then tries postfix handling.
     fn peek_binop(&self) -> Option<(BinOp, u8)> {
         let op = match self.peek() {
             Token::Or => BinOp::Or,
@@ -1977,10 +1727,6 @@ impl<'a> Parser<'a> {
         Some((op, op.precedence()))
     }
 
-    /// Return the start position of an expression's span. Handles the
-    /// synthetic case by falling back to the current parser cursor,
-    /// which is good enough for the Pratt climb since the caller just
-    /// parsed the atom.
     fn span_start_of(&self, expr: &Expr) -> crate::lexer::Position {
         let s = expr.span();
         if s.is_synthetic() {
@@ -1990,8 +1736,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Return the end position of an expression's span — same
-    /// synthetic fallback as `span_start_of`.
     fn span_end_of(&self, expr: &Expr) -> crate::lexer::Position {
         let s = expr.span();
         if s.is_synthetic() {
@@ -2001,11 +1745,6 @@ impl<'a> Parser<'a> {
         }
     }
 }
-
-// Avoid `unused` lints in partial-migration builds where the analyzer
-// still does not consume every expression shape directly.
-#[allow(dead_code)]
-fn _expr_module_used(_: Expr) {}
 
 #[cfg(test)]
 mod tests {
@@ -2095,7 +1834,6 @@ mod tests {
 
     #[test]
     fn arithmetic_precedence_mul_over_add() {
-        // a + b * c  →  Add(a, Mul(b, c))
         let e = parse("a + b * c");
         let Expr::BinaryOp {
             op: BinOp::Add,
@@ -2112,7 +1850,6 @@ mod tests {
 
     #[test]
     fn arithmetic_left_associativity() {
-        // a - b - c  →  Sub(Sub(a, b), c)
         let e = parse("a - b - c");
         let Expr::BinaryOp {
             op: BinOp::Sub,
@@ -2129,7 +1866,6 @@ mod tests {
 
     #[test]
     fn parenthesised_override() {
-        // (a + b) * c  →  Mul(Add(a, b), c)
         let e = parse("(a + b) * c");
         let Expr::BinaryOp {
             op: BinOp::Mul,
@@ -2146,8 +1882,6 @@ mod tests {
 
     #[test]
     fn comparison_binds_weaker_than_arith() {
-        // a + 1 = b - 2
-        //   →  Eq(Add(a, 1), Sub(b, 2))
         let e = parse("a + 1 = b - 2");
         let Expr::BinaryOp {
             op: BinOp::Eq,
@@ -2164,7 +1898,6 @@ mod tests {
 
     #[test]
     fn and_binds_tighter_than_or() {
-        // a OR b AND c  →  Or(a, And(b, c))
         let e = parse("a OR b AND c");
         let Expr::BinaryOp {
             op: BinOp::Or, rhs, ..
@@ -2241,7 +1974,6 @@ mod tests {
         };
         assert_eq!(branches.len(), 2);
         assert!(else_.is_some());
-        // Each WHEN value is rewritten to `selector = value`.
         for (cond, _) in &branches {
             let Expr::BinaryOp { op, lhs, .. } = cond else {
                 panic!("expected desugared equality condition");
@@ -2367,7 +2099,6 @@ mod tests {
 
     #[test]
     fn placeholder_in_string_literal_is_text() {
-        // `$1` inside a string literal must NOT parse as a placeholder.
         let e = parse("'$1'");
         match e {
             Expr::Literal {
@@ -2380,7 +2111,6 @@ mod tests {
 
     #[test]
     fn placeholder_in_comparison() {
-        // SELECT-WHERE shape: `id = $1`
         let e = parse("id = $1");
         let Expr::BinaryOp {
             op: BinOp::Eq, rhs, ..
@@ -2418,7 +2148,6 @@ mod tests {
 
     #[test]
     fn placeholder_question_single() {
-        // Lone `?` numbered as parameter 1 (index 0).
         let e = parse("?");
         match e {
             Expr::Parameter { index: 0, .. } => {}
@@ -2444,7 +2173,6 @@ mod tests {
 
     #[test]
     fn placeholder_question_left_to_right() {
-        // `id = ? AND name = ?` → params 0 and 1
         let e = parse("id = ? AND name = ?");
         let Expr::BinaryOp {
             op: BinOp::And,
@@ -2509,8 +2237,6 @@ mod tests {
 
     #[test]
     fn placeholder_question_in_comment_ignored() {
-        // `?` inside an SQL line comment must not bump the counter.
-        // The expression after the comment is the only param.
         let mut parser = Parser::new("-- ? ignored\n  ?").expect("lexer");
         let e = parser.parse_expr().expect("parse_expr");
         match e {
@@ -2855,17 +2581,12 @@ mod tests {
 
     #[test]
     fn span_tracks_token_range() {
-        // A literal's span must cover the exact tokens consumed.
         let mut parser = Parser::new("123 + 456").expect("lexer");
         let e = parser.parse_expr().expect("parse_expr");
         let span = e.span();
         assert!(!span.is_synthetic(), "root span must be real");
         assert!(span.start.offset < span.end.offset);
     }
-
-    // ====================================================================
-    // Window OVER clause — issue #589 slice 7a
-    // ====================================================================
 
     fn try_parse(input: &str) -> Result<Expr, ParseError> {
         let mut parser = Parser::new(input).expect("lexer init");
@@ -2961,7 +2682,6 @@ mod tests {
 
     #[test]
     fn window_rejects_non_window_function() {
-        // UPPER is a scalar function, not eligible for OVER.
         let err = try_parse("UPPER(name) OVER (PARTITION BY id)")
             .err()
             .expect("should reject scalar OVER");
@@ -2987,7 +2707,6 @@ mod tests {
 
     #[test]
     fn window_rejects_invalid_frame_syntax() {
-        // CURRENT without ROW is malformed.
         let err = try_parse("LAG(ts) OVER (ORDER BY ts ROWS CURRENT)")
             .err()
             .expect("should reject");

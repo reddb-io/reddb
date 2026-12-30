@@ -1,12 +1,6 @@
-//! `JOIN (SELECT ...) AS name`: what a statement may do with the columns of
-//! such a SELECT. A name that it doesn't have would read as NULL when the join
-//! runs, so it is refused here.
-
 use crate::ast::{visit_expr, Expr, FieldRef, JoinQuery, QueryExpr, SelectItem, TableSource};
 use crate::sql_lowering::filter_to_expr;
 
-/// Begins the table name of a SELECT that is written after JOIN. The SELECT of
-/// a view or of WITH has another one.
 pub const JOINED_SELECT: &str = "__subq_joined_";
 
 pub(super) fn project_asof_lookup(query: &mut QueryExpr) -> Result<(), String> {
@@ -75,13 +69,11 @@ pub(super) fn project_asof_lookup(query: &mut QueryExpr) -> Result<(), String> {
     Ok(())
 }
 
-/// One input of a join: its name, and the SELECT if it is written after JOIN.
 struct Input<'a> {
     name: &'a str,
     select: Option<&'a QueryExpr>,
 }
 
-/// What a query reads by itself, and the SELECTs inside it.
 enum Part<'a> {
     Field(&'a FieldRef),
     Select(&'a QueryExpr),
@@ -164,12 +156,9 @@ fn collect_inputs<'a>(join: &'a JoinQuery, inputs: &mut Vec<Input<'a>>) {
     }
 }
 
-/// The names of the columns that `select` gives. A computed column without a
-/// name has none. `None`: it has a `*`, so only the tables know them.
 fn output_names(select: &QueryExpr) -> Option<Vec<String>> {
     let items = match select {
         QueryExpr::Table(table) => match &table.source {
-            // The left side names the columns.
             Some(TableSource::SetOperation { left, .. }) if table.select_items.is_empty() => {
                 return output_names(left);
             }
@@ -202,8 +191,6 @@ fn output_names(select: &QueryExpr) -> Option<Vec<String>> {
     Some(names)
 }
 
-/// A column of `name` that the clauses of the join read, and that isn't one of
-/// `columns`.
 fn missing_column(query: &QueryExpr, name: &str, columns: &[String]) -> Option<String> {
     let mut missing = None;
     let mut joins = vec![query];
@@ -213,7 +200,6 @@ fn missing_column(query: &QueryExpr, name: &str, columns: &[String]) -> Option<S
                 let Some((table, column)) = qualified(field) else {
                     return;
                 };
-                // `w.address.city` is a path into the column `address`.
                 let is_known = |known: &String| {
                     column
                         .strip_prefix(known.as_str())
@@ -240,8 +226,6 @@ fn missing_column(query: &QueryExpr, name: &str, columns: &[String]) -> Option<S
     missing
 }
 
-/// One of `outside` that `select`, or a SELECT inside it, names as the table of
-/// a column. A table of its own hides an outer one with the same name.
 fn table_from_outside(select: &QueryExpr, outside: &[&str]) -> Option<String> {
     let mut own = Vec::new();
     match select {
@@ -279,7 +263,6 @@ fn table_from_outside(select: &QueryExpr, outside: &[&str]) -> Option<String> {
     found
 }
 
-/// The table and the column of a field that has both.
 fn qualified(field: &FieldRef) -> Option<(&str, &str)> {
     match field {
         FieldRef::TableColumn { table, column } => Some((table, column)),

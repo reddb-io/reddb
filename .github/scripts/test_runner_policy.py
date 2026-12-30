@@ -20,8 +20,15 @@ from stage_nano import stage
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
-
 class RunnerPolicy(unittest.TestCase):
+    def test_release_builds_only_save_rust_caches_on_main(self):
+        for job in ('build', 'build-static', 'build-addon', 'verify-cargo-packages'):
+            with self.subTest(job=job):
+                cache, = (step for step in RELEASE['jobs'][job]['steps']
+                          if step.get('uses', '').startswith('Swatinem/rust-cache@'))
+                self.assertEqual(cache['with'].get('save-if'), "${{ github.ref == 'refs/heads/main' }}")
+                self.assertNotIn('github.ref', cache.get('if', ''))
+
     def test_nightly_clippy_precedes_native_and_feature_tests(self):
         ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
         steps = ci['jobs']['quality']['steps']
@@ -197,16 +204,17 @@ const assert = require('node:assert/strict');
 const {plan, build, qualification} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const run = (expr, ctx) => vm.runInNewContext(
   expr.trim().slice(3, -2).replace(/needs\.([\w-]+)/g, 'needs["$1"]'), ctx);
-const route = (github = {}, inputs = {}, mode = 'native-qualify', target = 'x86_64-unknown-linux-gnu') => {
+const route = (github = {}, inputs = {}, mode = 'native-qualify', target = 'x86_64-unknown-linux-gnu', part = 'server') => {
   const trial = run(plan.outputs.native_trial, {
     github: {repository: 'reddb-io/reddb', ref: 'refs/heads/main', event_name: 'workflow_dispatch', ...github},
     inputs: {build_only: true, channel: 'stable', version: '', ...inputs},
     vars: {RELEASE_WORKERS: mode},
   });
   const needs = {plan: {outputs: {native_trial: trial}}};
-  return run(build['runs-on'], {needs, matrix: {target, os: 'hosted'}});
+  return run(build['runs-on'], {needs, matrix: {target, part, os: 'hosted'}});
 };
 assert.equal(route(), 'reddb-release-linux-x64');
+assert.equal(route({}, {}, 'native-qualify', 'x86_64-unknown-linux-gnu', 'ffi'), 'hosted');
 for (const github of [{repository:'other/reddb'}, {ref:'refs/tags/v1.2.3'}, {ref:'refs/heads/topic'},
                       {ref:'refs/pull/1/merge'}, {event_name:'push'}]) assert.equal(route(github), 'hosted');
 for (const inputs of [{build_only:false}, {channel:'rc'}, {version:'1.2.3'}])
@@ -220,6 +228,21 @@ for (const trial of ['true', 'false']) {
 }
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
+
+    def test_trial_checks_both_server_copies_around_stripping(self):
+        steps = RELEASE['jobs']['build']['steps']
+        names = [step.get('name') for step in steps]
+        before = names.index('Check trial server before stripping')
+        after = names.index('Check packaged trial server')
+        self.assertLess(names.index('Build'), before)
+        self.assertLess(before, names.index('Strip (Linux native)'))
+        self.assertLess(names.index('Package assets'), after)
+        self.assertLess(after, names.index('Smoke test'))
+        for step in (steps[before], steps[after]):
+            self.assertEqual(step['if'], "runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'")
+            self.assertIn('cmp ', step['run'])
+            self.assertIn('readelf ', step['run'])
+            self.assertIn(' version', step['run'])
 
     def test_only_arm_static_trial_keeps_pgo_dependencies(self):
         job = RELEASE['jobs']['build-static']
@@ -257,17 +280,57 @@ for (const trial of ['true', 'false', '']) {
         self.assertIn('GITHUB_STEP_SUMMARY', docs)
         self.assertNotIn('sleep', docs)
 
-    def test_windows_trial_shares_server_and_ffi_compilation(self):
+    def test_native_trial_splits_only_selected_targets_and_keeps_their_checks(self):
+        jobs = RELEASE['jobs']
+        select = jobs['platforms']['steps'][0]
+        defaults = json.loads(select['env']['PLATFORM_DEFAULTS'])
+        flags = {'ENABLE_' + key.upper(): str(value).lower() for key, value in defaults.items()}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'outputs'
+            subprocess.run([sys.executable, '-c', select['run']], check=True, cwd=directory,
+                           env={**os.environ, **select['env'], **flags, 'GITHUB_OUTPUT': str(path),
+                                'GITHUB_STEP_SUMMARY': str(path.with_name('summary'))})
+            outputs = dict(line.split('=', 1) for line in path.read_text().splitlines())
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const [build, outputs] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const normal = JSON.parse(outputs.matrix_native).include;
+assert.deepEqual(normal.map(row => row.asset_name).sort(), ['linux-aarch64', 'linux-x86_64', 'windows-x86_64']);
+for (const native_trial of ['true', 'false', '']) {
+  const needs = {plan: {outputs: {native_trial, archives: ''}}, platforms: {outputs}};
+  const run = (expr, matrix) => vm.runInNewContext(expr, {needs, matrix, fromJSON: JSON.parse});
+  const rows = run(build.strategy.matrix.trim().slice(3, -2), {}).include;
+  const split = native_trial === 'true';
+  assert.deepEqual(rows, split ? normal.flatMap(row => ['server','ffi'].map(part => ({...row, part}))) : normal);
+  for (const matrix of rows) {
+    const enabled = name => {
+      const step = build.steps.find(s => s.name === name);
+      return !step.if || run(step.if, matrix);
+    };
+    assert.equal(enabled('Package assets'), matrix.part !== 'ffi');
+    assert.equal(enabled('Smoke test'), matrix.part !== 'ffi');
+    assert.equal(enabled('Package shared embedded ABI'), matrix.part !== 'server');
+    const render = text => text.replace(/\$\{\{(.*?)\}\}/g, (_, expr) => run(expr, matrix));
+    const name = render(build.steps.at(-1).with.name);
+    assert.equal(name, (matrix.part === 'ffi' ? 'ffi-' : '') + matrix.asset_name);
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([jobs['build'], outputs]), text=True, check=True)
+
+    def test_windows_trial_preserves_the_separate_cargo_feature_sets(self):
         step = next(s for s in RELEASE['jobs']['build']['steps'] if s.get('name') == 'Build')
         target = 'x86_64-pc-windows-msvc'
         script = step['run'].replace('${{ matrix.target }}', target)
         script = script.replace('${{ matrix.asset_name }}', 'windows-x86_64')
         build = f'build --locked --release --target {target}'
         client = f'{build} --bin red_client -p reddb-io-client --no-default-features'
-        for mode, expected in [('true', [f'{build} -p reddb-io-ffi -p reddb-io', client]),
-                               ('false', [f'{build} -p reddb-io-ffi', client, f'{build} -p reddb-io'])]:
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                commands = script.replace('${{ needs.plan.outputs.native_trial }}', mode)
+        for part, expected in [('ffi', [f'{build} -p reddb-io-ffi']),
+                               ('server', [client, f'{build} -p reddb-io']),
+                               ('', [f'{build} -p reddb-io-ffi', client, f'{build} -p reddb-io'])]:
+            with self.subTest(part=part), tempfile.TemporaryDirectory() as directory:
+                commands = script.replace('${{ matrix.part }}', part)
                 result = subprocess.run(['bash'], cwd=directory, text=True, capture_output=True,
                                         input='cargo() { echo "$*"; }\n' + commands, check=True)
                 self.assertEqual(result.stdout.splitlines(), expected)
@@ -287,7 +350,10 @@ for (const trial of ['true', 'false', '']) {
             for step in builds:
                 self.assertEqual(step['if'], "needs.plan.outputs.archives == ''")
             check = next(s for s in steps if s.get('name') == smoke)
-            self.assertNotIn('if', check)
+            if job == 'build':
+                self.assertEqual(check['if'], "matrix.part != 'ffi'")
+            else:
+                self.assertNotIn('if', check)
             self.assertTrue(steps[-1]['uses'].startswith('actions/upload-artifact@'))
             self.assertNotIn('if', steps[-1])
 
@@ -598,7 +664,6 @@ npm() {
             page = root / 'dist/docs/index.html'
             self.assertEqual(page.read_text(), 'release site')
             page.unlink()
-            # A delayed release retry must not overwrite newer docs from main.
             result = prepare('v1.2.3', sha='newer-main')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(page.exists())
@@ -634,7 +699,6 @@ npm() {
             self.assertEqual(stage(archive, '1.2.3', root)['sha256'], hashlib.sha256(image).hexdigest())
             self.assertEqual((root / '1.2.3.bin').read_bytes(), image)
 
-            # The first published firmware (1.57.1) used the shared SHA256SUMS.
             dest = root / 'dist/docs/guide/nano-esp32'
             dest.mkdir(parents=True)
             (dest / 'index.html').touch()
@@ -704,7 +768,6 @@ npm() {
                 self.assertIn('publish-github', jobs[publisher]['needs'])
         self.assertIn('publish-js-driver', jobs['verify-published-sdk']['needs'])
         self.assertIn('publish-js-client', jobs['publish-bun-client']['needs'])
-
 
 if __name__ == '__main__':
     unittest.main()

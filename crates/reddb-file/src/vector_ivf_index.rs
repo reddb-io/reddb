@@ -1,50 +1,6 @@
-//! Persisted IVF (inverted-file) vector-index payload codec.
-//!
-//! The vector engine owns k-means training, probing, and assignment. This
-//! module owns only the durable byte layout of a serialized IVF index. The
-//! `"IVF1"` magic doubles as the format identifier; there is no separate
-//! version word.
-//!
-//! Byte layout (little-endian) — DO NOT change order/width; these bytes live in
-//! existing `.rdb` artifacts:
-//!
-//! ```text
-//! "IVF1"                 4 bytes magic
-//! n_lists                u32
-//! n_probes               u32
-//! dimension              u32
-//! max_iterations         u32
-//! convergence_threshold  f32
-//! trained                u8  (0 / 1)
-//! count                  u64
-//! next_id                u64
-//! list_count             u32
-//! repeated list_count times:
-//!   centroid_len         u32
-//!   centroid             f32 * centroid_len
-//!   id_count             u32
-//!   id                   u64 * id_count
-//!   vector_count         u32
-//!   repeated vector_count times:
-//!     vector_len         u32
-//!     value             f32 * vector_len
-//! ```
-
-/// Magic prefix for a serialized IVF index payload.
 pub const IVF_INDEX_MAGIC: [u8; 4] = *b"IVF1";
-/// Minimum length of a well-formed payload (header through `list_count`).
-pub const IVF_INDEX_HEADER_LEN: usize = 4  // magic
-    + 4  // n_lists
-    + 4  // n_probes
-    + 4  // dimension
-    + 4  // max_iterations
-    + 4  // convergence_threshold
-    + 1  // trained
-    + 8  // count
-    + 8  // next_id
-    + 4; // list_count
+pub const IVF_INDEX_HEADER_LEN: usize = 4 + 4 + 4 + 4 + 4 + 4 + 1 + 8 + 8 + 4;
 
-/// A decoded IVF inverted list (one Voronoi cell).
 #[derive(Debug, Clone, PartialEq)]
 pub struct IvfListFrame {
     pub centroid: Vec<f32>,
@@ -52,8 +8,6 @@ pub struct IvfListFrame {
     pub vectors: Vec<Vec<f32>>,
 }
 
-/// A decoded IVF index payload. Plain data only — the engine rebuilds derived
-/// state (the id→list map) from these fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IvfIndexFrame {
     pub n_lists: u32,
@@ -67,7 +21,6 @@ pub struct IvfIndexFrame {
     pub lists: Vec<IvfListFrame>,
 }
 
-/// Errors decoding an IVF index payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IvfIndexFrameError {
     TooShort,
@@ -89,7 +42,6 @@ impl std::fmt::Display for IvfIndexFrameError {
 
 impl std::error::Error for IvfIndexFrameError {}
 
-/// Serialize an IVF index payload to bytes.
 pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&IVF_INDEX_MAGIC);
@@ -126,7 +78,6 @@ pub fn encode_ivf_index_frame(frame: &IvfIndexFrame) -> Vec<u8> {
     bytes
 }
 
-/// Deserialize an IVF index payload from bytes.
 pub fn decode_ivf_index_frame(bytes: &[u8]) -> Result<IvfIndexFrame, IvfIndexFrameError> {
     if bytes.len() < 41 {
         return Err(IvfIndexFrameError::TooShort);
@@ -306,8 +257,7 @@ mod tests {
         let frame = sample_frame();
         let encoded = encode_ivf_index_frame(&frame);
         assert_eq!(&encoded[0..4], b"IVF1");
-        assert_eq!(&encoded[4..8], &4u32.to_le_bytes()); // n_lists
-                                                         // `trained` byte: after magic + 4 u32 + 1 f32.
+        assert_eq!(&encoded[4..8], &4u32.to_le_bytes());
         let trained_off = 4 + 4 * 4 + 4;
         assert_eq!(encoded[trained_off], 1);
     }

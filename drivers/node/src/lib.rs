@@ -1,15 +1,3 @@
-//! Node addon: the RedDB engine, in process.
-//!
-//! `@reddb-io/sdk` used to spawn `red rpc --stdio` and talk JSON-RPC over the
-//! child's pipes. This addon serves both:
-//! - the canonical JSON-RPC 2.0 session ([`reddb::rpc_stdio::EmbeddedRpcSession`])
-//!   via `call` / `callSync` for full backwards compatibility (`tx.*`, `cache.*`,
-//!   `insert`, `bulk_insert`, `version`, `health`, `ASK`, cursors), and
-//! - direct zero-JSON binary N-API query and prepared-statement entry points
-//!   (`queryDirect`, `queryDirectSync`, `prepare`, `executePrepared`,
-//!   `executePreparedSync`, `releasePrepared`) that execute lock-free against
-//!   the shared `Arc<RedDBRuntime>` whenever no transaction is active.
-
 mod direct;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,9 +21,6 @@ use crate::direct::{
     reddb_error, PlanCache, PreparedTable,
 };
 
-/// Installs a connection ID on the current worker thread for the duration of a
-/// transactional or session-scoped operation, restoring the prior ID on drop
-/// so libuv worker threads never leak connection state across tasks.
 struct ConnIdGuard {
     previous: u64,
 }
@@ -54,12 +39,6 @@ impl Drop for ConnIdGuard {
     }
 }
 
-/// Live in-process engine state shared across concurrent N-API operations.
-///
-/// Non-transactional direct queries execute against `runtime` directly without
-/// locking `session`. Transactional queries, session-scoped SQL (`BEGIN`,
-/// `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `SET`, multi-statement SQL), and legacy
-/// JSON-RPC calls serialize on `session` using the unified `sql_tx_conn_id`.
 struct OpenEngine {
     runtime: Arc<RedDBRuntime>,
     session: Mutex<Option<EmbeddedRpcSession>>,
@@ -112,8 +91,6 @@ impl OpenEngine {
 
         let active = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
         self.sql_tx_active.store(active, Ordering::Release);
-
-        // Keep deferred RPC transaction tracking synchronized with `tx.*` calls.
         if request.contains("\"tx.") && !response.contains("\"error\"") {
             if request.contains("\"tx.begin\"") {
                 self.rpc_tx_active.store(true, Ordering::Release);
@@ -182,8 +159,6 @@ impl OpenEngine {
         self.prepared_table.clear(&self.prepared);
         self.sql_tx_active.store(false, Ordering::Release);
         self.rpc_tx_active.store(false, Ordering::Release);
-        // Drop the session first (ends its connection & discards any open
-        // transaction), then checkpoint: the runtime does not checkpoint on drop.
         if let Ok(mut guard) = self.session.lock() {
             let _ = guard.take();
         }
@@ -191,9 +166,6 @@ impl OpenEngine {
     }
 }
 
-/// Slot owning the active [`OpenEngine`]. `close` removes the `Arc` so the
-/// embedded writer lock and temporary directory are released deterministically
-/// instead of waiting for V8 garbage collection.
 struct EngineSlot {
     open: RwLock<Option<Arc<OpenEngine>>>,
 }
@@ -269,13 +241,6 @@ fn env_truthy(name: &str) -> bool {
     })
 }
 
-/// Options for a file-backed engine, resolved the way `red rpc --stdio --path`
-/// does it with no flags: the storage profile comes from the `REDDB_STORAGE_*`
-/// environment (and the built-in default when unset), with no topology and no
-/// config file. The subprocess this addon replaces inherited the app's
-/// environment, so those variables keep working, and an invalid value fails
-/// the open instead of being ignored. Mirrors `operational_bootstrap_input` in
-/// `src/bin/red.rs`.
 fn persistent_options(path: &str) -> std::result::Result<RedDBOptions, String> {
     let plan = resolve_operational_bootstrap(OperationalBootstrapInput {
         storage_preset: env("REDDB_STORAGE_PRESET"),
@@ -295,7 +260,6 @@ fn closed_error() -> Error {
     reddb_error("CLIENT_CLOSED", "RedDB engine is closed")
 }
 
-/// An open embedded engine.
 #[napi]
 pub struct Engine {
     slot: Arc<EngineSlot>,
@@ -303,14 +267,12 @@ pub struct Engine {
 
 #[napi]
 impl Engine {
-    /// Open the database at `path`, or an in-memory one when `path` is
-    /// omitted. Opening a file takes the single-writer lock; it throws if
-    /// another process holds it.
     #[napi(factory)]
     pub fn open(path: Option<String>) -> Result<Engine> {
         let runtime = match path.filter(|p| !p.is_empty()) {
-            Some(path) if path == "tmp://" => RedDBRuntime::with_options(RedDBOptions::temporary())
-                .map_err(|e| Error::from_reason(e.to_string()))?,
+            Some(path) if path == "tmp://" => {
+                RedDBRuntime::in_memory().map_err(|e| Error::from_reason(e.to_string()))?
+            }
             Some(path) => {
                 let options = persistent_options(&path).map_err(Error::from_reason)?;
                 RedDBRuntime::with_options(options)
@@ -322,13 +284,6 @@ impl Engine {
             slot: Arc::new(EngineSlot::new(OpenEngine::new(runtime))),
         })
     }
-
-    /// Serve one JSON-RPC 2.0 request (a single JSON document, no trailing
-    /// newline) and resolve with the single-line JSON response. Runs on the
-    /// libuv thread pool, so a long query does not block the event loop.
-    /// Requests on one engine are served one at a time, but not necessarily
-    /// in call order if several are in flight; a caller that needs ordering
-    /// across un-awaited calls must chain them (the SDK's client does).
     #[napi(ts_return_type = "Promise<string>")]
     pub fn call(&self, request: String) -> AsyncTask<CallTask> {
         AsyncTask::new(CallTask {
@@ -336,17 +291,10 @@ impl Engine {
             request,
         })
     }
-
-    /// Synchronous variant of [`call`](Self::call).
     #[napi]
     pub fn call_sync(&self, request: String) -> Result<String> {
         self.slot.call_rpc(&request)
     }
-
-    /// Execute a SQL query directly across N-API with zero JSON serialization,
-    /// returning a Promise resolving to `{ statement, affected, columns, rows }`.
-    /// Non-transactional queries execute concurrently across libuv worker
-    /// threads without locking the RPC session mutex.
     #[napi(ts_return_type = "Promise<unknown>")]
     pub fn query_direct(
         &self,
@@ -361,9 +309,6 @@ impl Engine {
             params: bind_values,
         }))
     }
-
-    /// Synchronous in-process variant of [`query_direct`](Self::query_direct)
-    /// with zero thread-pool hop and zero Promise allocation.
     #[napi(ts_return_type = "unknown")]
     pub fn query_direct_sync<'env>(
         &self,
@@ -375,18 +320,11 @@ impl Engine {
         let outcome = self.slot.query_direct(&sql, &bind_values)?;
         outcome_to_napi(env.raw(), outcome)
     }
-
-    /// Prepare a SQL statement once and return its handle ID for reuse via
-    /// [`execute_prepared`](Self::execute_prepared) /
-    /// [`execute_prepared_sync`](Self::execute_prepared_sync).
     #[napi]
     pub fn prepare(&self, sql: String) -> Result<u32> {
         let engine = self.slot.get_open()?;
         engine.prepare(&sql)
     }
-
-    /// Execute a previously prepared statement asynchronously on the libuv
-    /// thread pool with direct binary N-API parameter & result conversion.
     #[napi(ts_return_type = "Promise<unknown>")]
     pub fn execute_prepared(
         &self,
@@ -401,8 +339,6 @@ impl Engine {
             params: bind_values,
         }))
     }
-
-    /// Synchronous variant of [`execute_prepared`](Self::execute_prepared).
     #[napi(ts_return_type = "unknown")]
     pub fn execute_prepared_sync<'env>(
         &self,
@@ -414,22 +350,15 @@ impl Engine {
         let outcome = self.slot.execute_prepared(stmt_id, &bind_values)?;
         outcome_to_napi(env.raw(), outcome)
     }
-
-    /// Release a prepared statement handle created by [`prepare`](Self::prepare).
     #[napi]
     pub fn release_prepared(&self, stmt_id: u32) -> Result<bool> {
         let engine = self.slot.get_open()?;
         engine.release_prepared(stmt_id)
     }
-
-    /// Returns `true` while a SQL or RPC transaction is active on this engine.
     #[napi]
     pub fn in_transaction(&self) -> bool {
         self.slot.in_transaction()
     }
-
-    /// Discard any open transaction, flush to disk and release the file
-    /// lock. Idempotent; the `close` RPC method does the same.
     #[napi]
     pub fn close(&self) -> Result<()> {
         self.slot.shutdown();

@@ -1,15 +1,8 @@
-//! Disposable unique-key lookup for a segment. Fingerprints only narrow the
-//! candidate set; the caller checks the complete key before accepting a match.
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
 
 use super::entity::{EntityData, EntityId, UnifiedEntity};
 
-/// Compact posting list for disposable segment unique-key lookups.
-///
-/// Unique keys store their single `EntityId` inline (16 bytes total, zero heap
-/// allocation) instead of allocating a separate `Vec<EntityId>` per distinct
-/// key (24 B inline + 32–48 B heap block per key).
 #[allow(clippy::box_collection)]
 enum UniqueKeyPostings {
     One(EntityId),

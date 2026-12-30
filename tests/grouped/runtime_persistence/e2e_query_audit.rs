@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use std::collections::HashMap;
 
 use reddb::auth::Role;
@@ -44,27 +45,20 @@ fn scoped_query_audit_records_metadata_without_raw_query_text() {
         .action("select")]);
     let rt = RedDBRuntime::with_options(options).expect("runtime should open");
 
-    rt.execute_query("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)")
-        .expect("table should be created");
+    rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
     as_user("acme", "alice", Role::Write, || {
-        rt.execute_query(
-            "INSERT INTO docs (id, tenant_id, body) VALUES (1, 'acme', 'secret-text')",
-        )
-        .expect("insert should not match select-only rule");
+        rt.exec("INSERT INTO docs (id, tenant_id, body) VALUES (1, 'acme', 'secret-text')");
     });
 
     let control_before = rows(&rt, CONTROL_EVENTS_COLLECTION).len();
     as_user("acme", "alice", Role::Read, || {
-        rt.execute_query("SELECT id FROM docs WHERE body = 'secret-text'")
-            .expect("select should be audited");
+        rt.exec("SELECT id FROM docs WHERE body = 'secret-text'");
     });
     as_user("globex", "alice", Role::Read, || {
-        rt.execute_query("SELECT id FROM docs WHERE body = 'secret-text'")
-            .expect("tenant mismatch should not be audited");
+        rt.exec("SELECT id FROM docs WHERE body = 'secret-text'");
     });
     as_user("acme", "bob", Role::Read, || {
-        rt.execute_query("SELECT id FROM docs WHERE body = 'secret-text'")
-            .expect("actor mismatch should not be audited");
+        rt.exec("SELECT id FROM docs WHERE body = 'secret-text'");
     });
 
     let audit_rows = rows(&rt, QUERY_AUDIT_COLLECTION);

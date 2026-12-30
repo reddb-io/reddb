@@ -1,33 +1,11 @@
-//! Pure-Rust GF(2^8) systematic Cauchy Reed-Solomon erasure coding for cold-tier
-//! cluster range archives (ADR 0045 / ADR 0086).
-//!
-//! Cold sealed Hypertable chunks and archived ranges are immutable. Replicating
-//! them with hot RF=3 mirroring costs 3.0x raw storage; encoding them with
-//! systematic Reed-Solomon `k + m` (e.g., `2+1` across 3 nodes or `4+2` across
-//! 6 nodes) cuts storage overhead in half to `1.5x` while surviving up to `m`
-//! simultaneous node losses or silent on-disk shard bit-rot (detected via
-//! per-shard CRC32 before reconstruction).
-//!
-//! Mathematical guarantee:
-//! - Arithmetic operates in `GF(2^8)` with primitive polynomial `0x11d`
-//!   (`x^8 + x^4 + x^3 + x^2 + 1`).
-//! - The `(k + m) x k` generator matrix is `[I_k ; C_{m x k}]` where
-//!   `C[i][j] = inv((k + i) ^ j)` is a Cauchy matrix with pairwise-distinct
-//!   field elements `0 .. (k + m)`. Every `k x k` submatrix is mathematically
-//!   guaranteed non-singular for all `k >= 1`, `m >= 1`, `k + m <= 255`.
-
 use std::collections::BTreeMap;
 
-/// Binary magic header for an on-disk erasure shard file (`RDES` v1).
 const SHARD_FILE_MAGIC: [u8; 4] = *b"RDES";
 const SHARD_FILE_VERSION: u8 = 1;
-/// Hard safety cap on a single encoded shard file (256 MiB).
 const MAX_SHARD_FILE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Primitive polynomial for `GF(2^8)`: `x^8 + x^4 + x^3 + x^2 + 1`.
 const GF_POLY: u16 = 0x11d;
 
-/// Compile-time generated `GF(2^8)` exponential (`alpha^i`) and logarithm tables.
 struct GfTables {
     exp: [u8; 512],
     log: [u8; 256],
@@ -72,8 +50,6 @@ pub(crate) fn gf_inv(a: u8) -> u8 {
     GF.exp[255 - GF.log[a as usize] as usize]
 }
 
-/// Computes `dst[i] ^= gf_mul(coeff, src[i])` using a stack-resident 256-byte
-/// lookup table so inner loops stay L1-cache hot with zero unsafe code.
 #[inline]
 fn mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
     debug_assert_eq!(dst.len(), src.len());
@@ -96,9 +72,6 @@ fn mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
     }
 }
 
-/// Systematic Cauchy generator entry `G[row][col]` for `(k, m)`.
-/// - Rows `0..k`: identity `I_k`
-/// - Rows `k..k+m`: Cauchy parity `inv(row ^ col)`
 #[inline]
 fn generator_entry(k: usize, row: usize, col: usize) -> u8 {
     if row < k {
@@ -108,7 +81,6 @@ fn generator_entry(k: usize, row: usize, col: usize) -> u8 {
     }
 }
 
-/// Error returned by Reed-Solomon encoding, decoding, or shard framing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErasureError {
     InvalidParams {
@@ -160,8 +132,6 @@ impl std::fmt::Display for ErasureError {
 
 impl std::error::Error for ErasureError {}
 
-/// One systematic data (`shard_index < data_shards`) or parity
-/// (`shard_index >= data_shards`) shard with per-shard and whole-payload CRC32.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureShard {
     pub archive_id: String,
@@ -175,18 +145,14 @@ pub struct ErasureShard {
 }
 
 impl ErasureShard {
-    /// Returns `true` if this shard holds raw systematic data (`shard_index < data_shards`).
     pub fn is_data_shard(&self) -> bool {
         self.shard_index < self.data_shards
     }
 
-    /// Returns `true` if `self.bytes` matches `self.shard_crc32`.
     pub fn verify_shard_crc(&self) -> bool {
         crc32fast::hash(&self.bytes) == self.shard_crc32
     }
 
-    /// Serialize this shard into a self-describing `RDES` v1 binary envelope
-    /// suitable for atomic on-disk storage in a node's `archive_shards/` directory.
     pub fn encode_file(&self) -> Result<Vec<u8>, ErasureError> {
         let id_bytes = self.archive_id.as_bytes();
         if id_bytes.len() > u16::MAX as usize {
@@ -215,12 +181,6 @@ impl ErasureShard {
         Ok(out)
     }
 
-    /// Decode an `RDES` v1 binary envelope from disk.
-    ///
-    /// Note: this preserves `shard_crc32` without rejecting bit-rot here so
-    /// callers can inspect `verify_shard_crc()` or feed the shard directly into
-    /// [`decode_erasure_shards`], which automatically detects and heals
-    /// bit-rotted shards from surviving parity shards.
     pub fn decode_file(raw: &[u8]) -> Result<Self, ErasureError> {
         if raw.len() < 30 {
             return Err(ErasureError::MalformedShardFile(
@@ -287,8 +247,6 @@ impl ErasureShard {
     }
 }
 
-/// Output of [`decode_erasure_shards`], carrying the verified reconstructed
-/// payload plus observability counters proving parity healing occurred.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErasureDecodeOutcome {
     pub payload: Vec<u8>,
@@ -322,8 +280,6 @@ fn validate_params(data_shards: u8, parity_shards: u8) -> Result<(), ErasureErro
     Ok(())
 }
 
-/// Encode `payload` into `data_shards + parity_shards` systematic Reed-Solomon
-/// shards (`0..k` data shards + `k..k+m` Cauchy parity shards).
 pub fn encode_erasure_shards(
     archive_id: impl Into<String>,
     payload: &[u8],
@@ -387,7 +343,6 @@ pub fn encode_erasure_shards(
     Ok(out)
 }
 
-/// Invert a `k x k` matrix over `GF(2^8)` using Gauss-Jordan elimination.
 fn invert_gf_matrix(mut a: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, ErasureError> {
     let k = a.len();
     let mut inv = vec![vec![0u8; k]; k];
@@ -432,12 +387,6 @@ fn invert_gf_matrix(mut a: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, ErasureError> {
     Ok(inv)
 }
 
-/// Reconstruct the original payload from any `>= k` valid shards out of `k + m`.
-///
-/// Shards failing per-shard CRC32 verification or carrying inconsistent
-/// metadata are automatically rejected as corrupt and excluded before decoding,
-/// allowing surviving parity shards to heal silent on-disk bit-rot as well as
-/// dead/unreachable nodes.
 pub fn decode_erasure_shards(
     candidate_shards: &[ErasureShard],
     expected_data_shards: u8,
@@ -475,8 +424,6 @@ pub fn decode_erasure_shards(
             corrupt_rejected,
         });
     }
-
-    // Fast path: all `0..k` systematic data shards are intact (zero matrix math).
     if (0..k).all(|j| valid_by_idx.contains_key(&j)) {
         let mut payload = Vec::with_capacity(k * expected_shard_len);
         for j in 0..k {
@@ -497,10 +444,6 @@ pub fn decode_erasure_shards(
             corrupt_shards_rejected: corrupt_rejected,
         });
     }
-
-    // BTreeMap iteration is sorted by `shard_index`, so taking the first `k`
-    // valid entries automatically prefers intact data shards first and fills
-    // only the missing slots with surviving parity shards.
     let selected: Vec<(usize, &ErasureShard)> = valid_by_idx.into_iter().take(k).collect();
     let data_shards_used = selected.iter().filter(|(idx, _)| *idx < k).count();
     let parity_shards_used = k - data_shards_used;
@@ -583,7 +526,6 @@ mod tests {
             assert_eq!(gf_mul(0, a), 0);
             assert_eq!(gf_mul(a, 1), a);
         }
-        // Sample associativity and distributivity across field elements.
         for a in [2u8, 7, 19, 131, 255] {
             for b in [3u8, 41, 173, 254] {
                 for c in [5u8, 99, 200] {
@@ -604,17 +546,12 @@ mod tests {
         for (k, m) in [(2u8, 1u8), (4u8, 2u8), (6u8, 3u8)] {
             let shards = encode_erasure_shards(format!("arch-{k}-{m}"), &payload, k, m).unwrap();
             assert_eq!(shards.len(), usize::from(k + m));
-
-            // Verify storage amplification is ~1.5x (half of RF=3 3.0x).
             let total_shard_bytes: usize = shards.iter().map(|s| s.bytes.len()).sum();
             let ratio = total_shard_bytes as f64 / payload.len() as f64;
             assert!(
                 ratio <= 1.51,
                 "RS {k}+{m} overhead ratio {ratio:.3} should be ~1.5x (half of RF=3 3.0x)"
             );
-
-            // Exhaustively test EVERY possible subset of `k` surviving shards
-            // (all combinations of losing up to `m` data and/or parity nodes).
             let subsets = choose_indices(usize::from(k + m), usize::from(k));
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
@@ -634,8 +571,6 @@ mod tests {
     fn rs_detects_and_heals_corrupted_bitrot_shards() {
         let payload: Vec<u8> = (0..40_963usize).map(|i| (i * 17 % 251) as u8).collect();
         let payload_crc = crc32fast::hash(&payload);
-
-        // 2+1: corrupt 1 data shard in place (simulating silent on-disk bit-rot).
         let mut shards_2_1 = encode_erasure_shards("arch-bitrot-21", &payload, 2, 1).unwrap();
         shards_2_1[0].bytes[123] ^= 0x40;
         assert!(!shards_2_1[0].verify_shard_crc());
@@ -644,8 +579,6 @@ mod tests {
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 1);
         assert_eq!(decoded.parity_shards_used, 1);
-
-        // 4+2: corrupt 2 data shards simultaneously!
         let mut shards_4_2 = encode_erasure_shards("arch-bitrot-42", &payload, 4, 2).unwrap();
         shards_4_2[1].bytes[0] ^= 0xff;
         shards_4_2[3].bytes[500] ^= 0x01;
@@ -662,7 +595,6 @@ mod tests {
             let payload: Vec<u8> = (0..len).map(|i| ((i * 73 + 11) & 0xff) as u8).collect();
             let crc = crc32fast::hash(&payload);
             let shards = encode_erasure_shards("arch-sizes", &payload, 4, 2).unwrap();
-            // Drop data shards 0 and 2 so recovery requires both parity shards.
             let surviving = vec![
                 shards[1].clone(),
                 shards[3].clone(),
@@ -681,15 +613,11 @@ mod tests {
         let payload = b"sealed-hypertable-rdcc-chunk-payload-example-0123456789";
         let crc = crc32fast::hash(payload);
         let shards = encode_erasure_shards("arch-rt-001", payload, 2, 1).unwrap();
-
-        // Round-trip every shard through the RDES v1 binary file envelope.
         let reloaded: Vec<ErasureShard> = shards
             .iter()
             .map(|s| ErasureShard::decode_file(&s.encode_file().unwrap()).unwrap())
             .collect();
         assert_eq!(reloaded, shards);
-
-        // Losing 2 of 3 shards in 2+1 must fail cleanly with InsufficientShards.
         let err =
             decode_erasure_shards(&reloaded[2..], 2, 1, payload.len() as u64, crc).unwrap_err();
         assert_eq!(
@@ -700,8 +628,6 @@ mod tests {
                 corrupt_rejected: 0,
             }
         );
-
-        // 1 valid + 1 bit-rotted shard in 2+1 must also fail and report corrupt_rejected=1.
         let mut degraded = vec![reloaded[0].clone(), reloaded[2].clone()];
         degraded[0].bytes[0] ^= 0x80;
         let err = decode_erasure_shards(&degraded, 2, 1, payload.len() as u64, crc).unwrap_err();

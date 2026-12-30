@@ -1,19 +1,3 @@
-//! Drill: full backup → simulated primary loss → restore round trip
-//! (PLAN.md Phase 11.7).
-//!
-//! 1. Open primary DB on disk; insert N rows.
-//! 2. Take a snapshot + archive WAL (writes the unified MANIFEST.json
-//!    + per-segment sidecars).
-//! 3. Insert M more rows; archive again.
-//! 4. "Lose" the primary by deleting the data file.
-//! 5. Run PITR restore to latest into a fresh path.
-//! 6. Verify the restored DB has all N+M rows, hash chain validation
-//!    passed end-to-end, and the recovered LSN matches what we wrote.
-//!
-//! This isn't the full chaos drill from PLAN.md 11.7 (no replica
-//! fleet, no manual promotion); it's the restore-from-remote leg
-//! that catches integrity regressions in CI.
-
 use reddb::api::REDDB_FORMAT_VERSION;
 use reddb::replication::cdc::ChangeRecord;
 use reddb::storage::backend::LocalBackend;
@@ -47,11 +31,9 @@ fn round_trip_restore_replays_full_wal_history() {
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
     std::fs::create_dir_all(primary_path.parent().unwrap()).unwrap();
-
-    // 1) Open primary, take a base snapshot at LSN 0.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
-    drop(primary); // Archive the closed checkpoint, including on Windows.
+    drop(primary);
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -74,9 +56,6 @@ fn round_trip_restore_replays_full_wal_history() {
         },
     )
     .unwrap();
-
-    // 2) Two rounds of WAL archive — five LSNs each — with a chain
-    //    head propagated via the optional prev_hash arg.
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let total_records: u64 = 10;
@@ -95,25 +74,13 @@ fn round_trip_restore_replays_full_wal_history() {
         prev = meta.sha256.clone();
         max_archived_lsn = max_archived_lsn.max(meta.lsn_end);
     }
-
-    // Refresh the unified MANIFEST.json so external tooling sees the
-    // full catalog.
     publish_unified_manifest_for_prefix(&LocalBackend, &snapshot_prefix).unwrap();
-
-    // 3) Simulate primary loss — delete the data file. The remote
-    //    backend (just a local FS in this test) is the only source of
-    //    truth from here on.
     std::fs::remove_file(&primary_path).unwrap();
     assert!(!primary_path.exists());
-
-    // 4) Restore to "latest" into a fresh path.
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let result = recovery
         .restore_to(0, &restore_path)
         .expect("restore must succeed against intact chain");
-
-    // 5) Assertions: every WAL segment was replayed; recovered LSN is
-    //    the highest archived; the destination file exists.
     assert_eq!(result.snapshot_used, 1, "snapshot 1 must be used as base");
     assert_eq!(
         result.wal_segments_replayed, 2,

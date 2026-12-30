@@ -1,27 +1,3 @@
-//! Per-caller QPS quotas via token bucket (PLAN.md Phase 4.4).
-//!
-//! Operator-visible knobs:
-//!   * `RED_MAX_QPS_PER_CALLER` — sustained tokens-per-second
-//!     refilled into each principal's bucket. `0` / unset disables
-//!     the quota entirely (back-compat).
-//!   * `RED_QPS_BURST` — bucket capacity. Defaults to
-//!     `RED_MAX_QPS_PER_CALLER` so a steady-state caller never
-//!     trips the gate; spikes drain the burst then get throttled.
-//!
-//! ## Principal resolution
-//!
-//! Every way in counts its requests, with a label per caller:
-//!   * HTTP and gRPC with a token → `bearer:<sha256-prefix>` (don't log
-//!     the raw token).
-//!   * PostgreSQL and RedWire with a login → `user:<sha256-prefix>` of the
-//!     user, because the metrics show the label. All connections of a user
-//!     count together.
-//!   * Anonymous → `anon`.
-//!
-//! Each unique principal gets its own bucket. A bucket that is full again
-//! and unused for `EVICT_AFTER` is removed, and there are never more than
-//! `MAX_BUCKETS`: a new principal then replaces those that were quiet longest.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,44 +7,30 @@ const MAX_BUCKETS: usize = 10_000;
 
 #[derive(Debug)]
 struct Bucket {
-    /// Current token count, may go fractional during refill.
     tokens: f64,
-    /// Last refill timestamp.
     last_refill: Instant,
-    /// Total denials this bucket has issued — surfaced via
-    /// `reddb_quota_rejected_total{principal}`.
     rejected: u64,
 }
 
 #[derive(Debug)]
 pub struct QuotaBucket {
-    /// Tokens refilled per second. `0.0` disables the quota
-    /// (every consume returns `Granted`).
     rate_per_sec: f64,
-    /// Bucket capacity (max burst).
     burst: f64,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaOutcome {
-    /// Token consumed; caller may proceed.
     Granted,
-    /// Bucket empty. Caller should return 429 with `Retry-After`
-    /// roughly equal to `1 / rate_per_sec` seconds.
     Throttled,
-    /// Quota disabled entirely (operator didn't set
-    /// `RED_MAX_QPS_PER_CALLER`).
     NotConfigured,
 }
 
-/// The label of a caller with this token.
 pub(crate) fn token_caller(token: &str) -> String {
     let digest = crate::crypto::sha256(token.as_bytes());
     format!("bearer:{}", crate::utils::to_hex_prefix(&digest, 8))
 }
 
-/// The label of a user who logged in on a connection.
 pub(crate) fn user_caller(tenant: Option<&str>, username: &str) -> String {
     let user = crate::auth::UserId::from_parts(tenant, username).to_string();
     let digest = crate::crypto::sha256(user.as_bytes());
@@ -77,8 +39,6 @@ pub(crate) fn user_caller(tenant: Option<&str>, username: &str) -> String {
 
 pub(crate) const ANONYMOUS_CALLER: &str = "anon";
 
-/// Whether `sql` only ends a transaction. It never waits for the quota: the
-/// transaction would keep its locks.
 pub(crate) fn ends_transaction(sql: &str) -> bool {
     let sql = sql.trim_matches(|c: char| c.is_whitespace() || c == ';' || c == '\0');
     let mut words = sql.split_ascii_whitespace();
@@ -93,7 +53,6 @@ pub(crate) fn ends_transaction(sql: &str) -> bool {
 }
 
 impl QuotaBucket {
-    /// `Err` with a message for the client when `caller` has to wait.
     pub(crate) fn admit(&self, caller: &str) -> Result<(), String> {
         match self.consume(caller) {
             QuotaOutcome::Throttled => Err(format!(
@@ -132,8 +91,6 @@ impl QuotaBucket {
         self.rate_per_sec > 0.0
     }
 
-    /// Try to consume one token for `principal`. Returns the
-    /// outcome; the caller maps it to HTTP 429 / wire backoff.
     pub fn consume(&self, principal: &str) -> QuotaOutcome {
         if !self.is_configured() {
             return QuotaOutcome::NotConfigured;
@@ -141,7 +98,6 @@ impl QuotaBucket {
         let now = Instant::now();
         let mut buckets = self.buckets.lock().expect("quota bucket mutex");
         if buckets.len() >= MAX_BUCKETS && !buckets.contains_key(principal) {
-            // A tenth at once, so that this does not run for every request.
             let mut used: Vec<_> = buckets.values().map(|b| b.last_refill).collect();
             let (_, oldest, _) = used.select_nth_unstable(MAX_BUCKETS / 10);
             let oldest = *oldest;
@@ -167,7 +123,6 @@ impl QuotaBucket {
         }
     }
 
-    /// `(principal, rejected_total)` snapshot for /metrics.
     pub fn rejection_snapshot(&self) -> Vec<(String, u64)> {
         let buckets = self.buckets.lock().expect("quota bucket mutex");
         let mut v: Vec<(String, u64)> = buckets
@@ -178,9 +133,6 @@ impl QuotaBucket {
         v
     }
 
-    /// Drop bucket entries that have been at capacity for at least
-    /// `EVICT_AFTER`. Called opportunistically by the metrics
-    /// handler to bound the map size on long-lived processes.
     pub fn evict_idle(&self) {
         self.evict_idle_at(Instant::now());
     }
@@ -193,8 +145,6 @@ impl QuotaBucket {
         });
     }
 
-    /// Recommended `Retry-After` value (whole seconds) for a 429
-    /// response. Caller can use this in the header.
     pub fn retry_after_secs(&self) -> u64 {
         if self.rate_per_sec <= 0.0 {
             return 1;
@@ -221,7 +171,6 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(q.consume("bob"), QuotaOutcome::Granted);
         }
-        // 6th call: burst exhausted, no time has passed for refill.
         assert_eq!(q.consume("bob"), QuotaOutcome::Throttled);
     }
 
@@ -231,7 +180,6 @@ mod tests {
         assert_eq!(q.consume("c"), QuotaOutcome::Granted);
         assert_eq!(q.consume("c"), QuotaOutcome::Throttled);
         std::thread::sleep(Duration::from_millis(20));
-        // 100 tokens/sec * 0.020s = 2 tokens; bucket caps at burst=1.
         assert_eq!(q.consume("c"), QuotaOutcome::Granted);
     }
 
@@ -240,7 +188,6 @@ mod tests {
         let q = QuotaBucket::new(10.0, 1.0);
         assert_eq!(q.consume("alice"), QuotaOutcome::Granted);
         assert_eq!(q.consume("alice"), QuotaOutcome::Throttled);
-        // bob has his own bucket; alice's exhaustion doesn't affect him.
         assert_eq!(q.consume("bob"), QuotaOutcome::Granted);
     }
 
@@ -277,7 +224,6 @@ mod tests {
         for number in 0..3 * MAX_BUCKETS {
             q.consume(&format!("caller {number}"));
             if number % 100 == 0 {
-                // Someone who keeps coming stays, and stays limited.
                 assert_eq!(q.consume("first"), QuotaOutcome::Throttled);
             }
         }
@@ -323,6 +269,6 @@ mod tests {
     fn retry_after_inverse_of_rate() {
         assert_eq!(QuotaBucket::new(1.0, 1.0).retry_after_secs(), 1);
         assert_eq!(QuotaBucket::new(0.5, 1.0).retry_after_secs(), 2);
-        assert_eq!(QuotaBucket::new(100.0, 100.0).retry_after_secs(), 1); // ceil(0.01) = 1
+        assert_eq!(QuotaBucket::new(100.0, 100.0).retry_after_secs(), 1);
     }
 }

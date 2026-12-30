@@ -1,13 +1,6 @@
-//! Generation-bound secondary trees, built inside the existing checkpoint epoch.
-//!
-//! Resource sketch: conversion reads N source rows once per collection, writes
-//! O(N * indexes) compact postings, and holds one decoded row plus one 1 KiB key.
-//! Reopen loads only root handles (O(indexes)); queries use the shared page cache.
-//! No network I/O or per-index resident posting map is introduced here.
 use super::*;
 use reddb_file::native_resume::SecondaryIndexResume;
 
-/// Leave eight bytes for the physical entity identity in each B-tree key.
 pub use reddb_engine::storage::secondary_index_read::SECONDARY_KEY_BYTES_MAX;
 pub type SecondaryIndexRead =
     reddb_engine::storage::secondary_index_read::SecondaryIndexRead<Pager>;
@@ -17,11 +10,6 @@ pub(crate) const RUNTIME_SECONDARY_INDEX_CODEC_VERSION: u32 = 3;
 #[repr(align(128))]
 struct PaddedSecondaryEpoch(std::sync::atomic::AtomicU64);
 
-/// Monotonic epoch incremented whenever any published secondary index tree or
-/// specification is registered, published, rebuilt, or unregistered (`B-105`).
-/// Allows per-index reader-sharded weak caches to invalidate immediately on
-/// `DROP INDEX`, `REBUILD`, or same-generation publication without touching
-/// `btree_indices` or `key_indices` on hot point reads.
 static SECONDARY_INDEX_MUTATION_EPOCH: PaddedSecondaryEpoch =
     PaddedSecondaryEpoch(std::sync::atomic::AtomicU64::new(1));
 
@@ -118,10 +106,6 @@ pub struct SecondaryIndexIdentity {
     pub definition: [u8; 32],
 }
 
-/// The projector is immutable, deterministic and must not re-enter storage.
-/// It writes a canonical key into the supplied bounded scratch buffer. The
-/// store appends the physical identity. Current secondary indexes omit retired
-/// MVCC versions; historical reads use the query layer's authoritative fallback.
 pub trait SecondaryIndexProjector: Send + Sync {
     fn project(
         &self,
@@ -133,16 +117,9 @@ pub trait SecondaryIndexProjector: Send + Sync {
 #[derive(Clone)]
 pub(super) struct SecondaryIndexSpec {
     pub(super) identity: SecondaryIndexIdentity,
-    /// Identities under which the same index was published before columns
-    /// were appended to the collection's schema. Every row has the same key
-    /// under them as under `identity`, so such a tree answers reads until the
-    /// next checkpoint publishes this index under `identity`.
     pub(super) predecessors: Vec<SecondaryIndexIdentity>,
     pub(super) projector: Arc<dyn SecondaryIndexProjector>,
     pub(super) deferred: bool,
-    /// Reads answer without it, by walking the collection. Its tree is built
-    /// by whichever checkpoint comes next, never by one taken for its sake
-    /// while the store is being opened.
     pub(super) optional: bool,
 }
 
@@ -170,14 +147,6 @@ impl PublishedKeyIndex {
     }
 }
 
-/// Compare a `Weak<T>` against a live `&Arc<T>` by allocation pointer without
-/// bouncing `Arc`'s weak refcount (`Arc::downgrade` would perform two atomic
-/// RMWs per published point read).
-///
-/// Soundness: while `weak` is live (even after its strong count reaches 0),
-/// it keeps the `ArcInner<T>` allocation alive so no newly allocated `Arc<T>`
-/// can share the same address; and `Weak::new()`'s dangling sentinel never
-/// equals a live heap `Arc::as_ptr(arc)`.
 #[inline]
 fn weak_matches_arc<T>(weak: &std::sync::Weak<T>, arc: &Arc<T>) -> bool {
     std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc))
@@ -216,9 +185,6 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
     }
 
-    /// Check a registered index against its immutable checkpoint source. This
-    /// is an operator pass: O(rows * log(postings)), one bounded row at a time.
-    /// Source read failures propagate; only derived-tree failures are findings.
     pub(crate) fn verify_persisted_secondary_index(
         &self,
         collection: &str,
@@ -288,9 +254,6 @@ impl UnifiedStore {
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
 
-    /// Register a projection for subsequent checkpoints. The definition must
-    /// include method, ordered columns, uniqueness and any collation options.
-    /// A changed fingerprint is never allowed to reuse the previous tree.
     pub fn register_secondary_index(
         &self,
         collection: &str,
@@ -301,10 +264,6 @@ impl UnifiedStore {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
 
-    /// As [`Self::register_secondary_index`], for an index whose identity
-    /// moved because columns were appended to the collection's schema: a
-    /// tree published under one of `predecessors` holds the same key for
-    /// every row.
     pub(super) fn register_secondary_index_after(
         &self,
         collection: &str,
@@ -316,8 +275,6 @@ impl UnifiedStore {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
     }
 
-    /// Register an index that statements can do without: one a user declared.
-    /// A missing tree for it does not hold up opening the store.
     pub fn register_optional_secondary_index(
         &self,
         collection: &str,
@@ -328,12 +285,6 @@ impl UnifiedStore {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, true)
     }
 
-    /// As [`Self::register_optional_secondary_index`], for an index whose
-    /// identity moved because columns were appended to the collection's
-    /// schema. A tree published under one of `predecessors` holds the same
-    /// key for every row and keeps answering reads; without this, declaring a
-    /// column leaves every index of the collection unread after the next
-    /// restart until a checkpoint completes.
     pub fn register_optional_secondary_index_after(
         &self,
         collection: &str,
@@ -392,14 +343,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Opening the store waits for this only on behalf of projections the
-    /// runtime cannot read without. A checkpoint here covers everything the
-    /// WAL replayed, which on a large store is many minutes during which the
-    /// server answers nothing, not even its health probes; an index a user
-    /// declared is not worth that, and the next checkpoint builds it anyway.
-    ///
-    /// Preparation is a full ownership/checkpoint epoch, not merely a catalog
-    /// flush. Reopened compatible roots need no source scan or publication.
     pub(crate) fn checkpoint_missing_secondary_indices(&self) -> Result<(), StoreError> {
         let missing = {
             let _publication = self.vault_publication_lock.lock();
@@ -420,11 +363,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// A replay that does not fit in memory saves in the middle, before any
-    /// index is registered, and leaves the tables it saved without published
-    /// indexes. Until the next checkpoint every key of an INSERT would be
-    /// looked up by reading its whole table, and that INSERT can be what the
-    /// checkpoint waits for. So build them before the first statement.
     pub(crate) fn publish_secondary_indices_missed_by_replay(&self) {
         if self.replay_checkpoint_flushes() == 0 {
             return;
@@ -432,20 +370,11 @@ impl UnifiedStore {
         let collections: Vec<String> = self.secondary_index_specs.read().keys().cloned().collect();
         for collection in collections {
             if let Err(error) = self.publish_collection_secondary_indices(&collection) {
-                // The next checkpoint builds them; reads scan until then.
                 tracing::warn!(%collection, %error, "indexes were not built after the replay");
             }
         }
     }
 
-    /// Build and publish any missing non-deferred secondary index trees
-    /// (including user-declared optional HASH/BTREE indexes) over a single
-    /// collection's existing immutable checkpoint base (`B-41`).
-    ///
-    /// Returns immediately with zero I/O when the store is read-only, has no
-    /// disk residency limit, the collection has no published disk base
-    /// (`root_page_id == 0`), or every non-deferred secondary index already has
-    /// a compatible published tree for the current data generation.
     pub(crate) fn publish_collection_secondary_indices(
         &self,
         collection: &str,
@@ -542,11 +471,6 @@ impl UnifiedStore {
         })
     }
 
-    /// Pin an immutable index only if both the data generation and definition
-    /// still match, or the tree was published under a definition this one
-    /// declares as a predecessor. A miss requires rebuilding or a correct scan
-    /// fallback.
-    /// This is a physical base index: callers must merge the live WAL overlay.
     pub fn secondary_index(
         &self,
         collection: &str,
@@ -567,8 +491,6 @@ impl UnifiedStore {
             let mismatch = (index.identity != *identity).then(|| index.identity.clone());
             (mismatch, Arc::clone(&index.tree), Arc::clone(data))
         };
-        // The publication lock keeps the registration and the published
-        // generation consistent.
         let readable = match mismatch_published {
             None => true,
             Some(published) => self.reads_earlier(collection, name, identity, &published),
@@ -576,7 +498,6 @@ impl UnifiedStore {
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
-    /// What the tree on disk was published as.
     pub(crate) fn published_secondary_identity(
         &self,
         collection: &str,
@@ -595,10 +516,6 @@ impl UnifiedStore {
         Some(index.tree.root_page_id())
     }
 
-    /// The tree published as `from` turned out to be what `to` stands for. It
-    /// stays, and later checkpoints write it with `projector`. No checkpoint
-    /// may be copying trees meanwhile. Nothing happens unless the index is
-    /// registered and published as `from` and `holds` still says so.
     pub(crate) fn relabel_secondary_index(
         &self,
         collection: &str,
@@ -641,18 +558,11 @@ impl UnifiedStore {
         true
     }
 
-    /// Postings of a collection without rows on disk: none.
     pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
         let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
         Some(SecondaryIndexRead::new(tree))
     }
 
-    /// [`Self::secondary_index`] without the publication lock, for a reader that
-    /// must not wait for a checkpoint. The data tree and the key generation are
-    /// read under their own locks; a checkpoint between the two reads makes
-    /// them disagree and the answer is `None`, as it is for a generation that
-    /// this index cannot read: the caller then takes the fenced path. The returned
-    /// handle pins both trees, so their pages outlive a retirement.
     pub(crate) fn secondary_index_unfenced(
         &self,
         collection: &str,
@@ -672,16 +582,11 @@ impl UnifiedStore {
             let other = (index.identity != *identity).then(|| index.identity.clone());
             (other, Arc::clone(&index.tree), Arc::clone(data))
         };
-        // A table that had no rows yet when its index was made: the first row
-        // gives the index a later definition with the same keys.
         let readable = other_identity
             .is_none_or(|published| self.reads_earlier(collection, name, identity, &published));
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
-    /// Whether the index `name` with `identity` can read a tree that was
-    /// published as `published`. Takes the lock of the definitions alone, so it
-    /// adds no order between that lock and those of the published trees.
     fn reads_earlier(
         &self,
         collection: &str,
@@ -696,11 +601,6 @@ impl UnifiedStore {
             .is_some_and(|spec| spec.identity == *identity && spec.predecessors.contains(published))
     }
 
-    /// Resolve a live pinned secondary `Arc<BTree>` alongside weak `(tree, data)`
-    /// handles without holding the publication lock (`B-105`).
-    ///
-    /// Callers cache only the `Weak<BTree>` pair so `Arc::strong_count` on
-    /// retired trees returns to `1` immediately when no lookup is active.
     pub(crate) fn resolve_secondary_index_unfenced_handles(
         &self,
         collection: &str,
@@ -726,8 +626,6 @@ impl UnifiedStore {
         ))
     }
 
-    /// The next checkpoint publishes the removal. Already-pinned readers keep
-    /// their old immutable tree until the normal retirement protocol releases it.
     pub fn unregister_secondary_index(&self, collection: &str, name: &str) {
         let collection = Self::canonical_collection(collection);
         let _publication = self.vault_publication_lock.lock();
@@ -774,11 +672,6 @@ impl UnifiedStore {
             {
                 continue;
             }
-            // The background worker builds a deferred projection over the
-            // generation it was declared on. A republished collection is a new
-            // generation: that build has just lost its source, and leaving the
-            // projection out would republish the collection at every
-            // checkpoint that comes before a new build ends.
             if spec.deferred && same_generation.is_some() {
                 continue;
             }
@@ -859,21 +752,8 @@ impl UnifiedStore {
     }
 }
 
-/// Postings buffered for every index a checkpoint rebuilds, in total.
 pub(super) const POSTING_RUNS_BYTES_MAX: usize = 64 * 1024 * 1024;
 
-/// Postings of one derived tree, collected in row order and loaded in key order.
-///
-/// A tree filled one posting at a time pays a root-to-leaf walk and a leaf
-/// rewrite per posting, each page proven on the way: about a millisecond per
-/// posting, which made the rebuild the cost of the checkpoint. Sorted, the
-/// same postings fill each leaf once.
-///
-/// A rebuild larger than one run sorts each run into a tree of its own and
-/// merges them at the end. It used to go back to one posting at a time for
-/// everything after the first run: past about 120,000 rows on a 256 MiB
-/// store, where copying a 172,800-row table rebuilt its indexes for 14
-/// seconds with every writer waiting.
 #[derive(Default)]
 pub(super) struct PostingRun {
     bytes: Vec<u8>,
@@ -892,7 +772,6 @@ impl PostingRun {
         self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
     }
 
-    /// Set the postings collected so far aside, sorted, in a tree of their own.
     pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
         if self.spans.is_empty() {
             return Ok(());
@@ -905,7 +784,6 @@ impl PostingRun {
         Ok(())
     }
 
-    /// Load every posting pushed into `tree`, which must be empty.
     pub(super) fn finish(
         mut self,
         store: &UnifiedStore,
@@ -945,7 +823,6 @@ impl PostingRun {
         Ok(())
     }
 
-    /// Give back the trees of a rebuild that is not going to be loaded.
     pub(super) fn discard(self, store: &UnifiedStore) {
         for spilled in self.spilled {
             store.retire_btree(spilled);
@@ -975,7 +852,6 @@ impl PostingRun {
     }
 }
 
-/// Postings handed to a tree in one sorted call.
 const POSTING_BATCH: usize = 4096;
 
 #[cfg(test)]

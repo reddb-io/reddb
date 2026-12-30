@@ -1,5 +1,3 @@
-//! Parser for TREE commands and CREATE/DROP TREE.
-
 use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
@@ -118,8 +116,6 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_tree_target(&mut self) -> Result<(String, String), ParseError> {
-        // As in KV key selectors, the next dot separates the collection from
-        // the tree name. Quote a dotted collection as a whole.
         let collection = self.collection_name_segment(false)?;
         self.expect(Token::Dot)?;
         let tree_name = self.expect_ident()?;
@@ -198,14 +194,7 @@ impl<'a> Parser<'a> {
             Token::String(value) => {
                 self.advance()?;
                 parse_tree_entity_id_text(&value).ok_or_else(|| {
-                    ParseError::new(
-                        // F-05: `value` is caller-controlled string-literal
-                        // bytes. Render via `{:?}` so embedded CR/LF/NUL/
-                        // quotes are escaped before the message reaches the
-                        // downstream JSON / audit / log / gRPC sinks.
-                        format!("invalid tree entity id {value:?}"),
-                        self.position(),
-                    )
+                    ParseError::new(format!("invalid tree entity id {value:?}"), self.position())
                 })
             }
             other => Err(ParseError::expected(
@@ -258,9 +247,6 @@ impl<'a> Parser<'a> {
         };
         let decoded = reddb_types::json::from_slice::<JsonValue>(&bytes).map_err(|err| {
             ParseError::new(
-                // F-05: serde's parse error string can echo a user fragment.
-                // Render via `{:?}` so embedded control bytes / quotes are
-                // escaped before the message reaches downstream sinks.
                 format!("failed to decode object literal: {:?}", err.to_string()),
                 self.position(),
             )
@@ -301,8 +287,6 @@ fn tree_json_value_to_storage_value(value: &JsonValue) -> Result<Value, ParseErr
         JsonValue::Array(_) | JsonValue::Object(_) => {
             Value::Json(reddb_types::json::to_vec(value).map_err(|err| {
                 ParseError::new(
-                    // F-05: defensively escape encoder error in case it
-                    // echoes a user fragment.
                     format!("failed to encode nested JSON value: {:?}", err.to_string()),
                     crate::lexer::Position::default(),
                 )

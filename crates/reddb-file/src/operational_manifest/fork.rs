@@ -1,14 +1,3 @@
-//! Store-fork lifecycle for the operational manifest (ADR 0070).
-//!
-//! Fork create/drop/detach/promote, copy-on-write hydration, and the fork
-//! listing live here. These are the *store fork* surface — storage mechanics for
-//! experiment-and-discard workflows — deliberately distinct from the VCS data
-//! model's `branch`/`CHECKPOINT` vocabulary (#1567).
-//!
-//! The methods are inherent-impl blocks on [`OperationalManifest`], split out
-//! from the parent module so each file-contract file stays under the layout
-//! authority's per-file line budget. Behavior is identical to the pre-split code.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,21 +8,13 @@ use super::{
 };
 use crate::Vfs;
 
-/// Where a store fork came from: the parent store's identity and the durable LSN
-/// the fork is pinned at. Recorded in the fork's own operational manifest so a
-/// listing can report each fork's parent and fork LSN without opening the parent.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ForkOrigin {
-    /// The fork's own name (as given to `FORK STORE AS <name>`).
     pub name: String,
-    /// Identity of the parent store this fork was taken from.
     pub parent_store: String,
-    /// The durable LSN the fork is pinned at (the parent's current durable LSN
-    /// at fork-create time).
     pub fork_lsn: u64,
 }
 
-/// A single row of the fork listing (`SHOW FORKS`): the fork name plus origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkInfo {
     pub name: String,
@@ -92,8 +73,6 @@ impl Default for ForkHydrationProgress {
 }
 
 impl<V: Vfs> OperationalManifest<V> {
-    /// A fork's own operational manifest, rooted under this store's `forks/` dir.
-    /// The fork is a full operational store root in its own right.
     pub fn fork_handle(&self, name: &str) -> Self {
         Self {
             root: self.forks_dir().join(sanitize_component(name)),
@@ -102,14 +81,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
     }
 
-    /// Create a store fork pinned at `fork_lsn` (ADR 0070). O(metadata): every
-    /// active parent collection is referenced by absolute source path — no data
-    /// file is copied at create time. The fork gets its own operational manifest
-    /// carrying [`ForkOrigin`]; mutable collection files hydrate lazily on first
-    /// write (see [`hydrate_collection`](Self::hydrate_collection)).
-    ///
-    /// This is the *store fork* surface, distinct from the VCS `CHECKPOINT`/branch
-    /// model (#1567): forks live on the storage/deploy axis.
     pub fn create_fork(&self, name: &str, fork_lsn: u64) -> io::Result<()> {
         let parent = self
             .load_current()?
@@ -154,10 +125,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.vfs.sync_dir(&self.forks_dir())
     }
 
-    /// Hydrate a fork collection's private copy (copy-on-write): called on the
-    /// *fork* handle before the fork first writes a shared collection. Copies the
-    /// referenced parent bytes into the fork's own `collections/` dir and drops
-    /// the shared reference. Idempotent and a no-op for owned collections.
     pub fn hydrate_collection(&self, name: &str) -> io::Result<()> {
         let mut manifest = match self.load_current()? {
             Some(manifest) => manifest,
@@ -177,10 +144,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(&manifest)
     }
 
-    /// Preserve fork isolation before the *parent* mutates a collection file in
-    /// place: any live fork still sharing that collection by reference gets its
-    /// as-of-fork snapshot materialized first (copy-on-write on the parent side).
-    /// Call on the parent handle immediately before an in-place collection write.
     pub fn materialize_forks_before_write(&self, collection: &str) -> io::Result<()> {
         let parent = match self.load_current()? {
             Some(manifest) => manifest,
@@ -211,7 +174,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(())
     }
 
-    /// List every store fork of this store: name, parent identity, and fork LSN.
     pub fn list_forks(&self) -> io::Result<Vec<ForkInfo>> {
         let mut out = Vec::new();
         let entries = match self.vfs.read_dir(&self.forks_dir()) {
@@ -249,10 +211,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(out)
     }
 
-    /// Drop a store fork: remove its manifest and garbage-collect its private
-    /// (hydrated) files. Shared-by-reference entries are only path strings, so
-    /// the parent store's data is never touched. Idempotent. Returns whether a
-    /// fork was actually removed.
     pub fn drop_fork(&self, name: &str) -> io::Result<bool> {
         let fork = self.fork_handle(name);
         if !self.vfs.exists(&fork.root) {
@@ -268,17 +226,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(true)
     }
 
-    /// Detach a store fork into an independent operational store root. All
-    /// shared-by-reference collections are hydrated before the fork is moved out
-    /// from under the parent store; the final manifest then drops its
-    /// [`ForkOrigin`], so parent retention and WAL pruning no longer see it as a
-    /// live fork.
-    ///
-    /// The operation is restartable across the two durable phases:
-    /// - if hydration finished but the fork is still nested, rerun hydrates as a
-    ///   no-op and moves it;
-    /// - if the move finished but origin clearing did not, rerun finishes the
-    ///   detached manifest in place.
     pub fn detach_fork(&self, name: &str) -> io::Result<Option<Self>> {
         let fork = self.fork_handle(name);
         let detached = self.detached_fork_handle(name);
@@ -312,12 +259,6 @@ impl<V: Vfs> OperationalManifest<V> {
         Ok(Some(detached))
     }
 
-    /// Promote a store fork to the primary operational root.
-    ///
-    /// The promoted fork is first hydrated through the same materialization path
-    /// used by restore/fork detach. The superseded primary is then moved to a
-    /// deterministic retired root, so its disposition is explicit and cannot be
-    /// mistaken for the active store.
     pub fn promote_fork(&self, name: &str) -> io::Result<Option<PromoteForkOutcome<V>>> {
         let fork = self.fork_handle(name);
         if !self.vfs.exists(&fork.root) {
@@ -376,7 +317,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }))
     }
 
-    /// Read this manifest's fork origin, if it is a fork.
     pub fn fork_origin(&self) -> io::Result<Option<ForkOrigin>> {
         Ok(self
             .load_current()?

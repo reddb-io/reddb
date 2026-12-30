@@ -1,15 +1,3 @@
-//! Context Fusion and Re-ranking
-//!
-//! Advanced algorithms for combining and ranking results from multiple
-//! retrieval sources (vectors, graphs, tables) to produce optimal RAG context.
-//!
-//! # Algorithms
-//!
-//! - **Reciprocal Rank Fusion (RRF)**: Combines rankings from multiple sources
-//! - **Graph-Aware Re-ranking**: Boosts entities connected to high-scoring ones
-//! - **Deduplication**: Removes semantically similar chunks
-//! - **Diversification**: Ensures variety in entity types and sources
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -17,26 +5,16 @@ use super::context::{ChunkSource, ContextChunk, RetrievalContext};
 use super::EntityType;
 use crate::storage::{EntityId, RefType, Store};
 
-/// Configuration for context fusion
 #[derive(Debug, Clone)]
 pub struct FusionConfig {
-    /// RRF constant k (typically 60)
     pub rrf_k: f32,
-    /// Weight for vector similarity scores
     pub vector_weight: f32,
-    /// Weight for graph-based scores
     pub graph_weight: f32,
-    /// Weight for table/structured matches
     pub table_weight: f32,
-    /// Cross-reference boost factor
     pub cross_ref_boost: f32,
-    /// Minimum similarity for deduplication
     pub dedup_threshold: f32,
-    /// Enable diversification
     pub diversify: bool,
-    /// Maximum chunks per entity type
     pub max_per_type: usize,
-    /// Enable graph-aware re-ranking
     pub graph_rerank: bool,
 }
 
@@ -56,16 +34,12 @@ impl Default for FusionConfig {
     }
 }
 
-/// Context fusion engine
 pub struct ContextFusion {
-    /// Fusion configuration
     config: FusionConfig,
-    /// Optional store for cross-reference lookup
     store: Option<Arc<Store>>,
 }
 
 impl ContextFusion {
-    /// Create a new fusion engine with default config
     pub fn new() -> Self {
         Self {
             config: FusionConfig::default(),
@@ -73,7 +47,6 @@ impl ContextFusion {
         }
     }
 
-    /// Create with custom config
     pub fn with_config(config: FusionConfig) -> Self {
         Self {
             config,
@@ -81,42 +54,27 @@ impl ContextFusion {
         }
     }
 
-    /// Attach store for graph-aware operations
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
         self.store = Some(store);
         self
     }
 
-    /// Apply full fusion pipeline to a context
     pub fn fuse(&self, context: &mut RetrievalContext) {
-        // 1. Normalize scores per source
         self.normalize_scores(context);
-
-        // 2. Apply RRF if multiple sources
         if context.sources_used.len() > 1 {
             self.apply_rrf(context);
         }
-
-        // 3. Graph-aware re-ranking
         if self.config.graph_rerank {
             self.graph_rerank(context);
         }
-
-        // 4. Deduplicate similar chunks
         self.deduplicate(context);
-
-        // 5. Diversify results
         if self.config.diversify {
             self.diversify(context);
         }
-
-        // 6. Final sort
         context.sort_by_relevance();
     }
 
-    /// Normalize scores within each source type to [0, 1]
     fn normalize_scores(&self, context: &mut RetrievalContext) {
-        // Group by source type
         let mut vector_chunks: Vec<usize> = Vec::new();
         let mut graph_chunks: Vec<usize> = Vec::new();
         let mut table_chunks: Vec<usize> = Vec::new();
@@ -130,14 +88,11 @@ impl ContextFusion {
                 _ => other_chunks.push(i),
             }
         }
-
-        // Normalize each group
         self.normalize_group(&mut context.chunks, &vector_chunks);
         self.normalize_group(&mut context.chunks, &graph_chunks);
         self.normalize_group(&mut context.chunks, &table_chunks);
     }
 
-    /// Normalize a group of chunks by index
     fn normalize_group(&self, chunks: &mut [ContextChunk], indices: &[usize]) {
         if indices.is_empty() {
             return;
@@ -160,14 +115,10 @@ impl ContextFusion {
         }
     }
 
-    /// Apply Reciprocal Rank Fusion across sources
     fn apply_rrf(&self, context: &mut RetrievalContext) {
-        // Build rankings per source
         let mut vector_rankings: HashMap<String, usize> = HashMap::new();
         let mut graph_rankings: HashMap<String, usize> = HashMap::new();
         let mut table_rankings: HashMap<String, usize> = HashMap::new();
-
-        // Sort by relevance within each source and assign ranks
         let mut by_source: HashMap<String, Vec<(usize, f32)>> = HashMap::new();
         for (i, chunk) in context.chunks.iter().enumerate() {
             let source_key = match &chunk.source {
@@ -181,8 +132,6 @@ impl ContextFusion {
                 .or_default()
                 .push((i, chunk.relevance));
         }
-
-        // Assign ranks
         for (source, mut items) in by_source {
             items.sort_by(|a, b| {
                 b.1.partial_cmp(&a.1)
@@ -200,8 +149,6 @@ impl ContextFusion {
                 }
             }
         }
-
-        // Calculate RRF scores
         let k = self.config.rrf_k;
         for (i, chunk) in context.chunks.iter_mut().enumerate() {
             let key = format!("chunk_{}", i);
@@ -217,20 +164,15 @@ impl ContextFusion {
             if let Some(&rank) = table_rankings.get(&key) {
                 rrf_score += self.config.table_weight * (1.0 / (k + rank as f32));
             }
-
-            // Blend RRF with original relevance
             chunk.relevance = 0.6 * chunk.relevance + 0.4 * rrf_score * 100.0;
         }
     }
 
-    /// Re-rank based on graph relationships
     fn graph_rerank(&self, context: &mut RetrievalContext) {
         let store = match &self.store {
             Some(s) => s,
             None => return,
         };
-
-        // Build entity ID to chunk index mapping
         let mut entity_chunks: HashMap<EntityId, Vec<usize>> = HashMap::new();
         for (i, chunk) in context.chunks.iter().enumerate() {
             if let Some(ref id_str) = chunk.entity_id {
@@ -239,17 +181,13 @@ impl ContextFusion {
                 }
             }
         }
-
-        // For each entity, boost chunks connected to it
         let mut boosts: HashMap<usize, f32> = HashMap::new();
 
         for (entity_id, chunk_indices) in &entity_chunks {
-            // Get cross-references from this entity
             let refs_from = store.get_refs_from(*entity_id);
 
             for (target_id, ref_type, _collection) in refs_from {
                 if let Some(target_chunks) = entity_chunks.get(&target_id) {
-                    // Calculate boost based on reference type and source relevance
                     let source_relevance: f32 = chunk_indices
                         .iter()
                         .map(|&i| context.chunks[i].relevance)
@@ -272,14 +210,11 @@ impl ContextFusion {
                 }
             }
         }
-
-        // Apply boosts
         for (idx, boost) in boosts {
             context.chunks[idx].relevance += boost;
         }
     }
 
-    /// Remove semantically similar chunks
     fn deduplicate(&self, context: &mut RetrievalContext) {
         if context.chunks.len() < 2 {
             return;
@@ -302,7 +237,6 @@ impl ContextFusion {
                     self.content_similarity(&context.chunks[i].content, &context.chunks[j].content);
 
                 if similarity > threshold {
-                    // Keep the one with higher relevance
                     if context.chunks[i].relevance >= context.chunks[j].relevance {
                         to_remove.insert(j);
                     } else {
@@ -312,9 +246,6 @@ impl ContextFusion {
                 }
             }
         }
-
-        // Drop the marked duplicates in a single O(n) retain, preserving the
-        // original relevance order of the survivors.
         let mut idx = 0;
         context.chunks.retain(|_| {
             let keep = !to_remove.contains(&idx);
@@ -323,7 +254,6 @@ impl ContextFusion {
         });
     }
 
-    /// Calculate content similarity using Jaccard on n-grams
     fn content_similarity(&self, a: &str, b: &str) -> f32 {
         if a.is_empty() || b.is_empty() {
             return 0.0;
@@ -346,7 +276,6 @@ impl ContextFusion {
         }
     }
 
-    /// Extract character n-grams from text
     fn extract_ngrams(&self, text: &str, n: usize) -> HashSet<String> {
         let text = text.to_lowercase();
         let chars: Vec<char> = text.chars().collect();
@@ -360,15 +289,10 @@ impl ContextFusion {
             .collect()
     }
 
-    /// Diversify results by entity type
     fn diversify(&self, context: &mut RetrievalContext) {
         let max_per_type = self.config.max_per_type;
-
-        // Count by entity type
         let mut type_counts: HashMap<EntityType, usize> = HashMap::new();
         let mut to_remove: HashSet<usize> = HashSet::new();
-
-        // Process in relevance order (already sorted)
         for (i, chunk) in context.chunks.iter().enumerate() {
             let entity_type = chunk.entity_type.unwrap_or(EntityType::Unknown);
             let count = type_counts.entry(entity_type).or_insert(0);
@@ -379,9 +303,6 @@ impl ContextFusion {
                 *count += 1;
             }
         }
-
-        // Drop the excess chunks in a single O(n) retain, preserving the
-        // original relevance order of the survivors.
         let mut idx = 0;
         context.chunks.retain(|_| {
             let keep = !to_remove.contains(&idx);
@@ -397,9 +318,7 @@ impl Default for ContextFusion {
     }
 }
 
-/// Result re-ranker for final scoring
 pub struct ResultReranker {
-    /// Weights for different scoring factors
     pub relevance_weight: f32,
     pub recency_weight: f32,
     pub connection_weight: f32,
@@ -427,28 +346,21 @@ impl Default for ResultReranker {
 }
 
 impl ResultReranker {
-    /// Rerank chunks with multiple factors
     pub fn rerank(&self, context: &mut RetrievalContext) {
         for chunk in &mut context.chunks {
             let mut final_score = self.relevance_weight * chunk.relevance;
-
-            // Type priority boost
             let type_boost = chunk
                 .entity_type
                 .and_then(|t| self.type_priority.get(&t))
                 .unwrap_or(&0.5);
             final_score += 0.1 * type_boost;
-
-            // Connection bonus (from graph depth)
             if let Some(depth) = chunk.graph_depth {
-                // Closer connections score higher
                 let connection_score = 1.0 / (1.0 + depth as f32);
                 final_score += self.connection_weight * connection_score;
             }
 
             chunk.relevance = final_score;
         }
-
         context.sort_by_relevance();
     }
 }

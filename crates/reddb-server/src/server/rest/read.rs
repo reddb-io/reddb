@@ -146,8 +146,6 @@ pub(super) fn target<'a>(catalog: &'a Catalog, rel: &Relation) -> Result<&'a Res
     Ok(dest)
 }
 
-// Resolve links as independent engine reads so bridge and destination policies
-// both apply. The local key can repeat across a page (e.g. several leads per form).
 fn embed(
     rt: &RedDBRuntime,
     catalog: &Catalog,

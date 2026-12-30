@@ -70,7 +70,6 @@ pub(crate) fn expressions(
             field(&order.field, query, columns)?;
         }
     }
-    // Source depth has already been checked iteratively before lowering/planning.
     while let Some(expression) = pending.pop() {
         match expression {
             Expr::Literal { .. } => {}

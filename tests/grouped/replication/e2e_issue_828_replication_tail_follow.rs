@@ -1,5 +1,5 @@
-//! Issue #828 — replica WAL tail-follow stream with await-data semantics.
-
+use crate::runtime_ext::bind_port;
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -20,12 +20,6 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 
 use support::prometheus::get;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 async fn wait_for_port(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -204,9 +198,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -260,9 +252,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         "await-data pull must wait for the next WAL record instead of returning an empty poll"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')")
-        .expect("insert first row");
+    primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("tail-follow pull returns after primary write")
@@ -294,9 +284,7 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         "acked streamed apply should drive replica lag to zero without waiting for a poll tick"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')")
-        .expect("insert second row");
+    primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')");
     let resumed = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
         .await
@@ -324,9 +312,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -378,9 +364,7 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         "binary await-data stream must wait for the next WAL record"
     );
 
-    primary
-        .execute_query("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')")
-        .expect("insert row");
+    primary.exec("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
         .expect("binary tail-follow returns after primary write")
@@ -397,10 +381,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
             .expect("replica applies binary record"),
         ApplyOutcome::Applied
     );
-
-    // Simulate a process/connection loss after apply but before relay/cursor/ACK.
-    // The primary slot has not advanced, so reconnecting must replay the same
-    // record and the stateful applier must reject it as a duplicate no-op.
     let retried = first_binary_chunk(
         &mut client,
         binary_pull_request("replica_binary", &replica_key.key, slot_lsn, false),

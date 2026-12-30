@@ -1,4 +1,3 @@
-// Run inside a dedicated client against a fresh RedDB or Redis instance.
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
@@ -69,7 +68,6 @@ function windowKey(token, timeMs) {
 async function load(store) {
   assert.ok(Number.isSafeInteger(tokens) && tokens > 0 && tokens <= ops)
   assert.ok(Number.isSafeInteger(ops) && ops >= workers)
-  // The replay control assigns identical arrival times within one logical minute.
   const replayStart = Math.floor(Date.now() / 60_000) * 60_000
   const counts = new Uint32Array(ops)
   const allowed = new Uint8Array(ops)
@@ -95,8 +93,6 @@ async function load(store) {
       const key = windowKey(token, requestTime)
       const n = phases ? await phases.measure(i, () => store.incr(lane, key, ttl))
         : await store.incr(lane, key, ttl)
-      // The diagnostic observer records HTTP 503 separately. Its write
-      // outcome is unknown and the client never retries the increment.
       if (phases && n === null) {
         latencyMs[i] = performance.now() - begin
         continue
@@ -136,14 +132,11 @@ async function load(store) {
         for (let i = 0; i < group.values.length; i++) assert.equal(group.values[i], i + 1)
         assert.equal(group.admitted, Math.min(limit, total))
       } else {
-        // A timed-out mutation might commit. Each gap must be explainable by
-        // an unconfirmed call and every confirmed count must be unique.
         assert.equal(new Set(group.values).size, group.values.length)
         assert.ok((group.values.at(-1) ?? 0) <= total)
         assert.ok(group.admitted <= Math.min(limit, total))
         assert.ok(group.admitted >= Math.min(limit, total) - group.errors)
       }
-      // Counters in older real windows may already have expired before readback.
       if (mode === 'replay' || Date.now() - group.lastStart < ttl - 2000) {
         const stored = await store.get(windowKey(token, minute * 60_000))
         if (!group.errors) assert.equal(stored, total)
@@ -170,7 +163,6 @@ async function load(store) {
 }
 
 async function checkClock(store) {
-  // Leave enough time to issue and verify 101 calls before the real minute changes.
   if (Date.now() % 60_000 > 45_000) await sleep(60_000 - Date.now() % 60_000 + 20)
   const first = windowKey('clock', Date.now())
   for (let i = 1; i <= 101; i++) {
@@ -183,7 +175,6 @@ async function checkClock(store) {
   assert.notEqual(second, first)
   assert.equal(await store.incr(0, second, ttl), 1)
   assert.equal(await store.get(first), 101)
-  // Observe expiry and the upsert from zero without waiting two extra minutes.
   const short = windowKey('expiry', Date.now())
   assert.equal(await store.incr(0, short, 1000), 1)
   const deadline = performance.now() + 10_000

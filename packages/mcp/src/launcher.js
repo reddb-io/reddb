@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-/**
- * @reddb-io/mcp — zero-install npx launcher for the RedDB MCP surface.
- *
- *   npx -y @reddb-io/mcp [args…]
- *
- * Resolves (or downloads) the matching `red` binary and execs `red mcp`
- * over stdio. No tool/knowledge logic lives here — the launcher only
- * fetches + spawns the native engine, so the MCP surface is always the
- * latest released engine's.
- */
 
 import { createRequire } from 'node:module'
 

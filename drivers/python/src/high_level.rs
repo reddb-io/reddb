@@ -1,8 +1,3 @@
-//! High-level Python API: `reddb.connect(uri) -> RedDb`.
-//!
-//! Mirrors the JS and Rust drivers. Same connection-string contract,
-//! same method names, same error semantics. See `PLAN_DRIVERS.md`.
-
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -161,17 +156,8 @@ fn remote_param(value: &Bound<'_, PyAny>) -> PyResult<RemoteValue> {
     })
 }
 
-/// SDK Helper Spec revision this driver satisfies (spec §14). Exposed both
-/// as the module attribute `reddb.helper_spec_version` and the property
-/// `RedDb.helper_spec_version` so cross-driver CI dashboards can assert it.
 pub const HELPER_SPEC_VERSION: &str = "1.0";
 
-// -----------------------------------------------------------------------
-// Error type
-// -----------------------------------------------------------------------
-
-/// Stable error class raised by the high-level driver. The `code`
-/// attribute matches the JSON-RPC error codes used by `red rpc --stdio`.
 #[pyclass(extends=pyo3::exceptions::PyException)]
 pub struct RedDbError {
     #[pyo3(get)]
@@ -204,10 +190,6 @@ fn err(code: &str, msg: impl Into<String>) -> PyErr {
     PyErr::new::<PyValueError, _>(format!("[{code}] {msg}"))
 }
 
-// -----------------------------------------------------------------------
-// Backend dispatch
-// -----------------------------------------------------------------------
-
 enum Backend {
     #[cfg(feature = "embedded")]
     Embedded(EmbeddedRuntime),
@@ -222,13 +204,6 @@ pub struct RedDb {
 
 #[pymethods]
 impl RedDb {
-    /// Run a SQL query and return a result dict:
-    /// `{"statement": str, "affected": int, "columns": [str], "rows": [dict]}`.
-    ///
-    /// Positional `$N` bind parameters can be passed either variadically
-    /// (`db.query("SELECT * FROM t WHERE id = $1", 42)`) or via the
-    /// `params=` keyword (`db.query("...", params=[42, "x"])`). When both
-    /// forms are supplied, the keyword form wins.
     #[pyo3(signature = (sql, *args, params=None))]
     fn query<'py>(
         &self,
@@ -280,8 +255,6 @@ impl RedDb {
             }
         }
     }
-
-    /// Explicit replica reads. Generic query/execute remains on the primary.
     #[pyo3(signature = (sql, consistency="strong", max_lag_ms=0, *, params=None))]
     fn query_with_options<'py>(
         &self,
@@ -328,9 +301,6 @@ impl RedDb {
             Backend::Embedded(_) => self.query(py, sql, &args, params),
         }
     }
-
-    /// Execute a single-key query using unified 1-hop owner / hot-mirror
-    /// replica routing on sharded clusters (`B-118c`).
     #[pyo3(signature = (collection, shard_key, sql, *args, params=None))]
     fn query_for_key<'py>(
         &self,
@@ -378,8 +348,6 @@ impl RedDb {
             Backend::Embedded(_) => self.query(py, sql, args, params),
         }
     }
-
-    /// Configured connection mode (`"read-only"` or `"read-write"`).
     #[getter]
     fn mode(&self) -> PyResult<&'static str> {
         self.ensure_open()?;
@@ -393,9 +361,6 @@ impl RedDb {
             Backend::Embedded(_) => ConnectionMode::ReadWrite.as_str(),
         })
     }
-
-    /// Effective routing mode after initial topology probing
-    /// (`"direct"`, `"single-endpoint"`, or `None` for embedded).
     #[getter]
     fn routing(&self) -> PyResult<Option<&'static str>> {
         self.ensure_open()?;
@@ -409,8 +374,6 @@ impl RedDb {
             Backend::Embedded(_) => None,
         })
     }
-
-    /// Execute a SQL statement using the same parameter binding rules as `query`.
     #[pyo3(signature = (sql, *args, params=None))]
     fn execute<'py>(
         &self,
@@ -422,7 +385,6 @@ impl RedDb {
         self.query(py, sql, args, params)
     }
 
-    /// Insert one row. `payload` must be a `dict[str, scalar]`.
     fn insert<'py>(
         &self,
         py: Python<'py>,
@@ -465,7 +427,6 @@ impl RedDb {
         }
     }
 
-    /// Insert many rows in one call. `payloads` is a list of dicts.
     fn bulk_insert<'py>(
         &self,
         py: Python<'py>,
@@ -527,7 +488,6 @@ impl RedDb {
         }
     }
 
-    /// Delete an entity by id. Returns `{"affected": int}`.
     fn delete<'py>(
         &self,
         py: Python<'py>,
@@ -563,7 +523,6 @@ impl RedDb {
         }
     }
 
-    /// Fetch one item by public RedDB ID. Returns the item or None.
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -604,7 +563,6 @@ impl RedDb {
         }
     }
 
-    /// Return whether an item exists for a public RedDB ID.
     fn exists<'py>(
         &self,
         py: Python<'py>,
@@ -615,8 +573,6 @@ impl RedDb {
         out.set_item("exists", self.get(py, collection, rid)?.is_some())?;
         Ok(out)
     }
-
-    /// Deterministically list items in a collection.
     #[pyo3(signature = (collection, *, limit=None, filter=None, order_by=None))]
     fn list<'py>(
         &self,
@@ -693,8 +649,6 @@ impl RedDb {
         out.set_item("protocol", "1.0")?;
         Ok(out)
     }
-
-    /// Return the cache client for this connection.
     #[getter]
     fn cache(&self) -> PyResult<CacheClient> {
         self.ensure_open()?;
@@ -708,8 +662,6 @@ impl RedDb {
             }),
         }
     }
-
-    /// Rich document helpers.
     #[getter]
     fn documents(&self) -> PyResult<DocumentClient> {
         self.ensure_open()?;
@@ -723,8 +675,6 @@ impl RedDb {
             }),
         }
     }
-
-    /// Rich KV helpers.
     #[getter]
     fn kv(&self) -> PyResult<KvClient> {
         self.ensure_open()?;
@@ -738,8 +688,6 @@ impl RedDb {
             }),
         }
     }
-
-    /// Rich queue helpers (`queues.*` in the SDK Helper Spec).
     #[getter]
     fn queues(&self) -> PyResult<QueueClient> {
         self.ensure_open()?;
@@ -753,15 +701,11 @@ impl RedDb {
             }),
         }
     }
-
-    /// Alias for `queues` — the spec namespace is plural (`queues.*`) but the
-    /// singular reads naturally for a single handle. Both return the same client.
     #[getter]
     fn queue(&self) -> PyResult<QueueClient> {
         self.queues()
     }
 
-    /// Vault helper bound to one explicit collection.
     fn secrets(&self, collection: &str) -> PyResult<SecretsClient> {
         self.ensure_open()?;
         validate_vault_part(collection, "vault collection")?;
@@ -779,9 +723,6 @@ impl RedDb {
             }),
         }
     }
-
-    /// Transaction helpers (`tx.*` in the SDK Helper Spec). Imperative
-    /// `begin`/`commit`/`rollback` plus a `run(callback)` convenience.
     #[getter]
     fn tx(&self) -> PyResult<TxClient> {
         self.ensure_open()?;
@@ -799,8 +740,6 @@ impl RedDb {
             }),
         }
     }
-
-    /// The SDK Helper Spec revision this driver satisfies (spec §14).
     #[getter]
     fn helper_spec_version(&self) -> &'static str {
         HELPER_SPEC_VERSION
@@ -917,7 +856,6 @@ impl DocumentClient {
         let item = document_get_optional(py, rt, collection, rid)?;
         item.ok_or_else(|| err("NOT_FOUND", format!("document {rid} was not found")))
     }
-
     #[pyo3(signature = (collection, *, limit=None, filter=None, order_by=None))]
     fn list<'py>(
         &self,
@@ -1039,8 +977,6 @@ impl KvClient {
         Ok(out)
     }
 
-    /// Fetch a value by exact key. Returns the value, or `None` when the key
-    /// is absent — a missing key is NOT an error (spec §5.2).
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -1151,10 +1087,6 @@ impl KvClient {
     }
 }
 
-// -----------------------------------------------------------------------
-// QueueClient — `queues.*` (SDK Helper Spec §6)
-// -----------------------------------------------------------------------
-
 #[pyclass]
 pub struct QueueClient {
     backend: HelperBackend,
@@ -1162,7 +1094,6 @@ pub struct QueueClient {
 
 #[pymethods]
 impl QueueClient {
-    /// Bind all operations to one queue name.
     fn __call__(&self, name: &str) -> PyResult<ScopedQueueClient> {
         self.scope(name)
     }
@@ -1175,7 +1106,6 @@ impl QueueClient {
         })
     }
 
-    /// Create the queue if it does not exist (idempotent).
     fn create<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1187,7 +1117,6 @@ impl QueueClient {
         Ok(out)
     }
 
-    /// Enqueue one payload. Returns `{"affected": 1}`.
     fn push<'py>(
         &self,
         py: Python<'py>,
@@ -1204,9 +1133,6 @@ impl QueueClient {
         out.set_item("affected", if qr.affected == 0 { 1 } else { qr.affected })?;
         Ok(out)
     }
-
-    /// Return up to `limit` payloads without removing them. Does NOT
-    /// decrement the queue length.
     #[pyo3(signature = (name, limit=None))]
     fn peek<'py>(
         &self,
@@ -1216,9 +1142,6 @@ impl QueueClient {
     ) -> PyResult<Bound<'py, PyDict>> {
         self.fetch(py, "PEEK", name, limit)
     }
-
-    /// Remove and return the next payload. An empty queue returns an empty
-    /// `items` list — NOT an error (spec §6.4).
     #[pyo3(signature = (name, limit=None))]
     fn pop<'py>(
         &self,
@@ -1229,7 +1152,6 @@ impl QueueClient {
         self.fetch(py, "POP", name, limit)
     }
 
-    /// Return the queue length.
     fn len(&self, name: &str) -> PyResult<u64> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1251,7 +1173,6 @@ impl QueueClient {
         })
     }
 
-    /// Remove every item in the queue. Returns `{"affected", "deleted"}`.
     fn purge<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyDict>> {
         let rt = self.embedded()?;
         let queue = sql_identifier(name)?;
@@ -1263,15 +1184,6 @@ impl QueueClient {
         out.set_item("deleted", qr.affected > 0)?;
         Ok(out)
     }
-
-    /// Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-    /// until a message is available for `consumer` on `name`, the
-    /// `wait_ms` budget elapses, or the server cancels.
-    ///
-    /// Timeout returns `{"items": [], "affected": 0}` — the same empty
-    /// shape a non-waiting empty read would produce — never raises.
-    /// `wait_ms` is required (no infinite-wait default). Cancellation
-    /// and cap rejection surface as `RedDbError` via the query layer.
     #[pyo3(signature = (name, consumer, wait_ms, *, group=None, count=None))]
     fn read_wait<'py>(
         &self,
@@ -1313,7 +1225,6 @@ impl QueueClient {
     }
 }
 
-/// Queue helper bound to one explicit queue name.
 #[pyclass]
 pub struct ScopedQueueClient {
     backend: HelperBackend,
@@ -1480,8 +1391,6 @@ impl ScopedQueueClient {
     }
 }
 
-/// Sequential at-least-once worker. Call `run()` in a Python thread or via
-/// `asyncio.to_thread`; `stop()` is graceful and waits for the active delivery.
 #[pyclass]
 pub struct QueueConsumer {
     queue: ScopedQueueClient,
@@ -1639,7 +1548,6 @@ impl QueueConsumer {
                 continue;
             }
             if let Err(lease_error) = lease_result {
-                // Ownership is uncertain after EXTEND fails: never ACK or NACK.
                 return Err(lease_error);
             }
             if timed_out.load(Ordering::Acquire) {
@@ -1797,10 +1705,6 @@ impl QueueClient {
     }
 }
 
-// -----------------------------------------------------------------------
-// TxClient — `tx.*` (SDK Helper Spec §7)
-// -----------------------------------------------------------------------
-
 #[pyclass]
 pub struct TxClient {
     backend: HelperBackend,
@@ -1810,31 +1714,24 @@ pub struct TxClient {
 
 #[pymethods]
 impl TxClient {
-    /// Open a transaction.
     fn begin<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = self.exec(py, "BEGIN")?;
         self.open.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
 
-    /// Commit the open transaction.
     fn commit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = self.exec(py, "COMMIT")?;
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
 
-    /// Roll back the open transaction.
     fn rollback<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = self.exec(py, "ROLLBACK")?;
         self.open.store(false, std::sync::atomic::Ordering::SeqCst);
         Ok(out)
     }
 
-    /// Run `callback` inside a transaction. The callback receives this
-    /// `TxClient`; a clean return commits, a raised exception rolls back and
-    /// re-raises. Nested `run` is rejected with `INVALID_ARGUMENT` — issue
-    /// savepoints via `query` directly if you need them (spec §7.2).
     fn run<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1855,7 +1752,6 @@ impl TxClient {
             Err(e) => {
                 let this = slf.borrow();
                 if this.open.load(SeqCst) {
-                    // Preserve the original error even if rollback fails.
                     let _ = this.rollback(py);
                 }
                 Err(e)
@@ -1884,20 +1780,12 @@ impl TxClient {
     }
 }
 
-// -----------------------------------------------------------------------
-// CacheClient
-// -----------------------------------------------------------------------
-
 enum CacheBackend {
     #[cfg(feature = "embedded")]
     Embedded(Arc<RedDBRuntime>),
     Grpc,
 }
 
-/// Cache client — exposes `cache.{get,put,exists,invalidate,
-/// invalidate_prefix,invalidate_tags,flush_namespace}`.
-///
-/// Obtain via `db.cache`.
 #[pyclass]
 pub struct CacheClient {
     backend: CacheBackend,
@@ -1905,7 +1793,6 @@ pub struct CacheClient {
 
 #[pymethods]
 impl CacheClient {
-    /// Fetch a cached value. Returns bytes on hit, None on miss.
     fn get<'py>(
         &self,
         py: Python<'py>,
@@ -1924,8 +1811,6 @@ impl CacheClient {
             )),
         }
     }
-
-    /// Store a value in the cache.
     #[pyo3(signature = (namespace, key, value, *, ttl_ms=None, tags=None))]
     fn put(
         &self,
@@ -1958,7 +1843,6 @@ impl CacheClient {
         }
     }
 
-    /// Check whether a key is present. Returns 'present', 'absent', or 'maybe'.
     fn exists(&self, namespace: &str, key: &str) -> PyResult<&'static str> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1977,7 +1861,6 @@ impl CacheClient {
         }
     }
 
-    /// Remove a single entry. Returns number of entries removed.
     fn invalidate(&self, namespace: &str, key: &str) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -1989,7 +1872,6 @@ impl CacheClient {
         }
     }
 
-    /// Remove all entries whose key starts with `prefix`. Returns count removed.
     fn invalidate_prefix(&self, namespace: &str, prefix: &str) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -2003,7 +1885,6 @@ impl CacheClient {
         }
     }
 
-    /// Remove all entries tagged with any of the given tags. Returns count removed.
     fn invalidate_tags(&self, namespace: &str, tags: Vec<String>) -> PyResult<usize> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -2018,7 +1899,6 @@ impl CacheClient {
         }
     }
 
-    /// Remove all entries in a namespace.
     fn flush_namespace(&self, namespace: &str) -> PyResult<()> {
         match &self.backend {
             #[cfg(feature = "embedded")]
@@ -2034,17 +1914,6 @@ impl CacheClient {
     }
 }
 
-// -----------------------------------------------------------------------
-// connect()
-// -----------------------------------------------------------------------
-
-/// Open a connection to a RedDB instance.
-///
-/// Accepted URIs:
-///   - `memory://`              ephemeral RAM-backed database
-///   - `tmp://`                 ephemeral file-backed database
-///   - `file:///absolute/path`   embedded engine on disk
-///   - `grpc://host:port`        remote gRPC server (tonic backend)
 #[pyfunction]
 #[pyo3(signature = (uri, *, mode=None, routing=None, max_lag_ms=None, allow_primary_fallback=None))]
 pub fn connect(
@@ -2126,13 +1995,6 @@ pub fn connect(
     ))
 }
 
-// -----------------------------------------------------------------------
-// Parameterized queries — Python -> SchemaValue
-// -----------------------------------------------------------------------
-
-/// Resolve the effective bind list from positional `*args` and the
-/// `params=` keyword. The keyword form wins when both are present —
-/// callers typically pick one or the other.
 fn collect_params<'py>(
     args: &Bound<'py, PyTuple>,
     params_kw: Option<&Bound<'py, PyAny>>,
@@ -2168,19 +2030,6 @@ fn collect_args<'py>(args: &Bound<'py, PyTuple>) -> PyResult<Vec<Bound<'py, PyAn
     Ok(out)
 }
 
-/// Convert a single Python value into a `SchemaValue` for `$N` binding.
-///
-/// Mapping (mirrors the issue's contract):
-///   None                 -> Null
-///   bool                 -> Boolean
-///   int                  -> Integer        (i64; UnsignedInteger above i64::MAX)
-///   float                -> Float          (f64)
-///   str                  -> Text
-///   bytes / bytearray    -> Blob
-///   list[float|int]      -> Vector         (downcast to f32)
-///   datetime.datetime    -> Timestamp      (seconds since epoch)
-///   uuid.UUID            -> Uuid           (16 raw bytes)
-///   dict                 -> Json           (canonical JSON bytes)
 #[cfg(feature = "embedded")]
 fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     use pyo3::types::{PyByteArray, PyDict as PyDictT, PyFloat, PyList as PyListT};
@@ -2189,9 +2038,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     if value.is_none() {
         return Ok(SV::Null);
     }
-
-    // bool MUST be checked before int — `bool` is an `int` subclass in
-    // Python and `extract::<i64>(True) == Ok(1)`.
     let type_name = value
         .get_type()
         .name()
@@ -2211,10 +2057,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
         let bytes = unsafe { ba.as_bytes() }.to_vec();
         return Ok(SV::Blob(bytes));
     }
-
-    // int — try i64 first, then fall back to u64 for values above i64::MAX.
-    // Floats also extract as i64 in pyo3 when the fractional part is zero,
-    // so guard by `PyFloat` first.
     if value.cast::<PyFloat>().is_err() {
         if let Ok(i) = value.extract::<i64>() {
             return Ok(SV::Integer(i));
@@ -2230,8 +2072,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
     if let Ok(s) = value.extract::<String>() {
         return Ok(SV::Text(std::sync::Arc::from(s.as_str())));
     }
-
-    // list[float|int] -> Vector
     if let Ok(list) = value.cast::<PyListT>() {
         let mut floats: Vec<f32> = Vec::with_capacity(list.len());
         let mut all_numeric = true;
@@ -2253,11 +2093,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             "list params must contain only numbers (for Vector binding)",
         ));
     }
-
-    // datetime.datetime -> Timestamp(seconds). Detected by duck typing:
-    // requires `.timestamp()` returning a float AND a `.year` attribute,
-    // so arbitrary objects with a stray `timestamp()` method don't hijack
-    // the path.
     if value.getattr("year").is_ok() {
         if let Ok(ts) = value.call_method0("timestamp") {
             if let Ok(secs) = ts.extract::<f64>() {
@@ -2265,8 +2100,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
             }
         }
     }
-
-    // uuid.UUID -> Uuid([u8;16]) via the `.bytes` attribute.
     if let Ok(bytes_attr) = value.getattr("bytes") {
         if let Ok(b) = bytes_attr.cast::<PyBytes>() {
             let raw = b.as_bytes();
@@ -2292,10 +2125,6 @@ fn py_to_param_value(value: &Bound<'_, PyAny>) -> PyResult<ParamValue> {
         ),
     ))
 }
-
-// -----------------------------------------------------------------------
-// Conversions: Python <-> embedded backend types
-// -----------------------------------------------------------------------
 
 #[cfg(feature = "embedded")]
 fn pydict_to_fields(payload: &Bound<'_, PyDict>) -> PyResult<Vec<(String, ScalarOut)>> {
@@ -2468,10 +2297,6 @@ fn sql_json_literal(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<String
     Ok(sql_string_literal(&rendered))
 }
 
-/// ADR 0067 (#1709): a document body is written as an inline strict-JSON
-/// literal (bare `{...}`, no surrounding quotes) — the quoted-string coercion
-/// is removed. This renders the same JSON as [`sql_json_literal`] without
-/// wrapping it in a SQL string literal.
 fn sql_json_inline_literal(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<String> {
     let json = py.import("json")?;
     let rendered: String = json.call_method1("dumps", (value,))?.extract()?;
@@ -2574,12 +2399,6 @@ fn json_text_to_py<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py, PyAn
     json_value_to_py(py, &json)
 }
 
-// -----------------------------------------------------------------------
-// gRPC helpers — minimal JSON builder / parser so we don't force a
-// serde_json dep on downstream code.
-// -----------------------------------------------------------------------
-
-/// Encode a `dict[str, scalar]` into a compact JSON object literal.
 fn pydict_to_json_str(payload: &Bound<'_, PyDict>) -> PyResult<String> {
     let mut out = String::new();
     out.push('{');
@@ -2618,10 +2437,6 @@ fn pydict_to_json_str(payload: &Bound<'_, PyDict>) -> PyResult<String> {
     Ok(out)
 }
 
-/// Parse the server's `result_json` (from `QueryReply`) into the same
-/// dict shape the embedded backend returns. We rely on the fact that
-/// the server produces standard JSON; parse it with `serde_json` (already
-/// a direct dep of this crate via the gRPC stack) and rebuild a PyDict.
 fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<Bound<'py, PyDict>> {
     let parsed: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| err("INTERNAL_ERROR", format!("bad server JSON: {e}")))?;
@@ -2631,9 +2446,6 @@ fn grpc_query_json_to_pydict<'py>(py: Python<'py>, json_str: &str) -> PyResult<B
         .get("result")
         .filter(|value| value.is_object())
         .unwrap_or(&parsed);
-
-    // Rows (the server uses various keys for the row array in different
-    // versions — try the canonical `rows` first, then `records`.)
     let rows_value = result
         .get("rows")
         .or_else(|| result.get("records"))

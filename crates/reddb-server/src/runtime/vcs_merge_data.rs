@@ -1,5 +1,3 @@
-//! Three-way merge over typed entity images. Presentation JSON never becomes
-//! the storage representation of an automatically merged value.
 use super::*;
 use crate::storage::unified::store::RowPublication;
 use crate::storage::unified::{Metadata, MetadataValue};
@@ -21,7 +19,6 @@ impl PartialEq for Image {
     }
 }
 
-// A row's physical row_id is not user data and differs across versions.
 fn semantic_kind(kind: &EntityKind) -> EntityKind {
     let mut kind = kind.clone();
     if let EntityKind::TableRow { row_id, .. } = &mut kind {
@@ -252,8 +249,6 @@ impl Plan {
         assert!(self.conflicts.is_empty());
         for change in self.changes {
             if let Some(before) = change.before {
-                // The plan was built while holding the publication fence, so
-                // its preimage includes deletion stamps from every branch.
                 let mut entity = before.entity;
                 entity.set_branch_xmax(epoch, xid);
                 publication.replacements.push((
@@ -362,8 +357,6 @@ fn plan_contexts(
                 .try_get_metadata(&collection, entity.id, usize::MAX)?
                 .unwrap_or_default()
                 .fields;
-            // Normalize schema-backed and named row representations before
-            // comparison, retaining the original native Value variants.
             if let EntityData::Row(row) = &mut entity.data {
                 if row.named.is_some() || row.schema.is_some() {
                     row.named = Some(Box::new(
@@ -405,8 +398,6 @@ fn plan_contexts(
                 )
             })
         {
-            // Independently created keys have different physical/logical IDs.
-            // They still address the same user key and must conflict together.
             let key = |image: &Image| {
                 image.entity.data.as_row().and_then(|row| {
                     Some((
@@ -604,8 +595,6 @@ fn validate_collection_result(
             "collection '{collection}' is append-only"
         )));
     }
-    // Restore authored timestamps; schema admission must not manufacture a new
-    // update time merely because an existing version is merged or checked out.
     contract.timestamps_enabled = false;
     let enforcer = CollectionContractEnforcer::new(&contract);
     for change in changes.iter_mut() {
@@ -633,7 +622,6 @@ fn validate_collection_result(
             row.schema = None;
             row.columns.clear();
         }
-        // Recomputed derived values must also pass the caller's row policy.
         ensure_vcs_entity_access(
             runtime,
             collection,
@@ -722,7 +710,6 @@ pub(super) fn publish_commit(
     Ok(())
 }
 
-/// Remove a waiting merge and its conflicts.
 pub(super) fn stage_end(
     store: &UnifiedStore,
     publication: &mut RowPublication,

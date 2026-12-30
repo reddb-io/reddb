@@ -11,7 +11,6 @@ enum KvWatchMatch {
     Prefix(String),
 }
 
-/// CDC-backed WATCH cursor for one normal KV key or key prefix.
 pub struct KvWatchStream<'a> {
     cdc: &'a CdcBuffer,
     stats: &'a KvStatsCounters,

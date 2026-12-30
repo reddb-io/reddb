@@ -1,4 +1,3 @@
-//! Runtime value comparison and coercion helpers.
 use reddb_rql::ast::{CompareOp, Expr, FieldRef};
 use reddb_types::Value;
 use std::cmp::Ordering;
@@ -33,11 +32,6 @@ pub fn compare_runtime_values(
     }
 }
 
-/// A quoted number next to the result of an expression, as a number:
-/// `n + 1 > '9'`. Text that is no number has no order next to one.
-///
-/// A column alone keeps the comparison of its own type, and a document can hold
-/// text and numbers in one field.
 pub fn literal_beside_number(literal: &Expr, value: Value, other: (&Expr, &Value)) -> Value {
     let (expression, number) = other;
     let is_number = matches!(
@@ -66,7 +60,6 @@ pub fn decode_json_array(bytes: &[u8]) -> Option<Value> {
     super::field_resolution::runtime_json_value_to_runtime_value(&json)
 }
 
-/// Evaluate SQL equality against a one-dimensional array, including NULL elements.
 pub fn equal_any<E>(
     left: &Value,
     array: &Value,
@@ -116,13 +109,9 @@ pub fn runtime_values_equal(left: &Value, right: &Value) -> bool {
     if let (Some(left), Some(right)) = (runtime_value_number(left), runtime_value_number(right)) {
         return left == right;
     }
-
-    // Equality: prefer borrow path to avoid two String clones.
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         return ls == rs;
     }
-    // A text predicate accepts the same spellings as a column assignment,
-    // including hyphenated UUIDs and compressed IPv6 addresses.
     if let (Value::Text(literal), native) | (native, Value::Text(literal)) = (left, right) {
         if matches!(
             native,
@@ -194,10 +183,6 @@ pub fn runtime_partial_cmp(
         (Value::Duration(left), Value::Duration(right)) => return Some(left.cmp(right)),
         _ => {}
     }
-
-    // Fast text path: borrow the string slice when possible (avoids two
-    // String clones), then compare abbreviated 8-byte keys first — full
-    // str::cmp only if the first 8 bytes are equal.
     if let (Some(ls), Some(rs)) = (runtime_value_text_str(left), runtime_value_text_str(right)) {
         let l_abbrev = text_abbrev_key(ls);
         let r_abbrev = text_abbrev_key(rs);
@@ -209,7 +194,6 @@ pub fn runtime_partial_cmp(
     if let Some(ordering) = reddb_types::value_compare::compare_by_type(left, right) {
         return ordering;
     }
-    // Slower path for non-String text variants (RowRef, VectorRef, formatted values).
     if let (Some(left), Some(right)) = (runtime_value_text(left), runtime_value_text(right)) {
         return Some(left.as_str().cmp(right.as_str()));
     }
@@ -220,8 +204,6 @@ pub fn runtime_partial_cmp(
     }
 }
 
-/// Order for a sort, a MIN or a MAX, where every pair needs one. Values without
-/// a common order, such as two currencies, follow their text.
 pub fn runtime_sort_cmp(
     left: &Value,
     right: &Value,
@@ -246,7 +228,6 @@ pub fn runtime_exact_numeric_cmp(left: &Value, right: &Value) -> Option<Ordering
 }
 
 pub fn runtime_exact_integer_cmp(left: &Value, right: &Value) -> Option<Ordering> {
-    // A wide integer SUM uses DecimalText beyond the signed 64-bit range.
     if matches!(left, Value::DecimalText(_)) || matches!(right, Value::DecimalText(_)) {
         let integer = |value: &Value| match value {
             Value::Integer(value) | Value::BigInt(value) => Some(i128::from(*value)),
@@ -300,8 +281,6 @@ pub fn value_as_i64(value: &Value) -> Option<i64> {
     }
 }
 
-/// Coerce a value to `u64` — used by the H3 scalars whose cell ids are
-/// full 64-bit unsigned (#1575).
 pub fn value_as_u64(value: &Value) -> Option<u64> {
     match value {
         Value::UnsignedInteger(value) => Some(*value),
@@ -416,9 +395,6 @@ pub fn runtime_value_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Borrow-only text view — only covers variants whose value is already
-/// a `String` field (no allocations). Used by `runtime_partial_cmp` to
-/// avoid cloning text values when comparing.
 pub fn runtime_value_text_str(value: &Value) -> Option<&str> {
     match value {
         Value::Text(s) => Some(s.as_ref()),
@@ -428,9 +404,6 @@ pub fn runtime_value_text_str(value: &Value) -> Option<&str> {
     }
 }
 
-/// Like `runtime_value_text` but returns `Cow::Borrowed` when the value
-/// already holds a `String` (Text, Email, Url, ref types) — zero alloc for
-/// the common case in Like/StartsWith/EndsWith/Contains hot-path filters.
 pub fn runtime_value_text_cow(value: &Value) -> Option<std::borrow::Cow<'_, str>> {
     if let Some(s) = runtime_value_text_str(value) {
         return Some(std::borrow::Cow::Borrowed(s));
@@ -438,10 +411,6 @@ pub fn runtime_value_text_cow(value: &Value) -> Option<std::borrow::Cow<'_, str>
     runtime_value_text(value).map(std::borrow::Cow::Owned)
 }
 
-/// Abbreviated sort key for a text slice: first 8 bytes in big-endian as a
-/// `u64`. Shorter strings are zero-padded. Comparing this key first avoids
-/// a full `str::cmp` in the typical case where the first 8 bytes differ —
-/// mirrors PostgreSQL varlena abbreviated key optimisation (varlena.c:98-130).
 #[inline]
 pub fn text_abbrev_key(s: &str) -> u64 {
     let bytes = s.as_bytes();

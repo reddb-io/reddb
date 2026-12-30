@@ -91,8 +91,6 @@ fn join_projections_preserve_secret_sensitivity_and_computed_values() {
         let Value::Secret(payload) = result.result.records[0].get("value").expect("value") else {
             panic!("sensitive output must remain encrypted: {sql}");
         };
-        // Inspect encrypted output with the fixture's key to verify actual
-        // computation.
         let nonce: &[u8; 12] = payload[..12].try_into().expect("nonce");
         let plaintext = reddb_server::crypto::aes256_gcm_decrypt(
             &auth.vault_secret_key().expect("fixture key"),

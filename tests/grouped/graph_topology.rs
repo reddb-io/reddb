@@ -1,13 +1,9 @@
-//! Grouped integration-test harness for the related domain files.
-//!
-//! Cargo builds one linked binary per integration target. Keep the
-//! original test files in `tests/` and include them here so test names
-//! remain scoped by their source file while link count stays small.
-
 #![allow(dead_code, unexpected_cfgs)]
 
 #[path = "graph_analytics/e2e_graph_materialization_allocations.rs"]
 mod e2e_graph_materialization_allocations;
+#[path = "../support/runtime_ext.rs"]
+pub mod runtime_ext;
 
 #[path = "graph_analytics/e2e_native_graph_identity.rs"]
 mod e2e_native_graph_identity;

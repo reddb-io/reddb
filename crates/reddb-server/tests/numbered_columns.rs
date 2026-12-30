@@ -1,17 +1,13 @@
-//! `c1` names a column called `c1`, not the second value of a row: in
-//! statements, column rights, masks and row policies.
 use reddb_server::auth::{
     enforcement_mode::PolicyEnforcementMode, policies::Policy, store::PrincipalRef, AuthConfig,
     AuthStore, Role, UserId,
 };
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use std::sync::Arc;
 
-/// `clerk` reads and writes every table, but not `denied_one.salary` and
-/// `denied_many.salary`.
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, setup);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("clerk", "p", Role::Write).expect("user");
@@ -37,7 +33,6 @@ fn root(runtime: &RedDBRuntime, statements: &[&str]) {
     }
 }
 
-/// What the clerk gets: the records and the number of changed rows, or the error.
 fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<(String, u64), String> {
     struct Reset;
     impl Drop for Reset {
@@ -56,7 +51,6 @@ fn clerk(runtime: &RedDBRuntime, sql: &str) -> Result<(String, u64), String> {
         .map_err(|error| error.to_string())
 }
 
-/// The names that the statement shows to the clerk.
 fn names(runtime: &RedDBRuntime, sql: &str) -> Vec<&'static str> {
     let (records, _) = clerk(runtime, sql).expect(sql);
     ["Acm", "Zed", "Glo"]
@@ -105,7 +99,6 @@ fn a_position_does_not_reach_a_denied_or_masked_column() {
                 assert!(!records.contains("S3"), "{sql}: {records}");
             }
         }
-        // A right guess must look like a wrong one.
         for sql in [
             format!("SELECT id FROM {table} WHERE c1 = '{{}}'"),
             format!("SELECT COUNT(*) AS n FROM {table} WHERE c1 = '{{}}'"),

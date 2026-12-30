@@ -1,7 +1,4 @@
-//! `GROUP BY`, aggregates and `DISTINCT` inside `WITH` and `FROM (SELECT ...)`
-//! give the same rows as on their own (B-376).
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 
 const SETUP: &[&str] = &[
     "CREATE TABLE o (o_id INT, note TEXT, n INT)",
@@ -13,7 +10,7 @@ const SETUP: &[&str] = &[
 const COUNTED: &str = "SELECT note, COUNT(*) AS c FROM o GROUP BY note";
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in SETUP {
         rows(&runtime, sql);
     }
@@ -104,7 +101,6 @@ fn the_outer_select_reads_the_grouped_rows() {
     assert_eq!(rows(&runtime, &distinct).len(), 2, "{distinct}");
 }
 
-/// The outer aggregate reads the query in `FROM`, not a table with its name.
 #[test]
 fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
     let runtime = runtime();

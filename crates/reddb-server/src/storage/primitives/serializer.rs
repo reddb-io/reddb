@@ -1,4 +1,3 @@
-// Binary serializer - compact and fast
 use std::io::{self, Write};
 
 #[derive(Debug, Clone)]
@@ -10,31 +9,20 @@ pub struct Record {
 pub struct Serializer;
 
 impl Serializer {
-    /// Serialize record to binary format
-    /// Format: [total_len: u32][key_len: u32][key][value]
     pub fn serialize(record: &Record) -> io::Result<Vec<u8>> {
         let key_len = record.key.len() as u32;
         let value_len = record.value.len() as u32;
-        let total_len = 4 + key_len + value_len; // 4 bytes for key_len
+        let total_len = 4 + key_len + value_len;
 
         let mut buf = Vec::with_capacity(4 + total_len as usize);
-
-        // Total length (excluding this field)
         buf.write_all(&total_len.to_le_bytes())?;
-
-        // Key length
         buf.write_all(&key_len.to_le_bytes())?;
-
-        // Key
         buf.write_all(&record.key)?;
-
-        // Value
         buf.write_all(&record.value)?;
 
         Ok(buf)
     }
 
-    /// Deserialize record from binary format
     pub fn deserialize(buf: &[u8]) -> io::Result<Record> {
         if buf.len() < 4 {
             return Err(io::Error::new(
@@ -58,23 +46,19 @@ impl Serializer {
         Ok(Record { key, value })
     }
 
-    /// Serialize a string efficiently
     pub fn serialize_string(s: &str) -> Vec<u8> {
         s.as_bytes().to_vec()
     }
 
-    /// Deserialize a string
     pub fn deserialize_string(buf: &[u8]) -> io::Result<String> {
         String::from_utf8(buf.to_vec())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
 
-    /// Serialize u64 as little-endian bytes
     pub fn serialize_u64(n: u64) -> Vec<u8> {
         n.to_le_bytes().to_vec()
     }
 
-    /// Deserialize u64 from little-endian bytes
     pub fn deserialize_u64(buf: &[u8]) -> io::Result<u64> {
         if buf.len() != 8 {
             return Err(io::Error::new(

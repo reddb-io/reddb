@@ -1,11 +1,3 @@
-//! What a data folder remembers about the remote head, and how a remote copy
-//! replaces the local files without losing rows that were never published.
-//!
-//! Every claim of `HEAD.json` carries a random claim id. The folder that made
-//! the claim keeps the same id in a small file next to the data. At the next
-//! start this tells whether somebody else has claimed the store since, also
-//! when that server has stopped again or never published anything.
-
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -20,9 +12,7 @@ use super::wal_archive::{parse_serverless_sha256_hex, serverless_sha256_hex};
 use crate::embedded::{RdbFileError, RdbFileResult};
 use crate::layout;
 
-/// Ends the process at a named step, so that tests can restart from there.
 pub const SERVERLESS_LOCAL_CRASH_ENV: &str = "REDDB_FILE_SERVERLESS_LOCAL_CRASH_INJECT";
-/// Every step at which a replacement or a claim can be interrupted, in order.
 pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 12] = [
     "downloaded",
     "replacement_noted",
@@ -38,52 +28,35 @@ pub const SERVERLESS_LOCAL_CRASH_POINTS: [&str; 12] = [
     "claimed",
 ];
 
-/// The small file next to the data.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerlessLocalState {
     pub database_key: String,
-    /// Claims this folder has made, or was about to make.
     pub claims: Vec<String>,
-    /// The head whose snapshot the local files hold, with no changes of their
-    /// own. Set after a download and after a clean stop.
     pub copy_of: Option<ServerlessSnapshotHead>,
-    /// Size and time of the files at the clean stop. An older version that ran
-    /// here since doesn't know this file, but it changes the data.
     pub stamp: Option<String>,
-    /// Where the archived write log of `copy_of` ends, if it has one.
     pub stream: Option<ServerlessStreamPosition>,
-    /// A replacement that has started and is not finished.
     pub replacing: Option<ServerlessReplacement>,
 }
 
-/// The end of an archived write log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerlessStreamPosition {
     pub last_lsn: u64,
-    /// Digest that the next segment links to.
     pub last_sha256: Option<[u8; 32]>,
 }
 
-/// A remote copy that is stored next to the local files and is checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessIncoming {
-    /// The data file. Its other files, if any, are next to it, with the names
-    /// that belong to it.
     pub data_path: PathBuf,
     pub stream: Option<ServerlessStreamPosition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessReplacement {
-    /// Name of the folder for the former local files, next to the data file.
     pub set_aside: Option<String>,
-    /// Keep the write log in place: it is replayed over the remote copy.
     pub replay_log: bool,
-    /// The former local files are all in `set_aside`, or not worth keeping.
     pub complete: bool,
 }
 
-/// Which copy a start with a remote head uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerlessStart {
     Local {
@@ -96,7 +69,6 @@ pub enum ServerlessStart {
     },
 }
 
-/// The former local files, after a replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerlessSetAside {
     pub folder: PathBuf,
@@ -107,18 +79,14 @@ pub fn serverless_local_state_path(data_path: &Path) -> PathBuf {
     named_sibling(data_path, ".lease.json")
 }
 
-/// Where the remote copy is stored until it is checked.
 pub fn serverless_incoming_path(data_path: &Path) -> PathBuf {
     named_sibling(data_path, ".lease-incoming")
 }
 
-/// The same for a copy with more than one file.
 pub fn serverless_incoming_dir(data_path: &Path) -> PathBuf {
     named_sibling(data_path, ".lease-incoming-files")
 }
 
-/// Give the files of a copy in `dir` the names that belong to `data_path`: the
-/// server that made the copy can use another file name. Returns the data file.
 pub fn arrange_serverless_incoming(
     dir: &Path,
     copied_data: &Path,
@@ -175,8 +143,6 @@ fn named_sibling(data_path: &Path, suffix: &str) -> PathBuf {
 }
 
 impl ServerlessLocalState {
-    /// `None` when there is no file, or none that can be read: then nothing is
-    /// known about the local files.
     pub fn load(data_path: &Path) -> RdbFileResult<Option<Self>> {
         match fs::read(serverless_local_state_path(data_path)) {
             Ok(bytes) => Ok(Self::decode(&bytes)),
@@ -252,7 +218,6 @@ impl ServerlessLocalState {
                 complete: replacing.get("complete")?.as_bool()?,
             }),
         };
-        // Without a usable position the files count as changed.
         let stream = value.get("stream").and_then(|stream| {
             Some(ServerlessStreamPosition {
                 last_lsn: stream.get("last_lsn")?.as_u64()?,
@@ -277,7 +242,6 @@ impl ServerlessLocalState {
         })
     }
 
-    /// Nothing in the local files is missing in the remote store.
     pub fn has_nothing_of_its_own(&self, data_path: &Path) -> bool {
         self.copy_of.is_some()
             && (self.claims.is_empty()
@@ -285,10 +249,6 @@ impl ServerlessLocalState {
     }
 }
 
-/// Decide between the local files and the copy that `head` names.
-/// `replays_log`: up to v1.62.24 this profile replayed the local write log over
-/// the remote copy. It still does when the folder knows nothing, because that
-/// keeps the rows of a plain crash.
 pub fn choose_serverless_start(
     data_path: &Path,
     state: Option<&ServerlessLocalState>,
@@ -304,7 +264,6 @@ pub fn choose_serverless_start(
         return remote(
             "an earlier start was interrupted while it loaded the remote copy",
             replacing.set_aside.is_some(),
-            // Both must agree: another server can have claimed the store since.
             replacing.replay_log && replays_log && head.claim_id.is_none(),
         );
     }
@@ -329,8 +288,6 @@ pub fn choose_serverless_start(
         };
     }
     if head.claim_id.is_none() {
-        // Written by a version without claim ids. It can be this server or
-        // another one: the holder name changes at each start.
         let copied = state.is_some_and(|state| {
             state.claims.is_empty() && state.copy_of.is_some() && state.replacing.is_none()
         });
@@ -351,8 +308,6 @@ pub fn choose_serverless_start(
     )
 }
 
-/// Put the checked copy `incoming` in the place of the local files. Every step can be interrupted: the next call continues, and a former
-/// file is only removed once it is in the set-aside folder.
 pub fn install_serverless_copy(
     data_path: &Path,
     state: &mut ServerlessLocalState,
@@ -378,8 +333,6 @@ pub fn install_serverless_copy(
         .map(|name| layout::sibling_path(data_path, name));
     if let (Some(folder), false) = (&folder, replacing.complete) {
         fs::create_dir_all(folder)?;
-        // The data file goes last. While it is in place, the folder still
-        // opens as before if there is no room for the copies.
         for path in sidecars(data_path) {
             if holds_files(&path) {
                 set_file_aside(data_path, &path, folder, replacing.replay_log)?;
@@ -406,7 +359,6 @@ pub fn install_serverless_copy(
     serverless_local_crash_point("sidecars_removed");
     let several_files = incoming.data_path != serverless_incoming_path(data_path);
     if several_files {
-        // The data file goes last here too.
         let from = incoming.data_path.parent().unwrap_or(Path::new(""));
         let to = data_path.parent().unwrap_or(Path::new(""));
         for path in sidecars(&incoming.data_path) {
@@ -443,7 +395,6 @@ pub fn install_serverless_copy(
     }))
 }
 
-/// Size and time of the data file and its write log.
 pub fn serverless_local_stamp(data_path: &Path) -> Option<String> {
     let part = |path: &Path| -> Option<String> {
         let metadata = match fs::metadata(path) {
@@ -472,8 +423,6 @@ fn write_logs(data_path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Files and folders that belong to the content of the data file. Logs,
-/// credentials, locks and exports stay where they are.
 fn sidecars(data_path: &Path) -> Vec<PathBuf> {
     let beside = layout::unified_wal_path(data_path);
     let mut paths: Vec<PathBuf> = (0..layout::MAX_WAL_LANES)
@@ -523,8 +472,6 @@ fn sidecars(data_path: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Move or copy one file or folder. If it is still in its old place, that is
-/// the whole original: an interrupted attempt only left a part of a copy.
 fn set_file_aside(data_path: &Path, from: &Path, folder: &Path, copy: bool) -> RdbFileResult<()> {
     let parent = data_path.parent().unwrap_or(Path::new(""));
     let to = folder.join(from.strip_prefix(parent).map_err(invalid)?);
@@ -603,7 +550,6 @@ fn size_of(path: &Path) -> u64 {
         .sum()
 }
 
-/// Windows can only flush a file that is open for writing.
 fn sync_file(path: &Path) -> RdbFileResult<()> {
     fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
     Ok(())
@@ -616,7 +562,6 @@ fn sync_dir_of(path: &Path) {
 }
 
 fn sync_dir(path: &Path) {
-    // A folder can't be flushed on Windows.
     if cfg!(not(windows)) {
         let path = if path.as_os_str().is_empty() {
             Path::new(".")

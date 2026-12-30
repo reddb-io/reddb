@@ -1,12 +1,9 @@
-//! Two clients push a message with the same `DEDUP` key at the same time, one of
-//! them in a transaction. One message may stay, wherever the rows are.
 use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::set_current_connection_id;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 const FIRST: u64 = 1;
 const SECOND: u64 = 2;
-/// Where the rows of a server are after a checkpoint: on disk, or in memory.
 const SERVERS: [&str; 3] = ["default", "rows in memory", "primary"];
 
 fn open(directory: &tempfile::TempDir, server: &str, versioned: bool) -> RedDBRuntime {
@@ -51,8 +48,6 @@ fn one_message_stays(versioned: bool) {
     let mut wrong = Vec::new();
     let mut cases = 0;
     for server in SERVERS {
-        // Whether the first client uses a transaction too, whether the second
-        // one has pushed before the first one commits, and the checkpoint.
         for transaction in [false, true] {
             for crossed in [false, true] {
                 for save in ["never", "after the first COMMIT", "before the last COMMIT"] {
@@ -97,7 +92,6 @@ fn one_message_stays(versioned: bool) {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Keys that nobody else has pushed, or that were taken back.
 #[test]
 fn other_pushes_are_not_refused() {
     for server in SERVERS {
@@ -111,7 +105,6 @@ fn other_pushes_are_not_refused() {
             ok(FIRST, "CREATE QUEUE others DEDUP_WINDOW 3600 s");
             ok(SECOND, "BEGIN");
             ok(SECOND, "QUEUE PEEK jobs 10");
-            // Another key, another queue, and pushes that were undone.
             ok(FIRST, &push("one", "other"));
             ok(FIRST, "QUEUE PUSH others 'two' DEDUP 'k'");
             ok(FIRST, "BEGIN");
@@ -133,7 +126,6 @@ fn other_pushes_are_not_refused() {
                 3,
                 "{server}, {save}, {versioned}"
             );
-            // A transaction that begins later finds the key.
             for sql in ["BEGIN", &push("seven", "k"), "COMMIT"] {
                 ok(SECOND, sql);
             }

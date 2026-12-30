@@ -1,13 +1,8 @@
-//! Views that read themselves or that share a name with a collection, and
-//! statements that nest or join too much.
-
 use super::continuous_materialized_view::{persist_descriptor, MaterializedViewDescriptor};
 use super::*;
 use crate::storage::query::nesting::{MAX_NESTED_LEVELS, STATEMENT_STACK_BYTES};
 use reddb_rql::limits::MAX_CHAINED_JOINS;
 
-/// Debug frames are several times larger than release frames. A release build
-/// has to fit on the stack of a server thread.
 fn with_large_stack(test: fn()) {
     let stack = if cfg!(debug_assertions) {
         8 * STATEMENT_STACK_BYTES
@@ -23,9 +18,7 @@ fn with_large_stack(test: fn()) {
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn refused(runtime: &RedDBRuntime, sql: &str, reason: &str) {
@@ -110,8 +103,6 @@ fn joins_and_conditions_work_up_to_the_limit() {
                 "at most 256 joins",
             );
         }
-
-        // The same number of joins, spread over views.
         let per_view = joins(MAX_CHAINED_JOINS / 16, " CROSS JOIN t j{n}");
         let mut previous = "t".to_string();
         for n in 1..=16 {
@@ -127,8 +118,6 @@ fn joins_and_conditions_work_up_to_the_limit() {
             "SELECT v16.id FROM v16 CROSS JOIN t",
             "chains more than 256 joins",
         );
-
-        // As many conditions as a statement can hold.
         for (sql, rows) in [
             (
                 format!(
@@ -222,7 +211,6 @@ fn a_view_that_reads_itself_is_refused_when_created_and_when_read() {
                 &format!("CREATE VIEW a AS {body}"),
                 "reads itself",
             );
-            // As if a definition had slipped in without the check.
             let parsed = reddb_rql::parse(&format!("CREATE VIEW a AS {body}")).expect(body);
             let reddb_rql::ast::QueryExpr::CreateView(view) = parsed.query else {
                 panic!("{body}");
@@ -268,8 +256,6 @@ fn replacing_or_recreating_a_view_cannot_close_a_cycle() {
     refused(&runtime, "CREATE VIEW a AS SELECT * FROM b", cycle);
     ok(&runtime, "CREATE VIEW a AS SELECT * FROM t");
     assert_eq!(count(&runtime, "b"), 3);
-
-    // A materialized view is read from its rows, so it ends the circle.
     ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
     ok(&runtime, "REFRESH MATERIALIZED VIEW m");
     ok(&runtime, "CREATE VIEW over_m AS SELECT * FROM m");
@@ -292,11 +278,9 @@ fn a_view_and_a_collection_cannot_share_a_name() {
         ] {
             refused(&runtime, sql, "collection t already exists");
         }
-        // There is no such view, and `t` keeps its rows.
         refused(&runtime, "DROP MATERIALIZED VIEW t", "does not exist");
         ok(&runtime, "DROP MATERIALIZED VIEW IF EXISTS t");
         assert_eq!(count(&runtime, "t"), 3);
-
         ok(&runtime, "CREATE VIEW v AS SELECT * FROM t");
         for sql in [
             "CREATE TABLE v (id INTEGER)",
@@ -315,8 +299,6 @@ fn a_view_and_a_collection_cannot_share_a_name() {
     });
 }
 
-/// An `INSERT` into a view used to answer that a row was stored, in a hidden
-/// collection with the name of the view.
 #[test]
 fn a_view_takes_no_writes() {
     use crate::application::entity::{CreateRowInput, CreateRowsBatchInput, DeleteEntityInput};
@@ -340,14 +322,10 @@ fn a_view_takes_no_writes() {
             ] {
                 refused(&runtime, &sql.replace("{v}", view), &reason);
             }
-
-            // HTTP, gRPC and the bulk commands do not use SQL.
             let row = || CreateRowInput {
                 collection: view.to_string(),
                 fields: vec![("id".to_string(), reddb_types::Value::Integer(4))],
-                metadata: Vec::new(),
-                node_links: Vec::new(),
-                vector_links: Vec::new(),
+                ..Default::default()
             };
             let one = runtime.create_row(row()).expect_err("one row");
             assert!(one.to_string().contains(&reason), "{one}");
@@ -376,10 +354,7 @@ fn a_view_takes_no_writes() {
             assert!(delete.to_string().contains(&reason), "{delete}");
             assert_eq!(count(&runtime, view), 3, "{view}");
         }
-
-        // Nothing was made with the name of the view.
         assert!(runtime.db().store().get_collection("v").is_none());
-        // The table takes writes, and the refresh still replaces the rows.
         ok(&runtime, "INSERT INTO t (id, note) VALUES (4, 'd')");
         ok(&runtime, "REFRESH MATERIALIZED VIEW m");
         assert_eq!(count(&runtime, "v"), 4);
@@ -390,15 +365,12 @@ fn a_view_takes_no_writes() {
     });
 }
 
-/// A stored view can have the name of an existing table. Neither a refresh nor
-/// `DROP` changes that table.
 #[test]
 fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
     with_large_stack(|| {
         for bounded in [false, true] {
             for table in [
                 "CREATE TABLE t (id INTEGER, note TEXT)",
-                // Created by its first INSERT.
                 "INSERT INTO t (id, note) VALUES (0, 'x')",
             ] {
                 let directory = tempfile::tempdir().expect("directory");
@@ -445,7 +417,6 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
                     assert!(runtime.execute_query(sql).is_err(), "{sql}");
                     assert_eq!(count(&runtime, "t"), rows - 1, "{sql}");
                 }
-                // Scripts that run at every start must not begin to fail.
                 ok(
                     &runtime,
                     "CREATE TABLE IF NOT EXISTS t (id INTEGER, note TEXT)",
@@ -467,8 +438,6 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
     });
 }
 
-/// A collection from before contracts existed has none. It keeps its rows, also
-/// when a view has its name.
 #[test]
 fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
     with_large_stack(|| {
@@ -539,7 +508,6 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
     });
 }
 
-/// The rows stored for `name`, whatever its row policies are.
 fn stored(runtime: &RedDBRuntime, name: &str) -> usize {
     runtime
         .db()
@@ -548,7 +516,6 @@ fn stored(runtime: &RedDBRuntime, name: &str) -> usize {
         .map_or(0, |collection| collection.count())
 }
 
-/// What `ALTER TABLE` did in older versions to the contract of a view.
 fn alter_like_an_older_version(runtime: &RedDBRuntime, name: &str) {
     let db = runtime.db();
     let mut contract = db.collection_contract(name).expect("contract");
@@ -577,8 +544,6 @@ fn refuses_writes(runtime: &RedDBRuntime) {
     }
 }
 
-/// Like a bulk command of the binary protocol: these rows have no transaction,
-/// as the rows of a refresh.
 fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
     use crate::application::ports::RuntimeEntityPort;
 
@@ -598,7 +563,6 @@ fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
     assert!(rows.iter().all(|row| row.xmin == 0 && row.xmax == 0));
 }
 
-/// Any `ALTER TABLE` on a materialized view used to stop every later refresh.
 #[test]
 fn a_materialized_view_is_refreshed_after_alter_table() {
     with_large_stack(|| {
@@ -630,7 +594,6 @@ fn a_materialized_view_is_refreshed_after_alter_table() {
             ok(&runtime, "INSERT INTO t (id, note) VALUES (3, 'c')");
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
             assert_eq!(stored(&runtime, "m"), 3, "{operation}");
-            // The policy is still there after both refreshes.
             let visible = if operation.starts_with("ENABLE") {
                 1
             } else {
@@ -675,8 +638,6 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
             }
 
             let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
-            // A large view must not make the start slower, so its rows are
-            // read by the first statement that needs to know, and only once.
             let is_unread = || runtime.inner.altered_views.lock().contains("m");
             assert!(is_unread());
             if write_first {
@@ -698,7 +659,6 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
     });
 }
 
-/// The contract of such a table is the same as the one of an altered view.
 #[test]
 fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
     with_large_stack(|| {
@@ -714,7 +674,6 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
             let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
             let sql = "CREATE MATERIALIZED VIEW m AS SELECT * FROM source";
             let bulk = case.ends_with("bulk insert");
-            // Times of creation are kept in seconds.
             let wait = || std::thread::sleep(std::time::Duration::from_millis(2_100));
             let rows = {
                 let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
@@ -753,7 +712,6 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
                     if case.starts_with("table after") {
                         ok(&runtime, "DROP TABLE m");
                     }
-                    // Older versions took a write to a view.
                     let view = runtime.inner.views.write().remove("m");
                     assert!(view.is_some());
                     if bulk {
@@ -781,7 +739,6 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
             let runtime = RedDBRuntime::with_options(options).expect("open again");
             ok(&runtime, "DROP MATERIALIZED VIEW m");
             assert_eq!(count(&runtime, "m"), rows, "{case}");
-            // The way out that the error names.
             ok(&runtime, "DROP TABLE m");
             ok(&runtime, sql);
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
@@ -791,7 +748,6 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
     });
 }
 
-/// The first refresh after `DROP TABLE` worked, and each later one was refused.
 #[test]
 fn a_materialized_view_is_refreshed_after_drop_table() {
     let runtime = with_table_t();

@@ -1,6 +1,3 @@
-//! The tables that a statement reads, for a server that may have only a part of
-//! their rows. See `LiveClusterCoordinator::check_every_row_is_here`.
-
 use reddb_rql::ast::{
     BinOp, Expr, FieldRef, QueryExpr, SelectItem, TableQuery, TableSource, UnaryOp, EXISTS_EXPR,
 };
@@ -11,17 +8,13 @@ use super::impl_core::collect_table_refs;
 use super::RedDBRuntime;
 use crate::RedDBResult;
 
-/// The column that places the rows of a table.
 pub(crate) struct PlacingKey {
     pub(crate) column: String,
     pub(crate) data_type: String,
-    /// It is never `NULL`.
     pub(crate) primary: bool,
 }
 
 impl RedDBRuntime {
-    /// Every table that a statement reads. None for a statement that finds its
-    /// rows in another way, as a vector search does.
     pub(crate) fn tables_of_statement(
         &self,
         sql: &str,
@@ -48,12 +41,6 @@ impl RedDBRuntime {
     }
 }
 
-/// `expr` without the conditions that compare the key of its table with the key
-/// of the table in a subquery. `key` gives the placing key of a table whose rows
-/// are placed as those of the statement's own table, and `None` for any other.
-///
-/// Rows with the same key are then on the same server, so each server finds all
-/// the partners of its own rows.
 pub(crate) fn without_conditions_on_the_same_key(
     expr: &QueryExpr,
     key: &dyn Fn(&str) -> Option<PlacingKey>,
@@ -62,7 +49,6 @@ pub(crate) fn without_conditions_on_the_same_key(
     let (table, alias, condition) = match &mut rest {
         QueryExpr::Table(query) => {
             if query.where_expr.is_some() {
-                // The older form of the same condition.
                 query.filter = None;
             }
             (
@@ -97,7 +83,6 @@ pub(crate) fn without_conditions_on_the_same_key(
     rest
 }
 
-/// The names that a column of one table can start with.
 struct Scope<'a> {
     table: &'a str,
     alias: Option<&'a str>,
@@ -133,7 +118,6 @@ fn split_and(expr: Expr, parts: &mut Vec<Expr>) {
     }
 }
 
-/// The parser stores the condition `x IN (…)` as `x IN (…) = TRUE`.
 fn tested(part: &Expr) -> &Expr {
     match part {
         Expr::BinaryOp {
@@ -185,7 +169,6 @@ fn compares_keys(
             let [SelectItem::Expr { expr, .. }] = inner.select_items.as_slice() else {
                 return false;
             };
-            // One `NULL`, wherever it is stored, changes the answer of `NOT IN`.
             (!negated || (own.primary && other.primary))
                 && outer.has_column(target, &own.column, false)
                 && scope.has_column(expr, &other.column, false)
@@ -225,8 +208,6 @@ fn compares_keys(
     }
 }
 
-/// A subquery that picks rows of one table, each for itself, together with the
-/// placing key of that table.
 fn plain_subquery<'a>(
     query: &'a QueryExpr,
     own: &PlacingKey,
@@ -254,8 +235,6 @@ fn plain_subquery<'a>(
         && inner.expand.is_none()
         && inner.sessionize.is_none()
         && inner.as_of.is_none();
-    // Without its own name as the source, only the reads inside it are left. One
-    // of the same table needs all rows too.
     let mut inside = inner.clone();
     inside.source = None;
     let mut nested = Vec::new();
@@ -273,8 +252,6 @@ fn plain_subquery<'a>(
         .then_some((inner, scope, other))
 }
 
-/// Whether the select list has more than columns and constants. An aggregate
-/// gives one row where a server has none.
 fn has_call(query: &TableQuery) -> bool {
     query.select_items.is_empty()
         || query.select_items.iter().any(|item| {
@@ -293,7 +270,6 @@ fn has_call(query: &TableQuery) -> bool {
 mod tests {
     use super::*;
 
-    /// What is left to refuse, with `t` and `n` placed by their key `id`.
     fn left(sql: &str) -> Vec<String> {
         let expr = reddb_rql::modes::parse_multi(sql).expect(sql);
         let rest = without_conditions_on_the_same_key(&expr, &|table| {
@@ -345,7 +321,6 @@ mod tests {
             assert_eq!(left(sql), ["n"], "{sql}");
         }
         for (sql, table) in [
-            // `NULL` in one of the keys.
             (
                 "SELECT v FROM t WHERE id NOT IN (SELECT id FROM loose)",
                 "loose",
@@ -354,7 +329,6 @@ mod tests {
                 "SELECT v FROM loose WHERE id NOT IN (SELECT id FROM t)",
                 "t",
             ),
-            // `1` and `'1'` can be equal, but are not placed alike.
             (
                 "SELECT v FROM t WHERE id IN (SELECT id FROM words)",
                 "words",

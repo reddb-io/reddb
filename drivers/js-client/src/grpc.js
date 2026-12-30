@@ -1,11 +1,3 @@
-/**
- * Minimal gRPC transport for the JS driver.
- *
- * Uses Node's built-in HTTP/2 client and a small protobuf codec for
- * the RedDb RPCs the public `RedDB` surface calls. Keeping this local
- * avoids routing grpc:// through the RedWire frame parser.
- */
-
 import { connect as connectHttp2 } from 'node:http2'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
@@ -187,12 +179,8 @@ function normalizeQueryReply(reply) {
       throw new RedDBError('QUERY_ERROR', `bad gRPC query JSON: ${err.message}`)
     }
   }
-  // `records` are `{ values, meta }` objects; the caller wants the `values`.
   const canonical = normalizeQueryResult(parsed)
   const rows = normalizeExactNumbers(Array.isArray(canonical?.rows) ? canonical.rows : [])
-  // RedDB 1.45 sends bare i64s in gRPC result_json. For a large counter,
-  // recover its original integer token before JavaScript rounding. Match each
-  // whole JSON string so digits or escaped quotes inside the key stay opaque.
   const counter = rows[0]?.value
   if (reply.statement === 'kv_incr' && typeof counter === 'number' && !Number.isSafeInteger(counter)) {
     const fields = reply.result_json.matchAll(/("(?:[^"\\]|\\.)*")(?:\s*:\s*(-?\d+)(?=\s*[,}]))?/g)

@@ -1,30 +1,11 @@
-//! Encrypted Pager (deprecated wrapper).
-//!
-//! This module used to host a separate `EncryptedPager` struct that
-//! wrapped `Pager` and added transparent AES-GCM encryption. The
-//! encryption ownership has moved into `Pager` itself
-//! (`PagerConfig::encryption` + `Pager::{read_page_decrypted,
-//! write_page_encrypted}`), so this file now exists only to keep the
-//! historical surface compiling for callers outside the engine crate.
-//!
-//! Migration path:
-//!   * Construct `Pager` with `PagerConfig { encryption: Some(key), .. }`.
-//!   * Replace `EncryptedPager::read_page` with `Pager::read_page_decrypted`.
-//!   * Replace `EncryptedPager::write_page` with `Pager::write_page_encrypted`.
-//!
-//! New code should not introduce additional `EncryptedPager` callers.
-
 use std::path::{Path, PathBuf};
 
 use super::pager::{Pager, PagerConfig, PagerError};
 use super::{Page, PageType, PAGE_SIZE};
 use crate::storage::encryption::{page_encryptor::OVERHEAD, SecureKey};
 
-/// Usable page content size after encryption overhead
 pub const ENCRYPTED_CONTENT_SIZE: usize = PAGE_SIZE - OVERHEAD;
 
-/// Errors emitted by the deprecated wrapper. Surface kept stable for
-/// existing callers; new code should use `PagerError` directly.
 #[derive(Debug)]
 pub enum EncryptedPagerError {
     Pager(PagerError),
@@ -65,9 +46,6 @@ pub struct EncryptedPagerConfig {
     pub key: Option<SecureKey>,
 }
 
-/// Thin wrapper around `Pager` that maps the legacy
-/// `EncryptedPager::{read_page, write_page}` calls onto the new
-/// `Pager::{read_page_decrypted, write_page_encrypted}` surface.
 #[deprecated(
     note = "use Pager with PagerConfig::encryption + read_page_decrypted/write_page_encrypted"
 )]

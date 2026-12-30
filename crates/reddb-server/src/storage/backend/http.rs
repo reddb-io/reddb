@@ -1,29 +1,3 @@
-//! Generic HTTP `RemoteBackend` (PLAN.md Phase 2.3).
-//!
-//! Speaks plain `PUT` / `GET` / `DELETE` against a configurable
-//! base URL. The intent is maximum portability: any custom service
-//! that exposes object storage over HTTP — IPFS gateways, in-house
-//! storage proxies, ad-hoc backup hosts, anything that takes a body
-//! on PUT and serves it back on GET — can serve as RedDB's backup
-//! target without writing a new backend.
-//!
-//! Wire contract:
-//!   - `PUT  {base}/{prefix}{key}` — body = file bytes
-//!   - `GET  {base}/{prefix}{key}` — 200 returns body, 404 means
-//!     "doesn't exist" (treated as `Ok(false)` by `download`)
-//!   - `DELETE {base}/{prefix}{key}` — 200/204 ok, 404 ignored
-//!   - `GET {base}/{prefix}?list=<sub-prefix>` — newline-delimited
-//!     list of keys, one per line
-//!
-//! Auth: every request adds the `Authorization` header from
-//! `HttpBackendConfig::auth_header`. The factory in service_cli
-//! reads it from `RED_HTTP_AUTH_HEADER_FILE` so the actual token
-//! never appears in env (Kubernetes Secrets / Vault Agent friendly).
-//!
-//! Transport: shells out to `curl(1)`, matching the S3 backend's
-//! choice. No TLS crate baked in, no async runtime requirement,
-//! universally available on every Linux/macOS/BSD distro.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,17 +7,11 @@ use super::{
     ConditionalPut, RemoteBackend,
 };
 
-/// Configuration for the generic HTTP backend.
 #[derive(Debug, Clone)]
 pub struct HttpBackendConfig {
-    /// Base URL (e.g. `https://storage.example.com`). No trailing slash.
     pub base_url: String,
-    /// Prefix prepended to every key (e.g. `databases/prod/`).
-    /// Empty string means "no prefix".
     pub prefix: String,
-    /// Optional `Authorization: <value>` header. `None` means no auth.
     pub auth_header: Option<String>,
-    /// Whether the server supports ETag + If-Match / If-None-Match.
     pub conditional_writes: bool,
 }
 
@@ -79,7 +47,6 @@ impl HttpBackendConfig {
 
 pub struct HttpBackend {
     config: HttpBackendConfig,
-    /// Longest time for one request. `None` waits as long as it takes.
     request_limit: Option<Duration>,
 }
 
@@ -100,22 +67,15 @@ impl HttpBackend {
         )
     }
 
-    /// The object of a request, for an error text. The address itself can
-    /// hold a password, and an error text goes to the server log.
     fn place(&self, key: &str) -> String {
         let server = crate::utils::server_of_address(&self.config.base_url);
         format!("'{}{key}' on {server}", self.config.prefix)
     }
 
-    /// What `curl` or the server answered, without the address.
     fn answer(&self, text: &[u8]) -> String {
         String::from_utf8_lossy(text).replace(&self.config.base_url, "the address")
     }
 
-    /// Run `curl` with the configured auth header and return its
-    /// process output. The caller decides what to do with non-zero
-    /// exit codes — for `download` a 404 is success-with-false, for
-    /// `upload` any non-2xx is an error.
     fn curl(&self, args: &[&str], url: &str) -> Result<std::process::Output, BackendError> {
         self.curl_with_headers(args, url, &[])
     }
@@ -129,7 +89,6 @@ impl HttpBackend {
         let limit = self
             .request_limit
             .map(|limit| format!("{:.3}", limit.as_secs_f64()));
-        // Silent, but with errors.
         let mut all = vec!["-sS", "-w", "HTTPSTATUS:%{http_code}"];
         if let Some(limit) = &limit {
             all.extend(["--max-time", limit.as_str()]);
@@ -144,8 +103,6 @@ impl HttpBackend {
         curl::run(&all, url, &headers, None)
     }
 
-    /// Parse the trailing `HTTPSTATUS:NNN` token curl emits and
-    /// return `(http_code, body_without_status)`.
     fn split_status(stdout: &[u8]) -> (u16, Vec<u8>) {
         let s = String::from_utf8_lossy(stdout);
         if let Some(idx) = s.rfind("HTTPSTATUS:") {
@@ -193,14 +150,9 @@ impl RemoteBackend for HttpBackend {
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let url = self.url_for(remote_key);
         let place = self.place(remote_key);
-        // Stream body to a temp file via -o; we still want HTTPSTATUS
-        // in stdout for the success/404 distinction.
         let local_path_str = local_path.to_string_lossy().to_string();
         let output = self.curl(&["-o", &local_path_str, "-X", "GET"], &url)?;
         if !output.status.success() {
-            // curl exits non-zero on transport errors (DNS, connection
-            // reset). Treat that as a hard failure regardless of HTTP
-            // code, since stdout may be empty.
             let stderr = self.answer(&output.stderr);
             return Err(BackendError::Transport(format!(
                 "http GET {place}: curl failed: {stderr}"
@@ -210,8 +162,6 @@ impl RemoteBackend for HttpBackend {
         match code {
             200..=299 => Ok(true),
             404 => {
-                // Make sure we don't leave a zero-byte file behind
-                // that downstream code mistakes for a real download.
                 let _ = std::fs::remove_file(local_path);
                 Ok(false)
             }
@@ -283,11 +233,6 @@ impl RemoteBackend for HttpBackend {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
-        // Convention: GET base/?list=<sub-prefix> returns
-        // newline-delimited keys. Servers that don't implement this
-        // can still serve the rest of the API; list will return an
-        // empty vec and PITR / archiver code will treat it as "no
-        // archived segments".
         let url = format!(
             "{}/{}?list={}",
             self.config.base_url,
@@ -311,23 +256,11 @@ impl RemoteBackend for HttpBackend {
     }
 }
 
-/// HTTP backend that promises CAS — only constructible when the
-/// operator confirmed the upstream server honors RFC 7232
-/// preconditions (`If-Match` / `If-None-Match`).
-///
-/// Wrapping `HttpBackend` rather than mutating it keeps the snapshot-
-/// transport surface (download/upload/delete) callable on servers that
-/// don't support CAS, while still preventing `LeaseStore` from binding
-/// to a non-CAS HTTP server (the type system rejects it at compile).
 pub struct AtomicHttpBackend {
     inner: HttpBackend,
 }
 
 impl AtomicHttpBackend {
-    /// Build a CAS-capable HTTP backend. Returns `BackendError::Config`
-    /// when `config.conditional_writes` is false — operators must
-    /// explicitly opt in via `RED_HTTP_CONDITIONAL_WRITES=true` after
-    /// confirming their server supports preconditions.
     pub fn try_new(config: HttpBackendConfig) -> Result<Self, BackendError> {
         if !config.conditional_writes {
             return Err(BackendError::Config(
@@ -487,9 +420,6 @@ impl AtomicRemoteBackend for AtomicHttpBackend {
     }
 }
 
-/// Minimal RFC3986 percent-encoder for the query-string `list=` value.
-/// Doesn't pull in `url` or `percent-encoding` to keep the engine's
-/// dependency surface flat.
 fn urlencode_simple(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -510,7 +440,6 @@ fn urlencode_simple(input: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The store accepts the connection and never answers.
     #[test]
     fn a_request_with_a_limit_does_not_wait_for_a_silent_store() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
@@ -603,8 +532,6 @@ header = "If-Match: \"v1\""
 
     #[test]
     fn urlencode_keeps_path_separators() {
-        // We use `/` in list prefixes; encoding it would break
-        // server-side prefix matching.
         assert_eq!(urlencode_simple("snapshots/2026"), "snapshots/2026");
     }
 

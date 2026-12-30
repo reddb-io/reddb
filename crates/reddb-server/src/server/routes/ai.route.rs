@@ -153,9 +153,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(AI_USER, AI_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
 fn ai_ask(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_ai_ask(req.body.to_vec()))
 }
@@ -168,11 +165,6 @@ fn ai_prompt(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpRespons
     Some(server.handle_ai_prompt(req.body.to_vec()))
 }
 
-/// Mutations of provider credentials and the local model cache touch the
-/// server filesystem and decide which secret is sent to which host; they
-/// are operator actions, not user actions. The dispatcher installed the
-/// caller's identity before routing, so everyone but an administrator without
-/// a tenant is refused here. A server without login keeps working.
 fn require_server_administrator(server: &RedDBServer) -> Option<HttpResponse> {
     server
         .runtime

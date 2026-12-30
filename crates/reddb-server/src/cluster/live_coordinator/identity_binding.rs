@@ -1,11 +1,3 @@
-//! Durable per-node cluster identity binding (`cluster-identity.json`, ADR 0089).
-//!
-//! Binds a data node's `primary_replica_root` on first boot to its immutable
-//! `(cluster_id, node_id, ClusterMemberKind::Data, entity_id_node_tag)` record
-//! and verifies it fail-closed on every subsequent restart. Preserving the
-//! persisted `entity_id_node_tag` prevents `EntityId` prefix shifts when the
-//! cluster peer list changes across restarts.
-
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -17,9 +9,6 @@ use reddb_file::{
 use super::LiveClusterCoordinator;
 
 impl LiveClusterCoordinator {
-    /// Bind or verify this node's durable `cluster-identity.json` under
-    /// `primary_replica_root(data_path)` and pin the returned
-    /// `entity_id_node_tag` for the lifetime of this coordinator.
     pub fn bind_durable_identity(
         &self,
         data_path: &Path,
@@ -50,9 +39,6 @@ impl LiveClusterCoordinator {
         Ok(bound)
     }
 
-    /// Return the pinned durable `entity_id_node_tag` when bound on disk, or
-    /// fall back to the deterministic `ClusterConfig::entity_id_node_tag()` for
-    /// ephemeral in-memory runtimes.
     pub fn effective_entity_id_node_tag(&self) -> u16 {
         let pinned = self.pinned_entity_id_node_tag.load(Ordering::Acquire);
         if pinned != 0 {
@@ -62,8 +48,6 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Return the bound durable identity record if this coordinator has bound
-    /// a persistent data directory.
     pub fn bound_identity(&self) -> Option<&ClusterNodeIdentityRecord> {
         self.bound_identity.get()
     }

@@ -1,9 +1,3 @@
-//! Async RedWire frame I/O over any Tokio byte stream.
-//!
-//! This module owns the read/write choreography around the canonical frame
-//! codec. Transport setup, authentication policy, and dispatch remain outside
-//! `reddb-wire`.
-
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -73,17 +67,10 @@ where
     Ok(())
 }
 
-/// Encode one frame for transports that move already-chunked binary payloads,
-/// such as RedWire-over-WebSocket.
 pub fn frame_to_bytes(frame: &Frame) -> Vec<u8> {
     encode_frame(frame)
 }
 
-/// Drain the next complete RedWire frame from an accumulated byte buffer.
-///
-/// This gives chunked transports the same canonical frame parsing as
-/// [`read_frame_async`] without making callers know the header size or codec
-/// choreography.
 pub fn drain_next_frame(buffer: &mut Vec<u8>) -> Result<Option<Frame>, FrameError> {
     if buffer.len() < FRAME_HEADER_SIZE {
         return Ok(None);

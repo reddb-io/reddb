@@ -1,5 +1,3 @@
-//! Allocation preflight for the existing metadata grammar. No payload is cloned
-//! and nesting uses a fixed explicit stack before the typed decoder allocates.
 use super::*;
 use reddb_file::{native_value::DecodeBudget, RdbFileError, RdbFileResult};
 

@@ -1,17 +1,7 @@
-//! Parser + executor roundtrip for `GRANT` / `REVOKE`.
-//!
-//! Exercises the SQL surface end-to-end against an embedded runtime.
-//! Verifies:
-//!   * `GRANT SELECT ON TABLE x TO alice` parses into the expected AST.
-//!   * After the grant lands, `AuthStore::effective_grants` reflects it.
-//!   * `REVOKE SELECT ON TABLE x FROM alice` removes the grant again.
-//!   * `GRANT ALL PRIVILEGES ON SCHEMA acme TO bob` covers every action
-//!     for tables in `acme`.
-
+use crate::runtime_ext::as_user;
 use reddb::auth::privileges::{Action, GrantPrincipal, Resource};
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
-use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_rql::ast::{GrantObjectKind, GrantPrincipalRef, QueryExpr};
 use reddb_rql::Parser;
 use std::sync::Arc;
@@ -19,13 +9,6 @@ use std::sync::Arc;
 fn parse(sql: &str) -> QueryExpr {
     let mut p = Parser::new(sql).expect("parser construct");
     p.parse().expect("parse")
-}
-
-fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
-    set_current_auth_identity(name.to_string(), role);
-    let out = f();
-    clear_current_auth_identity();
-    out
 }
 
 #[test]
@@ -107,7 +90,7 @@ fn revoke_grant_option_for_parses() {
 
 #[test]
 fn create_user_rql_creates_tenant_scoped_user() {
-    let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("runtime");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("admin", "p", Role::Admin).unwrap();
     rt.set_auth_store(Arc::clone(&store));

@@ -20,7 +20,6 @@ export function frame(payload: string | Buffer, kind = 0x02): Buffer {
   return bytes
 }
 
-// Count top-level receive copies; suppress nested built-in calls to avoid double counting.
 export function countReceiveCopies(run: () => void) {
   const concat = Buffer.concat
   const from = Buffer.from

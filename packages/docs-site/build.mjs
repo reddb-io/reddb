@@ -18,7 +18,6 @@ const repo = fileURLToPath(new URL('../../', import.meta.url))
 const docs = resolve(repo, 'docs')
 const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
 const { version: browserVersion } = JSON.parse(await readFile(resolve(repo, 'packages/browser/package.json'), 'utf8'))
-// A manual docs rebuild can run ahead of the published server.
 const serverVersion = process.env.REDDB_SERVER_VERSION || browserVersion
 if (!/^\d+\.\d+\.\d+$/.test(serverVersion)) throw new Error('Invalid RedDB server version')
 const archive = 'https://github.com/reddb-io/reddb/blob/f1106b7a210585016b21074b297acd1ff86eea21/docs/legacy/'
@@ -237,7 +236,6 @@ for (const page of pages) {
       const path = referencePaths.get(source)
       token.href = (path ? href(path) : archive + source.slice(1)) + (anchor ? '#' + anchor : '')
     } })
-    // Place the executable companion after the introduction, before the API reference.
     const start = page.body.search(/^## /m)
     const introduction = start < 0 ? '' : page.body.slice(0, start)
     const reference = start < 0 ? page.body : page.body.slice(start)
@@ -277,14 +275,12 @@ for (const page of pages) {
   ])
   let content = article
   if (page.file === 'collection-models') {
-    // Keep old deep links outside the indexed prose.
     const bookmarks = collectionPages.flatMap(item => item.moved.map((id, i) =>
       `<a class="moved-section" id="${id}" href="${href(item.path)}${i ? '#' + id : ''}">${escape(item.title)}</a>`))
     content = editorial({ kind: 'prose', html: article }) + bookmarks.join('')
   } else if (page.path) {
     content = readerColumns(article, editorial, { inlineNotes: page.section === 'collections' })
   }
-  // Render after pairing so the source pre stays with its introduction. Keep search on plain code.
   if (page.path) content = content.replace(/<pre><code(?: class="language-([\w-]+)")?>([\s\S]*?)<\/code><\/pre>/g,
     (_, language, source) => editorial({ kind: 'code', language, html: decodeHTML(source) }))
   const readerParts = { root, breadcrumbs, article: content, footerNotices, railFrame, rail, panelFrame, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
@@ -307,8 +303,6 @@ for (const page of pages) {
   searchPages.push({ path: page.path, title: escape(page.title), article, fullText })
 }
 
-// GitHub Pages serves a static entry for each previous route. Bookmarks retain
-// their query and heading, and crawlers index only the destination page.
 for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.path.startsWith('guide/collection-models/'))) {
   const oldPath = page.file === 'getting-started' ? 'getting-started' : page.path.replace('guide/', 'getting-started/')
   const aliases = page.file === 'getting-started' ? [oldPath, 'guide'] : [oldPath]
@@ -325,7 +319,6 @@ for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.
   }
 }
 
-// Generate discovery metadata from the same routes as the reader, excluding redirects.
 const locations = pages.map(page => `  <url><loc>${escape(canonical(page))}</loc></url>`)
 await writeFile(resolve(output, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -348,14 +341,11 @@ const nano = resolve(output, 'guide/nano-esp32')
 await cp(fileURLToPath(import.meta.resolve('esptool-js/bundle.js')), resolve(nano, 'esptool.js'))
 await cp(fileURLToPath(import.meta.resolve('esptool-js/LICENSE')), resolve(nano, 'esptool-LICENSE.txt'))
 await writeFile(resolve(nano, 'firmware.json'), '[]\n')
-// The reader uses the SDK assets. Keep the docs redirect and retirement worker
-// from docs/site/browser instead of publishing the standalone demo entry points.
 const browserDist = resolve(repo, 'packages/browser-example/dist')
 const demoEntries = new Set(['index.html', 'service-worker.js'])
 await cp(browserDist, resolve(output, 'browser'), {
   recursive: true, filter: source => !demoEntries.has(relative(browserDist, source)),
 })
-// Use this build's assets, even if output still contains files from an older build.
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
@@ -367,11 +357,9 @@ for (const [source, prefix] of [
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],
 ]) {
   for (const entry of await readdir(source, { recursive: true, withFileTypes: true })) {
-    // Download the sample only after confirmation. Offline labs reopen the user's OPFS file.
     if (!entry.isFile() || entry.name.startsWith('flight-sample.rdb-')) continue
     const parts = relative(source, resolve(entry.parentPath, entry.name)).split(sep)
     if (source === browserDist && demoEntries.has(parts.join('/'))) continue
-    // The Pages artifact excludes hidden files and directories.
     if (parts.some(part => part.startsWith('.'))) continue
     const file = prefix + parts.join('/')
     if (file.startsWith('browser/assets/syntax/')) syntax.push(file)

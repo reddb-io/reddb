@@ -9,7 +9,6 @@ function stylesheet(href, integrity) {
   return link
 }
 
-// Pagefind is shared with WebMCP. Load it only after the first typed query.
 async function searchSections(query, signal) {
   const api = await import('./pagefind/pagefind.js')
   await api.options({ baseUrl: root.pathname })
@@ -17,7 +16,6 @@ async function searchSections(query, signal) {
   signal.throwIfAborted()
   const records = await Promise.all(results.slice(0, 12).map(hit => hit.data()))
   return records.map(({ url, meta, excerpt }) => {
-    // The palette renders plain text. Strip Pagefind's emphasis and the repeated heading.
     const text = excerpt.replace(/<\/?mark>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
     const detail = text.startsWith(meta.title + '.') ? text.slice(meta.title.length + 1).trim() : text
     const description = detail.length > 105 ? detail.slice(0, 105).replace(/\s+\S*$/, '') + '\u2026' : detail
@@ -25,8 +23,6 @@ async function searchSections(query, signal) {
   })
 }
 
-// Start warming the worker when the palette opens. The first query can
-// arrive before the worker, and the palette cancels superseded lookups.
 function hybridSearch() {
   let worker, sequence = 0
   const pending = new Map()
@@ -94,7 +90,6 @@ async function hostedSearch() {
   window.docsearch({ container: slot, appId, apiKey: searchKey, indices: [index] })
 }
 
-// Hosted records point at canonical production URLs. Previews use their own index.
 if (location.hostname === 'docs.reddb.io' && slot.dataset.appId) {
   await hostedSearch().catch(localSearch)
 } else {

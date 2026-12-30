@@ -1,7 +1,3 @@
-// Memory-mapped file I/O for maximum performance
-// ZERO external dependencies - uses raw syscalls on Linux
-// For portability, falls back to regular file I/O on non-Linux
-
 use std::fs::File;
 use std::io;
 use std::ptr;
@@ -9,7 +5,6 @@ use std::ptr;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 
-// Linux syscall numbers and constants
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const SYS_MMAP: i64 = 9;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -41,7 +36,6 @@ const MADV_WILLNEED: i32 = 3;
 #[cfg(target_os = "linux")]
 const MADV_DONTNEED: i32 = 4;
 
-// Macro for raw syscalls (ZERO dependencies!)
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 macro_rules! syscall {
     ($num:expr, $arg1:expr, $arg2:expr) => {{
@@ -117,7 +111,7 @@ unsafe fn linux_mmap(
     _fd: i32,
     _offset: i64,
 ) -> isize {
-    -1 // mmap not supported on non-x86_64 without libc
+    -1
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -150,14 +144,13 @@ unsafe fn linux_munmap(_addr: *mut u8, _len: usize) -> i64 {
     -1
 }
 
-/// Memory access advice for madvise
 #[derive(Debug, Clone, Copy)]
 pub enum MadviseAdvice {
-    Normal,     // No special advice
-    Random,     // Random access pattern
-    Sequential, // Sequential access pattern
-    WillNeed,   // Will need this data soon (prefetch)
-    DontNeed,   // Don't need this data (can drop from cache)
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+    DontNeed,
 }
 
 #[cfg(target_os = "linux")]
@@ -170,11 +163,8 @@ pub struct MmapFile {
 
 #[cfg(target_os = "linux")]
 impl MmapFile {
-    /// Memory-map a file for reading using raw syscalls
     pub fn new(file: File, len: usize) -> io::Result<Self> {
         let fd = file.as_raw_fd();
-
-        // Direct mmap syscall (ZERO dependencies!)
         let ptr = unsafe { linux_mmap(ptr::null_mut::<u8>(), len, PROT_READ, MAP_SHARED, fd, 0) };
 
         if ptr == MAP_FAILED {
@@ -189,7 +179,6 @@ impl MmapFile {
         })
     }
 
-    /// Memory-map a file for read-write using raw syscalls
     pub fn new_mut(file: File, len: usize) -> io::Result<Self> {
         let fd = file.as_raw_fd();
 
@@ -216,12 +205,10 @@ impl MmapFile {
         })
     }
 
-    /// Get slice view of mapped memory
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    /// Get mutable slice view (only if writable)
     pub fn as_mut_slice(&mut self) -> io::Result<&mut [u8]> {
         if !self.writable {
             return Err(io::Error::new(
@@ -232,7 +219,6 @@ impl MmapFile {
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
     }
 
-    /// Read u32 at offset
     pub fn read_u32(&self, offset: usize) -> io::Result<u32> {
         if offset + 4 > self.len {
             return Err(io::Error::new(
@@ -246,7 +232,6 @@ impl MmapFile {
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    /// Read bytes at offset
     pub fn read_bytes(&self, offset: usize, len: usize) -> io::Result<&[u8]> {
         if offset + len > self.len {
             return Err(io::Error::new(
@@ -258,7 +243,6 @@ impl MmapFile {
         Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
     }
 
-    /// Write bytes at offset
     pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
         if !self.writable {
             return Err(io::Error::new(
@@ -281,7 +265,6 @@ impl MmapFile {
         Ok(())
     }
 
-    /// Read struct at offset (zero-copy)
     pub fn read_struct<T: Copy>(&self, offset: usize) -> io::Result<&T> {
         let size = std::mem::size_of::<T>();
         if offset + size > self.len {
@@ -294,7 +277,6 @@ impl MmapFile {
         unsafe { Ok(&*(self.ptr.add(offset) as *const T)) }
     }
 
-    /// Read mutable struct at offset (zero-copy)
     pub fn read_struct_mut<T: Copy>(&mut self, offset: usize) -> io::Result<&mut T> {
         if !self.writable {
             return Err(io::Error::new(
@@ -314,10 +296,9 @@ impl MmapFile {
         unsafe { Ok(&mut *(self.ptr.add(offset) as *mut T)) }
     }
 
-    /// Flush changes to disk (sync)
     pub fn flush(&self) -> io::Result<()> {
         if !self.writable {
-            return Ok(()); // No-op for read-only
+            return Ok(());
         }
 
         let result = unsafe { linux_msync(self.ptr, self.len, MS_SYNC) };
@@ -329,10 +310,9 @@ impl MmapFile {
         Ok(())
     }
 
-    /// Flush changes to disk (async)
     pub fn flush_async(&self) -> io::Result<()> {
         if !self.writable {
-            return Ok(()); // No-op for read-only
+            return Ok(());
         }
 
         let result = unsafe { linux_msync(self.ptr, self.len, MS_ASYNC) };
@@ -344,7 +324,6 @@ impl MmapFile {
         Ok(())
     }
 
-    /// Advise kernel about access pattern
     pub fn advise(&self, advice: MadviseAdvice) -> io::Result<()> {
         let advice_flag = match advice {
             MadviseAdvice::Normal => MADV_NORMAL,
@@ -363,12 +342,10 @@ impl MmapFile {
         Ok(())
     }
 
-    /// Get size of mapped region
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -381,7 +358,6 @@ impl Drop for MmapFile {
     }
 }
 
-// Simpler fallback for non-Linux systems - just disable mmap
 #[cfg(not(target_os = "linux"))]
 pub struct MmapFile {
     _placeholder: (),
@@ -425,8 +401,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn test_mmap_basic() {
         let path = "/tmp/mmap_test.dat";
-
-        // Create test file
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -436,8 +410,6 @@ mod tests {
 
         file.write_all(b"Hello, mmap!").unwrap();
         drop(file);
-
-        // Open for mmap
         let file = OpenOptions::new().read(true).open(path).unwrap();
         let len = file.metadata().unwrap().len() as usize;
 

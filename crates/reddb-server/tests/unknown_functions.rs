@@ -1,6 +1,3 @@
-//! A call that can't have a value is an error, and no statement with one
-//! changes a row: the function doesn't exist, or it doesn't take these
-//! arguments.
 use reddb_server::auth::Role;
 use reddb_server::json::Value as Json;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
@@ -28,7 +25,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(Option<Value>, Option<Value>)
 
 #[test]
 fn no_statement_with_an_unknown_function_runs() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -79,11 +76,9 @@ fn no_statement_with_an_unknown_function_runs() {
     assert_eq!(all(&runtime), before);
 }
 
-/// A condition that can't be evaluated is neither NULL nor false. Otherwise
-/// `NOT (…)` around it takes every row.
 #[test]
 fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let fill = "INSERT INTO uf (n, s, b) VALUES (1, 'a', TRUE), (2, 'b', FALSE), (3, 'c', TRUE)";
     run(
         &runtime,
@@ -101,8 +96,6 @@ fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
         numbers.sort();
         Ok(numbers)
     };
-    // EMBED would call a provider. MODEL_REGISTER answers another number at
-    // each call. A DELETE takes `red.` for the system schema.
     let names: std::collections::BTreeSet<_> = reddb_rql::known_functions::names()
         .filter(|name| !["EMBED", "MODEL_REGISTER", "RED.LCA"].contains(name))
         .collect();
@@ -146,7 +139,6 @@ fn every_function_with_every_wrong_argument_is_an_error_or_has_a_value() {
     assert!(accepted > 50, "{accepted}");
 }
 
-/// A call of every function that may answer NULL without a NULL argument.
 const FINDS_NOTHING: &[&str] = &[
     "ARRAY_LENGTH(ARRAY[n], 2)",
     "CA_QUERY('none', 0, 'v')",
@@ -180,8 +172,6 @@ const FINDS_NOTHING: &[&str] = &[
     "USER()",
 ];
 
-/// When a function finds nothing, the comparison is unknown, and `NOT (…)`
-/// around it is unknown too.
 #[test]
 fn a_function_that_finds_nothing_matches_no_row_through_not() {
     let name = |call: &str| call[..call.find('(').expect("call")].to_string();
@@ -193,7 +183,7 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
             );
         }
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -235,7 +225,6 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
             format!("NOT ({call} IN (1, 2))"),
             format!("n = 9 OR NOT (n > 0 AND {call} = 1)"),
         ] {
-            // A DELETE takes `red.` for the system schema.
             if call.starts_with("RED.") {
                 let sql = format!("SELECT n FROM uf WHERE {condition}");
                 let found = runtime.execute_query(&sql).expect(&sql);
@@ -256,7 +245,7 @@ fn a_function_that_finds_nothing_matches_no_row_through_not() {
 
 #[test]
 fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     run(
         &runtime,
         &[
@@ -285,15 +274,11 @@ fn a_condition_that_cannot_be_evaluated_is_an_error_in_every_place() {
     assert_eq!(rows(&runtime, "SELECT n, s FROM uf"), before[..1]);
 }
 
-/// Nobody declared the type of a document field. One document with another type
-/// doesn't stop a statement over all of them, and it matches neither the
-/// condition nor its opposite.
 #[test]
 fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
     let mut faults = Vec::new();
-    // A condition reads a body stored as text by its path only.
     for (binary, name) in [(true, "name"), (false, "body.name")] {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let fill = "INSERT INTO docs DOCUMENT VALUES ({\"name\": \"a\"}), ({\"name\": \"x\"}), ({\"name\": 5})";
         run(
             &runtime,
@@ -303,7 +288,6 @@ fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
                 fill,
             ],
         );
-        // LOWER takes the number 5 as the text '5'.
         for (condition, matching, opposite) in [
             (format!("LOWER({name}) = 'x'"), 1, 2),
             (format!("SUBSTR({name}, 1) = 'x'"), 1, 1),
@@ -337,7 +321,6 @@ fn a_document_with_another_type_matches_neither_a_condition_nor_its_opposite() {
                 run(&runtime, &["DELETE FROM docs", fill]);
             }
         }
-        // No document could make these work.
         for condition in [
             format!("NOT (SUBSTR({name}, TRUE) = 'x')"),
             format!("NOT (LOWER({name}, 1) = 'x')"),
@@ -382,7 +365,6 @@ fn a_stored_policy_shows_no_row(condition: &str) {
                 "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
             ],
         );
-        // What an earlier version stored.
         runtime
             .db()
             .store()
@@ -413,12 +395,10 @@ fn a_stored_policy_shows_no_row(condition: &str) {
     assert_eq!(read(&runtime).len(), 1);
 }
 
-/// An unknown CHECK accepts the row, and one that can't be evaluated refuses
-/// it. Both do the same with `NOT (…)` around the condition.
 #[test]
 fn a_check_and_its_opposite_do_the_same_without_a_value() {
     const FAILS: &[&str] = &["SUBSTR(b, b)", "SUBSTR(s)", "CA_STATE(n)", "NO_SUCH(n)"];
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let stores_row = |condition: &str| -> Result<bool, String> {
         let create = format!(
             "CREATE TABLE checked (n INT, x BLOB, p GEOPOINT, b BOOLEAN, s TEXT CHECK ({condition}))"

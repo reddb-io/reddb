@@ -85,8 +85,6 @@ after(async () => {
 for (const name of browsers) {
   test(`${name}: compiled Dart and Blazor use the shared WASM`, { timeout: 180_000 }, async testContext => {
     const profile = resolve(temporary, name)
-    // WPE's persistent-profile runner returns empty CacheStorage even after a
-    // successful put. Its ephemeral context supports real cache/offline reloads.
     const ephemeralBrowser = name === 'webkit' ? await webkit.launch({ headless: true }) : undefined
     let context = ephemeralBrowser
       ? await ephemeralBrowser.newContext()
@@ -138,13 +136,10 @@ for (const name of browsers) {
           assert.equal(requests, before, 'offline adapters must not contact the HTTP host')
         }
         await testContext.test('fresh Workers execute with the HTTP host stopped', async () => {
-          // WPE's simulated offline flag fails navigation before its SW can
-          // respond. Its cache is exercised with the HTTP listener stopped.
           if (name !== 'webkit') await context.setOffline(true)
           await offlineProbes()
         })
         await testContext.test('complete browser restart works offline', {
-          // WPE persistent profiles do not store CacheStorage entries.
           skip: name === 'webkit' ? 'Playwright WPE persistent profiles lack working CacheStorage; real Safari/iOS qualification remains pending' : false,
         }, async () => {
           await context.close()

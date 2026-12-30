@@ -14,12 +14,10 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Files that no workflow compiles on purpose, each with its reason.
 ON_PURPOSE = {
     "crates/reddb-server/tests/s3_conditional_writes_live.rs": "needs a real S3 account",
 }
 
-# The flags of `cargo test` and `cargo nextest run` with a value of their own.
 WITH_VALUE = {
     *("-p", "--package", "-F", "--features", "--test", "--bin", "--partition", "--profile"),
     *("-E", "--filter-expr", "--target", "--manifest-path", "-j", "--jobs", "--retries"),
@@ -27,7 +25,6 @@ WITH_VALUE = {
 
 CFG = re.compile(r"#(!?)\[cfg\((.*?)\)\]", re.S)
 TEST = re.compile(r"#\[(?:tokio::)?test\b|proptest!")
-
 
 def holds(condition, features):
     """The value of a `cfg` condition. What isn't a feature counts as true."""
@@ -47,7 +44,6 @@ def holds(condition, features):
                 else:
                     values.append(one())
             at += 1
-            # None stands for "not a feature", so that `not(unix)` holds too.
             known = [value for value in values if value is not None]
             if not known:
                 return None
@@ -58,14 +54,12 @@ def holds(condition, features):
 
     return one() is not False
 
-
 def packages():
     """Name, folder and manifest of each package of the workspace."""
     folders = [ROOT, *(manifest.parent for manifest in sorted(ROOT.glob("crates/*/Cargo.toml")))]
     for folder in folders:
         manifest = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
         yield manifest["package"]["name"], folder, manifest
-
 
 def with_implied(features, manifest):
     table, todo, done = manifest.get("features", {}), list(features), set()
@@ -75,7 +69,6 @@ def with_implied(features, manifest):
             done.add(feature)
             todo += [name for name in table.get(feature, []) if name in table]
     return done
-
 
 def commands():
     """The test commands of the workflows and of the scripts they call."""
@@ -102,7 +95,6 @@ def commands():
                 "names": names_in(words),
             }
 
-
 def names_in(words):
     """The names that a command asks for. Without any it runs every test."""
     start = next(n for n, word in enumerate(words) if word in ("test", "run")) + 1
@@ -112,14 +104,12 @@ def names_in(words):
         if re.fullmatch(r"[\w:]+", word) and before not in WITH_VALUE
     ]
 
-
 def asks_for(run, names):
     """Whether a command with names of tests means one with these parts of a path."""
     return not run["names"] or any(
         all(any(part in name for name in names) for part in wanted.split("::") if part)
         for wanted in run["names"]
     )
-
 
 def switched_on_by_others(name, every):
     """The features of `name` that other packages of the workspace ask for."""
@@ -134,7 +124,6 @@ def switched_on_by_others(name, every):
                         on.update(common.get("features", []), options.get("features", []))
     return on
 
-
 def tests_behind_features(folder, manifest):
     """File, line, target, condition and the parts of the path of each test.
 
@@ -147,7 +136,6 @@ def tests_behind_features(folder, manifest):
             names = re.findall(r"\b(?:mod|fn) (\w+)", path.read_text(encoding="utf-8"))
             yield path, 1, target["name"], f"all({needed})", names
 
-    # The files that a target takes in with `#[path = "…"]`.
     tops = {top: top.stem for top in folder.glob("tests/*.rs")}
     for target in manifest.get("test", []):
         tops[folder / target.get("path", f"tests/{target['name']}.rs")] = target["name"]
@@ -176,7 +164,6 @@ def tests_behind_features(folder, manifest):
             if found[1]:
                 here = text
             else:
-                # The item below: further attributes, comments and its first line.
                 here = re.match(r"(?:\s*(?:#\[[^\n]*\]|//[^\n]*))*\s*[^\n]*", rest)[0]
                 module = re.search(r"\bmod (\w+)\s*([;{])", here)
                 if module and module[2] == "{":
@@ -186,7 +173,6 @@ def tests_behind_features(folder, manifest):
                     base = file.parent if top else file.with_suffix("")
                     files = [base / f"{module[1]}.rs", *(base / module[1]).glob("**/*.rs")]
                     here = "".join(f.read_text(encoding="utf-8") for f in files if f.exists())
-            # `#[test]` may also stand above the condition.
             above_it = re.search(r"(?:^[ \t]*(?:#\[|//)[^\n]*\n)*[ \t]*\Z", text[: found.start()], re.M)
             if TEST.search(here) or (not found[1] and TEST.search(above_it[0])):
                 line = text.count("\n", 0, found.start()) + 1
@@ -194,7 +180,6 @@ def tests_behind_features(folder, manifest):
                 names += [module[1]] if module else []
                 for target in targets:
                     yield file, line, target, found[2], names
-
 
 def compiles(run, name, root, target, condition, names, manifest, others):
     if not (run["workspace"] or name in run["packages"] or (root and not run["packages"])):
@@ -213,7 +198,6 @@ def compiles(run, name, root, target, condition, names, manifest, others):
         features |= others
     return holds(condition, with_implied(features, manifest))
 
-
 def main():
     every, runs, faults = list(packages()), list(commands()), set()
     assert runs, "no test command found in the workflows"
@@ -230,7 +214,6 @@ def main():
     if faults:
         sys.exit("\n".join(sorted(faults)))
     print("A workflow compiles every test behind a feature.")
-
 
 if __name__ == "__main__":
     main()

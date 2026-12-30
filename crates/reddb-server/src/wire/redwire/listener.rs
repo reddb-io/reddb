@@ -1,11 +1,3 @@
-//! TCP / TLS / Unix listeners for the RedWire protocol.
-//!
-//! Each accepted connection spawns a `handle_session` task. The
-//! RedWire magic (`0xFE`) is always read here off the wire: the
-//! standalone listeners read it before the session loop, and the
-//! in-process demux (issue #933) only *peeks* to classify, so the
-//! magic is still buffered when `handle_router_connection` reads it.
-
 use std::io;
 use std::sync::Arc;
 
@@ -23,10 +15,6 @@ use super::validate_startup_magic;
 pub struct RedWireConfig {
     pub bind_addr: String,
     pub auth_store: Option<Arc<AuthStore>>,
-    /// Optional OAuth/OIDC validator. When set, clients can
-    /// negotiate `oauth-jwt` in their `Hello.auth_methods` and
-    /// the handshake will validate the JWT against this issuer
-    /// + JWKS.
     pub oauth: Option<Arc<crate::auth::oauth::OAuthValidator>>,
 }
 
@@ -40,7 +28,6 @@ impl std::fmt::Debug for RedWireConfig {
     }
 }
 
-/// Start a plain-TCP RedWire listener on the configured bind addr.
 pub async fn start_redwire_listener(
     config: RedWireConfig,
     runtime: Arc<RedDBRuntime>,
@@ -70,15 +57,6 @@ fn resolve_listener_auth(
     Ok(configured.or(runtime))
 }
 
-/// Start a RedWire listener on an already-bound TCP listener (used by
-/// the server bootstrap when binding the user-facing wire
-/// port directly; the shared-port demux instead dispatches per connection
-/// through [`handle_router_connection`]).
-///
-/// Pulls the auth store off the runtime so bearer tokens issued by the
-/// HTTP `/auth/login` endpoint are honoured on the wire transport too —
-/// otherwise every authenticated client gets "bearer auth refused — server
-/// has no auth store configured" even when `--vault true` is set.
 pub async fn start_redwire_listener_on(
     listener: TcpListener,
     runtime: Arc<RedDBRuntime>,
@@ -101,9 +79,6 @@ async fn serve_redwire_tcp(
         let (stream, peer) = listener.accept().await?;
         let _ = stream.set_nodelay(true);
         let connection = telemetry.accept(transport);
-        // Bound concurrent sessions: the accept loop used to spawn a task per
-        // connection with no ceiling, so an unauthenticated peer could open
-        // sockets until the process ran out of descriptors.
         let Some(_permit) = admission.try_admit() else {
             telemetry.reject(transport);
             continue;
@@ -129,10 +104,6 @@ async fn serve_redwire_tcp(
     }
 }
 
-/// Start a RedWire listener on a Unix domain socket.
-///
-/// Accepts connections from `unix://path` URLs or plain filesystem paths.
-/// Existing socket files are removed before bind.
 #[cfg(unix)]
 pub async fn start_redwire_unix_listener(
     socket_path: &str,
@@ -166,7 +137,6 @@ pub async fn start_redwire_unix_listener(
     }
 }
 
-/// Start a RedWire listener wrapped in TLS.
 pub async fn start_redwire_tls_listener(
     bind_addr: &str,
     runtime: Arc<RedDBRuntime>,
@@ -178,9 +148,6 @@ pub async fn start_redwire_tls_listener(
     serve_redwire_tls(listener, acceptor, runtime).await
 }
 
-/// Start a TLS RedWire listener on an already-bound TCP listener. Mirror
-/// of [`start_redwire_listener_on`] for the TLS edge — lets a caller pick
-/// the bound address (e.g. an ephemeral `127.0.0.1:0` port) before serving.
 pub async fn start_redwire_tls_listener_on(
     listener: TcpListener,
     runtime: Arc<RedDBRuntime>,
@@ -213,8 +180,6 @@ async fn serve_redwire_tls(
         tokio::spawn(async move {
             let _connection = connection;
             let _permit = _permit;
-            // The TLS handshake runs before any session exists, so nothing
-            // downstream would have timed out a peer that stalls here.
             let accepted =
                 crate::wire::admission::with_handshake_deadline(acceptor.accept(tcp_stream)).await;
             let accepted = match accepted {
@@ -259,11 +224,6 @@ async fn serve_redwire_tls(
     }
 }
 
-/// In-process demux entry (issue #933): serve one RedWire connection the
-/// protocol router classified on the shared port. The router peeks — it
-/// does not consume — so the RedWire startup magic is still on the wire and is
-/// read here exactly as in the standalone path. The auth store is pulled
-/// off the runtime so bearer tokens minted over HTTP are honoured here too.
 pub async fn handle_router_connection(
     stream: TcpStream,
     runtime: Arc<RedDBRuntime>,
@@ -277,12 +237,6 @@ pub async fn handle_router_connection(
     crate::wire::admission::with_connection_peer(peer, session).await
 }
 
-/// Consume the RedWire magic byte off an arbitrary async byte stream,
-/// then run the session. This is the seam (issue #932, ADR 0036) that
-/// lets a non-socket transport — the WebSocket data channel (#935) —
-/// reuse the exact standalone preamble: the browser sends the same
-/// RedWire startup magic as native drivers, and the WS edge peels it here before
-/// handing the stream to the transport-agnostic session.
 pub(crate) async fn handle_session_consume_magic<S>(
     mut stream: S,
     runtime: Arc<RedDBRuntime>,
@@ -298,9 +252,6 @@ where
     handle_session(stream, runtime, auth_store, oauth).await
 }
 
-/// Standalone entry: consume the magic byte ourselves before the
-/// session loop. The router-multiplexed entry skips this — the
-/// detector already consumed the magic.
 async fn handle_standalone(
     stream: TcpStream,
     runtime: Arc<RedDBRuntime>,

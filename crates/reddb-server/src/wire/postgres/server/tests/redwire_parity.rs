@@ -1,5 +1,3 @@
-//! Two in-process protocol sessions against one database. Use independent
-//! expectations so a matching error on both transports cannot pass.
 use super::*;
 use crate::wire::redwire::session::handle_session;
 use reddb_wire::query_with_params::{encode_query_with_params, ParamValue as Native};
@@ -102,7 +100,6 @@ async fn writes_cross_both_protocols_and_mixed_result_formats_preserve_each_fiel
 }
 
 async fn pg_write_redwire_read(pg: &mut DuplexStream, native: &mut DuplexStream) {
-    // A bad Bind must discard Execute until Sync and leave the statement reusable.
     write_frontend_frame(pg, b'P', parse_body("ins", INSERT, &[23, 25, 16, 23])).await;
     let bad = bind_body(
         "",
@@ -125,8 +122,6 @@ async fn pg_write_redwire_read(pg: &mut DuplexStream, native: &mut DuplexStream)
         ],
         &[],
     );
-    // A rolled-back write must stay invisible to the other session. Then
-    // reuse the same prepared statement and key outside the transaction.
     write_frontend_frame(pg, b'Q', cstring_body("BEGIN")).await;
     assert_eq!(read_until_ready(pg).await.last(), Some(&(b'Z', vec![b'T'])));
     let frames = pg_execute(pg, insert.clone(), false, b"2CZ").await;
@@ -150,7 +145,6 @@ async fn pg_write_redwire_read(pg: &mut DuplexStream, native: &mut DuplexStream)
 }
 
 async fn redwire_write_pg_read(native: &mut DuplexStream, pg: &mut DuplexStream) {
-    // Truncated RedWire request, followed by a valid write on the same session.
     let params = [
         Native::Int(255),
         Native::Text(String::new()),
@@ -216,7 +210,6 @@ async fn partial_parameter_payloads_cannot_become_valid_shorter_writes() {
         ],
         &[],
     );
-    // Recompute the outer length to exercise the inner field boundaries.
     for end in 0..=pg.len() {
         let mut packet = Vec::new();
         write_frontend_frame(&mut packet, b'B', pg[..end].to_vec()).await;

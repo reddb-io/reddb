@@ -1,16 +1,8 @@
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
 
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
@@ -78,7 +70,6 @@ fn claim_exact_updates_requested_cardinality_when_available() {
         &rt,
         "CREATE TABLE exact_claim_success (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_exact_claim_success_rank ON exact_claim_success (rank)",
@@ -110,7 +101,6 @@ fn claim_exact_miss_reports_zero_and_applies_no_partial_write() {
         &rt,
         "CREATE TABLE exact_claim_miss (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_exact_claim_miss_rank ON exact_claim_miss (rank)",
@@ -140,7 +130,6 @@ fn claim_inside_transaction_publishes_on_commit() {
         &rt,
         "CREATE TABLE tx_claim_commit (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_tx_claim_commit_rank ON tx_claim_commit (rank)",
@@ -179,7 +168,6 @@ fn claim_inside_transaction_releases_on_rollback() {
         &rt,
         "CREATE TABLE tx_claim_rollback (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_tx_claim_rollback_rank ON tx_claim_rollback (rank)",
@@ -220,7 +208,6 @@ fn competing_claim_skips_uncommitted_claim_lock() {
         &rt,
         "CREATE TABLE tx_claim_skip (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_tx_claim_skip_rank ON tx_claim_skip (rank)",
@@ -264,7 +251,6 @@ fn ordinary_dml_against_claimed_row_keeps_mvcc_conflict_behavior() {
         &rt,
         "CREATE TABLE tx_claim_dml (id INT, rank INT, status TEXT, note TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_tx_claim_dml_rank ON tx_claim_dml (rank)",
@@ -308,7 +294,6 @@ fn claim_metrics_increment_for_success_and_miss_with_bounded_labels() {
         &rt,
         "CREATE TABLE claim_metric_jobs (id INT, rank INT, status TEXT)",
     );
-    // ADR 0063: index-backed claim ordering on `rank`.
     exec(
         &rt,
         "CREATE INDEX idx_claim_metric_jobs_rank ON claim_metric_jobs (rank)",

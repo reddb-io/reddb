@@ -1,13 +1,5 @@
-//! Process CPU ceilings, including quotas inherited from ancestor cgroups.
-//!
-//! Mirrors `cgroup_memory.rs` with v2-before-v1 precedence so containerized
-//! deployments (`cpu.max` on cgroup v2 or `cpu.cfs_quota_us` / `cpu.cfs_period_us`
-//! on cgroup v1) size workers, concurrency gates, and striped WAL lanes to their
-//! real CPU allocation rather than the physical host core count.
-
 use std::path::{Component, Path};
 
-/// Which source produced the resolved effective vCPU count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuQuotaSource {
     CgroupV2,
@@ -25,13 +17,11 @@ impl CpuQuotaSource {
     }
 }
 
-/// Separate sources preserve v2-before-v1 precedence.
 pub(crate) fn limits() -> (Option<f64>, Option<f64>) {
     let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     limits_at(Path::new("/sys/fs/cgroup"), &membership)
 }
 
-/// Resolve `(effective_vcpus, source, physical_cpus)` for the running process.
 pub(crate) fn resolve_effective_vcpus() -> (f64, CpuQuotaSource, usize) {
     let physical_cpus = std::thread::available_parallelism()
         .map(|n| n.get())

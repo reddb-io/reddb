@@ -1,15 +1,3 @@
-//! Selective column-projection scoping for paged SQL `TableRow` scans and
-//! index-candidate visits.
-//!
-//! Computes the complete set of columns a SQL `TableQuery` can observe across
-//! `SELECT`, `WHERE` (including injected RLS filters and masked-column kept
-//! row policies), `ORDER BY`, `GROUP BY`/`HAVING`, retention policies,
-//! generated-column dependencies, and public row-envelope tenant fields.
-//! Returns `None` (falling back cleanly to full decoding) for `SELECT *`,
-//! non-table models (`DOCUMENT`/`RDOC`, `GRAPH`, `VECTOR`, `TIMESERIES`),
-//! document-path queries, subqueries/windows, cluster scatter reads, or any
-//! expression whose column footprint cannot be proven statically.
-
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
@@ -49,8 +37,6 @@ thread_local! {
     static FORCE_FULL_DECODE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Scoped RAII guard installing (or clearing) the active projected-decode
-/// column set for the duration of a single `TableQuery` execution.
 pub(super) struct ProjectedDecodeScopeGuard {
     previous: Option<ActiveProjectedDecode>,
 }
@@ -64,11 +50,6 @@ impl Drop for ProjectedDecodeScopeGuard {
     }
 }
 
-/// Enter a projected-decode scope for `query`.
-///
-/// Always pushes a fresh scope frame — installing `None` whenever full decoding
-/// is required (or when the collection is resident-only) so nested queries can
-/// never accidentally inherit a narrower outer projection.
 pub(super) fn enter_query_scope(db: &RedDB, query: &TableQuery) -> ProjectedDecodeScopeGuard {
     #[cfg(test)]
     if FORCE_FULL_DECODE_FOR_TEST.with(std::cell::Cell::get) {
@@ -114,8 +95,6 @@ fn active_columns_for_manager(manager: &SegmentManager) -> Option<Vec<String>> {
     active_columns_for_collection(manager.collection())
 }
 
-/// Visit index candidate physical IDs using projected decoding when an active
-/// safe projection scope matches `manager`; otherwise fall back to full decode.
 pub(super) fn visit_index_candidates(
     manager: &SegmentManager,
     ids: &[EntityId],
@@ -130,7 +109,6 @@ pub(super) fn visit_index_candidates(
         }
         return Ok(());
     }
-    // Neighbours in the index are often in the same page.
     if ids.is_sorted() {
         manager.try_for_each_sorted_id(ids, usize::MAX, visit)?;
     } else {
@@ -139,9 +117,6 @@ pub(super) fn visit_index_candidates(
     Ok(())
 }
 
-/// Sequential zoned scan wrapper using projected decoding on paged tables when
-/// an active safe projection scope matches `manager` and no sealed time-range
-/// filter is requested.
 pub(super) fn try_scan_for_each_zoned_with_stats(
     manager: &SegmentManager,
     snapshot: Option<&SnapshotContext>,
@@ -170,9 +145,6 @@ pub(super) fn try_scan_for_each_zoned_with_stats(
     )
 }
 
-/// Sequential time-range scan wrapper using projected decoding on paged tables
-/// when an active safe projection scope matches `manager` and no sealed
-/// time-range filter is active.
 pub(super) fn try_scan_for_each_in_time_range(
     manager: &SegmentManager,
     snapshot: Option<&SnapshotContext>,
@@ -189,8 +161,6 @@ pub(super) fn try_scan_for_each_in_time_range(
     manager.try_scan_for_each_in_time_range(snapshot, limit_bytes, time_filter, visit)
 }
 
-/// Compute the complete, safe required-column set for `query`, or return `None`
-/// to force full row decoding.
 pub(super) fn compute_required_columns(db: &RedDB, query: &TableQuery) -> Option<Vec<String>> {
     if !query_eligible_for_projected_decode(db, query) {
         return None;
@@ -346,21 +316,13 @@ fn add_contract_and_envelope_columns(db: &RedDB, table_name: &str, columns: &mut
         }
         columns.extend(extra_deps);
     }
-
-    // Older rows may lack a newly declared name such as red_kind. Keep
-    // the source field for the same fallback used by runtime field resolution.
     let fallback_columns: Vec<_> = columns
         .iter()
         .filter_map(|name| legacy_runtime_system_alias(name))
         .collect();
     columns.extend(fallback_columns.into_iter().map(str::to_owned));
-
-    // Public row envelopes always read `tenant_id`/`tenant` when present so
-    // `rtenant` / legacy `tenant` match full decode identically.
     columns.insert("tenant_id".to_string());
     columns.insert("tenant".to_string());
-
-    // Align case-insensitive SQL references with exact stored schema names.
     if let Some(schema) = db
         .store()
         .get_collection(table_name)
@@ -648,16 +610,10 @@ mod tests {
             !cols.iter().any(|c| c == "payload_json"),
             "unused wide column must stay excluded: {cols:?}"
         );
-
-        // SELECT * must fall back to full decode.
         let star = parse_table_query("SELECT * FROM msgs WHERE thread_id = 't-1'");
         assert!(compute_required_columns(&db, &star).is_none());
-
-        // Document collection must fall back to full decode.
         let doc_query = parse_table_query("SELECT title FROM docs WHERE status = 'ok'");
         assert!(compute_required_columns(&db, &doc_query).is_none());
-
-        // Subquery / EXISTS must fall back to full decode.
         let exists_query = parse_table_query(
             "SELECT message_id FROM msgs WHERE EXISTS (SELECT 1 FROM msgs WHERE seq > 10)",
         );
@@ -672,7 +628,7 @@ mod tests {
             .expect("invariant: open persistent runtime")
         };
         let payload =
-            "{\"role\":\"assistant\",\"content\":\"0123456789abcdef_payload_chunk\"}".repeat(140); // ~8.5 KiB compressible text -> Zstd tag 0x85
+            "{\"role\":\"assistant\",\"content\":\"0123456789abcdef_payload_chunk\"}".repeat(140);
         assert!(payload.len() >= 8192);
 
         {
@@ -961,7 +917,6 @@ mod tests {
                 extract_column(&projected, "email"),
                 extract_column(&full, "email")
             );
-            // Email must be masked for non-admin `analyst`.
             assert_ne!(
                 projected.result.records[0].get("email"),
                 Some(&Value::text("alice@example.com"))

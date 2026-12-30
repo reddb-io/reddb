@@ -1,6 +1,5 @@
 const root = new URL('./', import.meta.url)
 
-// Registration is cheap. Pagefind loads only when someone requests a section.
 async function index() {
   const api = await import('./pagefind/pagefind.js')
   await api.options({ baseUrl: root.pathname })
@@ -43,7 +42,6 @@ const tools = [
   },
 ]
 
-// Chromium previews before 150 exposed the registry on navigator.
 const context = document.modelContext ?? navigator.modelContext
 if (context?.registerTool) {
   for (const tool of tools) {

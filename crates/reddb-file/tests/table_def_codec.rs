@@ -98,7 +98,6 @@ fn keystone_table_defs_round_trip() {
     }
 }
 
-/// Each map has its own order, so ten copies with six entries never agree by chance.
 #[test]
 fn equal_definitions_have_equal_bytes() {
     let copy = || {

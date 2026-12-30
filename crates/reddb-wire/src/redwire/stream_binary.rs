@@ -1,26 +1,5 @@
-//! RedWire Express Binary Durable Stream frames (ADR 0090 / issue #2344).
-//!
-//! Compact little-endian V1 binary codecs for zero-SQL-parser durable stream
-//! data-plane operations and continuous credit-based push/prefetch streaming
-//! supporting arbitrary typed payloads (raw binary blobs, IEEE-754 f32 vectors,
-//! JSON table rows, UTF-8 strings, integers, floats, booleans, null):
-//!
-//! - [`StreamAppendRequest`] (`MessageKind::StreamAppend`, `0x37`): append
-//!   1..=1024 typed records in one WAL group commit without RQL lexing/parsing.
-//! - [`StreamFetchRequest`] (`MessageKind::StreamFetch`, `0x38`): fetch a range
-//!   of committed records (with optional `WAIT` and `AUTO_COMMIT`) returning
-//!   packed binary events + per-partition high-watermarks (LSO).
-//! - [`StreamCommitOffsetRequest`] (`MessageKind::StreamCommitOffset`, `0x39`):
-//!   monotonic durable consumer-group offset commit with optional atomic credit
-//!   refill on `frame.stream_id`.
-//! - [`StreamSubscribeRequest`] (`MessageKind::StreamSubscribe`, `0x3A`): open
-//!   a persistent continuous push/prefetch subscription over `stream_id` that
-//!   delivers compact binary [`StreamEventPushBatch`] batches on
-//!   `MessageKind::StreamEventPush` (`0x3B`).
-
 use std::fmt;
 
-/// Negotiated RedWire feature bit advertising Express Binary Durable Streams.
 pub const FEATURE_DURABLE_STREAM: u32 = 0x0000_0040;
 pub const STREAM_BINARY_VERSION: u8 = 1;
 pub const STREAM_BINARY_MAX_BATCH: usize = 1024;
@@ -29,14 +8,12 @@ pub const STREAM_SUBSCRIBE_MAX_PREFETCH: u32 = 8192;
 pub const STREAM_BINARY_MAX_VECTOR_DIMS: usize = 65_536;
 pub const STREAM_BINARY_MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-// Entry presence bitmask for `StreamAppendEntryWire`.
 const ENTRY_FLAG_HAS_PARTITION: u8 = 0x01;
 const ENTRY_FLAG_HAS_KEY: u8 = 0x02;
 const ENTRY_FLAG_HAS_HEADERS: u8 = 0x04;
 const ENTRY_FLAG_HAS_DEDUP: u8 = 0x08;
 const ENTRY_FLAG_HAS_TIMESTAMP: u8 = 0x10;
 
-// Request option bitmasks for `StreamFetchRequest` / `StreamSubscribeRequest`.
 const READ_FLAG_HAS_PARTITION: u8 = 0x01;
 const READ_FLAG_HAS_GROUP: u8 = 0x02;
 const READ_FLAG_HAS_CONSUMER: u8 = 0x04;
@@ -44,7 +21,6 @@ const READ_FLAG_HAS_MAX_BYTES: u8 = 0x08;
 const READ_FLAG_HAS_WAIT_MS: u8 = 0x10;
 const READ_FLAG_AUTO_COMMIT: u8 = 0x20;
 
-/// Lossless binary wire representation of any durable stream payload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BinaryStreamPayload {
     Null,
@@ -57,18 +33,12 @@ pub enum BinaryStreamPayload {
     Bool(bool),
 }
 
-/// Start position selector for binary stream fetch and subscribe requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamStartPosition {
-    /// Resume from the consumer group's durable committed offset + 1 (or offset 1 if new).
     GroupCommitted,
-    /// Start from offset 1 (oldest retained event).
     Earliest,
-    /// Start after the current Last Stable Offset (tail new events only).
     Latest,
-    /// Start at an explicit inclusive 1-based offset.
     Offset(u64),
-    /// Start at the first event with `timestamp_ms >= ts`.
     TimestampMs(u64),
 }
 
@@ -122,7 +92,6 @@ pub struct BinaryStreamEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamFetchResponse {
     pub events: Vec<BinaryStreamEvent>,
-    /// `(partition, last_stable_offset)` high-watermarks observed for the read.
     pub high_watermarks: Vec<(u32, u64)>,
 }
 
@@ -132,8 +101,6 @@ pub struct StreamCommitOffsetRequest {
     pub group: String,
     pub partition: u32,
     pub offset: u64,
-    /// When non-zero and paired with a non-zero `frame.stream_id`, atomically
-    /// replenishes this many prefetch credits on the active `StreamSubscribe`.
     pub refill_credits: u32,
 }
 
@@ -150,15 +117,12 @@ pub struct StreamSubscribeRequest {
     pub start: StreamStartPosition,
     pub group: Option<String>,
     pub consumer: Option<String>,
-    /// `0` = continuous firehose (TCP backpressure only); `1..=8192` = strict
-    /// credit-paced push/prefetch replenished via `StreamCommitOffset`.
     pub prefetch_credits: u32,
     pub max_batch: u16,
     pub max_bytes: Option<u64>,
     pub auto_commit: bool,
 }
 
-/// Server-pushed batch carried inside `MessageKind::StreamEventPush` (`0x3B`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamEventPushBatch {
     pub events: Vec<BinaryStreamEvent>,
@@ -220,7 +184,7 @@ pub fn encode_stream_append(req: &StreamAppendRequest) -> Result<Vec<u8>, Stream
     let count = req.entries.len() as u16;
     let mut out = Vec::with_capacity(8 + req.stream.len() + req.entries.len() * 32);
     out.push(STREAM_BINARY_VERSION);
-    out.push(0); // reserved flags
+    out.push(0);
     out.extend_from_slice(&slen.to_le_bytes());
     out.extend_from_slice(req.stream.as_bytes());
     out.extend_from_slice(&count.to_le_bytes());
@@ -505,7 +469,7 @@ pub fn encode_stream_commit_offset(
     }
     let mut out = Vec::with_capacity(22 + req.stream.len() + req.group.len());
     out.push(STREAM_BINARY_VERSION);
-    out.push(0); // reserved flags
+    out.push(0);
     write_str_u16(&req.stream, "stream", &mut out)?;
     write_str_u16(&req.group, "group", &mut out)?;
     out.extend_from_slice(&req.partition.to_le_bytes());
@@ -694,9 +658,11 @@ fn encode_events_and_watermarks(
     Ok(out)
 }
 
+type DecodedEventsAndWatermarks = (Vec<BinaryStreamEvent>, Vec<(u32, u64)>);
+
 fn decode_events_and_watermarks(
     bytes: &[u8],
-) -> Result<(Vec<BinaryStreamEvent>, Vec<(u32, u64)>), StreamBinaryError> {
+) -> Result<DecodedEventsAndWatermarks, StreamBinaryError> {
     let mut pos = 0;
     let version = read_u8(bytes, &mut pos, "version")?;
     if version != STREAM_BINARY_VERSION {

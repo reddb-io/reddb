@@ -1,4 +1,6 @@
-//! Incidental pager flushes must not publish unfinished transaction changes.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -25,22 +27,18 @@ fn seed(path: &Path) {
         "CREATE UNIQUE INDEX tx_rows_id ON tx_rows (id)",
         "INSERT INTO tx_rows (id,n) VALUES (1,7),(4,8)",
     ] {
-        runtime.execute_query(sql).expect("seed fixture");
+        runtime.exec(sql);
     }
     runtime.checkpoint().expect("committed seed");
 }
 
 fn verify(runtime: &RedDBRuntime, expected: &[(i64, i64)]) {
-    let rows = runtime
-        .execute_query("SELECT id,n FROM tx_rows ORDER BY id")
-        .expect("read recovered rows");
+    let rows = runtime.exec("SELECT id,n FROM tx_rows ORDER BY id");
     assert_eq!(rows.result.records.len(), expected.len());
     for (row, (id, value)) in rows.result.records.iter().zip(expected) {
         assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
         assert_eq!(row.get("n").expect("n").to_string(), value.to_string());
-        let indexed = runtime
-            .execute_query(&format!("SELECT n FROM tx_rows WHERE id={id}"))
-            .expect("indexed recovered row");
+        let indexed = runtime.exec(&format!("SELECT n FROM tx_rows WHERE id={id}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
             indexed.result.records[0].get("n").expect("n").to_string(),
@@ -62,8 +60,8 @@ fn crash_case(name: &str, mutation: &str, committed: &[(i64, i64)]) {
         let path = Path::new(&path);
         let runtime = open(path);
         set_current_connection_id(42);
-        runtime.execute_query("BEGIN").expect("begin");
-        runtime.execute_query(mutation).expect("mutation");
+        runtime.exec("BEGIN");
+        runtime.exec(mutation);
         clear_current_connection_id();
         let flush = || {
             runtime
@@ -78,7 +76,7 @@ fn crash_case(name: &str, mutation: &str, committed: &[(i64, i64)]) {
         let end = std::env::var(CHILD_END).expect("transaction outcome");
         if !end.is_empty() {
             set_current_connection_id(42);
-            runtime.execute_query(&end).expect("end transaction");
+            runtime.exec(&end);
             clear_current_connection_id();
             flush();
         }

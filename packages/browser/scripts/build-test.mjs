@@ -9,7 +9,6 @@ execFileSync('cargo', [`+${toolchain}`, 'build', '--locked', '-p', 'reddb-io-eng
 const metadata = JSON.parse(execFileSync('cargo', [`+${toolchain}`, 'metadata', '--format-version', '1', '--no-deps'], { cwd: root, encoding: 'utf8' }))
 const out = resolve(root, 'packages/browser/test/wasm')
 mkdirSync(out, { recursive: true })
-// Exercise both kernels without requiring SIMD in the distributed browser module.
 for (const feature of ['-simd128', '+simd128']) {
   const output = resolve(out, 'cosine.wasm')
   execFileSync('rustc', [

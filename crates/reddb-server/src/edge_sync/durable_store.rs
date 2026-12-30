@@ -1,27 +1,3 @@
-//! Durable RedDB-backed [`EdgeStreamStore`] and persisted Ed25519
-//! [`CustodyAuthority`] for ADR 0089 Step 8.
-//!
-//! Persists all cloud-side edge synchronization state inside internal
-//! `red.edge.*` KV system collections backed by [`RedDBRuntime`]:
-//! - [`EDGE_STREAM_META_COLLECTION`]: per-stream `(contiguous_seq,
-//!   out_of_order, last_contact_ms)` encoded deterministically under a
-//!   collision-free canonical stream key.
-//! - [`EDGE_SAMPLES_COLLECTION`]: immutable per-`(stream, sequence)` records
-//!   storing `event_time_ns`, `payload_blake3`, and raw `payload` bytes.
-//! - [`EDGE_AUTHORITY_COLLECTION`]: server-owned Ed25519 signing seed plus
-//!   `authority_id` and `key_id` so the cloud verifying key remains identical
-//!   across process restarts and crashes.
-//!
-//! # Back-of-the-envelope performance sketch (`STYLE.md` §6)
-//! - Steady-state `commit_batch` of `N` records (`1 <= N <= 4096`): `O(N)`
-//!   keyed dedup lookups for already-persisted sequences, followed by ONE
-//!   atomic [`BatchTransaction`] committing all newly accepted samples plus the
-//!   updated stream metadata in a single WAL batch (1 fsync per batch, never
-//!   per sample).
-//! - Paginated `committed_samples_checked(stream, after_seq, limit)` reads ONLY
-//!   `O(limit)` keyed sample entries using the stream's persisted sequence set
-//!   `(1..=contiguous_seq) U out_of_order`, avoiding full-collection scans.
-
 use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -53,15 +29,10 @@ use crate::runtime::execution_context::{
 use crate::runtime::impl_kv::KvAtomicOps;
 use crate::runtime::RedDBRuntime;
 
-/// Internal KV system collection storing per-stream sync watermarks and
-/// bounded out-of-order sequence sets.
 pub const EDGE_STREAM_META_COLLECTION: &str = "red.edge.stream_meta";
 
-/// Internal KV system collection storing immutable committed sample records.
 pub const EDGE_SAMPLES_COLLECTION: &str = "red.edge.samples";
 
-/// Internal KV system collection persisting the server's Ed25519 cloud custody
-/// authority across restarts.
 pub const EDGE_AUTHORITY_COLLECTION: &str = "red.edge.authority";
 
 const EDGE_AUTHORITY_KEY: &str = "cloud.v1";
@@ -98,8 +69,6 @@ const _: () = {
     assert!(EDGE_OUT_OF_ORDER_WINDOW_MAX <= 4096);
 };
 
-/// Durable [`EdgeStreamStore`] implementation backed by a real
-/// [`RedDBRuntime`].
 #[derive(Clone)]
 pub struct RedDbEdgeStore {
     runtime: Arc<RedDBRuntime>,
@@ -112,19 +81,14 @@ impl std::fmt::Debug for RedDbEdgeStore {
 }
 
 impl RedDbEdgeStore {
-    /// Wrap a [`RedDBRuntime`] as a durable [`EdgeStreamStore`].
     pub fn new(runtime: Arc<RedDBRuntime>) -> Self {
         Self { runtime }
     }
 
-    /// Borrow the backing [`RedDBRuntime`].
     pub fn runtime(&self) -> &Arc<RedDBRuntime> {
         &self.runtime
     }
 
-    /// Load the server's durable cloud [`CustodyAuthority`] from
-    /// [`EDGE_AUTHORITY_COLLECTION`], or generate and persist a fresh Ed25519
-    /// keypair on first boot so restarts keep the exact same verifying key.
     pub fn load_or_init_cloud_authority(
         runtime: &RedDBRuntime,
     ) -> Result<CustodyAuthority, EdgeReceiverError> {
@@ -263,10 +227,6 @@ impl RedDbEdgeStore {
         Ok(reclaimed_count)
     }
 
-    /// Read up to `limit` un-reclaimed committed samples for `stream` strictly
-    /// after `after_seq`, in ascending `sequence` order, skipping `RDED`
-    /// digest-only tombstones and validating every retained record's BLAKE3
-    /// digest on read.
     pub fn committed_samples_checked(
         &self,
         stream: &StreamIdentity,
@@ -522,9 +482,6 @@ fn plan_durable_commit(
     ))
 }
 
-/// Panic-safe RAII guard that runs internal `red.edge.*` storage operations
-/// with embedded privilege scope after the HTTP/receiver layer has already
-/// enforced caller authentication and strict tenant isolation.
 struct InternalEdgeScope {
     previous_identity: Option<(String, crate::auth::Role)>,
     previous_principal: Option<crate::auth::UserId>,

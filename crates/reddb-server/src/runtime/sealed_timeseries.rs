@@ -1,5 +1,3 @@
-//! Seal a bounded projection of a scalar collection while the row store stays authoritative.
-
 use std::sync::{Arc, Weak};
 
 use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
@@ -20,7 +18,6 @@ const SEAL_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SEALED_ARCHIVES: usize = 4;
 const MAX_HYBRID_ROWS: usize = (MAX_SEALED_ARCHIVES + 1) * MAX_SEALED_SAMPLES;
 pub(crate) const ARCHIVE_KEY_PREFIX: &str = "timeseries.sealed.";
-// Use one fragment width for both encrypted and unencrypted databases.
 const ARCHIVE_PAGE_BYTES: usize =
     CONTENT_SIZE - crate::storage::encryption::page_encryptor::OVERHEAD;
 
@@ -28,8 +25,6 @@ fn archive_key(collection: &str) -> String {
     format!("{ARCHIVE_KEY_PREFIX}{collection}")
 }
 
-/// A logical snapshot carries rows and metadata, so its original pager's
-/// block addresses cannot name artifacts in the newly materialized file.
 pub(super) fn discard_snapshot_archive_addresses(store: &UnifiedStore) -> RedDBResult<()> {
     let Some(metadata) = store.get_collection("red.storage.metadata") else {
         return Ok(());
@@ -61,8 +56,6 @@ fn seal_crash_point(point: &str) {
     let _ = point;
 }
 
-/// The control catalog carries only addresses and a checksum. The labels
-/// and samples use the normal column-page encryption and checksums.
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct ArchiveLocation {
     pages: Vec<u32>,
@@ -86,7 +79,6 @@ impl ArchiveCatalog {
     }
 }
 
-/// The pages that a stored list of archives names.
 pub(crate) fn pages(record: &str) -> Vec<u32> {
     let Ok(catalog) = ::serde_json::from_str::<ArchiveCatalog>(record) else {
         return Vec::new();
@@ -95,8 +87,6 @@ pub(crate) fn pages(record: &str) -> Vec<u32> {
     locations.flat_map(|location| location.pages).collect()
 }
 
-/// Match both resident payload revisions and the checkpoint's base generation.
-/// The proof does not pin storage or prevent an in-place checkpoint.
 struct SealedSource {
     manager: Weak<SegmentManager>,
     backing_revision: u64,
@@ -139,8 +129,6 @@ pub(super) struct CachedSealedSeries {
 }
 
 impl RedDBRuntime {
-    /// Rewrite the checkpoint for a paged time-series collection using native
-    /// sealed blocks, with the usual checkpoint and reader retirement fences.
     pub fn compact_timeseries_history(&self, collection: &str) -> RedDBResult<()> {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
@@ -158,14 +146,10 @@ impl RedDBRuntime {
                 "time-series compaction requires a paged metrics or time-series collection".into(),
             ));
         }
-        // Legacy descriptors are optional projections. Removing one before
-        // checkpoint leaves the last durable tree available on failure.
         self.clear_sealed_timeseries(&contract.name)?;
         self.checkpoint_and_publish(Some(&contract.name))
     }
 
-    /// Persist a derived projection for a bounded scalar time-series collection.
-    /// Returns the number of newly sealed per-series blocks.
     pub fn seal_timeseries_blocks(&self, collection: &str) -> RedDBResult<usize> {
         if self.inner.db.snapshot().options().mode != crate::StorageMode::Persistent
             || self.inner.db.snapshot().options().read_only
@@ -327,8 +311,6 @@ impl RedDBRuntime {
         (archive.collection == collection).then_some(archive)
     }
 
-    /// The pages of the archives that can be read. A page of another owner must
-    /// not be freed because of a damaged list.
     fn archive_pages(&self, collection: &str, locations: &[ArchiveLocation]) -> Vec<u32> {
         let mut pages = std::collections::BTreeSet::new();
         for location in locations {
@@ -374,7 +356,6 @@ impl RedDBRuntime {
                 .is_some_and(|samples| samples.iter().any(|sample| sample.timestamp_ns < cutoff_ns))
         });
         if !expired.is_empty() {
-            // Any surviving samples in a retired batch still have authoritative rows.
             let pages = self.archive_pages(collection, &expired);
             store.forget_blocks(&pages, || {
                 self.publish_sealed_archive_locations(collection, &retained)
@@ -384,9 +365,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Use the projection only with a proof for the current raw source. A
-    /// covered ID substitutes its block value. Other records, including late
-    /// appends with older event times, are read from the same source scan.
     pub(crate) fn visit_sealed_timeseries_points(
         &self,
         collection: &str,
@@ -527,7 +505,6 @@ fn collect_new_samples(
             let Some(entity) = raw else { return true };
             let size = crate::storage::unified::memory_size::entity_bytes(entity);
             if bytes.saturating_add(size) > SEAL_SCRATCH_BYTES / 4 {
-                // Keep the bounded batch already collected. Other rows remain in the tail.
                 return false;
             }
             if let Some(sample) = SealedSample::from_entity(entity) {

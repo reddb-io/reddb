@@ -34,20 +34,16 @@ CONTAINER_PORTS = (5000, 5050, 55055)
 CLUSTER = ["-f", str(CHART / "ci" / "cluster-values.yaml")]
 CREDENTIALS = {"REDDB_USERNAME": "admin", "REDDB_PASSWORD": "boot-test-password",
                "REDDB_VAULT_PASSPHRASE": "boot-test-passphrase"}
-# Secrets that operators create. The chart only refers to them.
 OPERATOR_SECRETS = {"reddb-vault": {"vault-passphrase": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]}}
 API_KEY_DIR = "/run/secrets/reddb-replication/"
-
 
 def image_env():
     env = {}
     for line in (ROOT / "docker" / "Dockerfile.release").read_text(encoding="utf-8").splitlines():
         if line.startswith("ENV "):
             env.update(pair.split("=", 1) for pair in shlex.split(line[4:]))
-    # The test is meaningless if the image stops carrying its secure defaults.
     assert env["REDDB_BOOTSTRAP_PRESET"] == "production" and env["REDDB_REQUIRE_AUTH"] == "true"
     return env
-
 
 def render(*args):
     output = subprocess.run(
@@ -55,14 +51,12 @@ def render(*args):
         check=True, capture_output=True, encoding="utf-8").stdout
     return [doc for doc in yaml.safe_load_all(output) if doc]
 
-
 def extra_env(values):
     args = []
     for index, (name, value) in enumerate(values.items()):
         args += ["--set-string", f"config.extraEnv[{index}].name={name}",
                  "--set-string", f"config.extraEnv[{index}].value={value}"]
     return args
-
 
 def container_env(docs, container, pod):
     """Image ENV, then container env in order. Later duplicates win, as in a pod."""
@@ -84,7 +78,6 @@ def container_env(docs, container, pod):
             value = re.sub(r"\$\((\w+)\)", lambda m: env.get(m[1], m[0]), entry.get("value") or "")
         env[entry["name"]] = value
     return env
-
 
 class Release:
     """One rendered release whose pods run as local processes."""
@@ -178,17 +171,14 @@ class Release:
         assert status == 200, f"{pod}: {sql}: {status} {body[:500]}"
         document = json.loads(body)
         assert document.get("ok", True) and not document.get("error"), f"{pod}: {sql}: {body[:500]}"
-        # Routers return `rows`, members return `result.records`, DDL neither.
         if "rows" in document:
             return document["rows"]
         return [r["values"] for r in document.get("result", {}).get("records", [])]
-
 
 def release(root, name, *args):
     stack = ExitStack()
     (root / name).mkdir()
     return stack, Release(stack, root / name, *args)
-
 
 def check_cluster(root):
     stack, r = release(root, "cluster", *CLUSTER, "--set", "router.enabled=true")
@@ -206,7 +196,6 @@ def check_cluster(root):
         for pod, process in processes.items():
             assert process.poll() is None, f"{pod} exited after serving"
 
-
 def replicate(r, primary, replicas, tokens):
     """A row written on the primary must reach every replica, which stays read-only."""
     r.query(primary, "CREATE TABLE boot (id INTEGER PRIMARY KEY, v TEXT)", tokens[primary])
@@ -223,7 +212,6 @@ def replicate(r, primary, replicas, tokens):
             time.sleep(0.2)
         status, body = r.request(pod, "/query", "INSERT INTO boot (id, v) VALUES (2, 'b')", tokens[pod])
         assert status >= 400, f"{pod} accepted a write: {body[:300]}"
-
 
 def create_replica_credentials(r, primary, replicas, token):
     """The "Replica credentials" steps of charts/reddb/README.md."""
@@ -243,7 +231,6 @@ def create_replica_credentials(r, primary, replicas, token):
         r.query(primary, f"ATTACH POLICY 'replication' TO USER \"{pod}\"", token)
     return keys
 
-
 def check_primary_replica(root, name, authenticated, *args):
     stack, r = release(root, name, "-f", str(CHART / "ci" / "primary-replica-values.yaml"),
                        "--set", "replica.replicaCount=2", *args)
@@ -259,7 +246,6 @@ def check_primary_replica(root, name, authenticated, *args):
         processes = {pod: r.start(pod) for pod in replicas}
         for pod, process in processes.items():
             r.wait_ready(pod, process)
-        # Sessions are local to a server; the users come from the primary.
         replicate(r, primary, replicas,
                   {pod: r.login(pod) if authenticated else None for pod in (primary, *replicas)})
         for pod in (replicas[0], primary):
@@ -268,7 +254,6 @@ def check_primary_replica(root, name, authenticated, *args):
         for pod in (primary, *replicas):
             status, body = r.request(pod, "/query", "SELECT 1 AS x")
             assert status == (401 if authenticated else 200), f"{name}: {pod}: {status} {body[:300]}"
-
 
 def check_replica_without_key(root):
     """An authenticated replica must not serve an empty database when its key is wrong."""
@@ -288,7 +273,6 @@ def check_replica_without_key(root):
             assert status != 200, f"{replica} became ready without a valid key"
             time.sleep(0.2)
 
-
 def check_refused(root, name, pod, expected, *args):
     """The pod must exit on its own instead of serving."""
     stack, r = release(root, name, *args)
@@ -299,7 +283,6 @@ def check_refused(root, name, pod, expected, *args):
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{name}: expected {pod} to refuse to start:\n{r.log(pod)[-2000:]}")
         assert code != 0 and re.search(expected, r.log(pod)), f"{name}: {code}\n{r.log(pod)[-2000:]}"
-
 
 def check_standalone(root, name, anonymous, *args):
     stack, r = release(root, name, *args)
@@ -313,7 +296,6 @@ def check_standalone(root, name, anonymous, *args):
             r.restart(pod)
             r.query(pod, "SELECT id FROM kept", r.login(pod))
 
-
 def main():
     anonymous = ["--set", "auth.enabled=false"]
     vault = ["--set", "auth.vaultPassphrase.existingSecret=reddb-vault"]
@@ -325,12 +307,10 @@ def main():
             check_standalone(root, "standalone-anonymous", True, *anonymous)
             check_standalone(root, "passphrase-in-extra-env", False, *extra_env(
                 {"REDDB_VAULT_PASSPHRASE": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]}))
-            # Credentials next to auth.enabled=false must keep the image's required auth.
             check_standalone(root, "extra-env-credentials", False, *anonymous, *extra_env(CREDENTIALS))
             check_refused(root, "vault-key-missing", "smoke-reddb-primary-0",
                           "requires --bootstrap-cert-out",
                           "--set", "config.extraEnvFrom[0].secretRef.name=unrelated")
-            # With quorum, the credentials are created before any replica can acknowledge.
             check_primary_replica(root, "primary-replica", True,
                                   "--set", "replication.commitPolicy=quorum")
             check_primary_replica(root, "primary-replica-anonymous", False, *anonymous)
@@ -339,7 +319,6 @@ def main():
                           *CLUSTER, "--set", "auth.vault.enabled=true",
                           "--set", f"auth.vault.certificate.value={'ab' * 32}")
         print(f"round {number}/{ROUNDS}: rendered pods booted with the release image ENV", flush=True)
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

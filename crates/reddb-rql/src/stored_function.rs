@@ -1,4 +1,3 @@
-//! Persisted RQL function definitions; execution remains in the server crate.
 use crate::ast::{Expr, QueryExpr};
 use crate::lexer::Token;
 use crate::parser::{ParseError, Parser, ParserLimits};
@@ -209,8 +208,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Token-aware splitting preserves semicolons inside strings and comments.
-/// Statements are parsed separately so parameters remain numbered per call.
 pub fn parse_function_body(body: &str) -> Result<Vec<(String, QueryExpr)>, ParseError> {
     let limits = ParserLimits {
         max_input_bytes: FUNCTION_SOURCE_BYTES_MAX,
@@ -227,8 +224,6 @@ pub fn parse_function_body(body: &str) -> Result<Vec<(String, QueryExpr)>, Parse
             ));
         }
         let start = parser.position().offset;
-        // A closed set prevents nested function declarations from recursively
-        // re-entering the function compiler with a fresh parser depth budget.
         if !matches!(
             parser.peek(),
             Token::Select

@@ -1,3 +1,4 @@
+use crate::runtime_ext::exec_ok as exec;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -7,11 +8,6 @@ use support::prometheus::{
     encode_query_value, get, label, post_remote_write, sample, TimeSeries, WriteRequest,
 };
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"));
-}
 
 fn series(instance: &str, value: f64) -> TimeSeries {
     TimeSeries {

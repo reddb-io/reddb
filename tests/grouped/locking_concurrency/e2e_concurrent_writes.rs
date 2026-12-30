@@ -1,27 +1,6 @@
-//! Phase 1.T4 — writes take `(Global, IX) → (Collection, IX)`.
-//!
-//! Two properties:
-//!
-//! 1. A single INSERT bumps the lock-manager's `requests` counter by
-//!    at least the global + collection pair.
-//! 2. Concurrent writers to DIFFERENT collections do not serialise —
-//!    20 threads × 200 inserts each, 5 distinct collections. IX/IX
-//!    compatibility means no thread should block on another's
-//!    collection lock.
-
+use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::sync::Arc;
 use std::thread;
-
-use reddb::{RedDBOptions, RedDBRuntime};
-
-fn open_runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 #[test]
 fn insert_acquires_intent_exclusive_locks() {
@@ -31,8 +10,6 @@ fn insert_acquires_intent_exclusive_locks() {
     let before = rt.lock_manager().stats();
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10)");
     let after = rt.lock_manager().stats();
-
-    // (Global, IX) + (Collection, IX) = 2 acquires per write.
     assert!(
         after.requests >= before.requests + 2,
         "INSERT should acquire ≥ 2 locks: delta = {}",
@@ -67,11 +44,6 @@ fn delete_acquires_intent_exclusive_locks() {
 
 #[test]
 fn twenty_threads_five_collections_do_not_deadlock() {
-    // Concurrent writers to five distinct collections must all
-    // complete. IX on Global is compatible across threads; IX on
-    // different collections is trivially compatible. Total time is
-    // dominated by storage, not lock contention — we assert only on
-    // completion, not throughput.
     let rt = Arc::new(open_runtime());
     for c in 0..5 {
         exec(&rt, &format!("CREATE TABLE c{c} (id INT, v INT)"));
@@ -92,8 +64,6 @@ fn twenty_threads_five_collections_do_not_deadlock() {
     for h in handles {
         h.join().expect("writer thread panicked");
     }
-
-    // Sanity: every collection got rows from multiple threads.
     for c in 0..5 {
         let r = rt.execute_query(&format!("SELECT * FROM c{c}")).unwrap();
         assert!(!r.result.records.is_empty(), "c{c} empty");

@@ -1,30 +1,12 @@
-//! Driver-side OAuth-JWT smoke for the RedWire transport.
-//!
-//! The Rust driver's `Auth` enum doesn't currently expose an
-//! `OauthJwt` variant, so this smoke speaks the wire protocol
-//! directly using `reddb_wire::redwire` frames.
-//! Once an `Auth::OauthJwt(token)` variant ships in the driver,
-//! this test should be rewritten to use it; the framing here
-//! mirrors what that variant must produce.
-//!
-//! Coverage:
-//!   - happy path                 — server returns AuthOk + sub
-//!   - expired token              — server returns AuthFail
-//!   - tampered signature         — server returns AuthFail
-//!
-//! Engine plumbing (JWKS server, JWT mint) is inlined here so
-//! the driver crate doesn't depend on `tests/common/` from the
-//! parent engine crate.
-
+use crate::runtime_ext::read_frame;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use reddb::api::RedDBOptions;
 use reddb::auth::{OAuthConfig, OAuthIdentityMode, OAuthValidator, Role};
 use reddb::wire::redwire::{start_redwire_listener, RedWireConfig};
 use reddb::RedDBRuntime;
 use reddb_client::redwire::{Frame, MessageKind};
-use reddb_wire::redwire::{decode_frame, encode_frame, supported_client_preface};
+use reddb_wire::redwire::{encode_frame, supported_client_preface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -165,8 +147,6 @@ fn build_jwks() -> serde_json::Value {
     })
 }
 
-// -------- Minimal JWKS HTTP/1.1 server --------
-
 #[allow(dead_code)]
 struct JwksServer {
     addr: SocketAddr,
@@ -248,8 +228,6 @@ async fn spawn_jwks_server(jwks_body: serde_json::Value) -> JwksServer {
     }
 }
 
-// -------- Server-side fixture: JWKS + RedWire listener wired with OAuthValidator --------
-
 struct Fixture {
     redwire_addr: SocketAddr,
     issuer: String,
@@ -278,7 +256,7 @@ async fn start_fixture() -> Fixture {
 
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
 
-    let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let cfg = RedWireConfig {
         bind_addr: addr.to_string(),
         auth_store: None,
@@ -312,9 +290,6 @@ fn happy_claims(issuer: &str) -> Claims {
     }
 }
 
-// -------- Drive the v2 handshake by hand, since the driver
-// `Auth` enum has no OauthJwt variant yet. --------
-
 async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
     let mut sock = TcpStream::connect(addr).await.expect("connect");
     sock.write_all(&supported_client_preface())
@@ -341,20 +316,6 @@ async fn run_handshake(addr: SocketAddr, jwt: &str) -> Frame {
 
     read_frame(&mut sock).await
 }
-
-async fn read_frame(sock: &mut TcpStream) -> Frame {
-    let mut header = [0u8; 16];
-    sock.read_exact(&mut header).await.expect("read header");
-    let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-    let mut buf = vec![0u8; len];
-    buf[..16].copy_from_slice(&header);
-    if len > 16 {
-        sock.read_exact(&mut buf[16..]).await.expect("read body");
-    }
-    decode_frame(&buf).expect("decode").0
-}
-
-// -------- Tests --------
 
 #[tokio::test]
 async fn oauth_jwt_smoke_happy_path() {
@@ -401,8 +362,6 @@ async fn oauth_jwt_smoke_expired_refused() {
 async fn oauth_jwt_smoke_tampered_signature_refused() {
     let fix = start_fixture().await;
     let claims = happy_claims(&fix.issuer);
-    // Mint a real JWT, then flip the first byte of the signature
-    // segment so the RS256 verify fails.
     let real = mint_rs256(&claims);
     let parts: Vec<&str> = real.split('.').collect();
     assert_eq!(parts.len(), 3);
@@ -421,8 +380,6 @@ async fn oauth_jwt_smoke_tampered_signature_refused() {
         "tampered sig reason should mention signature: {reason_str}"
     );
 }
-
-// -------- helpers --------
 
 fn base64_url_no_pad(input: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

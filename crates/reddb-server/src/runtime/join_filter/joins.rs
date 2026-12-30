@@ -1,14 +1,7 @@
-//! Runtime join strategies (cross/nested-loop/hash/graph/indexed/full-scan).
-//!
-//! Extracted from `join_filter.rs` as part of the join_filter
-//! directory refactor (parent re-exports the whole module).
 use super::*;
 
-/// Takes the rows of a join, one at a time and in the order of the join.
 pub(crate) trait JoinOutput {
-    /// About so many rows are coming.
     fn reserve(&mut self, _rows: usize) {}
-    /// A bounded sort may already have enough strictly better matches.
     fn can_skip_pair(&self, _left: &UnifiedRecord, _right: &UnifiedRecord) -> bool {
         false
     }
@@ -38,10 +31,6 @@ impl JoinOutput for Vec<UnifiedRecord> {
     }
 }
 
-/// Emit the Cartesian product of two record sets as a flat Vec of
-/// merged records. Shared by every runtime join loop — CROSS JOIN
-/// has no predicate, so the loop contents are identical regardless
-/// of which dispatcher was chosen (nested / hash / graph / indexed).
 fn cross_join_records(
     left_records: &[UnifiedRecord],
     right_records: &[UnifiedRecord],
@@ -89,8 +78,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
             records,
         );
     }
-
-    // Columns of different types: only the rows that share a key can be equal.
     let target = typed_join_target(
         (
             left_records,
@@ -195,7 +182,6 @@ pub(crate) fn execute_runtime_nested_loop_join(
     Ok(())
 }
 
-/// Sentinel for empty chain in flat linked-list hash join buckets.
 const FLAT_CHAIN_END: u32 = u32::MAX;
 const RADIX_JOIN_BITS: u32 = 7;
 const RADIX_JOIN_PARTITIONS: usize = 1 << RADIX_JOIN_BITS;
@@ -226,9 +212,6 @@ fn resolve_direct_or_fallback<'r>(
     resolve_runtime_field(record, field, table_name, table_alias).map(std::borrow::Cow::Owned)
 }
 
-/// Hash join — O(n+m) with L1/L2 cache-resident flat linked-list buckets and
-/// radix partitioning for large integer joins (Maor Kern cache-locality pattern).
-/// Preserves exact `#1339` null/empty/cross-type string-equivalence semantics.
 pub(crate) fn execute_runtime_hash_join(
     left_query: &TableQuery,
     left_records: &[UnifiedRecord],
@@ -257,10 +240,6 @@ pub(crate) fn execute_runtime_hash_join(
     let right_col = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_col = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-
-    // Fast probe: check if right side is pure integer (+ optional NULL/missing)
-    // and fits in u32 row indices. This avoids `Value::to_string()` formatting
-    // completely on the dominant SQL BIGINT/INT foreign-key join workload.
     let mut right_is_pure_int =
         !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_entries: Vec<(i64, u32)> = Vec::new();
@@ -310,19 +289,12 @@ pub(crate) fn execute_runtime_hash_join(
             records,
         );
     }
-
-    // General path (text, float, UUID, mixed types): flat linked-list buckets
-    // (`heads` + contiguous `next: Vec<u32>`) eliminate per-bucket `Vec<usize>`
-    // heap allocations and pointer chasing, while preserving exact `#1339`
-    // string-key parity.
     let mut heads: crate::runtime::fast_hash::FastHashMap<String, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
             right_records.len(),
             hasher,
         );
     let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_records.len()];
-    // Iterate in reverse so head-prepending naturally preserves ascending
-    // right-side row order in O(1) without a tail array or per-bucket Vecs.
     for (idx, right_record) in right_records.iter().enumerate().rev() {
         crate::runtime::function_budget::charge(1)?;
         let key = resolve_direct_or_fallback(
@@ -426,10 +398,6 @@ fn execute_int_hash_join(
         && left_records.len() < u32::MAX as usize;
 
     if use_radix {
-        // Maor Kern L1/L2 cache-resident radix-partitioned integer hash join:
-        // 1. Scatter right `(key, right_idx)` into 128 contiguous L1-sized buffers.
-        // 2. Scatter left `(key, left_idx)` into matching 128 buffers.
-        // 3. Build + probe partition-by-partition in ONE reused L1-hot map (~4-16 KiB).
         let avg_cap = (right_int_entries.len() / RADIX_JOIN_PARTITIONS).max(16);
         let mut right_parts: Vec<Vec<(i64, u32)>> = (0..RADIX_JOIN_PARTITIONS)
             .map(|_| Vec::with_capacity(avg_cap))
@@ -500,8 +468,6 @@ fn execute_int_hash_join(
 
         let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(left_records.len());
         pairs.extend_from_slice(&special_pairs);
-
-        // Single reused L1-resident hash table + flat chain across all 128 partitions!
         let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
             crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(avg_cap * 2, hasher);
         let mut next: Vec<u32> = Vec::with_capacity(avg_cap * 2);
@@ -515,7 +481,6 @@ fn execute_int_hash_join(
             heads.clear();
             next.clear();
             next.resize(r_part.len(), FLAT_CHAIN_END);
-            // Reverse iterate so prepending preserves ascending original right_idx order.
             for (local_pos, &(k, _)) in r_part.iter().enumerate().rev() {
                 let pos_u32 = local_pos as u32;
                 if let Some(head) = heads.get_mut(&k) {
@@ -537,8 +502,6 @@ fn execute_int_hash_join(
                 }
             }
         }
-
-        // Preserve exact left-row, then right-row emission order (0.3ms on 25k pairs).
         pairs.sort_unstable();
 
         let track_left = !left_matched.is_empty();
@@ -588,8 +551,6 @@ fn execute_int_hash_join(
         }
         return Ok(());
     }
-
-    // Small/medium pure-integer path: flat FastHashMap<i64, u32> + contiguous next array.
     let mut heads: crate::runtime::fast_hash::FastHashMap<i64, u32> =
         crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
             right_int_entries.len(),
@@ -842,12 +803,6 @@ pub(crate) fn execute_runtime_indexed_join(
     }
     let right_column = DirectColumn::new(right_join_field, right_table_name, right_table_alias);
     let left_column = DirectColumn::new(left_join_field, left_table_name, left_table_alias);
-
-    // Fast path for pure integer/bigint equijoins (the dominant SQL FK/PK join):
-    // uses flat linked-list buckets (`FastHashMap<i64, u32>` + `next: Vec<u32>`)
-    // and direct column reads without per-row `format!()` allocations, per-key
-    // `Vec<usize>` allocations, or redundant `join_condition_matches` re-checks.
-    // Preserves exact SQL NULL non-matching and mixed-type fallback semantics.
     let mut right_pure_int = !right_records.is_empty() && right_records.len() < u32::MAX as usize;
     let mut right_int_keys: Vec<(i64, u32)> = Vec::new();
     if right_pure_int {
@@ -1155,7 +1110,6 @@ pub(crate) fn execute_runtime_indexed_join(
     Ok(())
 }
 
-/// Direct column hits follow the same qualified-before-bare precedence as field resolution.
 struct DirectColumn<'a> {
     qualified: Option<String>,
     bare: Option<&'a str>,
@@ -1198,7 +1152,6 @@ impl<'a> DirectColumn<'a> {
     }
 }
 
-// ROWREF and VECTORREF share the general index's `name:id` spelling; DOCREF uses `name#id`.
 #[derive(Eq, Hash, PartialEq)]
 enum ReferenceKey<'r> {
     RowOrVector(&'r str, u64),
@@ -1206,15 +1159,12 @@ enum ReferenceKey<'r> {
 }
 
 enum IndexedBuckets<'r> {
-    // A ROWREF-only join can hash the original tuple without a namespace tag.
     RowRefs(HashMap<(&'r str, u64), Vec<usize>>),
     References(HashMap<ReferenceKey<'r>, Vec<usize>>),
     General(HashMap<RuntimeJoinKey, Vec<usize>>),
 }
 
 impl IndexedBuckets<'_> {
-    /// Switch once on a mixed or unresolved operand. Keep duplicate positions in
-    /// insertion order and preserve the original textual candidate namespace.
     fn general(&mut self) -> &mut HashMap<RuntimeJoinKey, Vec<usize>> {
         if let Self::RowRefs(refs) = self {
             *self = Self::General(
@@ -1244,30 +1194,11 @@ impl IndexedBuckets<'_> {
     }
 }
 
-/// Typed internal join key. Replaces the formatted, prefix-namespaced
-/// string keys (`"n:…"` / `"b:…"` / `"t:…"` / `"id:…"`) that the indexed
-/// and graph-lookup join paths used to build and probe their hash indexes.
-///
-/// Each variant is its own namespace, so the old prefix-collision behaviour
-/// is preserved without per-row string formatting: a numeric key never
-/// collides with a textual one, and a value key never collides with an
-/// identity key. Numeric keys hash on the `f64` bit pattern — distinct
-/// finite/infinite floats have distinct bit patterns, so this reproduces
-/// the old `format!("n:{number}")` equality for every value that can
-/// actually appear as a join key.
-///
-/// `Text` and `Identity` carry user-controlled strings, so this type is
-/// only ever indexed with the default `std` `HashMap` hasher (SipHash);
-/// no weak hasher is applied to user-controlled keys.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(crate) enum RuntimeJoinKey {
-    /// Numeric key class — was `"n:{number}"`.
     Number(u64),
-    /// Boolean key class — was `"b:{boolean}"`.
     Boolean(bool),
-    /// Textual key class — was `"t:{text}"`.
     Text(String),
-    /// Identity / reference key class — was `"id:{identity}"`.
     Identity(String),
 }
 
@@ -1374,20 +1305,6 @@ pub(crate) fn runtime_graph_join_probe_indexes(
     candidates.into_iter().collect()
 }
 
-/// Hash-join key for expression equi-joins (`lhs_expr = rhs_expr`).
-///
-/// Back-of-the-envelope data-plane sketch:
-/// Evaluating `lhs_expr` once per left row (N) and `rhs_expr` once per right
-/// row (M) with flat linked-list hash buckets gives O(N + M) key evaluations
-/// plus O(matches) merges (~5-15 ms on 2,000 x 2,000 rows) instead of O(N x M)
-/// nested-loop re-evaluation (4,000,000 expression evaluations, stalling for
-/// minutes when `rhs_expr` parses JSON).
-///
-/// Each variant normalizes a cross-type equality family (`Integer`/`BigInt`/
-/// `UnsignedInteger`/whole `Float`/`Timestamp`/`Duration`) so equal values
-/// always land in the same bucket. Every bucket hit is still verified with
-/// `compare_runtime_values(..., CompareOp::Eq)` so collisions never emit false
-/// positives.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum ExprJoinHashKey {
     Int(i128),
@@ -1402,12 +1319,8 @@ enum ExprJoinHashKey {
 }
 
 enum ExprJoinKeyOutcome {
-    /// SQL NULL (or NaN) — never matches any row in an equi-join.
     Null,
-    /// Hashable key with exact equality-class bucket parity.
     Key(ExprJoinHashKey),
-    /// Value relies on cross-type coercion (e.g. UUID/Decimal/Enum/Secret);
-    /// decline before emitting any rows so the caller falls back cleanly.
     Unsupported,
 }
 
@@ -1458,13 +1371,6 @@ fn classify_expr_join_key(value: &Value) -> ExprJoinKeyOutcome {
     }
 }
 
-/// Expression equi-join executed as an O(N + M) hash join.
-///
-/// Evaluates `eval_right_key` once per right row and `eval_left_key` once per
-/// left row, respecting memory-admission budgets and SQL `NULL != NULL`
-/// non-matching semantics. Returns `Ok(true)` when executed, or `Ok(false)`
-/// (with zero rows emitted to `records`) if memory admission declines or an
-/// exotic cross-type coercion value requires the general nested-loop path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_runtime_expr_hash_join<EL, ER, AM>(
     runtime: &RedDBRuntime,
@@ -1511,9 +1417,6 @@ where
     if right_records.len() >= u32::MAX as usize {
         return Ok(false);
     }
-
-    // Reserve hash-table + evaluated-key workspace against the query buffer
-    // admission ledger before allocating.
     let key_slot_bytes = std::mem::size_of::<Option<(ExprJoinHashKey, Value)>>();
     let estimated_bytes = right_records
         .len()
@@ -1523,9 +1426,6 @@ where
     let Some(_reservation) = runtime.try_reserve_query_buffer(estimated_bytes) else {
         return Ok(false);
     };
-
-    // Pre-evaluate both sides before emitting a single row so an unsupported
-    // value type on either side can fall back cleanly without duplicate output.
     let mut right_keys: Vec<Option<(ExprJoinHashKey, Value)>> =
         Vec::with_capacity(right_records.len());
     for right_record in right_records {
@@ -1553,9 +1453,6 @@ where
             },
         }
     }
-
-    // Build flat linked-list hash buckets with SipHash (safe for user-controlled
-    // strings). Iterating in reverse preserves ascending right-row emission order.
     let mut heads: HashMap<ExprJoinHashKey, u32> = HashMap::with_capacity(right_records.len());
     let mut next: Vec<u32> = vec![FLAT_CHAIN_END; right_records.len()];
     for (idx, slot) in right_keys.iter().enumerate().rev() {

@@ -13,7 +13,6 @@ use crate::{
     StatsReply, TopologyRequest, TypedCreateRowRequest,
 };
 
-/// Thin authenticated client over the generated tonic stub.
 #[derive(Clone)]
 pub struct RedDBClient {
     inner: RedDbClient<Channel>,
@@ -28,7 +27,6 @@ impl RedDBClient {
             return Err("a server address takes no options after `?` here".into());
         }
         if endpoint.starts_with("https://") {
-            // The transport of this client is built without TLS.
             return Err("this client can't open an encrypted gRPC connection".into());
         }
         let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
@@ -38,11 +36,8 @@ impl RedDBClient {
         Ok(Self::from_channel(endpoint, token, channel))
     }
 
-    /// Build on a caller-configured channel without enabling TLS in the
-    /// generated-protocol crate's otherwise transport-neutral feature set.
     pub fn from_channel(addr: String, token: Option<String>, channel: Channel) -> Self {
         Self {
-            // The library's own limit is 4 MiB, less than a server sends.
             inner: RedDbClient::new(channel).max_decoding_message_size(grpc_max_message_bytes()),
             token,
             addr,
@@ -59,7 +54,6 @@ impl RedDBClient {
         request
     }
 
-    /// Update the bearer token, for example after a successful login.
     pub fn set_token(&mut self, token: String) {
         self.token = Some(token);
     }
@@ -212,7 +206,6 @@ impl RedDBClient {
             .payload)
     }
 
-    /// Fetch the canonical topology envelope bytes.
     pub async fn topology(&mut self) -> Result<Vec<u8>, Box<dyn Error>> {
         let request = self.auth_request(TopologyRequest {});
         Ok(self
@@ -268,7 +261,6 @@ mod tests {
             "grpc://localhost:1?tls=true",
             "localhost:1?tls=true",
         ] {
-            // Nothing polls a socket here, so it can't have connected.
             let mut connect = Box::pin(RedDBClient::connect(address, Some("token".into())));
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());
             let std::task::Poll::Ready(result) = connect.as_mut().poll(&mut context) else {

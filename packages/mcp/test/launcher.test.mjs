@@ -1,12 +1,3 @@
-/**
- * Tests for @reddb-io/mcp — the npx launcher.
- *
- * Covers binary resolution (env override > local > download via the
- * reused asset-fetcher) and the `red mcp` spawn wiring.
- *
- * Run: node test/launcher.test.mjs
- */
-
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -78,7 +69,6 @@ function withEnv(extra, fn) {
 console.log('@reddb-io/mcp launcher tests')
 
 const run = async () => {
-  // ---- resolve ---------------------------------------------------------
 
   await test('binaryName is platform-specific', () => {
     assertEqual(binaryName('linux'), 'red', 'unix → red')
@@ -187,8 +177,6 @@ const run = async () => {
       }
       assert(threw, 'missing version throws TypeError mentioning version')
     }))
-
-  // ---- spawn -----------------------------------------------------------
 
   await test('spawnMcp execs `red mcp` over inherited stdio', () => {
     withEnv({ REDDB_MCP_URI: undefined }, () => {

@@ -16,10 +16,8 @@ import time
 import zlib
 from pathlib import Path
 
-
 class ProtocolError(RuntimeError):
     pass
-
 
 def artifact_state(path):
     """Read quiescent V2 superblock telemetry; not a full integrity check.
@@ -44,9 +42,6 @@ def artifact_state(path):
     if not candidates:
         raise ProtocolError("artifact telemetry requires a valid V2 checksummed superblock")
     state = max(candidates, key=lambda state: state["generation"])
-    # RDST carries an internal CRC trailer: CRC32 over the complete valid
-    # image can have the same residue for different images. Hash the bytes
-    # themselves to prove checkpoints occurred during the measured rounds.
     digest = hashlib.sha256()
     with Path(path).open("rb") as source:
         source.seek(state["snapshot_offset"])
@@ -60,16 +55,13 @@ def artifact_state(path):
     state["snapshot_sha256"] = digest.hexdigest()
     return state
 
-
 def payload(index, size, generation=0):
     token = hashlib.sha256(f"{generation}:{index}".encode()).hexdigest()
     return (token * math.ceil(size / len(token)))[:size]
 
-
 def percentile(values, fraction):
     ordered = sorted(values)
     return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
-
 
 class RespClient:
     def __init__(self, host, port, collection, fence_writes=False):
@@ -142,7 +134,6 @@ class RespClient:
             if actual != value:
                 raise ProtocolError(f"incorrect {operation} response: {actual!r}")
 
-
 class RedClient:
     def __init__(self, host, port, collection, query=False):
         self.connection = http.client.HTTPConnection(host, port, timeout=30)
@@ -187,8 +178,6 @@ class RedClient:
                 raise ProtocolError(f"incorrect REST readback: {result}")
 
     def pipeline(self, operation, indices, size, generation):
-        # One persistent buffered reader owns the entire response stream: a
-        # fresh makefile per response can discard a prefetched next response.
         class SharedReader:
             def __init__(self, reader):
                 self.reader = reader
@@ -237,12 +226,10 @@ class RedClient:
                     if result.get("value") != payload(index, size, generation):
                         raise ProtocolError(f"incorrect pipelined readback: {result}")
 
-
 def client(args):
     if args.engine.startswith("reddb"):
         return RedClient(args.host, args.port, args.collection, args.engine == "reddb-query")
     return RespClient(args.host, args.port, args.collection, args.fence_writes)
-
 
 def verify(args, generations=None, indices=None):
     indices = range(args.keys) if indices is None else sorted(set(indices))
@@ -268,7 +255,6 @@ def verify(args, generations=None, indices=None):
     return {"keys_checked": len(indices), "expected_sha256": digest.hexdigest(),
             "verification_workers": workers}
 
-
 def prepare(args):
     connection = client(args)
     try:
@@ -277,7 +263,6 @@ def prepare(args):
     finally:
         connection.close()
     return verify(args)
-
 
 def measure(args, round_index, generations):
     clock = {}
@@ -288,7 +273,6 @@ def measure(args, round_index, generations):
     def worker(worker_index):
         connection = client(args)
         try:
-            # Warm only reads; setup and connection establishment are untimed.
             for index in range(args.warmup):
                 key_index = index % args.keys
                 connection.batch("get", [key_index], args.value_bytes, generations[key_index])
@@ -304,8 +288,6 @@ def measure(args, round_index, generations):
                 started = time.perf_counter_ns()
                 connection.batch(args.operation, indices, args.value_bytes,
                                  round_index + 1 if args.operation == "put" else 0)
-                # Batch latency is time until all replies were validated. It is
-                # never divided by depth and mislabeled as per-request latency.
                 latencies.append((time.perf_counter_ns() - started) / 1000)
                 completed += count
             return completed, latencies
@@ -338,7 +320,6 @@ def measure(args, round_index, generations):
         "batch_p999_us": percentile(latencies, .999),
         "batch_max_us": max(latencies, default=0), "errors": 0,
     }
-
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -392,7 +373,6 @@ def arguments():
     if not args.collection.replace("_", "").isalnum() or not args.collection[0].isalpha():
         parser.error("collection must be an unquoted identifier")
     return args
-
 
 def main():
     args = arguments()
@@ -456,7 +436,6 @@ def main():
     finally:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-
 
 if __name__ == "__main__":
     main()

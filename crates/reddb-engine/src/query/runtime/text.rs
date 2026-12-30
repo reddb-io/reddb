@@ -1,11 +1,8 @@
-//! Canonical native Unicode text helpers for typed and legacy scalar paths.
-//! Wide SQL bounds saturate on wasm32 to preserve native 64-bit results.
 use reddb_types::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Reuse the last pattern during a scan without keeping it after the query.
 #[derive(Default)]
 pub struct RegexCache {
     last: RefCell<Option<(Arc<str>, regex::Regex)>>,
@@ -29,7 +26,6 @@ pub fn regex_is_match(text: &str, pattern: &str) -> Result<bool, regex::Error> {
     Ok(compile_match_regex(pattern)?.is_match(text))
 }
 
-/// `REGEXP_LIKE` on evaluated arguments. `None` means that the types don't fit.
 pub fn regexp_like(arguments: &[Value]) -> Result<Option<Value>, regex::Error> {
     match arguments {
         [Value::Text(text), Value::Text(pattern)] => {
@@ -43,7 +39,6 @@ pub fn regexp_like(arguments: &[Value]) -> Result<Option<Value>, regex::Error> {
 }
 
 fn compile_match_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
-    // PostgreSQL's default mode lets a dot match a newline.
     regex_builder(pattern).dot_matches_new_line(true).build()
 }
 
@@ -80,7 +75,6 @@ pub fn substring_text(text: &str, start: i64, count: Option<i64>) -> Option<Stri
 }
 
 pub fn substring_pattern_text(text: &str, pattern: &str) -> Option<String> {
-    // Keep the existing regex parser's default cap explicit for untrusted input.
     let regex = regex_builder(pattern).build().ok()?;
     let captures = regex.captures(text)?;
     if captures.len() > 1 {
@@ -142,7 +136,6 @@ fn translate_text(text: &str, from: &str, to: &str) -> String {
     let mut replacements = HashMap::new();
     let mut targets = to.chars();
     for source in from.chars() {
-        // The first mapping for a repeated source character wins.
         let target = targets.next();
         replacements.entry(source).or_insert(target);
     }
@@ -167,7 +160,6 @@ fn split_part_text<'a>(
     let index = if position > 0 {
         Some(offset - 1)
     } else {
-        // The delimiter matches from the left even for negative positions.
         fields.clone().count().checked_sub(offset)
     };
     Ok(index

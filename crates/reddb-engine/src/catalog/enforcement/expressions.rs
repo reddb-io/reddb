@@ -1,4 +1,3 @@
-//! Final-record expressions, before uniqueness, indexes and publication.
 use super::*;
 use crate::catalog::schema::generated_order;
 use crate::query::evaluator::{EvalError, Row};
@@ -10,12 +9,10 @@ fn expression_error(column: &str, error: impl std::fmt::Display) -> ContractErro
     ContractError::Query(format!("column '{column}' expression: {error}"))
 }
 
-/// The error of an expression names the column and what failed, not a value.
 fn evaluation_error(column: &str, error: EvalError) -> ContractError {
     expression_error(column, error.without_value())
 }
 
-/// `value` was computed from stored ones. See [`evaluation_error`].
 fn normalize_computed(
     collection: &str,
     column: &ResolvedColumnRule,
@@ -71,9 +68,6 @@ pub(super) fn apply_contract_expressions(
             .ok_or_else(|| expression_error(&column.name, "missing column type"))?;
         let value = normalize_computed(&contract.name, rule, value)?;
         values.insert(column.name.clone(), value.clone());
-        // VIRTUAL generated columns occupy zero bytes in row storage / WAL;
-        // they stay in `values` only so CHECK constraints and downstream STORED
-        // columns can reference them at write time.
         if !expression.is_virtual() {
             fields.push((column.name.clone(), value));
         }
@@ -95,9 +89,6 @@ pub(super) fn apply_contract_expressions(
     Ok(())
 }
 
-/// The `VIRTUAL` generated columns of a contract. Prepare them once to read
-/// many rows. As in `SELECT`, only an expression that is asked for runs, so a
-/// row that another one cannot compute stays readable.
 pub struct VirtualColumns<'a> {
     contract: &'a CollectionContract,
     rules: Vec<ResolvedColumnRule>,
@@ -107,7 +98,6 @@ pub struct VirtualColumns<'a> {
 type StoredValue<'r> = dyn Fn(&str) -> Option<Value> + 'r;
 
 impl<'a> VirtualColumns<'a> {
-    /// `None` if the contract has none.
     pub fn of(contract: &'a CollectionContract) -> ContractResult<Option<Self>> {
         let columns: Vec<_> = contract
             .declared_columns
@@ -129,7 +119,6 @@ impl<'a> VirtualColumns<'a> {
         self.columns.iter().map(|(name, _)| *name)
     }
 
-    /// The value of the column `name` in the row whose fields `stored` finds.
     pub fn value(&self, name: &str, stored: &StoredValue<'_>) -> ContractResult<Value> {
         let row = VirtualRow {
             columns: self,
@@ -151,7 +140,6 @@ impl<'a> VirtualColumns<'a> {
     }
 }
 
-/// A row that computes the virtual columns that an expression names.
 struct VirtualRow<'r, 'a> {
     columns: &'r VirtualColumns<'a>,
     stored: &'r StoredValue<'r>,

@@ -1,4 +1,3 @@
-//! Focused warm-cache benchmark. Run on disposable copies of a prepared database.
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 use reddb_types::Value;
 use std::{env, path::Path, time::Instant};

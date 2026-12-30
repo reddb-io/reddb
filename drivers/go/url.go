@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-// Kind enumerates the transports a parsed URI can resolve to. Mirrors
-// drivers/js/src/url.js so the URI grammar is the same on every driver.
 type Kind string
 
 const (
@@ -23,8 +21,6 @@ const (
 	KindGRPCS    Kind = "grpcs"
 )
 
-// ParsedURI is the normalised representation of a connection string. Only the
-// fields that apply to the resolved Kind are populated.
 type ParsedURI struct {
 	Kind     Kind
 	Host     string
@@ -39,13 +35,6 @@ type ParsedURI struct {
 	Original string
 }
 
-// ParseURI normalises any connection string the driver accepts.
-//
-//	red://[user[:pass]@]host[:port]/?...   plain RedWire (default port 5050)
-//	reds://...                              RedWire over TLS
-//	http://...   https://...                HTTP / HTTPS REST
-//	memory://  red://memory                 embedded in-memory
-//	file:///path/to/file.rdb  red:///path   embedded single-file
 func ParseURI(uri string) (*ParsedURI, error) {
 	if uri == "" {
 		return nil, NewError(CodeUnparseableURI, "uri is empty")
@@ -79,10 +68,7 @@ func isRedScheme(uri string) bool {
 	return strings.HasPrefix(uri, "red://") || uri == "red:" || uri == "red:/"
 }
 
-// parseRedURI handles every red:// shape, including embedded variants.
 func parseRedURI(uri string) (*ParsedURI, error) {
-	// `red://memory`, `red://:memory`, `red://:memory:` are all aliases for
-	// embedded in-memory. `red:///path` is embedded with a filesystem path.
 	switch uri {
 	case "red:", "red:/", "red://", "red://memory", "red://memory/",
 		"red://:memory", "red://:memory:":
@@ -96,7 +82,6 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 		}, nil
 	}
 
-	// Strip `red://` and parse what's left as `host[:port]/path?query`.
 	rest := strings.TrimPrefix(uri, "red://")
 	parsed, err := url.Parse("red://" + rest)
 	if err != nil {
@@ -171,8 +156,6 @@ func parseFileURI(uri string) (*ParsedURI, error) {
 	return &ParsedURI{Kind: KindEmbedded, Path: path, Original: uri}, nil
 }
 
-// parseRemoteURI handles reds://, http://, https://. The kind is fixed at the
-// scheme level; query params still drive token / apiKey / loginUrl.
 func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) {
 	parsed, err := url.Parse(uri)
 	if err != nil {
@@ -224,10 +207,6 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 	return out, nil
 }
 
-// withTLSParam makes sure that an address that asks for TLS gets it or is an
-// error. A TLS transport in `proto=`, `tls=true|1` and every `sslmode=` except
-// `disable` mean the same as the TLS scheme. TLS always checks the certificate
-// and the host name. `ca`, `cert` and `key` need TLS.
 func withTLSParam(kind Kind, params url.Values) (Kind, error) {
 	proto, err := resolveKind(strings.ToLower(params.Get("proto")))
 	if err != nil {
@@ -321,8 +300,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-// HTTPBaseURL renders the parsed URI as the base URL used by httpx.Client. Only
-// valid for HTTP / HTTPS kinds — other transports return an empty string.
 func (p *ParsedURI) HTTPBaseURL() string {
 	switch p.Kind {
 	case KindHTTP:
@@ -333,10 +310,6 @@ func (p *ParsedURI) HTTPBaseURL() string {
 	return ""
 }
 
-// DeriveLoginURL returns the explicit `loginUrl=` override if set, otherwise
-// `<scheme>://host:port/auth/login` derived from an HTTP-shaped URI. RedWire
-// kinds default to https://host/auth/login because RedWire itself doesn't
-// expose login.
 func (p *ParsedURI) DeriveLoginURL() (string, error) {
 	if p.LoginURL != "" {
 		return p.LoginURL, nil

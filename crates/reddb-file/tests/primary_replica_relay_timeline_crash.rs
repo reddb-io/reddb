@@ -198,10 +198,6 @@ fn updated_timeline() -> TimelineHistory {
     history
 }
 
-/// Auto-cleaning temp root: the returned [`tempfile::TempDir`] guard removes the
-/// directory and all artifacts under it on drop, including on panic. The caller
-/// keeps the binding alive across the crash child + assertions and reads the
-/// path via `root.path()`.
 fn temp_root(artifact: &str, point: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-primary-{artifact}-crash-{point}-"))

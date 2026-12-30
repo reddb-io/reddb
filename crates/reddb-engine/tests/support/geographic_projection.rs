@@ -1,4 +1,3 @@
-//! Legacy geographic dispatch uses the same fixture host as other projections.
 use super::*;
 use reddb_engine::query::runtime::geographic::resolve_geo_arg;
 

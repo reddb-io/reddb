@@ -1,4 +1,3 @@
-//! The MCU package writes the canonical native file, not an MCU-only dialect.
 use reddb_engine::query::local_database::PagedLocalDatabase;
 use reddb_file::{OpenMode, StdVfs, Vfs};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};

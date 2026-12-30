@@ -98,12 +98,8 @@ impl RedDBServer {
         if parent.key.as_deref() != Some(&rel.foreign) {
             return Err(config_error());
         }
-        // A visitor submission is one autocommit operation. Its lookup and
-        // write cannot borrow another HTTP or embedded client's transaction.
         let connection = rt.acquire_wire_connection().map_err(|_| config_error())?;
         let _visitor = VisitorInsert::enter(name, connection.id());
-
-        // Keep schema and parent ownership stable through admission of the child.
         let mut locks = LockerGuard::new(rt.lock_manager());
         for (resource, mode) in [
             (LockResource::Global, LockMode::IntentExclusive),
@@ -168,7 +164,6 @@ pub(super) fn visitor_conflict_columns(
         deduplicate_by.to_owned(),
     ];
     let key = spec.key.as_ref().ok_or_else(config_error)?;
-    // Another UNIQUE key could make a receipt depend on a different form's data.
     let safe_unique = |columns: &[String]| {
         let contains = |field: &str| columns.iter().any(|c| c.eq_ignore_ascii_case(field));
         contains(key) || dedup.iter().all(|field| contains(field))
@@ -209,8 +204,6 @@ fn visitor_form_tenant(
         .tenant_column(&rel.target)
         .filter(|c| ident(c))
         .ok_or_else(config_error)?;
-    // A server-owned routing lookup. Only a committed, live row with the
-    // declared unique key and explicit open flag may supply the tenant.
     let form_value = Value::text(form_id);
     let id = CollectionContractWriteEnforcer::new(rt, &db, &rel.target)
         .row_uniqueness_conflict_id(

@@ -1,10 +1,3 @@
-//! DDL execution: CREATE TABLE, DROP TABLE, ALTER TABLE via SQL AST
-//!
-//! Translates DDL statements into collection-level operations on the
-//! underlying `UnifiedStore`.  RedDB uses a flexible schema-on-read
-//! model, so column definitions are advisory metadata rather than
-//! rigid constraints.
-
 use super::*;
 use crate::catalog::CollectionModel;
 use crate::replication::cdc::ChangeOperation;
@@ -23,8 +16,35 @@ fn vault_master_key_ref(collection: &str) -> String {
     format!("red.vault.{collection}.master_key")
 }
 
-/// Largest declared vector dimension.
 const MAX_VECTOR_DIMENSION: usize = 65_536;
+const MAX_VECTOR_PARTITION_COLUMNS: usize = 32;
+
+fn validate_vector_partition_by(columns: &[String]) -> RedDBResult<()> {
+    if columns.len() > MAX_VECTOR_PARTITION_COLUMNS {
+        return Err(RedDBError::Query(format!(
+            "VECTOR PARTITION BY supports at most {MAX_VECTOR_PARTITION_COLUMNS} columns, got {}",
+            columns.len()
+        )));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(columns.len());
+    for col in columns {
+        if col.trim().is_empty() {
+            return Err(RedDBError::Query(
+                "VECTOR PARTITION BY column name must not be empty".to_string(),
+            ));
+        }
+        if seen
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(col))
+        {
+            return Err(RedDBError::Query(format!(
+                "duplicate column '{col}' in VECTOR PARTITION BY"
+            )));
+        }
+        seen.push(col.as_str());
+    }
+    Ok(())
+}
 
 impl RedDBRuntime {
     fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
@@ -33,9 +53,6 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
         analyze_create_table(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-        // Reject an AI policy that wires a provider/model to a modality it
-        // cannot serve — fail at DDL time, before the collection exists,
-        // using the capability matrix from #1269.
         if let Some(policy) = &query.ai_policy {
             validate_ai_policy_modalities(policy)?;
         }
@@ -73,12 +90,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Short-circuit `CREATE TABLE IF NOT EXISTS` (and keyed collection forms)
-    /// when the collection already exists, avoiding exclusive DDL / publication
-    /// locks on busy tables.
-    ///
-    /// Callers must hold at least `Resource::Catalog (IntentShared)` so a
-    /// concurrent mutating DDL cannot expose a half-created collection.
     pub(super) fn try_noop_create_table_if_not_exists(
         &self,
         raw_query: &str,
@@ -112,12 +123,6 @@ impl RedDBRuntime {
         Ok(None)
     }
 
-    /// Short-circuit `CREATE [UNIQUE] INDEX [CONCURRENTLY] IF NOT EXISTS` when
-    /// both the target table and the named index already exist, avoiding
-    /// exclusive DDL / topology locks on busy tables.
-    ///
-    /// Callers must hold at least `Resource::Catalog (IntentShared)` so a
-    /// concurrent `CREATE INDEX` / `DROP INDEX` / `DROP TABLE` cannot race.
     pub(super) fn try_noop_create_index_if_not_exists(
         &self,
         raw_query: &str,
@@ -168,11 +173,6 @@ impl RedDBRuntime {
         )))
     }
 
-    /// Execute CREATE TABLE
-    ///
-    /// Creates a new collection in the store.  Column definitions are
-    /// recorded for introspection but do not enforce rigid schema
-    /// constraints.
     pub fn execute_create_table(
         &self,
         raw_query: &str,
@@ -216,7 +216,6 @@ impl RedDBRuntime {
         };
         self.validate_create_table_prechecks(query)?;
         let store = self.inner.db.snapshot().store();
-        // Check if the collection already exists.
         let publication = store.vault_publication_lock.lock();
         let exists = store.get_collection(&query.name).is_some();
         if exists {
@@ -233,9 +232,6 @@ impl RedDBRuntime {
             )));
         }
         self.refuse_name_of_a_view(&query.name)?;
-
-        // Build and validate the contract before mutating storage so invalid
-        // SQL types / duplicate columns do not leave partial side effects.
         let mut contract = collection_contract_from_create_table(query)?;
         if let Some(table) = &mut contract.table_def {
             for column in &mut table.columns {
@@ -266,7 +262,6 @@ impl RedDBRuntime {
             (kind, &spec.column)
         });
         if !replicate_table_ddl {
-            // Make tenancy durable and visible before publishing the collection.
             if let Some(column) = &query.tenant_by {
                 store.try_set_config_tree(
                     &format!("tenant_tables.{}.column", query.name),
@@ -342,8 +337,6 @@ impl RedDBRuntime {
         drop(publication);
         self.refresh_table_planner_stats(&query.name);
         self.invalidate_result_cache();
-        // Issue #120 — feed the create into the schema-vocabulary
-        // reverse index so AskPipeline (#121) sees this collection.
         let columns: Vec<String> = query.columns.iter().map(|col| col.name.clone()).collect();
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
@@ -354,12 +347,6 @@ impl RedDBRuntime {
             },
         );
         self.schema_vocabulary_sync_descriptions(&query.name);
-        // Partition metadata (Phase 2.2 PG parity).
-        //
-        // When the CREATE TABLE carries a `PARTITION BY RANGE|LIST|HASH (col)`
-        // clause, stamp the partition config into `red.config` under
-        // `partition.{table}.{by,column}`. Children are registered separately
-        // via `ALTER TABLE parent ATTACH PARTITION child ...`.
         if let Some((kind, column)) = partition.filter(|_| !replicate_table_ddl) {
             store.set_config_tree(
                 &format!("partition.{}.by", query.name),
@@ -549,14 +536,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Bootstrap an internal graph collection declared `WITH ANALYTICS`
-    /// (issue #803). The SQL DDL path refuses `red.*` names via
-    /// [`is_system_schema_name`], so built-ins like `red.topology.cluster`
-    /// cannot be created through `CREATE GRAPH`; this method drives the same
-    /// contract-build / save / persist path directly, bypassing only that
-    /// guard. Idempotent: a no-op when the collection already exists (its
-    /// analytics contract is recovered from the WAL on restart), so it is safe
-    /// to call unconditionally on every boot.
     pub fn ensure_system_graph_with_analytics(
         &self,
         name: &str,
@@ -628,6 +607,7 @@ impl RedDBRuntime {
                         .vector_metric
                         .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine),
                     if_not_exists: query.if_not_exists,
+                    partition_by: Vec::new(),
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
                 if let Some(mut contract) =
@@ -660,10 +640,6 @@ impl RedDBRuntime {
                 let _ = self.inner.db.snapshot().turbo_state(&query.name);
                 return Ok(result);
             }
-            // KIND blockchain / ledger — ADR 0087: stored on top of a
-            // Table-shaped collection with `TableProfile::Ledger` persisted
-            // directly on `CollectionContract` (retiring hidden `red.config`
-            // kind markers).
             "blockchain" | "ledger" => CollectionModel::TABLE,
             other => {
                 return Err(RedDBError::Query(format!(
@@ -702,8 +678,6 @@ impl RedDBRuntime {
             if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
                 contract.declared_model = crate::catalog::CollectionModel::LEDGER;
                 contract.append_only = true;
-                // A replica that gets the CREATE again after a restart must see
-                // that it already has a later definition.
                 contract.version = contract.version.saturating_add(1);
                 self.inner
                     .db
@@ -718,10 +692,6 @@ impl RedDBRuntime {
             }
             self.install_blockchain_kind(&query.name)?;
         }
-        // Issue #522 — wire `SIGNED_BY (...)` into the runtime. The parser
-        // already produces a validated 32-byte pubkey list; installing
-        // the registry stamps the per-collection signer set into
-        // `red.config` so the INSERT path can load it cheaply.
         if !query.allowed_signers.is_empty() {
             let actor = crate::runtime::impl_core::current_user_projected()
                 .unwrap_or_else(|| "@system/create-collection".to_string());
@@ -736,9 +706,6 @@ impl RedDBRuntime {
         Ok(result)
     }
 
-    /// Stamp `collection.{name}.kind = "chain"` and append the genesis
-    /// row. Idempotent against `IF NOT EXISTS`: if the collection already
-    /// has a row at height 0 we leave it.
     fn install_blockchain_kind(&self, name: &str) -> RedDBResult<()> {
         use crate::runtime::blockchain_kind;
         use crate::storage::unified::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
@@ -760,17 +727,14 @@ impl RedDBRuntime {
                 row_id: 0,
             },
             EntityData::Row(RowData {
-                columns: Vec::new(),
                 named: Some(Box::new(named)),
-                schema: None,
+                ..Default::default()
             }),
         );
         let genesis = store
             .insert_auto(name, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.publish_rows(ChangeOperation::Insert, name, &[genesis])?;
-        // #524: prime the in-memory tip cache so the chain-tip endpoint and
-        // subsequent INSERTs don't have to scan the collection to find genesis.
         if let Some(tip) = blockchain_kind::try_chain_tip_full(&store, name)? {
             self.inner
                 .chain_tip_cache
@@ -789,14 +753,13 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
-        // The index reserves memory per dimension, and the size comes from the
-        // statement, so bound it before creating or persisting anything.
         if query.dimension > MAX_VECTOR_DIMENSION {
             return Err(RedDBError::Query(format!(
                 "VECTOR DIM must not exceed {MAX_VECTOR_DIMENSION}, got {}",
                 query.dimension
             )));
         }
+        validate_vector_partition_by(&query.partition_by)?;
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_some() {
             if query.if_not_exists {
@@ -822,19 +785,28 @@ impl RedDBRuntime {
             .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // ADR 0087 — `vector_collection_contract` sets
-        // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
-        // (no hidden `red.config` kind marker). Pre-existing vector
-        // collections without the contract strategy or legacy marker stay on
-        // the brute-force fallback path.
+        if !query.partition_by.is_empty() {
+            store.try_set_config_tree(
+                &format!("partition.{}.by", query.name),
+                &crate::serde_json::Value::String("vector_columns".to_string()),
+            )?;
+            store.try_set_config_tree(
+                &format!("partition.{}.columns", query.name),
+                &crate::serde_json::Value::Array(
+                    query
+                        .partition_by
+                        .iter()
+                        .cloned()
+                        .map(crate::serde_json::Value::String)
+                        .collect(),
+                ),
+            )?;
+        }
         self.inner
             .db
             .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        // Eagerly materialise the per-collection turbo state, so the first
-        // INSERT finds an index that is ready. Failures are swallowed
-        // — the lazy path in `turbo_state` retries on next access.
         let _ = self.inner.db.snapshot().turbo_state(&query.name);
         self.invalidate_result_cache();
         self.schema_vocabulary_apply(
@@ -851,6 +823,42 @@ impl RedDBRuntime {
             &format!("vector '{}' created", query.name),
             "create",
         ))
+    }
+
+    pub fn vector_partition_by(&self, collection: &str) -> RedDBResult<Vec<String>> {
+        let store = self.inner.db.snapshot().store();
+        let Some(value) = store.try_get_config(&format!("partition.{collection}.columns"))? else {
+            return Ok(Vec::new());
+        };
+        match value {
+            Value::Null => Ok(Vec::new()),
+            Value::Text(raw) => {
+                let parsed = crate::serde_json::from_str::<crate::serde_json::Value>(&raw)
+                    .map_err(|err| {
+                        RedDBError::Internal(format!(
+                            "corrupt partition.{collection}.columns metadata: {err}"
+                        ))
+                    })?;
+                let crate::serde_json::Value::Array(items) = parsed else {
+                    return Err(RedDBError::Internal(format!(
+                        "corrupt partition.{collection}.columns metadata: expected JSON array"
+                    )));
+                };
+                let mut columns = Vec::with_capacity(items.len());
+                for item in items {
+                    let crate::serde_json::Value::String(col) = item else {
+                        return Err(RedDBError::Internal(format!(
+                            "corrupt partition.{collection}.columns metadata: expected string"
+                        )));
+                    };
+                    columns.push(col);
+                }
+                Ok(columns)
+            }
+            other => Err(RedDBError::Internal(format!(
+                "corrupt partition.{collection}.columns metadata: unexpected value {other:?}"
+            ))),
+        }
     }
 
     fn provision_vault_key_material(
@@ -885,9 +893,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Execute DROP TABLE
-    ///
-    /// Drops the collection and all its data from the store.
     pub fn execute_drop_table(
         &self,
         raw_query: &str,
@@ -930,9 +935,6 @@ impl RedDBRuntime {
         }
         let actual = polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot())?;
         polymorphic_resolver::ensure_model_match(CollectionModel::TABLE, actual)?;
-
-        // Emit 1 collection_dropped event before storage is wiped.
-        // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(&query.name)
             .map(|manager| count_rows(&manager))
@@ -943,8 +945,6 @@ impl RedDBRuntime {
             final_count,
         )?;
         self.publish_collection_drop(&query.name)?;
-        // A hypertable is a table too. Without this, the next table with its
-        // name would be a hypertable again.
         self.clear_sealed_timeseries(&query.name)?;
         let was_hypertable = self
             .inner
@@ -1009,20 +1009,9 @@ impl RedDBRuntime {
         }
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
-        // Issue #119: a dropped collection vanishes from every
-        // (tenant, role)'s visible-collections set. Auth is optional in
-        // embedded mode so guard the call.
         if let Some(store) = self.inner.auth_store.read().clone() {
             store.invalidate_visible_collections_cache();
         }
-        // The native registry and targeted contract metadata publication above
-        // are the DROP commit boundary; do not turn this into a full database
-        // fingerprint/checkpoint.
-        // Issue #120 — drop both the collection entries *and* every
-        // index entry that was scoped to this collection.  Dropping the
-        // collection wipes columns + collection-name + type-tags +
-        // index hits in one pass via `purge_collection_entries`, so
-        // the explicit `DropIndex` calls would be redundant.
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
                 collection: query.name.clone(),
@@ -1055,13 +1044,26 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &DropVectorQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.execute_drop_typed_collection(
+        let result = self.execute_drop_typed_collection(
             raw_query,
             &query.name,
             query.if_exists,
             CollectionModel::Vector,
             "vector",
-        )
+        )?;
+        let store = self.inner.db.snapshot().store();
+        let by_key = format!("partition.{}.by", query.name);
+        if store
+            .try_get_config(&by_key)?
+            .as_ref()
+            .and_then(Value::as_text)
+            == Some("vector_columns")
+        {
+            let cols_key = format!("partition.{}.columns", query.name);
+            store.try_set_config_tree(&by_key, &crate::serde_json::Value::Null)?;
+            store.try_set_config_tree(&cols_key, &crate::serde_json::Value::Null)?;
+        }
+        Ok(result)
     }
 
     pub fn execute_drop_document(
@@ -1235,11 +1237,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Issue #801 — guard `ALTER GRAPH ... ADD|DROP ANALYTICS` so analytics
-    /// lifecycle mutations only land on a collection declared as a graph. The
-    /// `<graph>.<output>` resolver only consults `analytics_config` on
-    /// graph-model contracts, so allowing the op on any other model would write
-    /// dead config the reader can never surface.
     fn require_graph_for_analytics(&self, name: &str) -> RedDBResult<()> {
         let is_graph = self
             .inner
@@ -1256,10 +1253,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Execute ALTER TABLE
-    ///
-    /// ADD COLUMN with a default backfills the new field. ALTER operations
-    /// without a backfill update the table's metadata.
     pub fn execute_alter_table(
         &self,
         raw_query: &str,
@@ -1272,7 +1265,6 @@ impl RedDBRuntime {
         let _held = locks.lock();
         let ddl_store = self.db().store();
         let altered = self.alter_table_locked(raw_query, query);
-        // Also after an error: an earlier operation may have changed a rule.
         let published = if ddl_store.get_collection(&query.name).is_some() {
             self.publish_definition(&query.name)
         } else {
@@ -1326,9 +1318,6 @@ impl RedDBRuntime {
                 });
         if query.operations.iter().any(|operation| match operation {
             AlterOperation::AddColumn(column) => {
-                // Adding a zero-storage VIRTUAL generated column (without a new
-                // CHECK constraint) requires no physical row backfill and is
-                // allowed as an instant O(1) metadata-only schema evolution.
                 let instant_virtual = column
                     .generated
                     .as_ref()
@@ -1353,14 +1342,9 @@ impl RedDBRuntime {
         }
 
         let store = self.inner.db.snapshot().store();
-
-        // Verify the table exists.
         let manager = store
             .get_collection(&query.name)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.name)))?;
-        // This ALTER path changes only metadata. Existing rows keep their field
-        // layout, so adding a shadowing column would expose envelope values and
-        // dropping one would continue exposing the old application values.
         if manager.count() != 0
             && query.operations.iter().any(|operation| {
                 use crate::reserved_fields::is_sql_timestamp_column;
@@ -1510,8 +1494,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
-        // Collect column-level changes upfront for schema-change event emission below.
         let fields_added: Vec<String> = query
             .operations
             .iter()
@@ -1538,7 +1520,6 @@ impl RedDBRuntime {
         for op in &query.operations {
             match op {
                 AlterOperation::AddColumn(col) => {
-                    // Schema-on-read: column will be available on next insert.
                     messages.push(format!("column '{}' added", col.name));
                 }
                 AlterOperation::DropColumn(name) => {
@@ -1577,9 +1558,6 @@ impl RedDBRuntime {
                     messages.push(format!("column '{}' masking dropped", column));
                 }
                 AlterOperation::AttachPartition { child, bound } => {
-                    // Persist child → parent binding in red.config so the
-                    // future planner-side pruner can enumerate children and
-                    // evaluate their bounds.
                     store.set_config_tree(
                         &format!("partition.{}.children.{}", query.name, child),
                         &crate::serde_json::Value::String(bound.clone()),
@@ -1637,7 +1615,6 @@ impl RedDBRuntime {
                     messages.push(format!("row level security disabled on '{}'", query.name));
                     self.invalidate_result_cache();
                 }
-                // Phase 2.5.4: retrofit tenancy onto an existing table.
                 AlterOperation::EnableTenancy { column } => {
                     let column = &self.tenant_column_name(&query.name, column);
                     store.try_set_config_tree(
@@ -1656,8 +1633,6 @@ impl RedDBRuntime {
                     if self.is_rls_enabled(&query.name)
                         && self.inner.rls_requires_policy.read().contains(&query.name)
                     {
-                        // Removing the tenant marker must not remove the application's
-                        // independent RLS gate on the next open.
                         store.try_set_config_tree(
                             &format!("rls.enabled.{}", query.name),
                             &crate::serde_json::Value::Bool(true),
@@ -1684,10 +1659,6 @@ impl RedDBRuntime {
                             query.name
                         )));
                     }
-                    // Contract is the single source of truth for the
-                    // UPDATE/DELETE parse-time guard. The flag lands
-                    // below via `apply_alter_operations_to_contract`;
-                    // here we only publish the human-readable message.
                     messages.push(format!(
                         "append_only {} on '{}'",
                         if *on { "enabled" } else { "disabled" },
@@ -1695,9 +1666,6 @@ impl RedDBRuntime {
                     ));
                 }
                 AlterOperation::SetSchemaMode(mode) => {
-                    // Contract carries the authoritative `SchemaMode`.
-                    // Invalidate cached query/DML fast plans so subsequent
-                    // statements immediately observe the updated enforcement.
                     self.invalidate_plan_cache();
                     self.invalidate_result_cache();
                     messages.push(format!(
@@ -1707,12 +1675,6 @@ impl RedDBRuntime {
                     ));
                 }
                 AlterOperation::SetVersioned(on) => {
-                    // Opt the collection into (or out of) Git-for-Data.
-                    // Persists a row in red.vcs.settings; next AS OF /
-                    // merge / diff against this table honours the
-                    // flag. Retroactive: existing row versions whose
-                    // xmins are still pinned by commits become
-                    // reachable via AS OF COMMIT immediately.
                     self.vcs_set_versioned(&query.name, *on)?;
                     messages.push(format!(
                         "versioned {} on '{}'",
@@ -1755,12 +1717,6 @@ impl RedDBRuntime {
                     ));
                 }
                 AlterOperation::AddSigner { pubkey } => {
-                    // Issue #522 — admin-gated registry mutation. The
-                    // standard DDL `check_write` above gates by role; we
-                    // additionally verify the collection actually has a
-                    // signed-writes registry installed so this isn't a
-                    // covert way to retrofit one (use `CREATE COLLECTION
-                    // ... SIGNED_BY (...)` for that).
                     if !crate::runtime::signed_writes_kind::try_is_signed(&store, &query.name)? {
                         return Err(RedDBError::Query(format!(
                             "ALTER COLLECTION ADD SIGNER: '{}' has no signer registry; \
@@ -1818,11 +1774,6 @@ impl RedDBRuntime {
                             query.name
                         )));
                     }
-                    // Issue #580 — validate that the collection has a
-                    // timestamp column the lazy-on-scan filter can key
-                    // off. Without one there is no anchor for "older
-                    // than now - duration"; reject at ALTER time so the
-                    // policy can never silently hide all rows.
                     let has_ts_column = existing
                         .as_ref()
                         .map(retention_timestamp_column_exists)
@@ -1851,10 +1802,6 @@ impl RedDBRuntime {
                     messages.push(format!("retention cleared on '{}'", query.name));
                 }
                 AlterOperation::AddAnalytics(views) => {
-                    // Issue #801 — analytics lifecycle is graph-only. Reject the
-                    // op on a non-graph collection so a misrouted ALTER fails
-                    // loudly instead of silently writing analytics_config onto a
-                    // model whose reader never resolves `<name>.<output>`.
                     self.require_graph_for_analytics(&query.name)?;
                     let existing = self.inner.db.snapshot().collection_contract(&query.name);
                     let enabled: std::collections::BTreeSet<crate::catalog::AnalyticsOutput> =
@@ -1864,8 +1811,6 @@ impl RedDBRuntime {
                             .unwrap_or_default();
                     for view in views {
                         if enabled.contains(&view.output) {
-                            // Idempotent: adding an already-enabled output is a
-                            // no-op — no error, no duplicate state.
                             messages.push(format!(
                                 "analytics '{}' already enabled on '{}'",
                                 view.output.as_str(),
@@ -1890,8 +1835,6 @@ impl RedDBRuntime {
                         .map(|c| c.analytics_config.iter().any(|v| v.output == *output))
                         .unwrap_or(false);
                     if !enabled {
-                        // Dropping an output that was never enabled is a clean,
-                        // explicit error (AC4) rather than a silent no-op.
                         return Err(RedDBError::Query(format!(
                             "ALTER GRAPH DROP ANALYTICS: analytics output '{}' is not enabled on graph '{}'",
                             output.as_str(),
@@ -1916,8 +1859,6 @@ impl RedDBRuntime {
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut contract, &query.operations);
         if of_a_view {
-            // With a table definition it would count as a table, and a refresh
-            // never replaces the rows of a table.
             contract.table_def = None;
         }
         contract.version = contract.version.saturating_add(1);
@@ -1941,9 +1882,6 @@ impl RedDBRuntime {
             self.sync_table_masking_from_contract(&saved_contract);
         }
         self.invalidate_plan_cache();
-        // Issue #301 — emit OperatorEvent when column schema changes on a
-        // collection that has active event subscriptions, so operators know
-        // downstream consumers may see a different payload shape.
         if !fields_added.is_empty() || !fields_removed.is_empty() {
             let sub_names: Vec<String> = self
                 .inner
@@ -1972,10 +1910,6 @@ impl RedDBRuntime {
 
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
-        // Issue #120 — refresh the schema-vocabulary entries from the
-        // post-ALTER contract. Drop+recreate inside the index keeps
-        // the invalidation guarantee complete (no stale columns from
-        // before an ALTER ... DROP COLUMN).
         let post_alter_columns: Vec<String> = self
             .inner
             .db
@@ -2203,20 +2137,11 @@ impl RedDBRuntime {
             &format!("store fork '{}' promoted; reopen the server with database {}; the previous database is preserved", query.name, path.display()), "promote_fork"))
     }
 
-    /// Execute EXPLAIN ALTER FOR CREATE TABLE
-    ///
-    /// Pure read: computes the schema diff between the target table's
-    /// current `CollectionContract` and the embedded `CREATE TABLE` body,
-    /// and returns it as SQL `ALTER TABLE` text (default) or structured
-    /// JSON. Never mutates storage.
     pub fn execute_explain_alter(
         &self,
         raw_query: &str,
         query: &ExplainAlterQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        // Validate the target CREATE TABLE body so syntactically valid
-        // but semantically broken targets (bad SQL types, duplicate
-        // columns) are caught here rather than inside the diff engine.
         let analyzed = analyze_create_table(&query.target)
             .map_err(|err| RedDBError::Query(err.to_string()))?;
 
@@ -2225,9 +2150,6 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract(&query.target.name);
-
-        // The column-diff planner cannot emit ADD/DROP CONSTRAINT. Do not
-        // silently report a complete migration when table-level UNIQUE changes.
         let current_keys: Vec<_> = current_contract
             .iter()
             .flat_map(|c| &c.table_def)
@@ -2310,10 +2232,6 @@ impl RedDBRuntime {
         ))
     }
 
-    /// Execute CREATE INDEX
-    ///
-    /// Registers a new index on a collection, builds it from existing data,
-    /// and makes it available to the query executor for O(1) lookups.
     pub fn execute_create_index(
         &self,
         raw_query: &str,
@@ -2322,7 +2240,6 @@ impl RedDBRuntime {
         self.create_index(raw_query, query, false)
     }
 
-    /// With `replaces`, an index of the same name gets the new definition.
     pub(super) fn create_index(
         &self,
         raw_query: &str,
@@ -2348,8 +2265,6 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
         let store = self.inner.db.snapshot().store();
-
-        // Verify the table exists
         let manager = store
             .get_collection(&query.table)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.table)))?;
@@ -2407,8 +2322,6 @@ impl RedDBRuntime {
                     "create",
                 ));
             }
-            // The server makes `idx_id` by itself when it stores the first row
-            // with an `id`. The owner of the table doesn't know about it.
             let automatic = existing.name == "idx_id" && !existing.unique;
             if !(automatic && existing.columns == ["id"] && query.columns == existing.columns) {
                 return Err(RedDBError::Query(format!(
@@ -2433,30 +2346,11 @@ impl RedDBRuntime {
             IndexMethod::Hash => super::index_store::IndexMethodKind::Hash,
             IndexMethod::BTree => super::index_store::IndexMethodKind::BTree,
             IndexMethod::Bitmap => super::index_store::IndexMethodKind::Bitmap,
-            // Generic spatial request → engine default spatial backend
-            // (disk-resident H3 as of PRD #1574 slice 4, #1578).
             IndexMethod::Spatial => super::index_store::IndexMethodKind::default_spatial(),
             IndexMethod::H3 { resolution } => {
                 super::index_store::IndexMethodKind::H3 { resolution }
             }
         };
-
-        // Extract fields from existing entities for indexing. Row
-        // entities may arrive in either the "named" HashMap layout
-        // (gRPC `BulkInsertBinary` path) OR the columnar layout
-        // (HTTP `POST /collections/X/bulk/rows` fast path, which uses
-        // `schema: Some(Arc<Vec<String>>)` + `columns: Vec<Value>` and
-        // leaves `named == None`). Prior to this commit the columnar
-        // branch returned an empty field list, so `CREATE INDEX` built
-        // a zero-entity index over HTTP-inserted data even though the
-        // data was queryable via `SELECT`.
-        // Project only the columns referenced by the index while streaming
-        // through the segment arena — avoids cloning all full `UnifiedEntity`
-        // rows and all non-indexed columns (including full document `body`
-        // blobs) into transient peak allocations. Resolve through
-        // `index_field_value_from` so single-source Document fields inside
-        // `body` (both bare like `score` and dotted like `body.score` /
-        // `service.tier`) and nested JSON columns are projected faithfully.
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &query.table);
         let is_document = self
             .db()
@@ -2519,14 +2413,6 @@ impl RedDBRuntime {
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
             );
-        // Paged secondary providers (`Hash` / `BTree` when `resident_memory_bytes_max`
-        // is set) are installed by `persist_runtime_index_descriptor` and read
-        // cold rows on demand without hydrating postings into RAM. They get no
-        // keys in memory here: a reader could use those before the provider
-        // takes over, and they would lack every cold row. Every other
-        // index kind (`Bitmap`, `H3`, and resident `Hash`/`BTree` on unbounded
-        // paged stores) stays strictly in-memory, so post-checkpoint `CREATE INDEX`
-        // must walk both paged-disk base rows and the resident overlay.
         let uses_paged_provider = store.config().resident_memory_bytes_max.is_some()
             && (matches!(method_kind, super::index_store::IndexMethodKind::Hash)
                 || (matches!(method_kind, super::index_store::IndexMethodKind::BTree)
@@ -2674,15 +2560,7 @@ impl RedDBRuntime {
         }
 
         if filter_unique_live {
-            // Only live rows reserve a key: the dead versions of an updated or
-            // deleted row share its key but are not duplicates. This is DDL
-            // only — reopening must still rebuild an index over data that an
-            // older release let duplicate.
             let duplicate = if manager.has_backing() {
-                // `entity_fields` holds the rows in memory; a row that was
-                // checkpointed is on disk. A table whose duplicates had been
-                // checkpointed got its unique index, over the duplicates.
-                // One digest a row stays in memory for the scan.
                 let mut seen = std::collections::HashMap::new();
                 let mut duplicate = None;
                 manager
@@ -2737,7 +2615,6 @@ impl RedDBRuntime {
 
         super::index_store::check_path_columns(&query.columns).map_err(RedDBError::Internal)?;
         self.drop_replaced_index(query, method_kind)?;
-        // Build the index
         let indexed_count = if uses_paged_provider {
             entity_fields
                 .iter()
@@ -2767,8 +2644,6 @@ impl RedDBRuntime {
         self.finish_create_index(raw_query, query, method_kind, indexed_count, total_count)
     }
 
-    /// Remove an index of the same name with another definition. The keys that
-    /// it leaves in memory would no longer be updated.
     fn drop_replaced_index(
         &self,
         query: &CreateIndexQuery,
@@ -2782,14 +2657,11 @@ impl RedDBRuntime {
                     || index.unique != query.unique)
         }) {
             self.inner.index_store.drop_index(&query.name, &query.table);
-            // The old definition stays until the new one takes its place, so
-            // that a kill in between loses no index: the next start builds it.
             self.unregister_index_storage(&query.table, &query.name);
         }
         Ok(())
     }
 
-    /// Publish an index only when every row can be found through it.
     fn persist_and_register_index(
         &self,
         index: super::index_store::RegisteredIndex,
@@ -2800,7 +2672,6 @@ impl RedDBRuntime {
             self.inner
                 .index_store
                 .drop_index(&index.name, &index.collection);
-            // Its description may be on disk already, and a restart would build it.
             if let Err(error) = self.persist_runtime_index_drop(&index.collection, &index.name) {
                 tracing::warn!(index = %index.name, %error, "a failed index may return after a restart");
             }
@@ -2829,9 +2700,6 @@ impl RedDBRuntime {
             .index_store
             .bind_uuid_columns(&query.table, &self.db());
         self.persist_and_register_index(descriptor)?;
-        // Issue #120 — surface the index name + indexed columns in
-        // the schema-vocabulary so AskPipeline (#121) can resolve
-        // "the email index" back to its collection.
         self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::CreateIndex {
             collection: query.table.clone(),
             index: query.name.clone(),
@@ -2918,9 +2786,6 @@ impl RedDBRuntime {
             {
                 return Ok(());
             }
-            // Same index name with a new definition (B-93): drop the stale
-            // index and persist its tombstone before installing the replacement
-            // so followers never retain a stale definition live or after reopen.
             self.inner.index_store.drop_index(&spec.name, &spec.table);
             self.persist_runtime_index_drop(&spec.table, &spec.name)?;
         }
@@ -3007,9 +2872,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Execute DROP INDEX
-    ///
-    /// Removes an index from a collection.
     pub fn execute_drop_index(
         &self,
         raw_query: &str,
@@ -3028,8 +2890,6 @@ impl RedDBRuntime {
             .collection_topology_lock(&query.table);
         let _topology_guard = topology_lock.write();
         let store = self.inner.db.snapshot().store();
-
-        // Verify the table exists
         if store.get_collection(&query.table).is_none() {
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
@@ -3043,13 +2903,10 @@ impl RedDBRuntime {
                 query.table
             )));
         }
-
-        // Remove from IndexStore
         self.inner.index_store.drop_index(&query.name, &query.table);
         self.persist_runtime_index_drop(&query.table, &query.name)?;
         self.invalidate_plan_cache();
         self.invalidate_result_cache_process_only();
-        // Issue #120 — keep the schema-vocabulary index entry in sync.
         self.schema_vocabulary_apply(crate::runtime::schema_vocabulary::DdlEvent::DropIndex {
             collection: query.table.clone(),
             index: query.name.clone(),
@@ -3058,10 +2915,9 @@ impl RedDBRuntime {
             self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
                 name: query.name.clone(),
                 table: query.table.clone(),
-                columns: Vec::new(),
                 method: "drop".to_string(),
-                unique: false,
                 drop: true,
+                ..Default::default()
             })?;
         }
 
@@ -3116,9 +2972,6 @@ impl RedDBRuntime {
         self.drop_collection_storage(raw_query, name, label)
     }
 
-    /// The refusal of a statement that removes stored values at once, inside a
-    /// transaction. No `ROLLBACK` could bring them back. `DROP TREE` is none:
-    /// it deletes the nodes like other rows.
     pub(super) fn removal_in_transaction(&self, expr: &QueryExpr) -> Option<RedDBError> {
         self.current_xid()?;
         let model = polymorphic_resolver::model_name;
@@ -3151,8 +3004,6 @@ impl RedDBRuntime {
             }
             _ => return None,
         };
-        // Without the collection there is nothing to lose. `DROP TABLE IF
-        // EXISTS` starts many a migration of an empty database.
         self.db().store().get_collection(collection)?;
         refusal(what)
     }
@@ -3202,17 +3053,12 @@ impl RedDBRuntime {
             let purge = QueueCommand::Purge {
                 queue: query.name.clone(),
             };
-            // As for a table, TRUNCATE has a permission of its own and removes
-            // every message, whatever the row policies say.
             return super::queue_policies::as_server(|| {
                 self.with_deferred_store_wal_if_transaction(|| {
                     self.execute_queue_command(raw_query, &purge)
                 })
             });
         }
-
-        // It removes the stored rows themselves, and no ROLLBACK could bring
-        // them back.
         if self.current_xid().is_some() {
             return Err(RedDBError::InvalidOperation(format!(
                 "{}, or use DELETE FROM {}",
@@ -3220,8 +3066,6 @@ impl RedDBRuntime {
                 query.name
             )));
         }
-
-        // Count before wiping so we can emit the aggregated truncate event.
         let affected = if actual == CollectionModel::METRICS {
             self.with_locks_of(&query.name, || {
                 self.vcs_reject_destructive_ddl(&query.name)?;
@@ -3234,7 +3078,6 @@ impl RedDBRuntime {
         if actual == CollectionModel::Stream {
             self.inner.stream_coordinator.drop_stream(&query.name);
         }
-        // Emit 1 truncate event (not N delete events) for event-enabled collections.
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
         self.inner
             .db
@@ -3271,8 +3114,6 @@ impl RedDBRuntime {
                 .index_entity_delete(name, id, &fields)
                 .map_err(RedDBError::Internal)
         };
-        // A checkpoint moves rows to disk, where `query_all` doesn't look.
-        // Read those one at a time: the collection may not fit in memory.
         if let Some(rows) = manager.try_paged_physical_cursor()? {
             for row in rows {
                 let entity = row?.0;
@@ -3280,8 +3121,6 @@ impl RedDBRuntime {
                 ids.push(entity.id);
             }
         } else {
-            // One row at a time: a copy of all of them may not fit in memory
-            // either, and TRUNCATE is what helps a server at its limit.
             manager.for_each_entity(|entity| {
                 ids.push(entity.id);
                 true
@@ -3315,9 +3154,6 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         self.vcs_reject_destructive_ddl(name)?;
         self.refuse_referenced_table_ddl(name)?;
-
-        // Emit 1 collection_dropped event before storage is wiped.
-        // Queue is preserved; subscription is removed with the contract below.
         let final_count = store
             .get_collection(name)
             .map(|manager| count_rows(&manager))
@@ -3372,9 +3208,6 @@ impl RedDBRuntime {
         if let Some(store) = self.inner.auth_store.read().clone() {
             store.invalidate_visible_collections_cache();
         }
-        // The native registry and targeted contract metadata publication above
-        // are the DROP commit boundary; do not turn this into a full database
-        // fingerprint/checkpoint.
         self.schema_vocabulary_apply(
             crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
                 collection: name.to_string(),
@@ -3395,13 +3228,9 @@ pub(crate) fn is_system_schema_name(name: &str) -> bool {
     name == "red"
         || name.starts_with("red.")
         || name.starts_with("__red_schema_")
-        // Retired spelling of `red.config`: every API refuses it, so a user
-        // collection with this name would be unreachable and would trip the
-        // retired-collection alarm.
         || crate::runtime::impl_kv::is_retired_config_alias(name)
 }
 
-/// The rows in memory, without a copy: DROP helps a server at its limit.
 fn count_rows(manager: &crate::storage::SegmentManager) -> u64 {
     let mut rows = 0;
     manager.for_each_entity(|_| {
@@ -3438,11 +3267,6 @@ fn entity_index_fields(data: &EntityData) -> Vec<(String, Value)> {
     }
 }
 
-/// DDL-time gate for a declared AI policy (issue #1271). Each declared
-/// modality block is checked against the provider capability matrix
-/// (#1269): a provider/model that cannot serve the requested modality is
-/// rejected before the collection is created. Uses the built-in registry
-/// (no per-deployment overrides at DDL time).
 fn validate_ai_policy_modalities(policy: &crate::catalog::AiPolicy) -> RedDBResult<()> {
     use crate::runtime::ai::provider_capabilities::{Modality, Registry};
     let registry = Registry::new();
@@ -3475,41 +3299,16 @@ fn default_collection_contract_for_existing_table(
 ) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: name.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
-        version: 0,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
         table_def: Some(reddb_types::TableDef::new(name.to_string())),
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
-        stream_config: None,
+        ..Default::default()
     }
 }
 
@@ -3520,52 +3319,28 @@ fn keyed_collection_contract(
 ) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: name.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: model,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
         timestamps_enabled: model == crate::catalog::CollectionModel::Stream,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
         append_only: model == crate::catalog::CollectionModel::Stream,
-        subscriptions: Vec::new(),
         analytics_config,
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
         stream_config: (model == crate::catalog::CollectionModel::Stream)
             .then(crate::catalog::StreamConfig::default),
+        ..Default::default()
     }
 }
 
 fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: query.name.clone(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::METRICS,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
@@ -3573,16 +3348,8 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
         default_ttl_ms: query.default_ttl_ms,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
         metrics_raw_retention_ms: query.default_ttl_ms,
-        pg_publications: Vec::new(),
         metrics_rollup_policies: query.metrics_rollup_policies.clone(),
         metrics_tenant_identity: Some(
             query
@@ -3592,57 +3359,26 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         ),
         metrics_namespace: Some("default".to_string()),
         append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
-        stream_config: None,
+        ..Default::default()
     }
 }
 
 fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: query.name.clone(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::Vector,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
         vector_dimension: Some(query.dimension),
         vector_metric: Some(query.metric),
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Turbo,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
-        append_only: false,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
-        stream_config: None,
+        ..Default::default()
     }
 }
 
@@ -3901,15 +3637,8 @@ fn apply_alter_operations_to_contract(
                     }
                 }
             }
-            // Partition ops don't touch the column contract — metadata is
-            // persisted separately via `partition.*` inside `red.config`.
             AlterOperation::AttachPartition { .. } | AlterOperation::DetachPartition { .. } => {}
-            // RLS toggles don't touch the column contract — flag is persisted
-            // separately via `rls.enabled.{table}` inside `red.config` and enforced
-            // through the in-memory `rls_enabled_tables` set.
             AlterOperation::EnableRowLevelSecurity | AlterOperation::DisableRowLevelSecurity => {}
-            // Phase 2.5.4: tenancy toggles persist via `tenant_tables.*` in `red.config`
-            // and are enforced through `tenant_tables` + RLS auto-policy.
             AlterOperation::EnableTenancy { .. } | AlterOperation::DisableTenancy => {}
             AlterOperation::SetAppendOnly(on) => {
                 if contract.declared_model != crate::catalog::CollectionModel::Stream {
@@ -3919,8 +3648,6 @@ fn apply_alter_operations_to_contract(
             AlterOperation::SetSchemaMode(mode) => {
                 contract.schema_mode = *mode;
             }
-            // VCS opt-in is persisted to red.vcs.settings by the
-            // executor, not the contract — nothing to do here.
             AlterOperation::SetVersioned(_) => {}
             AlterOperation::EnableEvents(subscription) => {
                 let mut subscription = subscription.clone();
@@ -3956,10 +3683,6 @@ fn apply_alter_operations_to_contract(
             AlterOperation::DropSubscription { name } => {
                 contract.subscriptions.retain(|s| s.name != *name);
             }
-            // Signer registry mutations live in `red.config` outside the
-            // contract surface — the executor applied them directly via
-            // `signed_writes_kind::{add,revoke}_signer`. Nothing to fold
-            // into the column-shaped contract.
             AlterOperation::AddSigner { .. } | AlterOperation::RevokeSigner { .. } => {}
             AlterOperation::SetRetention {
                 duration_ms,
@@ -3974,14 +3697,8 @@ fn apply_alter_operations_to_contract(
                 contract.retention_duration_ms = None;
                 contract.retention_column = None;
             }
-            // Issue #801 — fold analytics lifecycle into the WAL-backed
-            // `analytics_config` so the change is durable and the
-            // `<graph>.<output>` resolver picks it up on the next read.
             AlterOperation::AddAnalytics(views) => {
                 for view in views {
-                    // Idempotent: skip outputs already enabled so a repeated
-                    // ADD never duplicates state. The first declaration wins —
-                    // re-declaring options requires DROP then ADD.
                     if !contract
                         .analytics_config
                         .iter()
@@ -4000,10 +3717,6 @@ fn apply_alter_operations_to_contract(
     }
 }
 
-/// Issue #580 — returns true if the contract carries at least one
-/// column the retention filter can use as a timestamp anchor:
-/// either `WITH timestamps = true` (auto `created_at` / `updated_at`)
-/// or a user-declared column with a temporal data_type.
 pub(crate) fn retention_timestamp_column_exists(
     contract: &crate::physical::CollectionContract,
 ) -> bool {
@@ -4014,9 +3727,6 @@ pub(crate) fn retention_timestamp_column_exists(
         contract.declared_model,
         crate::catalog::CollectionModel::TIME_SERIES | crate::catalog::CollectionModel::METRICS
     ) {
-        // Time-series and metrics collections carry an intrinsic
-        // timestamp axis on every row even without a declared column;
-        // retention has a natural anchor.
         return true;
     }
     contract
@@ -4376,41 +4086,17 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
 fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionContract {
     let now = current_unix_ms();
     crate::physical::CollectionContract {
-        graph_contract: None,
         name: queue.to_string(),
-        description: None,
-        description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
         created_at_unix_ms: now,
         updated_at_unix_ms: now,
-        default_ttl_ms: None,
-        vector_dimension: None,
-        vector_metric: None,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        context_index_fields: Vec::new(),
-        declared_columns: Vec::new(),
-        table_def: None,
-        timestamps_enabled: false,
-        context_index_enabled: false,
-        metrics_raw_retention_ms: None,
-        pg_publications: Vec::new(),
-        metrics_rollup_policies: Vec::new(),
-        metrics_tenant_identity: None,
-        metrics_namespace: None,
         append_only: true,
-        subscriptions: Vec::new(),
-        analytics_config: Vec::new(),
-        session_key: None,
-        session_gap_ms: None,
-        retention_duration_ms: None,
-        retention_column: None,
-        analytical_storage: None,
 
-        ai_policy: None,
-        stream_config: None,
+        ..Default::default()
     }
 }
 
@@ -4436,8 +4122,6 @@ mod tests {
     use reddb_types::Value;
     use std::sync::Arc;
 
-    /// The duplicate check read the rows in memory. Checkpointed rows are on
-    /// disk, and a table that held duplicates there got its unique index.
     #[test]
     fn a_unique_index_is_refused_over_duplicates_that_are_only_on_disk() {
         let directory = tempfile::tempdir().expect("fixture");
@@ -4448,18 +4132,12 @@ mod tests {
         )
         .expect("runtime");
         for table in ["duplicated", "clean"] {
-            runtime
-                .execute_query(&format!("CREATE TABLE {table} (id TEXT, holder TEXT)"))
-                .expect("table");
+            runtime.exec(&format!("CREATE TABLE {table} (id TEXT, holder TEXT)"));
         }
-        runtime
-            .execute_query(
-                "INSERT INTO duplicated (id, holder) VALUES ('a', 'one'), ('a', 'two'), ('b', 'three')",
-            )
-            .expect("seed duplicates");
-        runtime
-            .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'one'), ('b', 'two')")
-            .expect("seed");
+        runtime.exec(
+            "INSERT INTO duplicated (id, holder) VALUES ('a', 'one'), ('a', 'two'), ('b', 'three')",
+        );
+        runtime.exec("INSERT INTO clean (id, holder) VALUES ('a', 'one'), ('b', 'two')");
         let store = runtime.db().store();
         store.persist().expect("checkpoint");
         for table in ["duplicated", "clean"] {
@@ -4471,24 +4149,16 @@ mod tests {
             );
         }
 
-        let error = runtime
-            .execute_query("CREATE UNIQUE INDEX idx_duplicated_id ON duplicated (id)")
-            .expect_err("the duplicates are on disk");
+        let error = runtime.exec_err("CREATE UNIQUE INDEX idx_duplicated_id ON duplicated (id)");
         assert!(
             error.to_string().contains("share the same (id) key"),
             "{error}"
         );
-
-        runtime
-            .execute_query("CREATE UNIQUE INDEX idx_clean_id ON clean (id)")
-            .expect("no duplicates");
-        let error = runtime
-            .execute_query("INSERT INTO clean (id, holder) VALUES ('a', 'again')")
-            .expect_err("a duplicate of a row on disk");
+        runtime.exec("CREATE UNIQUE INDEX idx_clean_id ON clean (id)");
+        let error = runtime.exec_err("INSERT INTO clean (id, holder) VALUES ('a', 'again')");
         assert!(error.to_string().contains("idx_clean_id"), "{error}");
     }
 
-    /// `ROLLBACK` did not bring the rows back (B-871).
     #[test]
     fn truncate_in_a_transaction_is_refused_and_keeps_the_rows() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -4561,7 +4231,6 @@ mod tests {
         }
     }
 
-    /// `ROLLBACK` did not bring them back (B-876).
     #[test]
     fn drop_in_a_transaction_is_refused_and_keeps_the_values() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -4637,13 +4306,11 @@ mod tests {
                         if *sql == drop {
                             let error = result.expect_err(sql).to_string();
                             assert!(error.contains("outside the transaction"), "{error}");
-                            // As the drivers' prepared statements run it.
                             let parsed = reddb_rql::parser::parse(sql).expect(sql).query;
                             set_current_connection_id(1);
                             let prepared = runtime.execute_prepared_query(sql, parsed);
                             clear_current_connection_id();
                             let prepared = prepared.expect_err(sql).to_string();
-                            // Some definitions can't be prepared at all.
                             assert!(
                                 prepared == error
                                     || prepared.contains("execution does not support"),
@@ -4693,13 +4360,9 @@ mod tests {
     struct TruncateCase {
         name: &'static str,
         fill: &'static [&'static str],
-        /// Inserted after the checkpoint, so it is the only row in memory.
         in_memory: &'static str,
         truncate: &'static str,
-        /// Inserted after `TRUNCATE`, with a key that was used before.
         again: &'static str,
-        /// Each finds at least one row before `TRUNCATE`, none after it and
-        /// one after `again`.
         reads: &'static [(&'static str, &'static str)],
     }
 
@@ -4811,11 +4474,8 @@ mod tests {
         },
     ];
 
-    /// Rows with a value in `column`, or the number that a `COUNT` gave.
     fn rows_found(runtime: &RedDBRuntime, sql: &str, column: &str) -> i64 {
-        let found = runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let found = runtime.exec(sql);
         let mut values = found
             .result
             .records
@@ -4828,8 +4488,6 @@ mod tests {
         i64::try_from(values.count()).expect("few rows")
     }
 
-    /// `TRUNCATE` looked for rows in memory only. It kept the ones that a
-    /// checkpoint had moved to disk and still reported success.
     #[test]
     fn b320_truncate_removes_rows_on_disk_and_in_memory() {
         for case in TRUNCATE_CASES {
@@ -4844,9 +4502,7 @@ mod tests {
                     .expect("runtime")
                 };
                 let run = |runtime: &RedDBRuntime, sql: &str| {
-                    runtime
-                        .execute_query(sql)
-                        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                    runtime.exec(sql);
                 };
                 let all_find = |runtime: &RedDBRuntime, expected: i64, when: &str| {
                     for (sql, column) in case.reads {
@@ -4930,10 +4586,9 @@ mod tests {
 
     #[test]
     fn drop_denied_without_iam_policy() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE foo (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE foo (id INT)");
         let store = wire_auth_store(&rt);
-        // Put a select-only policy so IAM mode activates, but give alice no drop policy.
         let select_only = Policy {
             id: "select-only".to_string(),
             version: 1,
@@ -4954,7 +4609,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(alice), "select-only")
             .unwrap();
         set_current_auth_identity("alice".to_string(), Role::Write);
-        let err = rt.execute_query("DROP TABLE foo").unwrap_err();
+        let err = rt.exec_err("DROP TABLE foo");
         clear_current_auth_identity();
         assert!(
             format!("{err}").contains("denied by IAM policy"),
@@ -4964,8 +4619,8 @@ mod tests {
 
     #[test]
     fn drop_allowed_with_explicit_iam_policy() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE bar (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE bar (id INT)");
         let store = wire_auth_store(&rt);
         let policy = make_allow_policy("allow-drop-bar", "drop", "bar");
         store.put_policy_internal(policy).unwrap();
@@ -4974,14 +4629,14 @@ mod tests {
             .attach_policy(PrincipalRef::User(bob), "allow-drop-bar")
             .unwrap();
         set_current_auth_identity("bob".to_string(), Role::Write);
-        rt.execute_query("DROP TABLE bar").unwrap();
+        rt.exec("DROP TABLE bar");
         clear_current_auth_identity();
     }
 
     #[test]
     fn drop_allowed_with_wildcard_iam_policy() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE baz (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE baz (id INT)");
         let store = wire_auth_store(&rt);
         let policy = Policy {
             id: "allow-drop-all".to_string(),
@@ -5003,24 +4658,17 @@ mod tests {
             .attach_policy(PrincipalRef::User(carl), "allow-drop-all")
             .unwrap();
         set_current_auth_identity("carl".to_string(), Role::Write);
-        rt.execute_query("DROP TABLE baz").unwrap();
+        rt.exec("DROP TABLE baz");
         clear_current_auth_identity();
     }
 
     #[test]
     fn truncate_denied_without_iam_policy() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE qux (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE qux (id INT)");
         let store = wire_auth_store(&rt);
-        // Acceptance #2 (#712 / S5A): in `policy_only` mode a
-        // principal with no matching policy is denied even if their
-        // role would have permitted the action. The pre-#712 default
-        // of "no policy → deny" only holds under `policy_only`, so
-        // pin the mode explicitly here so the assertion holds
-        // regardless of the construction-time default.
         store
             .set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-        // A policy exists (IAM active) but gives no truncate right.
         let select_only = Policy {
             id: "select-only-2".to_string(),
             version: 1,
@@ -5041,7 +4689,7 @@ mod tests {
             .attach_policy(PrincipalRef::User(dana), "select-only-2")
             .unwrap();
         set_current_auth_identity("dana".to_string(), Role::Write);
-        let err = rt.execute_query("TRUNCATE TABLE qux").unwrap_err();
+        let err = rt.exec_err("TRUNCATE TABLE qux");
         clear_current_auth_identity();
         assert!(
             format!("{err}").contains("denied by IAM policy"),
@@ -5051,26 +4699,20 @@ mod tests {
 
     #[test]
     fn truncate_table_clears_rows_and_preserves_schema_and_indexes() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'ana'), (2, 'bob')")
-            .unwrap();
-        rt.execute_query("CREATE INDEX idx_users_id ON users (id) USING HASH")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE users (id INT, name TEXT)");
+        rt.exec("INSERT INTO users (id, name) VALUES (1, 'ana'), (2, 'bob')");
+        rt.exec("CREATE INDEX idx_users_id ON users (id) USING HASH");
 
-        let truncated = rt.execute_query("TRUNCATE TABLE users").unwrap();
+        let truncated = rt.exec("TRUNCATE TABLE users");
         assert_eq!(truncated.statement_type, "truncate");
         assert_eq!(truncated.affected_rows, 0);
 
-        let empty = rt.execute_query("SELECT id FROM users").unwrap();
+        let empty = rt.exec("SELECT id FROM users");
         assert!(empty.result.records.is_empty());
 
-        rt.execute_query("INSERT INTO users (id, name) VALUES (3, 'cy')")
-            .unwrap();
-        let selected = rt
-            .execute_query("SELECT name FROM users WHERE id = 3")
-            .unwrap();
+        rt.exec("INSERT INTO users (id, name) VALUES (3, 'cy')");
+        let selected = rt.exec("SELECT name FROM users WHERE id = 3");
         let name = selected.result.records[0].get("name").unwrap();
         assert_eq!(name, &Value::text("cy"));
         assert!(rt.db().collection_contract("users").is_some());
@@ -5084,15 +4726,15 @@ mod tests {
 
     #[test]
     fn truncate_collection_is_polymorphic_and_typed_mismatch_fails() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE QUEUE tasks").unwrap();
-        rt.execute_query("QUEUE PUSH tasks {'job':'a'}").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE QUEUE tasks");
+        rt.exec("QUEUE PUSH tasks {'job':'a'}");
 
-        let err = rt.execute_query("TRUNCATE TABLE tasks").unwrap_err();
+        let err = rt.exec_err("TRUNCATE TABLE tasks");
         assert!(format!("{err}").contains("model mismatch: expected table, got queue"));
 
-        rt.execute_query("TRUNCATE COLLECTION tasks").unwrap();
-        let len = rt.execute_query("QUEUE LEN tasks").unwrap();
+        rt.exec("TRUNCATE COLLECTION tasks");
+        let len = rt.exec("QUEUE LEN tasks");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
@@ -5101,19 +4743,13 @@ mod tests {
 
     #[test]
     fn truncate_system_schema_is_read_only() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        let err = rt
-            .execute_query("TRUNCATE COLLECTION red.collections")
-            .unwrap_err();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        let err = rt.exec_err("TRUNCATE COLLECTION red.collections");
         assert!(format!("{err}").contains("system schema is read-only"));
     }
 
-    // ── #302 / #310: TRUNCATE / DROP single-event semantics ────────────────
-
     fn queue_payloads(rt: &RedDBRuntime, queue: &str) -> Vec<crate::json::Value> {
-        let result = rt
-            .execute_query(&format!("QUEUE PEEK {queue} 100"))
-            .expect("peek queue");
+        let result = rt.exec(&format!("QUEUE PEEK {queue} 100"));
         result
             .result
             .records
@@ -5127,25 +4763,15 @@ mod tests {
             .collect()
     }
 
-    /// `TRUNCATE users` on an event-enabled collection emits exactly 1
-    /// `truncate` event, not one delete event per row.
     #[test]
     fn truncate_event_enabled_table_emits_single_truncate_event() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events")
-            .unwrap();
-        rt.execute_query(
-            "INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')",
-        )
-        .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events");
+        rt.exec("INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob'), (3, 'carol')");
+        rt.exec("QUEUE POP users_events COUNT 10");
 
-        // Drain the 3 insert events so we start clean.
-        rt.execute_query("QUEUE POP users_events COUNT 10").unwrap();
-
-        rt.execute_query("TRUNCATE TABLE users").unwrap();
-
+        rt.exec("TRUNCATE TABLE users");
         let events = queue_payloads(&rt, "users_events");
-        // Must be exactly 1 truncate event, not 3 delete events.
         assert_eq!(
             events.len(),
             1,
@@ -5174,38 +4800,24 @@ mod tests {
             .is_some_and(|s| !s.is_empty()));
     }
 
-    /// `TRUNCATE users` on a collection without event subscription emits no events.
     #[test]
     fn truncate_no_events_collection_emits_nothing() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE plain (id INT, val TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO plain (id, val) VALUES (1, 'a'), (2, 'b')")
-            .unwrap();
-        // No EVENTS subscription — truncate must work without touching any queue.
-        rt.execute_query("TRUNCATE TABLE plain").unwrap();
-        // No crash, no queue to check. Just verify truncation happened.
-        let rows = rt.execute_query("SELECT id FROM plain").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE plain (id INT, val TEXT)");
+        rt.exec("INSERT INTO plain (id, val) VALUES (1, 'a'), (2, 'b')");
+        rt.exec("TRUNCATE TABLE plain");
+        let rows = rt.exec("SELECT id FROM plain");
         assert!(rows.result.records.is_empty());
     }
 
-    /// `DROP TABLE users` on an event-enabled collection emits exactly 1
-    /// `collection_dropped` event. The subscription is removed from the
-    /// source contract but the target queue is preserved for consumer drain.
     #[test]
     fn drop_event_enabled_table_emits_single_collection_dropped_event() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events")
-            .unwrap();
-        rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob')")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events");
+        rt.exec("INSERT INTO users (id, name) VALUES (1, 'alice'), (2, 'bob')");
+        rt.exec("QUEUE POP users_events COUNT 10");
 
-        // Drain insert events so we start clean.
-        rt.execute_query("QUEUE POP users_events COUNT 10").unwrap();
-
-        rt.execute_query("DROP TABLE users").unwrap();
-
-        // Queue must still exist with 1 collection_dropped event.
+        rt.exec("DROP TABLE users");
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
             events.len(),
@@ -5233,48 +4845,31 @@ mod tests {
             .get("event_id")
             .and_then(crate::json::Value::as_str)
             .is_some_and(|s| !s.is_empty()));
-
-        // Source collection is gone.
-        let err = rt.execute_query("SELECT id FROM users").unwrap_err();
+        let err = rt.exec_err("SELECT id FROM users");
         assert!(
             format!("{err}").contains("users"),
             "expected not-found error"
         );
     }
 
-    /// `DROP TABLE users` on a collection without event subscription works
-    /// normally with no event emitted.
     #[test]
     fn drop_no_events_collection_emits_nothing() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE plain (id INT, val TEXT)")
-            .unwrap();
-        rt.execute_query("INSERT INTO plain (id, val) VALUES (1, 'a')")
-            .unwrap();
-        rt.execute_query("DROP TABLE plain").unwrap();
-        // No crash and collection is gone.
-        let err = rt.execute_query("SELECT id FROM plain").unwrap_err();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE plain (id INT, val TEXT)");
+        rt.exec("INSERT INTO plain (id, val) VALUES (1, 'a')");
+        rt.exec("DROP TABLE plain");
+        let err = rt.exec_err("SELECT id FROM plain");
         assert!(format!("{err}").contains("plain"));
     }
 
-    // ── #297: ops_filter + WHERE filter ────────────────────────────────────
-
-    /// `WITH EVENTS (INSERT)` — UPDATE and DELETE events must NOT be emitted.
     #[test]
     fn ops_filter_insert_only_ignores_update_and_delete() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
-            "CREATE TABLE items (id INT, val TEXT) WITH EVENTS (INSERT) TO items_events",
-        )
-        .unwrap();
-        rt.execute_query("INSERT INTO items (id, val) VALUES (1, 'a')")
-            .unwrap();
-        rt.execute_query("UPDATE items SET val = 'b' WHERE id = 1")
-            .unwrap();
-        rt.execute_query("DELETE FROM items WHERE id = 1").unwrap();
-
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE items (id INT, val TEXT) WITH EVENTS (INSERT) TO items_events");
+        rt.exec("INSERT INTO items (id, val) VALUES (1, 'a')");
+        rt.exec("UPDATE items SET val = 'b' WHERE id = 1");
+        rt.exec("DELETE FROM items WHERE id = 1");
         let events = queue_payloads(&rt, "items_events");
-        // Only the INSERT should have fired.
         assert_eq!(
             events.len(),
             1,
@@ -5291,21 +4886,14 @@ mod tests {
         );
     }
 
-    /// `WITH EVENTS WHERE status = 'active'` — only rows matching the predicate generate events.
     #[test]
     fn where_filter_skips_rows_that_do_not_match() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(
             "CREATE TABLE users (id INT, status TEXT) WITH EVENTS WHERE status = 'active' TO users_events",
-        )
-        .unwrap();
-
-        // This row should generate an event.
-        rt.execute_query("INSERT INTO users (id, status) VALUES (1, 'active')")
-            .unwrap();
-        // This row should NOT generate an event.
-        rt.execute_query("INSERT INTO users (id, status) VALUES (2, 'inactive')")
-            .unwrap();
+        );
+        rt.exec("INSERT INTO users (id, status) VALUES (1, 'active')");
+        rt.exec("INSERT INTO users (id, status) VALUES (2, 'inactive')");
 
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
@@ -5326,29 +4914,17 @@ mod tests {
         );
     }
 
-    /// `WITH EVENTS (INSERT, UPDATE) WHERE status = 'active'` — combination functional.
     #[test]
     fn ops_filter_and_where_filter_combined() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(
             "CREATE TABLE items (id INT, status TEXT) WITH EVENTS (INSERT, UPDATE) WHERE status = 'active' TO items_events",
-        )
-        .unwrap();
-
-        // INSERT active → event
-        rt.execute_query("INSERT INTO items (id, status) VALUES (1, 'active')")
-            .unwrap();
-        // INSERT inactive → no event
-        rt.execute_query("INSERT INTO items (id, status) VALUES (2, 'inactive')")
-            .unwrap();
-        // UPDATE row 1 to inactive → after = inactive, no event
-        rt.execute_query("UPDATE items SET status = 'inactive' WHERE id = 1")
-            .unwrap();
-        // DELETE → ops_filter excludes it
-        rt.execute_query("DELETE FROM items WHERE id = 2").unwrap();
-
+        );
+        rt.exec("INSERT INTO items (id, status) VALUES (1, 'active')");
+        rt.exec("INSERT INTO items (id, status) VALUES (2, 'inactive')");
+        rt.exec("UPDATE items SET status = 'inactive' WHERE id = 1");
+        rt.exec("DELETE FROM items WHERE id = 2");
         let events = queue_payloads(&rt, "items_events");
-        // Only the first INSERT (active) fires; UPDATE result is inactive so skipped; DELETE excluded by ops_filter.
         assert_eq!(
             events.len(),
             1,
@@ -5365,23 +4941,15 @@ mod tests {
         );
     }
 
-    /// WHERE filter on DELETE events — the before-state (pre-image) is evaluated.
     #[test]
     fn where_filter_on_delete_checks_before_state() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(
             "CREATE TABLE users (id INT, status TEXT) WITH EVENTS (DELETE) WHERE status = 'active' TO users_events",
-        )
-        .unwrap();
-
-        rt.execute_query("INSERT INTO users (id, status) VALUES (1, 'active'), (2, 'inactive')")
-            .unwrap();
-
-        // Delete active row → event (before-state was active)
-        rt.execute_query("DELETE FROM users WHERE id = 1").unwrap();
-        // Delete inactive row → no event (before-state was inactive)
-        rt.execute_query("DELETE FROM users WHERE id = 2").unwrap();
-
+        );
+        rt.exec("INSERT INTO users (id, status) VALUES (1, 'active'), (2, 'inactive')");
+        rt.exec("DELETE FROM users WHERE id = 1");
+        rt.exec("DELETE FROM users WHERE id = 2");
         let events = queue_payloads(&rt, "users_events");
         assert_eq!(
             events.len(),
@@ -5396,8 +4964,6 @@ mod tests {
         );
     }
 
-    /// A document reports the same events whether its body is kept as JSON text
-    /// or in the binary form, also with a condition on one of its fields.
     #[test]
     fn b512_text_and_binary_documents_send_the_same_events() {
         for (condition, updated) in [
@@ -5409,7 +4975,7 @@ mod tests {
         ] {
             let mut answers = Vec::new();
             for binary in [false, true] {
-                let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+                let rt = RedDBRuntime::in_memory().unwrap();
                 for sql in [
                     "CREATE DOCUMENT docs".to_string(),
                     format!("SET CONFIG storage.binary_document_body = {binary}"),
@@ -5418,14 +4984,11 @@ mod tests {
                     "UPDATE docs SET n = n + 10".to_string(),
                     "DELETE FROM docs WHERE code = 1".to_string(),
                 ] {
-                    rt.execute_query(&sql)
-                        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                    rt.exec(&sql);
                 }
                 let events: Vec<_> = queue_payloads(&rt, "docs_events")
                     .into_iter()
                     .map(|event| {
-                        // The default form repeats the fields that an UPDATE
-                        // changed next to the body, the text form does not.
                         let part = |name: &str| {
                             let row = event.get(name)?;
                             row.get("body").or(Some(row)).cloned()
@@ -5451,41 +5014,28 @@ mod tests {
         }
     }
 
-    // ── #301: schema evolution OperatorEvent on ALTER ───────────────────────
-
-    /// ADD COLUMN on event-enabled table must succeed (OperatorEvent is best-effort).
     #[test]
     fn alter_add_column_on_event_enabled_table_succeeds() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events")
-            .unwrap();
-        // Must not error — OperatorEvent emission is best-effort (no global sink in tests).
-        rt.execute_query("ALTER TABLE users ADD COLUMN phone TEXT")
-            .unwrap();
-        // The column is now in the contract.
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE users (id INT, name TEXT) WITH EVENTS TO users_events");
+        rt.exec("ALTER TABLE users ADD COLUMN phone TEXT");
         let contract = rt.db().collection_contract("users").unwrap();
         assert!(
             contract.declared_columns.iter().any(|c| c.name == "phone"),
             "phone column should be in contract"
         );
-        // Subscription still enabled after the alter.
         assert!(
             contract.subscriptions.iter().any(|s| s.enabled),
             "subscription should remain enabled"
         );
     }
 
-    /// Rows inserted together after ADD COLUMN keep the new column's values,
-    /// in memory and after a checkpoint and a reopen; a row inserted before
-    /// it reads NULL there and joins the NULL group of a GROUP BY.
     #[test]
     fn rows_inserted_together_after_add_column_keep_its_values() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("alter.rdb");
         let values = |rt: &RedDBRuntime| {
-            let result = rt
-                .execute_query("SELECT id, e FROM t ORDER BY id")
-                .expect("select");
+            let result = rt.exec("SELECT id, e FROM t ORDER BY id");
             result
                 .result
                 .records
@@ -5566,42 +5116,29 @@ mod tests {
         );
     }
 
-    /// DROP COLUMN on event-enabled table must succeed; non-column ALTERs
-    /// (like ENABLE ROW LEVEL SECURITY) must also succeed without emitting.
     #[test]
     fn alter_drop_column_and_rls_on_event_enabled_table_succeeds() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(
             "CREATE TABLE items (id INT, secret TEXT, status TEXT) WITH EVENTS TO items_events",
-        )
-        .unwrap();
-        // DROP COLUMN — schema change event path exercises, must not error.
-        rt.execute_query("ALTER TABLE items DROP COLUMN secret")
-            .unwrap();
+        );
+        rt.exec("ALTER TABLE items DROP COLUMN secret");
         let contract = rt.db().collection_contract("items").unwrap();
         assert!(
             !contract.declared_columns.iter().any(|c| c.name == "secret"),
             "secret column should be removed"
         );
-        // ENABLE RLS — non-column op, no schema-change event (coverage).
-        rt.execute_query("ALTER TABLE items ENABLE ROW LEVEL SECURITY")
-            .unwrap();
-        // Collection and subscription still intact.
+        rt.exec("ALTER TABLE items ENABLE ROW LEVEL SECURITY");
         assert!(
             contract.subscriptions.iter().any(|s| s.enabled),
             "subscription should remain enabled"
         );
     }
 
-    /// Slice G (#675) — every newly-created `CollectionModel::Vector`
-    /// collection is marked `vector.turbo` and gains a materialised
-    /// `TurboCollectionState`. The marker is what the SEARCH/INSERT
-    /// hot paths read to branch between TurboQuant and the legacy
-    /// brute-force fallback.
     #[test]
     fn create_vector_marks_collection_as_turbo_baseline() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE VECTOR embeddings DIM 4").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE VECTOR embeddings DIM 4");
         let db = rt.db();
         assert!(
             crate::runtime::vector_turbo_kind::is_turbo_for_db(&db, "embeddings"),
@@ -5617,13 +5154,10 @@ mod tests {
         );
     }
 
-    /// Non-vector collections must NOT be turbo-marked. Guards against
-    /// the always-baseline change accidentally leaking the marker onto
-    /// CREATE TABLE / CREATE DOCUMENT / etc.
     #[test]
     fn create_table_does_not_mark_turbo() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE TABLE plain (id INT)").unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE plain (id INT)");
         let db = rt.db();
         assert!(
             !crate::runtime::vector_turbo_kind::is_turbo_for_db(&db, "plain"),
@@ -5632,13 +5166,10 @@ mod tests {
         assert!(db.turbo_state("plain").is_none());
     }
 
-    /// `CREATE COLLECTION KIND vector.turbo` records `VectorIndexStrategy::Turbo`
-    /// on `CollectionContract` without writing hidden `red.config` markers.
     #[test]
     fn create_collection_kind_vector_turbo_still_marked() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE COLLECTION turbo_v KIND vector.turbo DIM 4")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE COLLECTION turbo_v KIND vector.turbo DIM 4");
         let db = rt.db();
         assert!(crate::runtime::vector_turbo_kind::is_turbo_for_db(
             &db, "turbo_v"
@@ -5650,17 +5181,11 @@ mod tests {
         assert!(db.turbo_state("turbo_v").is_some());
     }
 
-    /// ADR 0087: `KIND blockchain` / `KIND ledger` records `TableProfile::Ledger`
-    /// on `CollectionContract` (zero `red.config` kind marker), surfaces
-    /// `profile = 'ledger'` in `red.collections`, and `KIND stream` creates
-    /// `CollectionModel::Stream`.
     #[test]
     fn create_collection_kind_ledger_and_stream_persist_on_contract() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query("CREATE COLLECTION audit_chain KIND blockchain")
-            .unwrap();
-        rt.execute_query("CREATE COLLECTION event_log KIND stream")
-            .unwrap();
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE COLLECTION audit_chain KIND blockchain");
+        rt.exec("CREATE COLLECTION event_log KIND stream");
         let db = rt.db();
         let ledger_contract = db.collection_contract("audit_chain").unwrap();
         assert!(ledger_contract.is_ledger());
@@ -5680,12 +5205,10 @@ mod tests {
         );
         assert!(stream_contract.append_only);
 
-        let res = rt
-            .execute_query(
-                "SELECT name, model, profile, traits FROM red.collections \
+        let res = rt.exec(
+            "SELECT name, model, profile, traits FROM red.collections \
                  WHERE name IN ('audit_chain', 'event_log') ORDER BY name",
-            )
-            .unwrap();
+        );
         assert_eq!(res.result.records.len(), 2);
         assert_eq!(
             res.result.records[0].get("model"),
@@ -5705,20 +5228,17 @@ mod tests {
         );
     }
 
-    /// Issue #1271: a declared AI policy is persisted in the catalog and
-    /// reads back identical via the collection contract (introspection).
     #[test]
     fn create_table_persists_and_introspects_ai_policy() {
         use crate::catalog::{ModerateDegradedMode, ModerateRejectAction};
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.exec(
             "CREATE TABLE posts (id INT, title TEXT, body TEXT, photo TEXT) WITH ( \
                EMBED (fields = ('title', 'body'), provider = 'openai', model = 'text-embedding-3-small'), \
                MODERATE (fields = ('body'), provider = 'openai', model = 'omni-moderation-latest', sync = true, degraded = closed, on_reject = flag), \
                VISION (image_field = 'photo', outputs = ('caption'), provider = 'openai', model = 'gpt-4o') \
              )",
-        )
-        .expect("create table with ai policy");
+        );
 
         let contracts = rt.db().collection_contracts();
         let contract = contracts
@@ -5741,19 +5261,14 @@ mod tests {
         assert_eq!(vision.model, "gpt-4o");
     }
 
-    /// Issue #1271 / #1269: a policy wiring a provider to a modality it
-    /// cannot serve is rejected at DDL time, and the collection is not
-    /// created. Anthropic has no embeddings product in the matrix.
     #[test]
     fn create_table_rejects_ai_policy_incapable_provider() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
-        let err = rt
-            .execute_query(
-                "CREATE TABLE bad (id INT, body TEXT) WITH ( \
+        let rt = RedDBRuntime::in_memory().unwrap();
+        let err = rt.exec_err(
+            "CREATE TABLE bad (id INT, body TEXT) WITH ( \
                    EMBED (fields = ('body'), provider = 'anthropic', model = 'claude-3-5-sonnet') \
                  )",
-            )
-            .unwrap_err();
+        );
         assert!(
             err.to_string()
                 .contains("cannot serve the 'embed' modality"),
@@ -5773,17 +5288,12 @@ mod tests {
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
             assert!(!rt.config_bool("ai.collection_descriptions.auto_enrich", false));
-            rt.execute_query("CREATE TABLE contacts (email EMAIL DESCRIPTION 'Contact address', balance MONEY) WITH (DESCRIPTION = 'Contact records')").expect("table");
-            rt.execute_query(
-                "CREATE COLLECTION articles KIND document DESCRIPTION 'Published articles'",
-            )
-            .expect("document");
-            rt.execute_query("ALTER COLLECTION articles SET DESCRIPTION 'Editorial articles'")
-                .expect("alter document");
-            rt.execute_query(
+            rt.exec("CREATE TABLE contacts (email EMAIL DESCRIPTION 'Contact address', balance MONEY) WITH (DESCRIPTION = 'Contact records')");
+            rt.exec("CREATE COLLECTION articles KIND document DESCRIPTION 'Published articles'");
+            rt.exec("ALTER COLLECTION articles SET DESCRIPTION 'Editorial articles'");
+            rt.exec(
                 "ALTER COLLECTION contacts ALTER COLUMN balance SET DESCRIPTION 'Account balance'",
-            )
-            .expect("alter column");
+            );
             let contract = rt
                 .db()
                 .collection_contract("contacts")
@@ -5798,9 +5308,7 @@ mod tests {
                 Some("Account balance")
             );
             assert!(!contract.declared_columns[1].description_generated);
-            let show_create = rt
-                .execute_query("SHOW CREATE TABLE contacts")
-                .expect("show create");
+            let show_create = rt.exec("SHOW CREATE TABLE contacts");
             let Some(Value::Text(ddl)) = show_create.result.records[0].get("ddl") else {
                 panic!("DDL text")
             };
@@ -5809,14 +5317,13 @@ mod tests {
                 ddl.contains("WITH (DESCRIPTION = 'Contact records')"),
                 "{ddl}"
             );
-            let collections = rt
-                .execute_query("SELECT description FROM red.collections WHERE name = 'contacts'")
-                .expect("collections view");
+            let collections =
+                rt.exec("SELECT description FROM red.collections WHERE name = 'contacts'");
             assert_eq!(
                 collections.result.records[0].get("description"),
                 Some(&Value::text("Contact records"))
             );
-            let columns = rt.execute_query("SELECT description FROM red.columns WHERE collection = 'contacts' AND name = 'email'").expect("columns view");
+            let columns = rt.exec("SELECT description FROM red.columns WHERE collection = 'contacts' AND name = 'email'");
             assert_eq!(
                 columns.result.records[0].get("description"),
                 Some(&Value::text("Contact address"))
@@ -5847,9 +5354,8 @@ mod tests {
 
     #[test]
     fn generated_descriptions_preserve_manual_edits_and_reject_stale_versions() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        rt.execute_query("CREATE TABLE readings (email EMAIL DESCRIPTION 'Manual', amount MONEY)")
-            .expect("table");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.exec("CREATE TABLE readings (email EMAIL DESCRIPTION 'Manual', amount MONEY)");
         let contract = rt.db().collection_contract("readings").expect("contract");
         let suggestions = std::collections::HashMap::from([
             ("email".to_string(), "Generated email".to_string()),
@@ -5876,10 +5382,7 @@ mod tests {
             Some("Generated amount")
         );
         assert!(generated.declared_columns[1].description_generated);
-        rt.execute_query(
-            "ALTER COLLECTION readings ALTER COLUMN amount SET DESCRIPTION 'Manual amount'",
-        )
-        .expect("manual override");
+        rt.exec("ALTER COLLECTION readings ALTER COLUMN amount SET DESCRIPTION 'Manual amount'");
         assert!(!rt
             .db()
             .save_generated_descriptions_if_version(
@@ -5900,7 +5403,7 @@ mod tests {
 
     #[test]
     fn alter_collection_description_works_across_models() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("runtime");
         for (create, name) in [
             ("CREATE TABLE records (id INT)", "records"),
             ("CREATE DOCUMENT documents", "documents"),
@@ -5914,10 +5417,9 @@ mod tests {
             ("CREATE KV settings", "settings"),
         ] {
             rt.execute_query(create).expect(create);
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "ALTER COLLECTION {name} SET DESCRIPTION 'User description'"
-            ))
-            .expect("alter collection");
+            ));
             let contract = rt.db().collection_contract(name).expect("contract");
             assert_eq!(
                 contract.description.as_deref(),
@@ -5930,31 +5432,25 @@ mod tests {
 
     #[test]
     fn m05_strict_table_enforces_declared_columns_on_dml_index_and_show_create() {
-        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
-        rt.execute_query(
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.exec(
             "CREATE TABLE orders (\
                 id INT PRIMARY KEY, \
                 sku TEXT NOT NULL, \
                 amount INT CHECK (amount > 0)\
             ) STRICT",
-        )
-        .expect("create strict table");
-
+        );
         assert_eq!(
             rt.db().collection_contract("orders").unwrap().schema_mode,
             crate::catalog::SchemaMode::Strict
         );
-        let meta = rt
-            .execute_query("SELECT schema_mode FROM red.collections WHERE name = 'orders'")
-            .expect("red.collections");
+        let meta = rt.exec("SELECT schema_mode FROM red.collections WHERE name = 'orders'");
         assert_eq!(
             meta.result.records[0].get("schema_mode"),
             Some(&Value::text("strict"))
         );
 
-        let show = rt
-            .execute_query("SHOW CREATE TABLE orders")
-            .expect("show create strict");
+        let show = rt.exec("SHOW CREATE TABLE orders");
         let Some(Value::Text(ddl)) = show.result.records[0].get("ddl") else {
             panic!("expected DDL text");
         };
@@ -5973,65 +5469,30 @@ mod tests {
             reddb_rql::ast::QueryExpr::CreateTable(t)
                 if t.schema_mode == Some(crate::catalog::SchemaMode::Strict)
         ));
-
-        // Undeclared column on INSERT is rejected.
-        let err = rt
-            .execute_query(
-                "INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')",
-            )
-            .expect_err("strict table must reject undeclared INSERT column");
+        let err =
+            rt.exec_err("INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')");
         assert!(err.to_string().contains("strict"), "{err}");
-
-        // Valid single and multi-row INSERTs succeed.
-        rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (1, 'A', 10)")
-            .expect("insert 1");
-        rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (2, 'B', 20), (3, 'C', 30)")
-            .expect("batch insert");
-
-        // Undeclared column on UPDATE is rejected.
-        let err = rt
-            .execute_query("UPDATE orders SET extra = 'nope' WHERE id = 1")
-            .expect_err("strict table must reject undeclared UPDATE column");
+        rt.exec("INSERT INTO orders (id, sku, amount) VALUES (1, 'A', 10)");
+        rt.exec("INSERT INTO orders (id, sku, amount) VALUES (2, 'B', 20), (3, 'C', 30)");
+        let err = rt.exec_err("UPDATE orders SET extra = 'nope' WHERE id = 1");
         assert!(err.to_string().contains("strict"), "{err}");
-
-        // Undeclared column on CREATE INDEX is rejected; declared column succeeds.
-        let err = rt
-            .execute_query("CREATE INDEX idx_orders_extra ON orders (extra)")
-            .expect_err("strict table must reject undeclared index column");
+        let err = rt.exec_err("CREATE INDEX idx_orders_extra ON orders (extra)");
         assert!(err.to_string().contains("strict"), "{err}");
-        rt.execute_query("CREATE INDEX idx_orders_sku ON orders (sku)")
-            .expect("declared index succeeds");
-
-        // Undeclared column in WHERE arithmetic expression remains an error.
-        let err = rt
-            .execute_query("SELECT id FROM orders WHERE missing + 1 > 1")
-            .expect_err("unknown column must fail");
+        rt.exec("CREATE INDEX idx_orders_sku ON orders (sku)");
+        let err = rt.exec_err("SELECT id FROM orders WHERE missing + 1 > 1");
         assert!(err.to_string().contains("unknown column"), "{err}");
-
-        // ALTER TABLE SET FLEXIBLE = true unlocks custom fields + custom indexes.
-        rt.execute_query("ALTER TABLE orders SET FLEXIBLE = true")
-            .expect("alter to flexible");
+        rt.exec("ALTER TABLE orders SET FLEXIBLE = true");
         assert_eq!(
             rt.db().collection_contract("orders").unwrap().schema_mode,
             crate::catalog::SchemaMode::SemiStructured
         );
-        rt.execute_query(
-            "INSERT INTO orders (id, sku, amount, urgency) VALUES (4, 'D', 40, 'rush')",
-        )
-        .expect("flexible insert with custom field");
-        rt.execute_query("UPDATE orders SET urgency = 'standard' WHERE id = 1")
-            .expect("flexible update attaching custom field");
-        rt.execute_query("CREATE INDEX idx_orders_urgency ON orders (urgency)")
-            .expect("index on custom field");
-        let rush = rt
-            .execute_query("SELECT id FROM orders WHERE urgency = 'rush'")
-            .expect("query custom field index");
+        rt.exec("INSERT INTO orders (id, sku, amount, urgency) VALUES (4, 'D', 40, 'rush')");
+        rt.exec("UPDATE orders SET urgency = 'standard' WHERE id = 1");
+        rt.exec("CREATE INDEX idx_orders_urgency ON orders (urgency)");
+        let rush = rt.exec("SELECT id FROM orders WHERE urgency = 'rush'");
         assert_eq!(rush.result.records.len(), 1);
         assert_eq!(rush.result.records[0].get("id"), Some(&Value::Integer(4)));
-
-        // Switching back to STRICT blocks new undeclared writes while keeping existing rows readable.
-        rt.execute_query("ALTER TABLE orders SET STRICT = true")
-            .expect("alter back to strict");
+        rt.exec("ALTER TABLE orders SET STRICT = true");
         assert_eq!(
             rt.db().collection_contract("orders").unwrap().schema_mode,
             crate::catalog::SchemaMode::Strict
@@ -6044,9 +5505,7 @@ mod tests {
         assert!(rt
             .execute_query("UPDATE orders SET urgency = 'vip' WHERE id = 4")
             .is_err());
-        let existing = rt
-            .execute_query("SELECT id, urgency FROM orders WHERE id = 4")
-            .expect("existing custom field remains readable");
+        let existing = rt.exec("SELECT id, urgency FROM orders WHERE id = 4");
         assert_eq!(
             existing.result.records[0].get("urgency"),
             Some(&Value::text("rush"))
@@ -6058,8 +5517,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let options = RedDBOptions::persistent(dir.path().join("flexible.rdb"));
         let int_ids = |rt: &RedDBRuntime, sql: &str| -> Vec<i64> {
-            rt.execute_query(sql)
-                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            rt.exec(sql)
                 .result
                 .records
                 .iter()
@@ -6069,10 +5527,9 @@ mod tests {
                 })
                 .collect()
         };
-
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query(
+            rt.exec(
                 "CREATE TABLE products (\
                     id INT PRIMARY KEY, \
                     sku TEXT NOT NULL, \
@@ -6081,15 +5538,11 @@ mod tests {
                     total INT GENERATED ALWAYS AS (price * qty) STORED, \
                     double_total INT GENERATED ALWAYS AS (total * 2) VIRTUAL\
                 ) FLEXIBLE",
-            )
-            .expect("create flexible table");
-
+            );
             assert_eq!(
                 rt.db().collection_contract("products").unwrap().schema_mode,
                 crate::catalog::SchemaMode::SemiStructured
             );
-
-            // Declared constraints remain strictly enforced on FLEXIBLE tables.
             assert!(rt
                 .execute_query("INSERT INTO products (id, price, qty) VALUES (99, 10, 1)")
                 .is_err());
@@ -6098,38 +5551,22 @@ mod tests {
                     "INSERT INTO products (id, sku, price, qty, color) VALUES (99, 'BAD', 0, 1, 'red')"
                 )
                 .is_err());
-
-            // Row 1: declared columns only (fixes initial column_schema without custom fields).
-            rt.execute_query(
-                "INSERT INTO products (id, sku, price, qty) VALUES (1, 'BULB-BASE', 10, 2)",
-            )
-            .expect("insert row 1");
-            // Duplicate PK still rejected.
+            rt.exec("INSERT INTO products (id, sku, price, qty) VALUES (1, 'BULB-BASE', 10, 2)");
             assert!(rt
                 .execute_query(
                     "INSERT INTO products (id, sku, price, qty, color) VALUES (1, 'DUP', 10, 2, 'red')"
                 )
                 .is_err());
-
-            // Row 2: single-row insert with typed custom fields.
-            rt.execute_query(
+            rt.exec(
                 "INSERT INTO products (id, sku, price, qty, color, wattage) \
                  VALUES (2, 'BULB-LED', 25, 4, 'warm-white', 12)",
-            )
-            .expect("insert row 2");
-
-            // Rows 3 & 4: multi-row batch insert with typed custom fields.
-            rt.execute_query(
+            );
+            rt.exec(
                 "INSERT INTO products (id, sku, price, qty, color, wattage) VALUES \
                  (3, 'BULB-PRO', 30, 3, 'daylight', 18), \
                  (4, 'BULB-MINI', 5, 6, 'warm-white', 5)",
-            )
-            .expect("batch insert rows 3-4");
-
-            // SELECT * preserves BOTH custom fields AND STORED + VIRTUAL generated columns.
-            let star = rt
-                .execute_query("SELECT * FROM products WHERE id = 2")
-                .expect("select * flexible with virtual");
+            );
+            let star = rt.exec("SELECT * FROM products WHERE id = 2");
             assert_eq!(star.result.records.len(), 1);
             assert_eq!(
                 star.result.records[0].get("color"),
@@ -6147,8 +5584,6 @@ mod tests {
                 star.result.records[0].get("double_total"),
                 Some(&Value::Integer(200))
             );
-
-            // Sparse custom-field expression evaluates absent wattage on row 1 as NULL (no crash!).
             assert_eq!(
                 int_ids(
                     &rt,
@@ -6156,24 +5591,14 @@ mod tests {
                 ),
                 vec![2, 3]
             );
-            // Genuine typo still fails loudly with unknown column!
-            let typo_err = rt
-                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
-                .expect_err("typo must remain unknown column error");
+            let typo_err = rt.exec_err("SELECT id FROM products WHERE nonexistent_typo + 1 > 1");
             assert!(
                 typo_err.to_string().contains("unknown column"),
                 "{typo_err}"
             );
-
-            // UPDATE attaches a brand-new custom field to row 1 and updates declared qty on row 2
-            // (recomputing STORED total while preserving custom fields).
-            rt.execute_query("UPDATE products SET warranty_years = 3 WHERE id = 1")
-                .expect("update custom field on row 1");
-            rt.execute_query("UPDATE products SET qty = 5 WHERE id = 2")
-                .expect("update declared qty on row 2");
-            let updated2 = rt
-                .execute_query("SELECT * FROM products WHERE id = 2")
-                .expect("select updated row 2");
+            rt.exec("UPDATE products SET warranty_years = 3 WHERE id = 1");
+            rt.exec("UPDATE products SET qty = 5 WHERE id = 2");
+            let updated2 = rt.exec("SELECT * FROM products WHERE id = 2");
             assert_eq!(
                 updated2.result.records[0].get("total"),
                 Some(&Value::Integer(125))
@@ -6190,14 +5615,9 @@ mod tests {
                 updated2.result.records[0].get("wattage"),
                 Some(&Value::Integer(12))
             );
-
-            // Secondary indexes on custom fields (HASH + BTREE) AND STORED generated column!
-            rt.execute_query("CREATE INDEX idx_products_color ON products (color) USING HASH")
-                .expect("create hash index on custom field");
-            rt.execute_query("CREATE INDEX idx_products_wattage ON products (wattage) USING BTREE")
-                .expect("create btree index on custom field");
-            rt.execute_query("CREATE INDEX idx_products_total ON products (total) USING BTREE")
-                .expect("create btree index on stored generated column");
+            rt.exec("CREATE INDEX idx_products_color ON products (color) USING HASH");
+            rt.exec("CREATE INDEX idx_products_wattage ON products (wattage) USING BTREE");
+            rt.exec("CREATE INDEX idx_products_total ON products (total) USING BTREE");
 
             assert_eq!(
                 int_ids(
@@ -6217,11 +5637,7 @@ mod tests {
                 int_ids(&rt, "SELECT id FROM products WHERE total >= 90 ORDER BY id"),
                 vec![2, 3]
             );
-
-            // Universal cross-collection query finds a custom field absent from column_schema.
-            let universal = rt
-                .execute_query("SELECT * WHERE warranty_years = 3")
-                .expect("universal custom field query");
+            let universal = rt.exec("SELECT * WHERE warranty_years = 3");
             assert_eq!(universal.result.records.len(), 1);
             assert_eq!(
                 universal.result.records[0].get("id"),
@@ -6230,10 +5646,6 @@ mod tests {
 
             rt.checkpoint().expect("checkpoint flexible db");
         }
-
-        // Cold reopen from paged .rdb storage — verify contract, custom fields,
-        // sparse predicates (hydrated from red.storage.metadata), virtual/stored
-        // generated columns, and custom-field indexes all survive cleanly.
         {
             let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
             assert_eq!(
@@ -6258,9 +5670,8 @@ mod tests {
                 ),
                 vec![1]
             );
-            let typo_err = reopened
-                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
-                .expect_err("typo must still fail after cold reopen");
+            let typo_err =
+                reopened.exec_err("SELECT id FROM products WHERE nonexistent_typo + 1 > 1");
             assert!(
                 typo_err.to_string().contains("unknown column"),
                 "{typo_err}"
@@ -6279,9 +5690,7 @@ mod tests {
                 ),
                 vec![2, 3]
             );
-            let star = reopened
-                .execute_query("SELECT * FROM products WHERE id = 2")
-                .expect("select * after cold reopen");
+            let star = reopened.exec("SELECT * FROM products WHERE id = 2");
             assert_eq!(star.result.records.len(), 1);
             assert_eq!(
                 star.result.records[0].get("total"),
@@ -6304,12 +5713,6 @@ mod tests {
 
     #[test]
     fn b40_flexible_table_select_star_preserves_custom_fields_live_and_after_cold_reopen() {
-        // Reproduces Lab A Slot 15 (`B-40`): a FLEXIBLE table with STORED generated column
-        // (and NO VIRTUAL column, so `FastPointLookupPlan` / `FastIntInLookupPlan` /
-        // `FastRangeLimitPlan` are eligible) must preserve custom fields (`color`, `wattage`)
-        // on `SELECT * WHERE id = 2`, parameterized `SELECT * WHERE id = $1`, `WHERE id IN (...)`,
-        // explicit `SELECT color, wattage`, AND full scan `SELECT *`, both live AND after
-        // checkpoint + cold reopen (for both embedded `.rdb` and paged `.rdb`).
         for paged in [false, true] {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("b40_flex.rdb");
@@ -6322,7 +5725,7 @@ mod tests {
             };
             {
                 let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-                rt.execute_query(
+                rt.exec(
                     "CREATE TABLE flex_products (\
                         id INT PRIMARY KEY, \
                         sku TEXT NOT NULL, \
@@ -6330,24 +5733,18 @@ mod tests {
                         qty INT NOT NULL, \
                         total INT GENERATED ALWAYS AS (price * qty) STORED\
                     ) FLEXIBLE",
-                )
-                .expect("create flex_products");
-                rt.execute_query(
+                );
+                rt.exec(
                     "INSERT INTO flex_products (id, sku, price, qty) VALUES (1, 'BASE', 10, 2)",
-                )
-                .expect("insert row 1");
-                rt.execute_query(
+                );
+                rt.exec(
                     "INSERT INTO flex_products (id, sku, price, qty, color, wattage) \
                      VALUES (2, 'LED', 25, 4, 'warm-white', 12)",
-                )
-                .expect("insert row 2");
-                rt.execute_query("CREATE INDEX idx_flex_sku ON flex_products (sku) USING HASH")
-                    .expect("create sku index");
-                rt.execute_query("CREATE INDEX idx_flex_id ON flex_products (id) USING BTREE")
-                    .expect("create id btree");
+                );
+                rt.exec("CREATE INDEX idx_flex_sku ON flex_products (sku) USING HASH");
+                rt.exec("CREATE INDEX idx_flex_id ON flex_products (id) USING BTREE");
 
                 let assert_queries = |rt: &RedDBRuntime, phase: &str| {
-                    // 1. Literal indexed `SELECT * WHERE id = 2` (hits `try_fast_literal_indexed_lookup`).
                     let lit = rt
                         .execute_query("SELECT * FROM flex_products WHERE id = 2")
                         .unwrap_or_else(|e| panic!("{phase} literal select *: {e}"));
@@ -6374,8 +5771,6 @@ mod tests {
                         "{phase} lit result.columns missing custom fields: {:?}",
                         lit.result.columns
                     );
-
-                    // 2. Parameterized `SELECT * WHERE id = $1` (hits `try_fast_param_indexed_lookup`).
                     let param = rt
                         .execute_query_with_params(
                             "SELECT * FROM flex_products WHERE id = $1",
@@ -6393,8 +5788,6 @@ mod tests {
                         Some(&Value::Integer(12)),
                         "{phase} param wattage"
                     );
-
-                    // 3. Literal IN `SELECT * WHERE id IN (1, 2)` (hits `try_fast_literal_in_lookup`).
                     let in_res = rt
                         .execute_query("SELECT * FROM flex_products WHERE id IN (1, 2)")
                         .unwrap_or_else(|e| panic!("{phase} in select *: {e}"));
@@ -6415,9 +5808,6 @@ mod tests {
                         Some(&Value::Integer(12)),
                         "{phase} in wattage"
                     );
-
-                    // 4. Range-limit `SELECT * WHERE sku = $1 AND id BETWEEN $2 AND $3 LIMIT 5`
-                    // (hits `try_fast_param_range_limit_lookup`).
                     let range = rt
                         .execute_query_with_params(
                             "SELECT * FROM flex_products WHERE sku = $1 AND id BETWEEN $2 AND $3 ORDER BY id LIMIT 5",
@@ -6430,8 +5820,6 @@ mod tests {
                         Some(&Value::text("warm-white")),
                         "{phase} range color"
                     );
-
-                    // 5. Explicit custom column projection + full table scan.
                     let explicit = rt
                         .execute_query(
                             "SELECT color, wattage, total FROM flex_products WHERE id = 2",
@@ -6468,12 +5856,8 @@ mod tests {
                 rt.checkpoint().expect("checkpoint flex_products");
                 assert_queries(&rt, &format!("paged={paged} post-checkpoint"));
             }
-
-            // Full close & cold reopen.
             let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
-            let lit = reopened
-                .execute_query("SELECT * FROM flex_products WHERE id = 2")
-                .expect("reopen literal select *");
+            let lit = reopened.exec("SELECT * FROM flex_products WHERE id = 2");
             assert_eq!(lit.result.records.len(), 1, "paged={paged} reopen len");
             assert_eq!(
                 lit.result.records[0].get("total"),
@@ -6497,9 +5881,7 @@ mod tests {
                 "paged={paged} reopen result.columns missing custom fields: {:?}",
                 lit.result.columns
             );
-            let explicit = reopened
-                .execute_query("SELECT color, wattage FROM flex_products WHERE id = 2")
-                .expect("reopen explicit select");
+            let explicit = reopened.exec("SELECT color, wattage FROM flex_products WHERE id = 2");
             assert_eq!(
                 explicit.result.records[0].get("color"),
                 Some(&Value::text("warm-white")),
@@ -6510,9 +5892,7 @@ mod tests {
                 Some(&Value::Integer(12)),
                 "paged={paged} reopen explicit wattage"
             );
-            let full = reopened
-                .execute_query("SELECT * FROM flex_products ORDER BY id")
-                .expect("reopen full scan");
+            let full = reopened.exec("SELECT * FROM flex_products ORDER BY id");
             assert_eq!(full.result.records.len(), 2);
             assert_eq!(
                 full.result.records[1].get("color"),
@@ -6539,17 +5919,12 @@ mod tests {
         let options = RedDBOptions::persistent(dir.path().join("dynamic.rdb"));
         {
             let rt = RedDBRuntime::with_options(options.clone()).expect("open");
-            rt.execute_query(
-                "CREATE TABLE events (id INT PRIMARY KEY) WITH (schema_mode = 'dynamic')",
-            )
-            .expect("create dynamic table");
+            rt.exec("CREATE TABLE events (id INT PRIMARY KEY) WITH (schema_mode = 'dynamic')");
             assert_eq!(
                 rt.db().collection_contract("events").unwrap().schema_mode,
                 crate::catalog::SchemaMode::Dynamic
             );
-            let show = rt
-                .execute_query("SHOW CREATE TABLE events")
-                .expect("show create dynamic");
+            let show = rt.exec("SHOW CREATE TABLE events");
             let Some(Value::Text(ddl)) = show.result.records[0].get("ddl") else {
                 panic!("expected DDL text");
             };
@@ -6569,18 +5944,12 @@ mod tests {
                     if t.schema_mode == Some(crate::catalog::SchemaMode::Dynamic)
             ));
 
-            rt.execute_query("INSERT INTO events (id, kind, score) VALUES (1, 'click', 10)")
-                .expect("insert dynamic row 1");
-            rt.execute_query("INSERT INTO events (id) VALUES (2)")
-                .expect("insert dynamic row 2");
-            // Even an unseen field evaluates to NULL in Dynamic mode (matches Document semantics).
-            let unseen = rt
-                .execute_query("SELECT id FROM events WHERE never_written + 1 > 0")
-                .expect("dynamic unseen field evaluates to NULL");
+            rt.exec("INSERT INTO events (id, kind, score) VALUES (1, 'click', 10)");
+            rt.exec("INSERT INTO events (id) VALUES (2)");
+            let unseen = rt.exec("SELECT id FROM events WHERE never_written + 1 > 0");
             assert!(unseen.result.records.is_empty());
 
-            rt.execute_query("ALTER TABLE events SET SCHEMA_MODE = 'strict'")
-                .expect("alter dynamic to strict");
+            rt.exec("ALTER TABLE events SET SCHEMA_MODE = 'strict'");
             rt.checkpoint().expect("checkpoint");
         }
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
@@ -6609,18 +5978,14 @@ mod tests {
         .expect("runtime");
 
         for table in ["orders", "rep_orders"] {
-            runtime
-                .execute_query(&format!(
-                    "CREATE TABLE {table} (id INT PRIMARY KEY, status TEXT)"
-                ))
-                .expect("create table");
+            runtime.exec(&format!(
+                "CREATE TABLE {table} (id INT PRIMARY KEY, status TEXT)"
+            ));
             for i in 1..=30i64 {
                 let status = if i % 2 == 0 { "open" } else { "closed" };
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO {table} (id, status) VALUES ({i}, '{status}')"
-                    ))
-                    .expect("insert");
+                runtime.exec(&format!(
+                    "INSERT INTO {table} (id, status) VALUES ({i}, '{status}')"
+                ));
             }
         }
 
@@ -6634,22 +5999,11 @@ mod tests {
                 "{table} must have zero resident rows after checkpoint"
             );
         }
+        runtime.exec("CREATE INDEX idx_orders_status ON orders (status) USING BITMAP");
+        runtime.exec("INSERT INTO orders (id, status) VALUES (31, 'open'), (32, 'closed')");
 
-        // 1. Live CREATE INDEX ... USING BITMAP after checkpoint must index all 30 cold rows.
-        runtime
-            .execute_query("CREATE INDEX idx_orders_status ON orders (status) USING BITMAP")
-            .expect("create bitmap index");
-        // Add 2 resident overlay rows after index creation.
-        runtime
-            .execute_query("INSERT INTO orders (id, status) VALUES (31, 'open'), (32, 'closed')")
-            .expect("insert post-index rows");
-
-        let open = runtime
-            .execute_query("SELECT id FROM orders WHERE status = 'open'")
-            .expect("select open");
-        let closed = runtime
-            .execute_query("SELECT id FROM orders WHERE status = 'closed'")
-            .expect("select closed");
+        let open = runtime.exec("SELECT id FROM orders WHERE status = 'open'");
+        let closed = runtime.exec("SELECT id FROM orders WHERE status = 'closed'");
         assert_eq!(
             open.result.records.len(),
             16,
@@ -6660,21 +6014,16 @@ mod tests {
             16,
             "expected 15 cold + 1 live 'closed' rows via bitmap index"
         );
-
-        // 2. Replicated CREATE INDEX ... USING BITMAP on a checkpointed replica table.
         runtime
             .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                 name: "idx_rep_orders_status".to_string(),
                 table: "rep_orders".to_string(),
                 columns: vec!["status".to_string()],
                 method: "bitmap".to_string(),
-                unique: false,
-                drop: false,
+                ..Default::default()
             })
             .expect("apply replicated bitmap index");
-        let rep_open = runtime
-            .execute_query("SELECT id FROM rep_orders WHERE status = 'open'")
-            .expect("select replicated open");
+        let rep_open = runtime.exec("SELECT id FROM rep_orders WHERE status = 'open'");
         assert_eq!(
             rep_open.result.records.len(),
             15,
@@ -6694,13 +6043,9 @@ mod tests {
             opts.bounded_disk_residency = true;
             opts
         };
-
         {
             let rt = RedDBRuntime::with_options(make_opts()).expect("open");
-            rt.execute_query("CREATE COLLECTION docs KIND document")
-                .expect("create document collection");
-
-            // Insert 2,000 JSON documents in batches of 100.
+            rt.exec("CREATE COLLECTION docs KIND document");
             for batch in 0..20 {
                 let mut items = Vec::with_capacity(100);
                 for j in 0..100 {
@@ -6711,19 +6056,14 @@ mod tests {
                         "({{\"doc_id\":\"doc-{i:06}\",\"score\":{score},\"meta\":{{\"tier\":\"{tier}\"}}}})"
                     ));
                 }
-                rt.execute_query(&format!(
+                rt.exec(&format!(
                     "INSERT INTO docs DOCUMENT VALUES {}",
                     items.join(", ")
-                ))
-                .expect("insert docs");
+                ));
             }
-            // Add one float-scored document (`10.0`) to guard cross-numeric equality on UPDATE.
-            rt.execute_query(
+            rt.exec(
                 r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":"doc-float-10","score":10.0,"meta":{"tier":"tier-float"}})"#,
-            )
-            .expect("insert float doc");
-
-            // Checkpoint so every document is cold on disk (`backing_root_page > 0`).
+            );
             rt.checkpoint().expect("checkpoint docs");
             let store = rt.db().store();
             let mgr = store.get_collection("docs").expect("docs manager");
@@ -6732,17 +6072,9 @@ mod tests {
                 mgr.backing_root_page().unwrap_or(0) > 0,
                 "docs backing root must be published"
             );
-
-            // Create HASH, BTREE, and dotted-path HASH indexes AFTER checkpoint
-            // with NO subsequent manual checkpoint call!
-            rt.execute_query("CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH")
-                .expect("create hash index");
-            rt.execute_query("CREATE INDEX idx_docs_score ON docs (score) USING BTREE")
-                .expect("create btree index");
-            rt.execute_query("CREATE INDEX idx_docs_tier ON docs (meta.tier) USING HASH")
-                .expect("create dotted hash index");
-
-            // Every secondary index tree must be immediately published & verified on disk.
+            rt.exec("CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH");
+            rt.exec("CREATE INDEX idx_docs_score ON docs (score) USING BTREE");
+            rt.exec("CREATE INDEX idx_docs_tier ON docs (meta.tier) USING HASH");
             for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
                 assert_eq!(
                     store
@@ -6752,11 +6084,7 @@ mod tests {
                     "secondary index '{idx_name}' must be published immediately by CREATE INDEX"
                 );
             }
-
-            // 1. Point equality on HASH index (`WHERE doc_id = 'doc-000420'`) — O(1) candidates.
-            let eq = rt
-                .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
-                .expect("select doc_id");
+            let eq = rt.exec("SELECT * FROM docs WHERE doc_id = 'doc-000420'");
             assert_eq!(eq.result.records.len(), 1);
             assert_eq!(
                 eq.result.records[0].get("score"),
@@ -6767,8 +6095,6 @@ mod tests {
                 .hash_lookup("docs", "idx_docs_doc_id", b"doc-000420")
                 .expect("hash lookup");
             assert_eq!(hash_ids.len(), 1);
-
-            // 2. Range query on BTREE index (`WHERE score < 10`) — hits paged BTREE directly!
             let range_filter = reddb_rql::ast::Filter::Compare {
                 field: reddb_rql::ast::FieldRef::column("docs", "score"),
                 op: reddb_rql::ast::CompareOp::Lt,
@@ -6780,19 +6106,10 @@ mod tests {
                 .expect("paged btree lookup")
                 .expect("score < 10 must hit published paged BTREE immediately");
             assert_eq!(btree_ids.len(), 20);
-            let range_res = rt
-                .execute_query("SELECT * FROM docs WHERE score < 10")
-                .expect("select score < 10");
+            let range_res = rt.exec("SELECT * FROM docs WHERE score < 10");
             assert_eq!(range_res.result.records.len(), 20);
-
-            // 3. Dotted document path HASH index (`WHERE meta.tier = 'tier-7'`).
-            let tier_res = rt
-                .execute_query("SELECT * FROM docs WHERE meta.tier = 'tier-7'")
-                .expect("select meta.tier");
+            let tier_res = rt.exec("SELECT * FROM docs WHERE meta.tier = 'tier-7'");
             assert_eq!(tier_res.result.records.len(), 10);
-
-            // 4. UPDATE on DOCUMENT collection (`UPDATE docs SET score = 777 WHERE doc_id = 'doc-000420'`)
-            //    must use the secondary index (DmlIndexLookupStarted, NOT DmlTargetScanCandidate!).
             let index_lookups = std::sync::Arc::new(AtomicUsize::new(0));
             let full_scans = std::sync::Arc::new(AtomicUsize::new(0));
             let il_c = std::sync::Arc::clone(&index_lookups);
@@ -6812,9 +6129,7 @@ mod tests {
                         _ => {}
                     }
                 })));
-            let upd = rt
-                .execute_query("UPDATE docs SET score = 777 WHERE doc_id = 'doc-000420'")
-                .expect("update doc_id");
+            let upd = rt.exec("UPDATE docs SET score = 777 WHERE doc_id = 'doc-000420'");
             assert_eq!(upd.affected_rows, 1);
             assert_eq!(
                 index_lookups.load(Ordering::Relaxed),
@@ -6826,19 +6141,11 @@ mod tests {
                 0,
                 "document UPDATE WHERE doc_id = ? must not fall back to a full scan"
             );
-            // Missing string doc_id also uses index with zero full scan!
-            let miss_upd = rt
-                .execute_query("UPDATE docs SET score = 777 WHERE doc_id = 'doc-missing'")
-                .expect("update missing doc_id");
+            let miss_upd = rt.exec("UPDATE docs SET score = 777 WHERE doc_id = 'doc-missing'");
             assert_eq!(miss_upd.affected_rows, 0);
             assert_eq!(index_lookups.load(Ordering::Relaxed), 2);
             assert_eq!(full_scans.load(Ordering::Relaxed), 0);
-
-            // Cross-numeric safety: UPDATE WHERE score = 10 matches both Integer(10)
-            // and Float(10.0) docs via paged BTREE with zero full scan!
-            let cross_upd = rt
-                .execute_query("UPDATE docs SET score = 1001 WHERE score = 10")
-                .expect("update cross numeric");
+            let cross_upd = rt.exec("UPDATE docs SET score = 1001 WHERE score = 10");
             assert_eq!(
                 cross_upd.affected_rows, 3,
                 "expected 2 integer-10 docs + 1 float-10.0 doc"
@@ -6846,23 +6153,15 @@ mod tests {
             assert_eq!(index_lookups.load(Ordering::Relaxed), 3);
             assert_eq!(full_scans.load(Ordering::Relaxed), 0);
             rt.index_store_ref().set_mutation_test_hook(None);
-
-            // Verify updated document is visible via both HASH (`doc_id`) and BTREE (`score = 777`).
-            let after_upd = rt
-                .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
-                .expect("select updated doc");
+            let after_upd = rt.exec("SELECT * FROM docs WHERE doc_id = 'doc-000420'");
             assert_eq!(after_upd.result.records.len(), 1);
             assert_eq!(
                 after_upd.result.records[0].get("score"),
                 Some(&Value::Integer(777))
             );
-            let by_new_score = rt
-                .execute_query("SELECT * FROM docs WHERE score = 777")
-                .expect("select new score");
-            assert_eq!(by_new_score.result.records.len(), 3); // 777, 1777, plus updated 420
+            let by_new_score = rt.exec("SELECT * FROM docs WHERE score = 777");
+            assert_eq!(by_new_score.result.records.len(), 3);
         }
-
-        // 5. Cold reopen: published secondary trees survive restart without rebuild or scan!
         let reopened = RedDBRuntime::with_options(make_opts()).expect("reopen");
         let store = reopened.db().store();
         for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
@@ -6874,25 +6173,17 @@ mod tests {
                 "secondary index '{idx_name}' must remain valid across cold reopen"
             );
         }
-        let eq = reopened
-            .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
-            .expect("reopen select doc_id");
+        let eq = reopened.exec("SELECT * FROM docs WHERE doc_id = 'doc-000420'");
         assert_eq!(eq.result.records.len(), 1);
         assert_eq!(
             eq.result.records[0].get("score"),
             Some(&Value::Integer(777))
         );
-        let range = reopened
-            .execute_query("SELECT * FROM docs WHERE score < 10")
-            .expect("reopen select score < 10");
+        let range = reopened.exec("SELECT * FROM docs WHERE score < 10");
         assert_eq!(range.result.records.len(), 20);
-        let upd2 = reopened
-            .execute_query("UPDATE docs SET score = 888 WHERE doc_id = 'doc-000420'")
-            .expect("reopen update doc_id");
+        let upd2 = reopened.exec("UPDATE docs SET score = 888 WHERE doc_id = 'doc-000420'");
         assert_eq!(upd2.affected_rows, 1);
-        let eq2 = reopened
-            .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
-            .expect("reopen select updated doc_id");
+        let eq2 = reopened.exec("SELECT * FROM docs WHERE doc_id = 'doc-000420'");
         assert_eq!(
             eq2.result.records[0].get("score"),
             Some(&Value::Integer(888))
@@ -6904,7 +6195,6 @@ mod tests {
         replica: &RedDBRuntime,
         applied_lsn: &mut u64,
     ) {
-        // The background worker writes this file after the statement has answered.
         let sent = primary.primary_replication().expect("primary");
         sent.sync_durable_projections().expect("write the file");
         let plan = primary.primary_replica_file_plan().expect("file plan");
@@ -6956,26 +6246,12 @@ mod tests {
         {
             let primary = open_primary();
             let replica = open_replica();
+            primary.exec("CREATE TABLE b93_tbl (id INT PRIMARY KEY, amount INT, tag TEXT)");
+            primary.exec("INSERT INTO b93_tbl (id, amount, tag) VALUES (1, 100, 'a')");
 
-            // TABLE + DOCUMENT collections across both HASH and BTREE indexes.
-            primary
-                .execute_query("CREATE TABLE b93_tbl (id INT PRIMARY KEY, amount INT, tag TEXT)")
-                .expect("create table");
-            primary
-                .execute_query("INSERT INTO b93_tbl (id, amount, tag) VALUES (1, 100, 'a')")
-                .expect("insert table row");
-
-            primary
-                .execute_query("CREATE DOCUMENT b93_doc")
-                .expect("create doc on primary");
-            replica
-                .execute_query("CREATE DOCUMENT b93_doc")
-                .expect("create doc on replica");
-            primary
-                .execute_query(
-                    r#"INSERT INTO b93_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 50})"#,
-                )
-                .expect("insert doc");
+            primary.exec("CREATE DOCUMENT b93_doc");
+            replica.exec("CREATE DOCUMENT b93_doc");
+            primary.exec(r#"INSERT INTO b93_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 50})"#);
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
 
             for (coll, idx_name, method, col) in [
@@ -6985,11 +6261,9 @@ mod tests {
                 ("b93_doc", "idx_doc_btree", "BTREE", "doc_id"),
             ] {
                 let before_create = primary.primary_logical_head_lsn();
-                primary
-                    .execute_query(&format!(
-                        "CREATE INDEX {idx_name} ON {coll} USING {method} ({col})"
-                    ))
-                    .expect("create index");
+                primary.exec(&format!(
+                    "CREATE INDEX {idx_name} ON {coll} USING {method} ({col})"
+                ));
                 assert!(
                     primary.primary_logical_head_lsn() > before_create,
                     "{idx_name}: CREATE INDEX must advance head LSN"
@@ -7003,13 +6277,11 @@ mod tests {
                         .any(|idx| idx.name == idx_name),
                     "{idx_name}: replica must see created index"
                 );
-
-                // DROP INDEX inside explicit BEGIN must fail closed without advancing head or dropping.
                 let before_tx = primary.primary_logical_head_lsn();
                 set_current_connection_id(93_001);
-                primary.execute_query("BEGIN").expect("begin");
+                primary.exec("BEGIN");
                 let tx_drop = primary.execute_query(&format!("DROP INDEX {idx_name} ON {coll}"));
-                primary.execute_query("ROLLBACK").expect("rollback");
+                primary.exec("ROLLBACK");
                 clear_current_connection_id();
                 assert!(
                     tx_drop.is_err(),
@@ -7021,12 +6293,8 @@ mod tests {
                     .list_indices(coll)
                     .iter()
                     .any(|idx| idx.name == idx_name));
-
-                // Autocommit DROP INDEX must advance primary head LSN and drop on replica.
                 let before_drop = primary.primary_logical_head_lsn();
-                primary
-                    .execute_query(&format!("DROP INDEX {idx_name} ON {coll}"))
-                    .expect("drop index");
+                primary.exec(&format!("DROP INDEX {idx_name} ON {coll}"));
                 assert!(
                     primary.primary_logical_head_lsn() > before_drop,
                     "{idx_name}: DROP INDEX must advance replication head LSN"
@@ -7044,8 +6312,6 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
-        // Cold reopen: BOTH Primary and Replica must still have all 4 indexes dropped.
         let primary_reopened = open_primary();
         let replica_reopened = open_replica();
         for (coll, idx_name) in [
@@ -7095,33 +6361,15 @@ mod tests {
             let primary = open_primary();
             let replica = open_replica();
 
-            primary.execute_query("CREATE DOCUMENT b93_rec").unwrap();
-            replica.execute_query("CREATE DOCUMENT b93_rec").unwrap();
-            primary
-                .execute_query(
-                    r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 10, "amount": 500})"#,
-                )
-                .unwrap();
-            primary
-                .execute_query(
-                    r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 20, "amount": 900})"#,
-                )
-                .unwrap();
+            primary.exec("CREATE DOCUMENT b93_rec");
+            replica.exec("CREATE DOCUMENT b93_rec");
+            primary.exec(r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 10, "amount": 500})"#);
+            primary.exec(r#"INSERT INTO b93_rec DOCUMENT VALUES ({"doc_id": 20, "amount": 900})"#);
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
-            // 1. Create HASH(amount) -> replicate.
-            primary
-                .execute_query("CREATE INDEX idx_x ON b93_rec USING HASH (amount)")
-                .unwrap();
+            primary.exec("CREATE INDEX idx_x ON b93_rec USING HASH (amount)");
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
-            // 2. DROP INDEX idx_x -> CREATE INDEX idx_x USING BTREE (doc_id) -> replicate.
-            primary
-                .execute_query("DROP INDEX idx_x ON b93_rec")
-                .unwrap();
-            primary
-                .execute_query("CREATE INDEX idx_x ON b93_rec USING BTREE (doc_id)")
-                .unwrap();
+            primary.exec("DROP INDEX idx_x ON b93_rec");
+            primary.exec("CREATE INDEX idx_x ON b93_rec USING BTREE (doc_id)");
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
 
             for (label, rt) in [("primary", &primary), ("replica", &replica)] {
@@ -7138,17 +6386,13 @@ mod tests {
                 );
                 assert_eq!(idx.columns, vec!["doc_id".to_string()]);
             }
-
-            // 3. Defense-in-depth: even if `apply_replicated_create_index` runs directly
-            //    while a same-name stale definition is still loaded, it must replace it!
             replica
                 .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                     name: "idx_x".to_string(),
                     table: "b93_rec".to_string(),
                     columns: vec!["amount".to_string()],
                     method: "hash".to_string(),
-                    unique: false,
-                    drop: false,
+                    ..Default::default()
                 })
                 .expect("replace stale same-name index");
             let replaced = replica
@@ -7159,24 +6403,19 @@ mod tests {
                 .expect("replaced idx_x");
             assert_eq!(replaced.method, super::index_store::IndexMethodKind::Hash);
             assert_eq!(replaced.columns, vec!["amount".to_string()]);
-
-            // Restore back to BTREE(doc_id) before reopen check.
             replica
                 .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
                     name: "idx_x".to_string(),
                     table: "b93_rec".to_string(),
                     columns: vec!["doc_id".to_string()],
                     method: "btree".to_string(),
-                    unique: false,
-                    drop: false,
+                    ..Default::default()
                 })
                 .expect("restore btree idx_x");
 
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
-        // Cold reopen: BOTH Primary and Replica must have BTREE(doc_id), never stale HASH(amount).
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
             let idx = rt
                 .index_store_ref()
@@ -7190,9 +6429,7 @@ mod tests {
                 "{label} reopened: idx_x must be BTREE"
             );
             assert_eq!(idx.columns, vec!["doc_id".to_string()]);
-            let range = rt
-                .execute_query("SELECT doc_id FROM b93_rec WHERE doc_id >= 15")
-                .expect("range query after reopen");
+            let range = rt.exec("SELECT doc_id FROM b93_rec WHERE doc_id >= 15");
             assert_eq!(range.result.records.len(), 1);
         }
     }
@@ -7221,28 +6458,16 @@ mod tests {
         {
             let primary = open_primary();
             let replica = open_replica();
+            primary.exec("CREATE TABLE b93b_tbl (id INT PRIMARY KEY, amount INT, status TEXT)");
+            primary.exec("INSERT INTO b93b_tbl (id, amount, status) VALUES (1, 10, 'open')");
 
-            primary
-                .execute_query(
-                    "CREATE TABLE b93b_tbl (id INT PRIMARY KEY, amount INT, status TEXT)",
-                )
-                .unwrap();
-            primary
-                .execute_query("INSERT INTO b93b_tbl (id, amount, status) VALUES (1, 10, 'open')")
-                .unwrap();
-
-            primary.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
-            replica.execute_query("CREATE DOCUMENT b93b_doc").unwrap();
-            primary
-                .execute_query(
-                    r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 10, "tag": "a"})"#,
-                )
-                .unwrap();
+            primary.exec("CREATE DOCUMENT b93b_doc");
+            replica.exec("CREATE DOCUMENT b93b_doc");
+            primary.exec(
+                r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 1, "amount": 10, "tag": "a"})"#,
+            );
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
             let head_before = primary.primary_logical_head_lsn();
-
-            // 1. Plain BEGIN -> CREATE [UNIQUE] INDEX -> ROLLBACK fails closed for TABLE/DOCUMENT
-            //    x HASH/BTREE/UNIQUE/BITMAP without advancing head LSN or registering any index.
             for (idx, sql) in [
                 "CREATE INDEX idx_t_hash ON b93b_tbl USING HASH (amount)",
                 "CREATE UNIQUE INDEX idx_t_uniq_hash ON b93b_tbl USING HASH (amount)",
@@ -7257,10 +6482,10 @@ mod tests {
             .enumerate()
             {
                 set_current_connection_id(93_200 + idx as u64);
-                primary.execute_query("BEGIN").unwrap();
+                primary.exec("BEGIN");
                 let outcome = primary.execute_query(sql);
                 let head_during = primary.primary_logical_head_lsn();
-                primary.execute_query("ROLLBACK").unwrap();
+                primary.exec("ROLLBACK");
                 clear_current_connection_id();
                 assert!(
                     matches!(outcome, Err(RedDBError::InvalidOperation(_))),
@@ -7272,11 +6497,9 @@ mod tests {
                 );
                 assert_eq!(primary.primary_logical_head_lsn(), head_before);
             }
-
-            // 2. SAVEPOINT -> CREATE UNIQUE INDEX -> ROLLBACK TO SAVEPOINT -> COMMIT also fails closed.
             set_current_connection_id(93_250);
-            primary.execute_query("BEGIN").unwrap();
-            primary.execute_query("SAVEPOINT sp1").unwrap();
+            primary.exec("BEGIN");
+            primary.exec("SAVEPOINT sp1");
             let sp_tbl = primary.execute_query(
                 "CREATE UNIQUE INDEX idx_sp_tbl_uniq ON b93b_tbl USING HASH (amount)",
             );
@@ -7285,40 +6508,26 @@ mod tests {
             );
             assert!(matches!(sp_tbl, Err(RedDBError::InvalidOperation(_))));
             assert!(matches!(sp_doc, Err(RedDBError::InvalidOperation(_))));
-            primary.execute_query("ROLLBACK TO SAVEPOINT sp1").unwrap();
-            primary.execute_query("COMMIT").unwrap();
+            primary.exec("ROLLBACK TO SAVEPOINT sp1");
+            primary.exec("COMMIT");
             clear_current_connection_id();
             assert_eq!(primary.primary_logical_head_lsn(), head_before);
-
-            // 3. Write-impact assertion: subsequent duplicate `amount = 10` INSERTs MUST SUCCEED
-            //    on both TABLE and DOCUMENT (no leaked UNIQUE constraint!) and replicate identically.
+            primary.exec("INSERT INTO b93b_tbl (id, amount, status) VALUES (37, 10, 'dup')");
             primary
-                .execute_query("INSERT INTO b93b_tbl (id, amount, status) VALUES (37, 10, 'dup')")
-                .expect("duplicate amount=10 INSERT into TABLE must succeed after aborted CREATE UNIQUE INDEX");
-            primary
-                .execute_query(
+                .exec(
                     r#"INSERT INTO b93b_doc DOCUMENT VALUES ({"doc_id": 37, "amount": 10, "tag": "dup"})"#,
-                )
-                .expect("duplicate amount=10 INSERT into DOCUMENT must succeed after aborted CREATE UNIQUE INDEX");
+                );
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
-            // 4. Autocommit CREATE INDEX positive controls still succeed and replicate.
-            primary
-                .execute_query("CREATE INDEX idx_t_live ON b93b_tbl USING HASH (amount)")
-                .expect("autocommit table CREATE INDEX");
-            primary
-                .execute_query("CREATE INDEX idx_d_live ON b93b_doc USING BTREE (amount)")
-                .expect("autocommit document CREATE INDEX");
+            primary.exec("CREATE INDEX idx_t_live ON b93b_tbl USING HASH (amount)");
+            primary.exec("CREATE INDEX idx_d_live ON b93b_doc USING BTREE (amount)");
             b93_sync_primary_to_replica(&primary, &replica, &mut applied_lsn);
-
-            // 5. CREATE INDEX IF NOT EXISTS on an ALREADY-EXISTING index must also fail closed inside BEGIN.
             let head_after_live = primary.primary_logical_head_lsn();
             set_current_connection_id(93_260);
-            primary.execute_query("BEGIN").unwrap();
+            primary.exec("BEGIN");
             let ine_existing = primary.execute_query(
                 "CREATE INDEX IF NOT EXISTS idx_t_live ON b93b_tbl USING HASH (amount)",
             );
-            primary.execute_query("ROLLBACK").unwrap();
+            primary.exec("ROLLBACK");
             clear_current_connection_id();
             assert!(
                 matches!(ine_existing, Err(RedDBError::InvalidOperation(_))),
@@ -7329,21 +6538,14 @@ mod tests {
             primary.checkpoint().expect("primary checkpoint");
             replica.checkpoint().expect("replica checkpoint");
         }
-
-        // Cold reopen BOTH Primary and Replica: zero aborted indexes, both duplicate amount=10 rows
-        // present, and only the autocommit live indexes exist.
         for (label, rt) in [("primary", open_primary()), ("replica", open_replica())] {
-            let tbl_rows = rt
-                .execute_query("SELECT id FROM b93b_tbl WHERE amount = 10")
-                .expect("select table amount=10");
+            let tbl_rows = rt.exec("SELECT id FROM b93b_tbl WHERE amount = 10");
             assert_eq!(
                 tbl_rows.result.records.len(),
                 2,
                 "{label}: both duplicate table rows must persist"
             );
-            let doc_rows = rt
-                .execute_query("SELECT doc_id FROM b93b_doc WHERE amount = 10")
-                .expect("select doc amount=10");
+            let doc_rows = rt.exec("SELECT doc_id FROM b93b_doc WHERE amount = 10");
             assert_eq!(
                 doc_rows.result.records.len(),
                 2,
@@ -7395,6 +6597,82 @@ mod tests {
                     "{label}: aborted index '{aborted}' must not persist"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn create_vector_partition_by_persists_across_crash_restart_and_clears_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vector_partition_by.rdb");
+        let open_rt = || {
+            RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&db_path))
+                .expect("open persistent runtime")
+        };
+        {
+            let rt = open_rt();
+            rt.execute_query(
+                "CREATE VECTOR agent_memories DIM 4 METRIC cosine PARTITION BY (org_id, space_id)",
+            )
+            .expect("create partitioned vector");
+            rt.execute_query("CREATE VECTOR plain_vecs DIM 4 METRIC l2")
+                .expect("create plain vector");
+
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read partition_by"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("read plain partition_by")
+                .is_empty());
+            assert!(rt
+                .execute_query("CREATE VECTOR bad_empty DIM 4 METRIC cosine PARTITION BY ()")
+                .is_err());
+            assert!(rt
+                .execute_query(
+                    "CREATE VECTOR bad_dup DIM 4 METRIC cosine PARTITION BY (org_id, ORG_ID)"
+                )
+                .is_err());
+        }
+        {
+            let rt = open_rt();
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read after crash reopen"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("read plain after crash reopen")
+                .is_empty());
+            rt.checkpoint().expect("checkpoint");
+        }
+        {
+            let rt = open_rt();
+            assert_eq!(
+                rt.vector_partition_by("agent_memories")
+                    .expect("read after checkpoint reopen"),
+                vec!["org_id".to_string(), "space_id".to_string()]
+            );
+            rt.execute_query("DROP VECTOR agent_memories")
+                .expect("drop partitioned vector");
+            assert!(rt
+                .vector_partition_by("agent_memories")
+                .expect("read after drop")
+                .is_empty());
+            rt.checkpoint().expect("checkpoint after drop");
+        }
+        {
+            let rt = open_rt();
+            assert!(rt
+                .vector_partition_by("agent_memories")
+                .expect("read after drop reopen")
+                .is_empty());
+            assert!(rt
+                .vector_partition_by("plain_vecs")
+                .expect("plain remains empty")
+                .is_empty());
         }
     }
 }

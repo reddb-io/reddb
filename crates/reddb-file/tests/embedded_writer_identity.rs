@@ -29,7 +29,6 @@ fn identity_child() {
     } else {
         let _writer = EmbeddedRdbWriterLock::acquire(&path).expect("child writer");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"committed".to_vec()]).expect("commit");
-        // Skip destructors: the kernel must release the data-file fence.
         std::process::exit(91);
     }
 }
@@ -44,7 +43,6 @@ fn hardlink_writer_is_refused_in_process_and_across_processes() {
     let writer = EmbeddedRdbWriterLock::acquire(&path).expect("create and fence");
     std::fs::hard_link(&path, &alias).expect("hardlink made after writer opened");
     for _ in 0..3 {
-        // Closing temporary handles must not release the lifetime fence.
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"wal".to_vec()]).expect("append");
         let opened = EmbeddedRdbArtifact::open(&alias).expect("read through alias");
         assert!(!EmbeddedRdbArtifact::read_wal_payloads(&opened)

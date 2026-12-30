@@ -1,5 +1,3 @@
-//! The definitions of regular views, kept over a restart and sent to the
-//! replicas. A materialized view has its own catalog, because it also has rows.
 use super::access_rules::ViewChange;
 use super::continuous_materialized_view::{self as materialized_view, MaterializedViewOwner};
 use super::execution_context::{
@@ -11,7 +9,6 @@ use std::collections::BTreeMap;
 
 const DEFINITIONS_KEY: &str = "views.v1";
 
-/// A view as its `CREATE VIEW` made it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(super) struct SavedView {
     sql: String,
@@ -19,11 +16,7 @@ pub(super) struct SavedView {
 }
 
 impl RedDBRuntime {
-    /// Save and use the regular view that `sql` makes. The caller holds the
-    /// publication lock and has checked that the name is free or replaceable.
     pub(super) fn define_view(&self, view: &CreateViewQuery, sql: &str) -> RedDBResult<()> {
-        // A start reads the text again. It must give this view, not one with
-        // another condition.
         if !read(&view.name, sql).is_some_and(|saved| same_body(&saved.query, &view.query)) {
             return Err(RedDBError::Query(format!(
                 "view {} differs from its CREATE VIEW statement",
@@ -46,7 +39,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Remove the saved definition of a regular view. `false`: there is none.
     pub(super) fn forget_saved_view(&self, name: &str) -> RedDBResult<bool> {
         let saved = stored(&self.db().store())?.contains_key(name);
         if saved {
@@ -55,11 +47,8 @@ impl RedDBRuntime {
         Ok(saved)
     }
 
-    /// Remove the rows and the definition of a materialized view.
     pub(super) fn forget_materialized_view(&self, name: &str) -> RedDBResult<()> {
         self.inner.materialized_views.write().remove(name);
-        // The stored rows go before the record of their owner, so nobody can
-        // read them without it.
         if self.holds_rows_of_a_view(name)? {
             self.drop_materialized_view_backing(name)?;
         }
@@ -77,7 +66,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Use every saved view. One that cannot be used does not stop the start.
     pub(super) fn load_saved_views(&self) {
         let views = stored(&self.db().store()).unwrap_or_else(|error| {
             report("red.storage.metadata", error.to_string());
@@ -93,8 +81,6 @@ impl RedDBRuntime {
             return report(name, format!("the definition of view {name} is unreadable"));
         };
         let mut views = self.inner.views.write();
-        // An older version forgets the views, so it can give their names to
-        // tables. A view must not hide the rows of a table.
         if views.get(name).is_some_and(|view| view.materialized)
             || self.db().store().get_collection(name).is_some()
         {
@@ -109,7 +95,6 @@ impl RedDBRuntime {
 }
 
 fn read(name: &str, sql: &str) -> Option<CreateViewQuery> {
-    // As for a statement that runs: `red.collections` has another name inside.
     let rewritten = red_schema::rewrite_virtual_names(sql);
     let sql = rewritten.as_deref().unwrap_or(sql);
     match reddb_rql::parser::parse_stored(sql).ok()?.0.query {
@@ -139,8 +124,6 @@ fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, 
     }
 }
 
-/// Change the saved definition of one view. The caller holds the publication
-/// lock.
 pub(super) fn save(
     store: &crate::storage::UnifiedStore,
     name: &str,
@@ -158,7 +141,6 @@ pub(super) fn save(
     Ok(())
 }
 
-/// Follow the primary. Without a runtime, the next start uses the view.
 pub(super) fn follow(
     store: &crate::storage::UnifiedStore,
     runtime: Option<&RedDBRuntime>,
@@ -170,7 +152,6 @@ pub(super) fn follow(
     let Some(runtime) = runtime else {
         return Ok(());
     };
-    // The old one goes first, in case this version cannot read the new one.
     let mut views = runtime.inner.views.write();
     if views.get(name).is_some_and(|view| !view.materialized) {
         views.remove(name);

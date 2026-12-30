@@ -11,7 +11,7 @@ void main() {
       final data = utf8.encode('Hi There');
       final mac = hmacSha256(key, data);
       const expected = [
-        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, //
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
         0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
         0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
         0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
@@ -30,8 +30,6 @@ void main() {
     });
 
     test('matches the known RFC 6070 case 2 (sha1 → ours sha256 sanity)', () {
-      // We cannot reuse RFC 6070 sha1 vectors directly; use an internal
-      // single-iteration roundtrip as a structural sanity check.
       final out = pbkdf2Sha256(utf8.encode('pwd'), utf8.encode('NaCl'), 1);
       expect(out.length, 32);
     });
@@ -96,7 +94,6 @@ void main() {
     test('produces 24 base64 characters from 18 random bytes', () {
       final n = makeClientNonce();
       expect(n.length, 24);
-      // base64 standard alphabet only.
       expect(RegExp(r'^[A-Za-z0-9+/=]+$').hasMatch(n), isTrue);
     });
   });

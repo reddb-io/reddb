@@ -1,10 +1,3 @@
-//! RedWire typed single-row insert payload.
-//!
-//! V1 layout:
-//! `[version:u8][collection_len:u16][collection][field_count:u16]`
-//! followed by `field_count` entries of
-//! `[name_len:u16][name][query_with_params::ParamValue]`.
-
 use std::collections::BTreeSet;
 use std::fmt;
 

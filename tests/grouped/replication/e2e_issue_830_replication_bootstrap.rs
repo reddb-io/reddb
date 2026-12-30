@@ -1,5 +1,5 @@
-//! Issue #830 — slot-pinned replica bootstrap.
-
+use crate::runtime_ext::bind_port;
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -15,12 +15,6 @@ use reddb::replication::ReplicationConfig;
 use reddb::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 async fn wait_for_port(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -107,12 +101,8 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_830_bootstrap (id INTEGER, name TEXT)")
-        .expect("create table");
-    primary
-        .execute_query("INSERT INTO issue_830_bootstrap (id, name) VALUES (1, 'one')")
-        .expect("insert bootstrap row");
+    primary.exec("CREATE TABLE issue_830_bootstrap (id INTEGER, name TEXT)");
+    primary.exec("INSERT INTO issue_830_bootstrap (id, name) VALUES (1, 'one')");
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -240,15 +230,11 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         serde_json::from_str(&initial.payload).expect("initial pull body");
     assert_ne!(initial_body["needs_rebootstrap"].as_bool(), Some(true));
 
-    primary
-        .execute_query("CREATE TABLE issue_830_catchup (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_830_catchup (id INTEGER, name TEXT)");
     for id in 0..5 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO issue_830_catchup (id, name) VALUES ({id}, 'row-{id}')"
-            ))
-            .expect("insert row");
+        primary.exec(&format!(
+            "INSERT INTO issue_830_catchup (id, name) VALUES ({id}, 'row-{id}')"
+        ));
     }
     let manifest = primary
         .create_primary_replica_basebackup(64)
@@ -289,15 +275,11 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
     .expect("primary runtime");
-    primary
-        .execute_query("CREATE TABLE issue_830_snapshot_resume (id INTEGER, name TEXT)")
-        .expect("create table");
+    primary.exec("CREATE TABLE issue_830_snapshot_resume (id INTEGER, name TEXT)");
     for id in 0..8 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO issue_830_snapshot_resume (id, name) VALUES ({id}, 'row-{id}')"
-            ))
-            .expect("insert row");
+        primary.exec(&format!(
+            "INSERT INTO issue_830_snapshot_resume (id, name) VALUES ({id}, 'row-{id}')"
+        ));
     }
 
     let store = Arc::new(AuthStore::new(AuthConfig {
@@ -360,11 +342,7 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
     );
     assert_eq!(first_body["snapshot_complete"].as_bool(), Some(false));
 
-    primary
-        .execute_query(
-            "INSERT INTO issue_830_snapshot_resume (id, name) VALUES (99, 'after-token')",
-        )
-        .expect("insert after snapshot token");
+    primary.exec("INSERT INTO issue_830_snapshot_resume (id, name) VALUES (99, 'after-token')");
 
     let resumed = client
         .replication_snapshot(bearer_snapshot_chunk(

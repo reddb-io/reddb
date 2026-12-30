@@ -9,7 +9,6 @@ import (
 )
 
 func TestParseURI_TableDriven(t *testing.T) {
-	// errCode == "" means parsing must succeed and the want fields must match.
 	type want struct {
 		kind     Kind
 		host     string
@@ -27,7 +26,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 		errCode ErrorCode
 		w       want
 	}{
-		// happy path: plain redwire
 		{name: "red plain default port",
 			uri: "red://localhost",
 			w:   want{kind: KindRedWire, host: "localhost", port: 5050}},
@@ -54,7 +52,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 			uri: "red://host?api_key=ak2",
 			w:   want{kind: KindRedWire, host: "host", port: 5050, apiKey: "ak2"}},
 
-		// proto override
 		{name: "red proto=reds",
 			uri: "red://host?proto=reds",
 			w:   want{kind: KindRedWires, host: "host", port: 5050}},
@@ -68,7 +65,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 			uri: "red://host?proto=red",
 			w:   want{kind: KindRedWire, host: "host", port: 5050}},
 
-		// reds:// / http:// / https://
 		{name: "reds default port",
 			uri: "reds://host",
 			w:   want{kind: KindRedWires, host: "host", port: 5050}},
@@ -98,7 +94,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 			uri: "red://host?proto=grpc",
 			w:   want{kind: KindGRPC, host: "host", port: 55055}},
 
-		// embedded
 		{name: "embedded canonical memory", uri: "memory://", w: want{kind: KindEmbedded}},
 		{name: "embedded in-memory", uri: "red://memory", w: want{kind: KindEmbedded}},
 		{name: "embedded sqlite-style", uri: "red://:memory:", w: want{kind: KindEmbedded}},
@@ -108,7 +103,6 @@ func TestParseURI_TableDriven(t *testing.T) {
 			w: want{kind: KindEmbedded, path: filepath.FromSlash("/data/db.rdb")}},
 		{name: "missing host bare scheme", uri: "red://", w: want{kind: KindEmbedded}},
 
-		// errors
 		{name: "empty uri", uri: "", errCode: CodeUnparseableURI},
 		{name: "unsupported scheme", uri: "ftp://host", errCode: CodeUnsupportedScheme},
 		{name: "unsupported proto", uri: "red://host?proto=quic",

@@ -1,30 +1,15 @@
-//! Checksummed records for the page-ownership recovery journal.
-//!
-//! A record describes an intent; a caller must make it durable before acting
-//! on that intent. Catalog publication and allocator durability are separate
-//! facts and must be checked against their own persisted generations.
-
 use std::io;
 
 const MAGIC: &[u8; 4] = b"RDOJ";
 const VERSION: u8 = 1;
-/// Fixed-size records permit a recovery reader to identify a partial tail.
 pub const RECORD_SIZE: usize = 32;
 
-/// One page-ownership operation in a single nonzero journal epoch.
-/// Page IDs must also be checked against the pager's allocatable range and
-/// file bounds before recovery acts on them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageOwnershipRecord {
-    /// Start a new ownership epoch before any page is reserved for it.
     Begin { epoch: u64 },
-    /// Reserve a page before removing it from the allocator or writing it.
     Reserve { epoch: u64, page_id: u32 },
-    /// Retire a page after its previous owner has been identified.
     Retire { epoch: u64, page_id: u32 },
-    /// A free page detached from a persisted trunk, before changing its head.
     DetachFree { epoch: u64, page_id: u32 },
-    /// Mark a journal epoch complete after all allocator and catalog fences.
     Finish { epoch: u64 },
 }
 
@@ -44,7 +29,6 @@ impl PageOwnershipRecord {
     }
 }
 
-/// Encode one complete record. Does not write or synchronize any file.
 pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
     let (kind, epoch, page_id) = record.fields();
     if epoch == 0 || ((kind == 2 || kind == 3 || kind == 5) && page_id == 0) {
@@ -64,8 +48,6 @@ pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
     Ok(bytes)
 }
 
-/// Decode exactly one record, rejecting truncated or unrecognized data.
-/// A caller must not discard a corrupt tail as though its intent never existed.
 pub fn decode(bytes: &[u8]) -> io::Result<PageOwnershipRecord> {
     if bytes.len() != RECORD_SIZE {
         return Err(io::Error::new(
@@ -100,7 +82,6 @@ pub fn decode(bytes: &[u8]) -> io::Result<PageOwnershipRecord> {
     }
 }
 
-/// Intents belonging to an epoch that has no durable completion record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingOwnershipEpoch {
     pub epoch: u64,
@@ -109,19 +90,12 @@ pub struct PendingOwnershipEpoch {
     pub detached_free_pages: std::collections::BTreeSet<u32>,
 }
 
-/// Page sets selected for allocator reconciliation after a crash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipRecoveryPlan {
     pub release: Vec<u32>,
     pub preserve: Vec<u32>,
 }
 
-/// Select pages using the epoch present in the durable catalog.
-///
-/// The caller must prove the journal epoch had exclusive ownership of new
-/// allocations and that unpublished work did not modify a published tree.
-/// A page in both reserve and retire sets is ambiguous after publication and
-/// is rejected until a stronger reachability proof exists.
 pub fn recovery_plan(
     pending: &PendingOwnershipEpoch,
     catalog_epoch: u64,
@@ -146,7 +120,6 @@ pub fn recovery_plan(
             return Err(invalid());
         }
         if page >= page_count {
-            // A reservation can be durable before the new page is allocated.
             if published {
                 return Err(invalid());
             }
@@ -166,7 +139,6 @@ pub fn recovery_plan(
             return Err(invalid());
         }
         if page >= page_count {
-            // Free since the page count was written, and taken again.
             if published {
                 return Err(invalid());
             }
@@ -181,8 +153,6 @@ pub fn recovery_plan(
             return Err(invalid());
         }
         if page >= page_count {
-            // Taken and given back since the page count was written: the file
-            // the recovery returns to never had this page.
             if published {
                 return Err(invalid());
             }
@@ -198,15 +168,6 @@ pub fn recovery_plan(
     })
 }
 
-/// Validate a complete journal and return the unfinished epoch, if any.
-///
-/// A completion record can be written only after the caller has durably
-/// fenced catalog publication and allocator state. This decoder cannot prove
-/// those external facts. A partial or corrupt record is an error, including
-/// at the tail: silently dropping it could lose a durable ownership intent.
-/// Repeated records are deduplicated; a page must not be reused within an
-/// unfinished epoch. A page present in both sets requires a catalog-based
-/// ownership decision, not an unconditional free.
 pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> {
     if !bytes.len().is_multiple_of(RECORD_SIZE) {
         return Err(io::Error::new(
@@ -389,8 +350,6 @@ mod tests {
             recovery_plan(&published, 7, 67, 100).is_err(),
             "ambiguous live page must not be freed"
         );
-
-        // A page taken and given back before a kill, past the page count.
         let mut given_back = pending.clone();
         given_back.retired_pages.insert(120);
         assert_eq!(

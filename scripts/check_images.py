@@ -13,16 +13,13 @@ import tarfile
 
 TRIVY = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
 
 def platforms(image):
     index = json.loads(docker("buildx", "imagetools", "inspect", "--raw", image))
     path, _, digest = image.partition("@")
     repo = path if digest else path.rsplit(":", 1)[0]
-    # BuildKit also emits unknown/unknown attestation descriptors.
     targets = [
         (m["platform"]["architecture"], repo + "@" + m["digest"])
         for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"
@@ -30,7 +27,6 @@ def platforms(image):
     if not targets:
         raise ValueError(f"No Linux images in {image}")
     return targets
-
 
 def archive(target):
     """Resolve PLATFORM=FILE and reject an unreadable file or another platform."""
@@ -44,7 +40,6 @@ def archive(target):
         raise ValueError(f"{path} is {found}, expected {platform}")
     return platform, path
 
-
 def scan(name, platform, source, ref=(), mounts=()):
     print(f"Scanning {name} ({platform})", flush=True)
     result = subprocess.run([
@@ -54,7 +49,6 @@ def scan(name, platform, source, ref=(), mounts=()):
         "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--exit-code", "1", *ref,
     ])
     return result.returncode != 0
-
 
 def check(images):
     archives = [archive(image) for image in images if "=" in image]
@@ -91,7 +85,6 @@ def check(images):
     for platform, ref in targets:
         failed |= scan(ref, platform, ["--image-src", "remote", "--platform", platform], ref=[ref])
     return int(failed)
-
 
 if __name__ == "__main__":
     sys.exit(check(sys.argv[1:] or ["ghcr.io/reddb-io/reddb:latest", "ghcr.io/reddb-io/reddb-client:latest"]))

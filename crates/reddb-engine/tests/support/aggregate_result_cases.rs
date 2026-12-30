@@ -1,4 +1,3 @@
-//! Native result assembly with canonical group bindings and a test-only effect policy.
 use super::*;
 use reddb_engine::query::{
     planning::aggregation::prepare_aggregate_runtime_plan,
@@ -41,7 +40,6 @@ impl AggregateResultHost for ResultHost {
     }
     fn having_matches(&self, filter: &Filter, record: &UnifiedRecord) -> bool {
         self.events.borrow_mut().push("having");
-        // The fixture only admits pure, typed post-aggregate predicates.
         let mut query = super::super::record_filters::table_query("SELECT * FROM orders");
         query.filter = Some(filter.clone());
         super::super::record_filters::matches_where(record, &query, None).expect("fixture HAVING")
@@ -211,9 +209,6 @@ pub(super) fn having_failure_rejects_the_complete_result_and_allows_retry() {
             having_failure_at: Some(failure_at),
             ..Default::default()
         };
-        // The native AST admits HAVING on an empty ungrouped result. The SQL
-        // parser currently only accepts HAVING after GROUP BY, so install that
-        // admitted predicate without relying on unsupported SQL grammar.
         let mut query = query(grouped);
         if inputs.is_empty() {
             let having = query.having_expr.take();
@@ -263,7 +258,6 @@ pub(super) fn empty_input_semantics() {
         result.columns.is_empty(),
         "preserve native empty grouped schema behavior"
     );
-    // Supply an admitted legacy HAVING for the no-GROUP-BY empty-row path.
     let mut query = query("SELECT COUNT(*) AS n FROM orders");
     query.having_expr = Some(Expr::binop(
         reddb_rql::ast::BinOp::Gt,
@@ -284,7 +278,6 @@ pub(super) fn empty_input_semantics() {
 
 pub(super) fn wide_pagination() {
     let inputs: &[(&str, &[i64])] = &[("red", &[10, 20]), ("blue", &[5, 10])];
-    // The native AST/binder stores u64 bounds; the SQL literal grammar still uses i64.
     let mut widest = query("SELECT tenant, SUM(quantity) AS amount FROM orders GROUP BY tenant ORDER BY SUM(quantity) DESC");
     widest.limit = Some(u64::MAX);
     assert_eq!(

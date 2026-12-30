@@ -1,6 +1,3 @@
-//! Statements on an almost full disk (B-1151). `store::disk_room` says how much
-//! room there is. Here a statement is refused, or a save makes the room.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,16 +10,11 @@ use crate::api::RedDBResult;
 use crate::storage::unified::store::disk_room::{NoRoom, RoomUse, WORTH_A_SAVE};
 use crate::storage::UnifiedStore;
 
-/// A save that made too little room is not repeated by each statement.
 const BETWEEN_SAVES: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct RoomOnDisk {
-    /// When the last save for room ended, and how long it left the log. Held
-    /// during a save.
     last_save: Mutex<Option<(Instant, u64)>>,
-    /// The last save for room failed, for example because it has to copy a
-    /// table that doesn't fit.
     save_failed: AtomicBool,
 }
 
@@ -50,12 +42,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// For changes that come from another server. A copy without room doesn't
-    /// take them, so they are not confirmed and are sent again. The caller holds
-    /// no lock, because this can save.
-    ///
-    /// The owner refuses new rows at the upper limit. A copy takes all changes
-    /// until the lower one, because a `DELETE` can be among them.
     pub(crate) fn check_room_for_copy(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.check_disk_room(RoomUse::Takes).is_err()
@@ -66,13 +52,11 @@ impl RedDBRuntime {
         self.check_room_on_disk(WriteKind::Delete)
     }
 
-    /// Whether [`Self::check_room_for_copy`] has something to do.
     pub(super) fn lacks_room_for_copy(&self) -> bool {
         let store = self.inner.db.snapshot().store();
         store.check_disk_room(RoomUse::Takes).is_err()
     }
 
-    /// Why a statement that needs room would be refused now.
     pub(super) fn no_room_on_disk(&self) -> Option<NoRoom> {
         let store = self.inner.db.snapshot().store();
         let no_room = store.check_disk_room(RoomUse::Takes).err()?;
@@ -85,8 +69,6 @@ impl RedDBRuntime {
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready || !store.is_paged() {
             return;
         }
-        // The save would wait for what this thread holds. The next statement
-        // finds the room.
         let holds_locks = store.vault_publication_lock.is_owned_by_current_thread()
             || UnifiedStore::deferred_store_wal_capture_active()
             || self.current_xid().is_some();
@@ -105,7 +87,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Others that need room wait here for the one save.
     fn save_for_room_once(&self, room_use: RoomUse) {
         let mut last = self.inner.room_on_disk.last_save.lock();
         let store = self.inner.db.snapshot().store();
@@ -140,8 +121,6 @@ mod tests {
 
     const MB: u64 = 1 << 20;
 
-    /// A long text that takes about 700 KB in the log, also after it was
-    /// compressed.
     fn long_text() -> String {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut text = String::with_capacity(900_000);
@@ -164,9 +143,7 @@ mod tests {
     }
 
     fn rows(runtime: &RedDBRuntime) -> Vec<i64> {
-        let answer = runtime
-            .execute_query("SELECT id FROM t ORDER BY id")
-            .expect("rows");
+        let answer = runtime.exec("SELECT id FROM t ORDER BY id");
         let records = answer.result.records.iter();
         records
             .map(|row| match row.get("id") {
@@ -191,11 +168,7 @@ mod tests {
         let path = folder.path().join("full.rdb");
         let runtime = open(&path);
         let store = runtime.db().store();
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         run("CREATE TABLE t (id INTEGER, n INTEGER)");
         run("CREATE TABLE gone (id INTEGER)");
         run("INSERT INTO t (id, n) VALUES (1, 0), (2, 0), (3, 0)");
@@ -215,12 +188,8 @@ mod tests {
         assert_eq!(status.health.state, HealthState::Degraded);
         assert!(status.health.allows_serving_traffic() && !status.is_ready());
         assert!(status.readiness.query && !status.readiness.write);
-
-        // A little more room is not enough to go on.
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES + MB));
         refused(&runtime, "INSERT INTO t (id, n) VALUES (4, 0)");
-
-        // What makes room still works.
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 8 * 5 - 1));
         run("DELETE FROM t WHERE id = 1");
         run("DROP TABLE gone");
@@ -228,8 +197,6 @@ mod tests {
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
         refused(&runtime, "DELETE FROM t WHERE id = 2");
         assert_eq!(rows(&runtime), [2, 3]);
-
-        // No restart, and nothing of the refused statements is there.
         store.set_free_disk_for_test(Some(1024 * MB));
         assert!(runtime.probe_status().is_ready());
         run("INSERT INTO t (id, n) VALUES (4, 0)");
@@ -240,8 +207,6 @@ mod tests {
         assert_eq!(rows(&open(&path)), [2, 3, 4]);
     }
 
-    /// The owner refuses new rows first. So what a copy gets between the two
-    /// limits can be a `DELETE`, and it must not wait for room.
     #[test]
     fn a_copy_takes_changes_until_the_lower_limit() {
         let folder = tempfile::tempdir().expect("folder");
@@ -258,17 +223,12 @@ mod tests {
         runtime.check_room_for_copy().expect("room");
     }
 
-    /// Between the two limits, what takes data away or shuts somebody out.
     #[test]
     fn removing_and_shutting_out_work_longer_than_adding() {
         let folder = tempfile::tempdir().expect("folder");
         let runtime = open(&folder.path().join("less.rdb"));
         let store = runtime.db().store();
-        let run = |sql: &str| {
-            runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
-        };
+        let run = |sql: &str| runtime.exec(sql);
         for sql in [
             "CREATE TABLE t (id INTEGER, owner TEXT)",
             "INSERT INTO t (id, owner) VALUES (1, 'a')",
@@ -328,12 +288,8 @@ mod tests {
         let path = folder.path().join("save.rdb");
         let runtime = open(&path);
         let store = runtime.db().store();
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (1), (2)")
-            .expect("rows");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
+        runtime.exec("INSERT INTO t (id) VALUES (1), (2)");
         store.set_free_disk_for_test(Some(1));
         for _ in 0..3 {
             let error = runtime.checkpoint().expect_err("no room").to_string();
@@ -343,14 +299,11 @@ mod tests {
         assert_eq!(rows(&runtime), [1, 2]);
         store.set_free_disk_for_test(None);
         runtime.checkpoint().expect("checkpoint");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (3)")
-            .expect("row");
+        runtime.exec("INSERT INTO t (id) VALUES (3)");
         drop((store, runtime));
         assert_eq!(rows(&open(&path)), [1, 2, 3]);
     }
 
-    /// The statement is allowed, but its rows are more than the disk takes.
     #[test]
     fn a_large_transaction_is_taken_back_when_it_does_not_fit() {
         let folder = tempfile::tempdir().expect("folder");
@@ -365,7 +318,6 @@ mod tests {
         for id in 2..42 {
             run(&format!("INSERT INTO t (id, v) VALUES ({id}, '{text}')")).expect("row");
         }
-        // 27 MB of rows need 80, beside the half of the reserve.
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES + 32 * MB));
         let error = run("COMMIT").expect_err("no room").to_string();
         assert!(error.contains("the disk is almost full"), "{error}");
@@ -377,7 +329,6 @@ mod tests {
         assert_eq!(rows(&open(&path)), [1, 2]);
     }
 
-    /// The file doesn't get smaller, but the next rows use its free pages.
     #[test]
     fn deleted_rows_are_room_for_new_ones() {
         let folder = tempfile::tempdir().expect("folder");
@@ -400,26 +351,22 @@ mod tests {
         run("DROP TABLE old");
         runtime.checkpoint().expect("saved");
         run("INSERT INTO t (id, v) VALUES (1, 'a')");
-        // The log needs some room all the same.
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2));
         refused(&runtime, "INSERT INTO t (id, v) VALUES (2, 'a')");
         run("DELETE FROM t WHERE id = 1");
     }
 
-    /// Each of them would fit alone.
     #[test]
     fn many_large_writes_do_not_take_the_same_room() {
         let folder = tempfile::tempdir().expect("folder");
         let runtime = open(&folder.path().join("many.rdb"));
         let store = runtime.db().store();
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES + 32 * MB));
-        // 64 MB beside the half of the reserve, and each needs 30.
         let take = || store.take_disk_room_for_rows(10 * MB);
         let first = take().expect("room").expect("a paged store");
         let second = take().expect("room").expect("a paged store");
         assert!(take().is_err());
         assert!(store.take_disk_room_for_rows(MB / 16).is_ok(), "small");
-        // A new statement leaves them their room.
         assert!(store.check_disk_room(RoomUse::Takes).is_err());
         assert!(store.check_disk_room(RoomUse::Frees).is_ok());
         drop(first);
@@ -428,9 +375,6 @@ mod tests {
         assert!(store.check_disk_room(RoomUse::Takes).is_ok());
     }
 
-    /// After many changed rows a save writes the whole table again. Without
-    /// room for that it doesn't begin, because one that fails in the middle ends
-    /// all writes until a restart.
     #[test]
     fn a_save_copies_no_table_that_does_not_fit() {
         const ROWS: i64 = 40_000;
@@ -460,8 +404,6 @@ mod tests {
             ));
         }
         runtime.checkpoint().expect("saved");
-        // Enough for the `DELETE` and its log, not for the 23,000 rows that are
-        // left.
         store.set_disk_reserve(4 * MB);
         store.set_free_disk_for_test(Some(3 * MB));
         let left = ROWS - 17_000;
@@ -472,8 +414,6 @@ mod tests {
         assert!(error.contains("as a whole: t. "), "{error}");
         assert_eq!(store.write_failure(), None, "no restart is needed");
         assert_eq!(rows(&runtime).len() as i64, left);
-
-        // A save in the background writes the other tables.
         run("DELETE FROM other WHERE id = 1");
         let put_off = runtime.checkpoint_deferring_read_collections();
         assert_eq!(put_off.expect("saved"), Some(vec!["t".to_string()]));
@@ -488,8 +428,6 @@ mod tests {
         assert_eq!(rows(&open(&path)).len() as i64, left + 1);
     }
 
-    /// A save doesn't make this log shorter. So the error says that it holds the
-    /// room, and the log of the server says for whom.
     #[test]
     fn a_primary_says_what_the_log_for_its_replicas_holds() {
         let folder = tempfile::tempdir().expect("folder");
@@ -500,17 +438,12 @@ mod tests {
         let runtime = RedDBRuntime::with_options(options).expect("runtime");
         let store = runtime.db().store();
         let primary = runtime.primary_replication().expect("a primary");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         primary.register_replica("late".into());
         for id in 0..20 {
-            runtime
-                .execute_query(&format!("INSERT INTO t (id) VALUES ({id})"))
-                .expect("row");
+            runtime.exec(&format!("INSERT INTO t (id) VALUES ({id})"));
         }
         primary.complete_logical_spool().expect("written");
-        // Half of the reserve of a primary, which is 32 MB larger.
         store.set_free_disk_for_test(Some((DISK_RESERVE_BYTES + 32 * MB) / 2 - 1));
         let delete = || {
             let answer = runtime.execute_query("DELETE FROM t WHERE id = 1");
@@ -533,18 +466,14 @@ mod tests {
         assert!(!error.contains("late"), "{error}");
         let held = primary.what_the_log_holds(1).expect("the log");
         assert_eq!(held.replica.as_deref(), Some("late"));
-        // Everybody can read the health.
         let health = format!("{:?}", runtime.probe_status().health);
         assert!(health.contains("the disk is almost full"), "{health}");
         assert!(!health.contains("late"), "{health}");
-
-        // More is missing than that log holds.
         store.set_free_disk_for_test(Some(8 * MB));
         let error = delete();
         assert!(!error.contains("The log for the replicas"), "{error}");
     }
 
-    /// `DELETE` stops at its limit only when a save can't help.
     #[test]
     fn a_delete_gets_the_room_of_the_log() {
         let folder = tempfile::tempdir().expect("folder");
@@ -565,7 +494,6 @@ mod tests {
                 ));
             }
         };
-        // Free pages for the next save.
         fill("old");
         runtime.checkpoint().expect("saved");
         run("DROP TABLE old");
@@ -577,13 +505,8 @@ mod tests {
         fill("t");
         let before = store.wal_bytes();
         store.set_free_disk_for_test(Some(DISK_RESERVE_BYTES / 2 - 1));
-        // The free space of the test stays as it is, so the answer does too.
         refused(&runtime, "DELETE FROM t WHERE id = 1");
         is_saved(before);
-
-        // Not only at the limit, where a `DELETE` of many rows has no room any
-        // more. The log is long again, so it doesn't matter that the last save
-        // was just now.
         store.set_free_disk_for_test(None);
         run("CREATE TABLE more (id INTEGER, v TEXT)");
         fill("more");
@@ -593,8 +516,6 @@ mod tests {
         is_saved(before);
     }
 
-    /// The log would need the room that is left. A save gives it back, also
-    /// when the only client is in a transaction.
     #[test]
     fn a_long_log_is_saved_before_the_room_is_gone() {
         let folder = tempfile::tempdir().expect("folder");

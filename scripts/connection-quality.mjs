@@ -1,41 +1,7 @@
 #!/usr/bin/env node
-// RedDB connection-quality harness.
-//
-// Measures the *transport edge* quality of a running RedDB server, not the
-// query engine: request latency distribution, sequential and concurrent
-// throughput, the HTTP connection-limiter / 503 behaviour under load, and the
-// before/after of the async-connection-model migration (ADR 0036, PRD #930).
-//
-// Three transports are measured side by side so the migration's before/after
-// is one table:
-//   * HTTP over raw TCP (node:net) — driver-independent. Compares "one TCP
-//     connection per request" (the v0 `Connection: close` cost) against
-//     "reuse one connection for a burst" (free once the edge is async).
-//   * RedWire-over-TCP — the native binary protocol, via the local js-client
-//     (`--wire host:port`), the throughput ceiling for native drivers.
-//   * RedWire-over-WSS — the *browser* transport (#935/#937, ADR 0036): the
-//     exact RedWire frame protocol tunneled over a binary WebSocket
-//     (`--ws wss://host:port/redwire`). Same multiplexed binary protocol as
-//     native drivers, measured the same way.
-//
-// Usage:
-//   node scripts/connection-quality.mjs --http 127.0.0.1:5000 \
-//        [--wire 127.0.0.1:5050] [--ws wss://127.0.0.1:55555/redwire] \
-//        [--token <bearer>] [--requests 2000] [--concurrency 64] [--sql "SELECT 1"]
-//
-// WSS notes: the browser endpoint is WSS-only and Origin-gated (ADR 0036), so
-// `--ws` needs a `wss://` URL on a TLS edge whose `web.websocket_allowed_origins`
-// admits this client. For a self-signed loopback cert, run the harness under
-// `NODE_TLS_REJECT_UNAUTHORIZED=0` (or pass `--ws-insecure`, which sets it).
-//
-// Exit code is 0 on a completed run regardless of the measured numbers. An
-// unreachable `--wire`/`--ws` is *skipped* (with a note), not fatal — only an
-// unreachable `--http` is fatal, since it is the always-present baseline.
 
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
-
-// ---- args -------------------------------------------------------------------
 
 export function parseArgs(argv) {
   const out = {
@@ -78,16 +44,11 @@ function hostPort(s) {
   return { host: s.slice(0, i) || '127.0.0.1', port: parseInt(s.slice(i + 1), 10) }
 }
 
-// Normalize a `--ws` value into a `wss://host:port/redwire` URL. Accepts a
-// bare `host:port` (defaults the scheme and the `/redwire` route the server
-// mounts), or a full `wss://…`/`ws://…` URL passed through verbatim.
 export function normalizeWssUrl(s) {
   if (/^wss?:\/\//i.test(s)) return s
   const { host, port } = hostPort(s)
   return `wss://${host}:${port}/redwire`
 }
-
-// ---- stats ------------------------------------------------------------------
 
 function percentile(sortedMs, p) {
   if (sortedMs.length === 0) return NaN
@@ -123,11 +84,6 @@ function fmt(row) {
   )
 }
 
-// ---- raw HTTP ---------------------------------------------------------------
-
-// Build a single HTTP/1.1 POST /query request. `connClose` forces the client to
-// advertise `Connection: close`; otherwise we leave HTTP/1.1's persistent
-// default so the server's keep-alive decision governs.
 let REQUEST_FIELD = 'sql'
 function buildRequest({ host, port, token, sql, connClose }) {
   const body = JSON.stringify({ [REQUEST_FIELD]: sql })
@@ -142,9 +98,6 @@ function buildRequest({ host, port, token, sql, connClose }) {
   return Buffer.from(headers.join('\r\n') + '\r\n\r\n' + body)
 }
 
-// Read one HTTP response from a socket buffer state. Returns {status, keepAlive,
-// bytesConsumed} once a full response (headers + Content-Length body) is
-// present in `buf`, else null.
 function tryParseResponse(buf) {
   const headerEnd = buf.indexOf('\r\n\r\n')
   if (headerEnd === -1) return null
@@ -159,8 +112,6 @@ function tryParseResponse(buf) {
   return { status, keepAlive, bytesConsumed: total }
 }
 
-// One request on its own fresh TCP connection (the v0 Connection: close cost
-// model). Resolves with {ms, status}.
 function oneRequestOwnConnection({ host, port, token, sql }) {
   return new Promise((resolve, reject) => {
     const start = process.hrtime.bigint()
@@ -190,10 +141,6 @@ function oneRequestOwnConnection({ host, port, token, sql }) {
   })
 }
 
-// `count` requests reusing a single TCP connection (keep-alive burst). If the
-// server closes after a response (no keep-alive), this falls back to reopening
-// the connection — so it still completes, but reveals whether keep-alive is on
-// via the returned `serverKeepAlive` flag.
 function burstSingleConnection({ host, port, token, sql, count }) {
   return new Promise((resolve, reject) => {
     const samples = []
@@ -219,8 +166,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
       sock.write(buildRequest({ host, port, token, sql, connClose: false }))
     }
 
-    // Reopen at most once per pending request — a runaway reopen loop (e.g. a
-    // refused port) would otherwise spin; bail with the underlying error.
     const reopen = (err) => {
       if (finished) return
       if (done >= count) return finish()
@@ -233,9 +178,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
       buf = Buffer.alloc(0)
       const thisSock = net.connect({ host, port })
       sock = thisSock
-      // Events can still fire on a *previous* socket after we've moved on
-      // (a `Connection: close` server often sends RST right after the body);
-      // ignore anything not from the current socket.
       const isCurrent = () => sock === thisSock
       thisSock.setNoDelay(true)
       thisSock.on('connect', () => {
@@ -260,8 +202,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
         }
       })
       thisSock.on('error', (e) => {
-        // A reset/EPIPE on the current socket after a `Connection: close`
-        // reply is the expected close, not a failure: reopen and keep going.
         if (isCurrent()) reopen(e)
       })
       thisSock.on('close', () => {
@@ -275,9 +215,6 @@ function burstSingleConnection({ host, port, token, sql, count }) {
   })
 }
 
-// Concurrency / 503 probe: fire `concurrency` simultaneous fresh-connection
-// requests, repeated `rounds` times. Reports the 200/503/other split — the
-// HttpConnectionLimiter behaviour under load.
 async function concurrencyProbe({ host, port, token, sql, concurrency, rounds }) {
   let ok = 0
   let busy = 0
@@ -300,14 +237,6 @@ async function concurrencyProbe({ host, port, token, sql, concurrency, rounds })
   return { ok, busy, other, errors, lat }
 }
 
-// ---- RedWire (TCP and WSS share the codec, differ only in byte transport) ---
-
-// Sequential request loop over any object exposing the RedWire client surface
-// (`.call('query', { sql })`). Used for both RedWire-over-TCP and
-// RedWire-over-WSS so the two transports are measured by identical code — the
-// only difference is which byte stream carries the frames (ADR 0036: the frame
-// protocol is decoupled from the transport). Exported for unit testing against
-// a mock client.
 export async function measureRedwireSeq(client, sql, requests) {
   const samples = []
   const t0 = process.hrtime.bigint()
@@ -320,11 +249,6 @@ export async function measureRedwireSeq(client, sql, requests) {
   return { samples, wall }
 }
 
-// Concurrency probe for a multiplexed RedWire connection: fire `concurrency`
-// in-flight queries on the *same* connection (stream multiplexing), repeated
-// `rounds` times. Unlike the HTTP probe this opens no extra connections — it
-// measures the multiplexed-stream concurrency that the browser path gets for
-// free over one WSS socket. Exported for unit testing against a mock client.
 export async function measureRedwireConcurrency(client, sql, concurrency, rounds) {
   const lat = []
   let ok = 0
@@ -345,10 +269,6 @@ export async function measureRedwireConcurrency(client, sql, concurrency, rounds
   return { ok, errors, lat }
 }
 
-// Open a RedWire-over-WSS client via the js-client browser transport. Uses the
-// runtime's global `WebSocket` (Node 22+ ships one); the server enforces
-// WSS-only + Origin allowlist on its side. Returns the connected client, or
-// throws — callers treat a throw as "skip this transport".
 async function connectWss({ url, token, insecure }) {
   if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
   if (typeof globalThis.WebSocket !== 'function') {
@@ -358,8 +278,6 @@ async function connectWss({ url, token, insecure }) {
   const auth = token ? { kind: 'bearer', token } : { kind: 'anonymous' }
   return await connectRedwireWs({ url, auth })
 }
-
-// ---- runner -----------------------------------------------------------------
 
 async function run() {
   const args = parseArgs(process.argv)
@@ -372,7 +290,6 @@ async function run() {
       `requests=${args.requests} concurrency=${args.concurrency} sql=${JSON.stringify(args.sql)}\n`,
   )
 
-  // Warm-up + reachability.
   try {
     const probe = await oneRequestOwnConnection({ ...http, token: args.token, sql: args.sql })
     console.log(`reachable: HTTP ${args.http} → status ${probe.status} (${probe.ms.toFixed(2)} ms first byte→full)\n`)
@@ -383,7 +300,6 @@ async function run() {
 
   const rows = []
 
-  // 1) Sequential latency, one connection per request (Connection: close cost).
   {
     const samples = []
     const t0 = process.hrtime.bigint()
@@ -395,7 +311,6 @@ async function run() {
     rows.push(summarize('HTTP seq · new conn/req', samples, wall, { note: 'Connection: close baseline' }))
   }
 
-  // 2) Sequential latency, reusing one connection (keep-alive burst).
   {
     const t0 = process.hrtime.bigint()
     const { samples, serverKeepAlive, reopens } = await burstSingleConnection({
@@ -414,7 +329,6 @@ async function run() {
     )
   }
 
-  // 3) RedWire-over-TCP, if requested and the driver is reachable.
   if (args.wire) {
     try {
       const { connect } = await import('../drivers/js-client/src/index.js')
@@ -436,9 +350,6 @@ async function run() {
     }
   }
 
-  // 4) RedWire-over-WSS — the browser transport (#935/#937, ADR 0036). Same
-  //    codec as TCP, only the byte stream differs, so it is measured by the
-  //    same `measureRedwireSeq` loop and prints on the same table.
   let wsClient = null
   if (wsUrl) {
     try {
@@ -455,12 +366,10 @@ async function run() {
     }
   }
 
-  // Print latency/throughput table.
   console.log('## latency & throughput')
   for (const row of rows) console.log(fmt(row))
   console.log()
 
-  // 5) Concurrency / 503 probe (HTTP connection limiter).
   const rounds = 5
   const probe = await concurrencyProbe({
     ...http,
@@ -482,10 +391,6 @@ async function run() {
       : 'no shedding at this concurrency — raise --concurrency to find the cap'}`,
   )
 
-  // 6) RedWire-over-WSS concurrency — in-flight multiplexed streams on ONE
-  //    socket. The browser path needs no extra connections to fan out, so
-  //    there is no per-connection cap to engage; this records the multiplexed
-  //    concurrency latency for the after-migration record.
   if (wsClient) {
     try {
       const c = await measureRedwireConcurrency(wsClient, args.sql, args.concurrency, rounds)
@@ -503,8 +408,6 @@ async function run() {
   }
 }
 
-// Only auto-run when invoked as a script; importing the module (for tests)
-// must not kick off a measurement run.
 const invokedDirectly =
   process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]
 if (invokedDirectly) {

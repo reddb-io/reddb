@@ -1,6 +1,3 @@
-//! Native identities and queue ownership survive reopen and offline restore.
-//! ADR 0020 retains unexpired locks and reclaims expired deliveries lazily.
-
 use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::path::Path;

@@ -130,16 +130,12 @@ async fn binary_response_blocked_send_and_failed_framing_release_owned_reservati
 #[tokio::test]
 async fn blocked_output_stream_retains_result_admission_until_cancelled() {
     let runtime = runtime();
-    runtime
-        .execute_query("CREATE TABLE stream_owners (payload TEXT)")
-        .unwrap();
+    runtime.exec("CREATE TABLE stream_owners (payload TEXT)");
     for _ in 0..16 {
-        runtime
-            .execute_query_with_params(
-                "INSERT INTO stream_owners (payload) VALUES ($1)",
-                &[reddb_types::Value::text("x".repeat(8192))],
-            )
-            .unwrap();
+        runtime.exec_params(
+            "INSERT INTO stream_owners (payload) VALUES ($1)",
+            &[reddb_types::Value::text("x".repeat(8192))],
+        );
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let sender = FrameTx::new(tx, Arc::clone(&runtime));
@@ -184,8 +180,6 @@ async fn blocked_output_stream_retains_result_admission_until_cancelled() {
             charged(&runtime) >= 16 * 8192,
             "the blocked producer must retain admission for all materialized rows, not just its encoded chunk"
         );
-        // A disconnected session cancels its worker future. The retained
-        // result and not-yet-queued response must both return their budget.
     }
     assert_eq!(charged(&runtime), 0);
     assert!(rx.recv().await.is_none());
@@ -199,17 +193,13 @@ async fn oversized_stream_row_reports_error_instead_of_empty_success() {
         )
         .unwrap(),
     );
-    runtime
-        .execute_query("CREATE TABLE stream_oversize (payload TEXT)")
-        .unwrap();
-    runtime
-        .execute_query_with_params(
-            "INSERT INTO stream_oversize (payload) VALUES ($1)",
-            &[reddb_types::Value::text(
-                "x".repeat(reddb_wire::redwire::MAX_FRAME_SIZE as usize),
-            )],
-        )
-        .unwrap();
+    runtime.exec("CREATE TABLE stream_oversize (payload TEXT)");
+    runtime.exec_params(
+        "INSERT INTO stream_oversize (payload) VALUES ($1)",
+        &[reddb_types::Value::text(
+            "x".repeat(reddb_wire::redwire::MAX_FRAME_SIZE as usize),
+        )],
+    );
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
     run_output_stream(
@@ -267,7 +257,6 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
             charged(&runtime),
             original_charge + 8192 + FRAME_HEADER_SIZE as u64
         );
-        // Dropping this blocked producer must preserve the first queue owner.
     }
     assert_eq!(charged(&runtime), original_charge);
     drop(rx.recv().await.unwrap());
@@ -283,8 +272,6 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
 #[tokio::test]
 async fn socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close() {
     let runtime = runtime();
-    // A one-byte duplex requires over 131,000 reader/writer handoffs. Measure
-    // the original five-second budget only on the controlled host.
     let budget = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
         Duration::from_secs(5)
     } else {

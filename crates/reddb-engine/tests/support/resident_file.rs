@@ -1,4 +1,3 @@
-//! Owned native-artifact publication, also executed in browser WASM.
 use crate::pager::{MemoryFile, Operation};
 use reddb_engine::storage::{
     entity::{EntityId, UnifiedEntity},
@@ -237,8 +236,6 @@ fn publication_failure_boundaries() {
         assert_eq!(values(&durable), [Value::Integer(1), Value::Integer(2)]);
         let image = file.bytes.into_inner();
         if fail_at == 1 {
-            // Half of the frame reached the file. Recovery drops that commit,
-            // reports it, and the next commit takes its place.
             assert_ne!(image, baseline);
             let mut torn = open(MemoryFile::from_bytes(image));
             assert_eq!(values(&torn), [Value::Integer(1), Value::Integer(2)]);
@@ -339,8 +336,6 @@ fn owned_restart_fixture() {
         file.operations.borrow().as_slice(),
         [Operation::Write(..), Operation::Sync]
     ));
-    // The failed sync left the durable checkpoint intact. The complete
-    // in-memory frame below models OPFS throwing after the flush succeeded.
     let mut durable = MemoryFile::from_bytes(file.durable.into_inner());
     crate::resident_file_restart::run(crate::pager::BorrowedMemoryFile(&mut durable), 3)
         .expect("pre-flush crash retains every original collection");

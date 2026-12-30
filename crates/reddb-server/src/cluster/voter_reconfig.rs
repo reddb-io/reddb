@@ -1,15 +1,3 @@
-//! Safe control-plane voter reconfiguration state machine and regional
-//! voting-vs-data survival evaluator (ADR 0052, ADR 0089 Step 5).
-//!
-//! Pure deterministic state machine (no I/O, clock, or network) enforcing:
-//! - Single-server voter changes (`+/- 1`) gated by learner catch-up and commit
-//!   serialization;
-//! - Two-phase Raft Joint Consensus (`C_old -> C_old,new -> C_new`) for atomic
-//!   replacements without split-brain;
-//! - Witness exclusion from leader election and `FullDurable` data capacity;
-//! - Post-loss two-condition regional survival evaluation (voting quorum AND
-//!   `>= 2` surviving `FullDurable` non-witness data regions).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -21,24 +9,14 @@ use crate::replication::election::{
     MemberKind as ElectionMemberKind, VotingState as ElectionVotingState,
 };
 
-/// Minimum surviving regions holding active `FullDurable` non-witness data
-/// copies required to continue strict cross-region writes (ADR 0089).
 pub const MIN_STRICT_DATA_REGIONS: usize = 2;
 
-/// Minimum distinct regions required to survive any single-region outage while
-/// retaining both Supervisor voting quorum and strict data capacity (ADR 0089).
 pub const MIN_SINGLE_REGION_SURVIVAL_REGIONS: usize = 3;
 
 const _: () = assert!(MIN_STRICT_DATA_REGIONS == 2);
 const _: () = assert!(MIN_SINGLE_REGION_SURVIVAL_REGIONS == 3);
 const _: () = assert!(MIN_SINGLE_REGION_SURVIVAL_REGIONS > MIN_STRICT_DATA_REGIONS);
 
-// --- Voter membership & active configuration ---
-
-/// One member in a Supervisor control-plane voter configuration.
-///
-/// - `is_witness == true`: Supervisor voting ONLY (never leader or data).
-/// - `catching_up == true`: non-voting learner catching up before promotion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoterMember {
     pub node_id: String,
@@ -64,7 +42,6 @@ impl VoterMember {
         Self::make(node_id.into(), region.into(), is_witness, true)
     }
 
-    /// Build from a [`FailureDomainMap`], failing closed if `region` is absent.
     pub fn from_failure_domains(
         node_id: impl Into<String>,
         domains: &FailureDomainMap,
@@ -89,7 +66,6 @@ impl VoterMember {
         !self.catching_up
     }
 
-    /// Witnesses and `catching_up` learners can NEVER become leaders.
     pub fn is_electable_leader(&self) -> bool {
         !self.is_witness && !self.catching_up
     }
@@ -113,7 +89,6 @@ impl VoterMember {
     }
 }
 
-/// Active control-plane voter configuration (`Single` or Raft `Joint` `C_{old,new}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoterConfig {
     Single(BTreeMap<String, VoterMember>),
@@ -140,14 +115,10 @@ impl VoterConfig {
         Ok(config)
     }
 
-    /// Strict majority `> voters / 2` (excluding `catching_up` learners); for
-    /// `Joint`, requires **BOTH** strict majority of `old_voters` AND `new_voters`.
     pub fn has_voting_quorum(&self, acked_node_ids: &BTreeSet<String>) -> bool {
         self.all_sets(|voters| voter_set_has_majority(voters, acked_node_ids))
     }
 
-    /// Prove every pair of voting quorums intersects (and during `Joint`, every
-    /// joint quorum intersects both `old` and `new` quorums).
     pub fn verify_quorum_intersection(&self) -> Result<(), VoterReconfigError> {
         match self {
             Self::Single(voters) => {
@@ -166,7 +137,6 @@ impl VoterConfig {
         Ok(())
     }
 
-    /// Witnesses and `catching_up` learners can NEVER become proposal leaders.
     pub fn is_electable_leader(&self, node_id: &str) -> bool {
         !self.is_witness(node_id) && self.any_member(node_id, VoterMember::is_electable_leader)
     }
@@ -236,8 +206,6 @@ impl VoterConfig {
         }
     }
 }
-
-// --- Reconfiguration state machine ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoterReconfigPhase {
@@ -394,7 +362,6 @@ pub struct ReconfigCommitOutcome {
     pub leader_step_down: Option<String>,
 }
 
-/// Pure Raft-style control-plane voter reconfiguration state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoterReconfigMachine {
     active_config: VoterConfig,
@@ -744,8 +711,6 @@ impl VoterReconfigMachine {
     }
 }
 
-// --- Regional post-loss voting vs. data capacity evaluator (ADR 0089) ---
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataReplicaDurability {
     FullDurable,
@@ -835,9 +800,6 @@ pub struct RegionalSurvivalAssessment {
     pub strict_writes_verdict: StrictWritesVerdict,
 }
 
-/// Evaluate ADR 0089's two-condition post-loss survival rule: strict writes
-/// resume ONLY when BOTH `voting_quorum_available` AND
-/// `strict_data_regions_available >= 2` (`FullDurable`, active, non-witness).
 pub fn evaluate_regional_survival(
     voter_config: &VoterConfig,
     data_members_by_region: &BTreeMap<String, Vec<RegionalDataMember>>,
@@ -885,8 +847,6 @@ pub fn evaluate_regional_survival(
         strict_writes_verdict,
     }
 }
-
-// --- Internal pure helpers ---
 
 fn phase_for_config(cfg: &VoterConfig, committed: bool) -> VoterReconfigPhase {
     match (cfg, committed) {
@@ -1446,8 +1406,6 @@ mod tests {
             VoterConfig::single_from_members(std::iter::empty()),
             Err(VoterReconfigError::ZeroVoters)
         );
-
-        // Mislabelled FullDurable witness is still excluded from data capacity.
         let data = group_regional_data_members(&[
             RegionalDataMember::full_durable("us-1", "us-east"),
             RegionalDataMember::full_durable("eu-1", "eu-west"),
@@ -1490,7 +1448,6 @@ mod tests {
 
     #[test]
     fn voter_reconfig_two_region_plus_witness_halts_on_region_kill_while_three_region_resumes() {
-        // (a) 2-data-region + 1-witness keeps voting quorum YET halts on either data-region kill.
         let (two_voters, two_data) = two_data_plus_witness_fixture();
         for killed in ["us-east", "eu-west"] {
             let res = evaluate_regional_survival(&two_voters, &two_data, &id_set(&[killed]));
@@ -1501,8 +1458,6 @@ mod tests {
             w_killed.strict_writes_verdict,
             StrictWritesVerdict::ResumeStrict
         );
-
-        // (b) 3-data-region resumes after losing A, B, or C; halts if any 2 regions die.
         let three_voters = voters_from_specs(&[
             ("us-1", "region=us-east,zone=us-a", false),
             ("eu-1", "region=eu-west,zone=eu-a", false),
@@ -1563,8 +1518,6 @@ mod tests {
         assert_no_disjoint_quorums(&c_joint);
         assert!(!has_disjoint_cross_quorum_pair(&c_old, &c_joint));
         assert!(!has_disjoint_cross_quorum_pair(&c_joint, &c_new));
-
-        // Crash Path 1: leader crashes after C_old,new @ 2 before commit.
         let mut rec = VoterReconfigMachine::recover_from_durable_state(
             c_old.clone(),
             1,
@@ -1581,8 +1534,6 @@ mod tests {
         assert_eq!(cj.phase, VoterReconfigPhase::JointCommitted);
         rec.finalize_joint_to_new()
             .expect("invariant: append C_new");
-
-        // Crash Path 2: crash after C_new @ 3 before commit -> rollback to JointCommitted.
         let mut at_new = VoterReconfigMachine::recover_from_durable_state(
             c_joint.clone(),
             2,
@@ -1599,8 +1550,6 @@ mod tests {
         at_new
             .finalize_joint_to_new()
             .expect("invariant: re-finalize");
-
-        // Commit C_new @ 3 on `rec`: former leader `b` cleanly steps down.
         let done = rec
             .commit_config(3, &id_set(&["d", "e"]))
             .expect("invariant: commit C_new");
@@ -1612,9 +1561,6 @@ mod tests {
                 ..
             })
         ));
-
-        // Crash Path 3: uncommitted C_old,new @ 2 lost -> clean rollback to C_old @ 1;
-        // partial commit @ 3 before rollback still preserves monotonic next config_index.
         assert_eq!(
             leader.rollback_uncommitted().expect("invariant: rollback"),
             c_old

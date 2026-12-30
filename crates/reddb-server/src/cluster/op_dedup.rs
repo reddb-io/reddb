@@ -1,33 +1,20 @@
-//! Range-colocated operation-ID deduplication and monotonic bounded retention
-//! floor (ADR 0089 Step 4 Increment 1).
-//!
-//! Each range maintains a [`RangeOpDedupTable`] persisted atomically alongside
-//! user mutations so a lost client reply or owner failover can resolve retry
-//! outcomes deterministically without double-applying effects.
-
 use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// Maximum UTF-8 byte length of a client operation identifier.
 pub const MAX_OPERATION_ID_BYTES: usize = 128;
 
-/// Default minimum retention window before an op-ID entry may be evicted (24h).
 pub const DEFAULT_OP_DEDUP_MIN_RETENTION_MS: u64 = 86_400_000;
 
-/// Default soft cap on retained op-ID entries per range.
 pub const DEFAULT_OP_DEDUP_MAX_ENTRIES_PER_RANGE: usize = 100_000;
 
-/// Hard upper bound enforced when decoding untrusted snapshot bytes.
 pub const MAX_SNAPSHOT_ENTRIES_HARD_CAP: usize = 1_000_000;
 
 const RECORD_MAGIC: [u8; 4] = *b"RDOP";
 const SNAPSHOT_MAGIC: [u8; 4] = *b"RDSN";
 const CODEC_VERSION: u8 = 1;
 const BLAKE3_DIGEST_LEN: usize = 32;
-// Body fixed bytes: op_id_len(2) + created_at_ms(8) + fingerprint(32)
-//   + applied_lsn(8) + ownership_epoch(8) + affected_rows(8) + result_digest(32) = 98
 const RECORD_BODY_FIXED_LEN: usize = 2 + 8 + 32 + 8 + 8 + 8 + 32;
 const RECORD_BODY_MIN_LEN: usize = RECORD_BODY_FIXED_LEN + 1;
 const RECORD_MIN_LEN: usize = 4 + 1 + RECORD_BODY_MIN_LEN + BLAKE3_DIGEST_LEN;
@@ -43,7 +30,6 @@ const _: () = assert!(DEFAULT_OP_DEDUP_MAX_ENTRIES_PER_RANGE == 100_000);
 const _: () = assert!(RECORD_BODY_FIXED_LEN == 98);
 const _: () = assert!(SNAPSHOT_HEADER_LEN == 17);
 
-/// Client-assigned idempotency identity bound to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OperationId {
     pub client_op_id: String,
@@ -80,7 +66,6 @@ impl OperationId {
     }
 }
 
-/// Deterministic summary of an already-applied mutation returned to retries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpOutcomeSummary {
     pub applied_lsn: u64,
@@ -89,7 +74,6 @@ pub struct OpOutcomeSummary {
     pub result_digest_blake3: [u8; 32],
 }
 
-/// Persisted range-colocated deduplication entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpDedupRecord {
     pub operation_id: OperationId,
@@ -107,7 +91,6 @@ impl OpDedupRecord {
     }
 }
 
-/// Hybrid time + entry-count retention policy for per-range op-ID garbage collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpDedupRetentionPolicy {
     pub min_retention_ms: u64,
@@ -123,30 +106,23 @@ impl Default for OpDedupRetentionPolicy {
     }
 }
 
-/// Decision returned by [`RangeOpDedupTable::lookup`] before executing a mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpDedupLookup {
-    /// Operation was not seen and is within the active retention window; safe to execute.
     Miss,
-    /// Operation already committed at `<= known_committed_lsn`; return stored outcome.
     HitCompleted(OpOutcomeSummary),
-    /// Operation already applied locally at `lsn > known_committed_lsn`; caller must
-    /// await strict durability of `applied_lsn` before replying OK.
-    HitInFlight { applied_lsn: u64 },
-    /// Same operation ID was reused with a different mutation fingerprint; hard reject.
+    HitInFlight {
+        applied_lsn: u64,
+    },
     PayloadMismatch {
         expected_fingerprint: [u8; 32],
         received_fingerprint: [u8; 32],
     },
-    /// Operation missed the table and predates the monotonic eviction floor; fail
-    /// closed as uncertain rather than risking double execution.
     WindowExpired {
         op_created_at_ms: u64,
         dedup_floor_ts_ms: u64,
     },
 }
 
-/// Summary of one [`RangeOpDedupTable::collect_garbage`] sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpDedupGcOutcome {
     pub evicted_count: usize,
@@ -155,7 +131,6 @@ pub struct OpDedupGcOutcome {
     pub new_floor_ts_ms: u64,
 }
 
-/// Typed validation, conflict, and codec errors for range op-ID deduplication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpDedupError {
     EmptyOperationId,
@@ -255,8 +230,6 @@ impl fmt::Display for OpDedupError {
 
 impl std::error::Error for OpDedupError {}
 
-/// Computes a canonical domain-separated BLAKE3 request fingerprint for a
-/// range-scoped mutation payload.
 pub fn compute_request_fingerprint(collection: &str, range_id: u64, payload: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(REQUEST_FINGERPRINT_DOMAIN);
@@ -270,8 +243,6 @@ pub fn compute_request_fingerprint(collection: &str, range_id: u64, payload: &[u
     *hasher.finalize().as_bytes()
 }
 
-/// Range-colocated operation deduplication table with a strictly monotonic
-/// eviction floor timestamp.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RangeOpDedupTable {
     entries: BTreeMap<String, OpDedupRecord>,
@@ -310,8 +281,6 @@ impl RangeOpDedupTable {
         &self.entries
     }
 
-    /// Monotonically advances `dedup_floor_ts_ms`; lower values are ignored so
-    /// the floor never regresses across failovers or reloads.
     pub fn advance_floor(&mut self, floor_ts_ms: u64) {
         let previous = self.dedup_floor_ts_ms;
         if floor_ts_ms > self.dedup_floor_ts_ms {
@@ -323,9 +292,6 @@ impl RangeOpDedupTable {
         );
     }
 
-    /// Resolves whether `op` is new, already committed, still in-flight awaiting
-    /// strict durability, reusing an op-ID with a conflicting payload, or older
-    /// than the retention floor.
     pub fn lookup(
         &self,
         op: &OperationId,
@@ -356,8 +322,6 @@ impl RangeOpDedupTable {
         Ok(OpDedupLookup::Miss)
     }
 
-    /// Records an applied operation in the range table, rejecting conflicting
-    /// fingerprints or divergent outcomes for the same `client_op_id`.
     pub fn record_applied(&mut self, record: OpDedupRecord) -> Result<(), OpDedupError> {
         record.validate()?;
         if let Some(existing) = self.entries.get(&record.operation_id.client_op_id) {
@@ -382,10 +346,6 @@ impl RangeOpDedupTable {
         Ok(())
     }
 
-    /// Evicts entries older than `now_ms.saturating_sub(policy.min_retention_ms)`
-    /// (and oldest entries if count still exceeds `policy.max_entries_per_range`),
-    /// monotonically advancing `dedup_floor_ts_ms` to
-    /// `max(old_floor, max_evicted_created_at_ms + 1)`.
     pub fn collect_garbage(
         &mut self,
         now_ms: u64,
@@ -458,14 +418,10 @@ impl RangeOpDedupTable {
         }
     }
 
-    /// Encodes the full table (including `dedup_floor_ts_ms`) into a
-    /// deterministic, BLAKE3-verified binary snapshot.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, OpDedupError> {
         encode_snapshot(self)
     }
 
-    /// Decodes a binary snapshot and enforces that `dedup_floor_ts_ms` did not
-    /// regress below `min_floor_ts_ms`.
     pub fn decode_snapshot_with_min_floor(
         bytes: &[u8],
         min_floor_ts_ms: u64,
@@ -481,7 +437,6 @@ impl RangeOpDedupTable {
     }
 }
 
-/// Encodes one [`OpDedupRecord`] with magic, version, bounds, and BLAKE3 checksum.
 pub fn encode_record(record: &OpDedupRecord) -> Result<Vec<u8>, OpDedupError> {
     record.validate()?;
     let capacity = 4 + 1 + RECORD_BODY_FIXED_LEN + record.operation_id.client_op_id.len() + 32;
@@ -498,7 +453,6 @@ pub fn encode_record(record: &OpDedupRecord) -> Result<Vec<u8>, OpDedupError> {
     Ok(out)
 }
 
-/// Decodes and verifies one [`OpDedupRecord`] binary payload.
 pub fn decode_record(bytes: &[u8]) -> Result<OpDedupRecord, OpDedupError> {
     if !(RECORD_MIN_LEN..=RECORD_MAX_LEN).contains(&bytes.len()) {
         return Err(OpDedupError::CorruptEncoding {
@@ -527,7 +481,6 @@ pub fn decode_record(bytes: &[u8]) -> Result<OpDedupRecord, OpDedupError> {
     Ok(record)
 }
 
-/// Encodes a [`RangeOpDedupTable`] into a deterministic, BLAKE3-verified binary snapshot.
 pub fn encode_snapshot(table: &RangeOpDedupTable) -> Result<Vec<u8>, OpDedupError> {
     let entry_count = table.entries.len();
     if entry_count > MAX_SNAPSHOT_ENTRIES_HARD_CAP {
@@ -557,7 +510,6 @@ pub fn encode_snapshot(table: &RangeOpDedupTable) -> Result<Vec<u8>, OpDedupErro
     Ok(out)
 }
 
-/// Decodes and verifies a [`RangeOpDedupTable`] binary snapshot.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<RangeOpDedupTable, OpDedupError> {
     if bytes.len() < SNAPSHOT_MIN_LEN {
         return Err(OpDedupError::CorruptEncoding {
@@ -742,14 +694,10 @@ mod tests {
         let op = OperationId::new("op-001", 1_000_000).expect("invariant: valid op");
         let fp = compute_request_fingerprint("orders", 7, b"debit:100");
         let other_fp = compute_request_fingerprint("orders", 7, b"debit:999");
-
-        // Fresh op misses.
         assert_eq!(
             table.lookup(&op, fp, 40).expect("invariant: lookup ok"),
             OpDedupLookup::Miss
         );
-
-        // Record applied locally at LSN 42 (not yet committed: known_committed_lsn = 41).
         let rec = sample_record("op-001", 1_000_000, 42, 3, b"debit:100");
         table
             .record_applied(rec.clone())
@@ -758,14 +706,10 @@ mod tests {
             table.lookup(&op, fp, 41).expect("invariant: lookup ok"),
             OpDedupLookup::HitInFlight { applied_lsn: 42 }
         );
-
-        // Once known_committed_lsn advances to 42, retry resolves to HitCompleted.
         assert_eq!(
             table.lookup(&op, fp, 42).expect("invariant: lookup ok"),
             OpDedupLookup::HitCompleted(rec.outcome)
         );
-
-        // Reusing the same op-ID with a different payload hard-rejects on both lookup and record.
         assert_eq!(
             table
                 .lookup(&op, other_fp, 42)
@@ -780,8 +724,6 @@ mod tests {
             table.record_applied(conflicting),
             Err(OpDedupError::ConflictingFingerprint { .. })
         ));
-
-        // Validation rejects empty, oversized, control-char, and zero-timestamp operation IDs.
         assert_eq!(
             OperationId::new("", 10),
             Err(OpDedupError::EmptyOperationId)
@@ -823,18 +765,12 @@ mod tests {
         table
             .record_applied(sample_record("op-5", 1_700, 5, 1, b"p5"))
             .expect("invariant: insert op-5");
-
-        // At now_ms = 1_700 with min_retention_ms = 1_000, cutoff = 700:
-        // op-1 (100) and op-2 (200) expire by time; then op-3 (1_500) is evicted by
-        // max_entries_per_range = 2 -> floor advances monotonically to 1_501!
         let gc = table.collect_garbage(1_700, &policy);
         assert_eq!(gc.evicted_count, 3);
         assert_eq!(gc.remaining_count, 2);
         assert_eq!(gc.previous_floor_ts_ms, 0);
         assert_eq!(gc.new_floor_ts_ms, 1_501);
         assert_eq!(table.dedup_floor_ts_ms(), 1_501);
-
-        // Retrying evicted op-3 fails closed as WindowExpired (never Miss!).
         let op3 = OperationId::new("op-3", 1_500).expect("invariant: valid op3");
         let fp3 = compute_request_fingerprint("orders", 7, b"p3");
         assert_eq!(
@@ -844,16 +780,12 @@ mod tests {
                 dedup_floor_ts_ms: 1_501,
             }
         );
-
-        // Retained op-4 still resolves cleanly to HitCompleted.
         let op4 = OperationId::new("op-4", 1_600).expect("invariant: valid op4");
         let fp4 = compute_request_fingerprint("orders", 7, b"p4");
         assert!(matches!(
             table.lookup(&op4, fp4, 5).expect("invariant: lookup ok"),
             OpDedupLookup::HitCompleted(_)
         ));
-
-        // Floor never regresses on subsequent GC or explicit advance_floor calls.
         table.advance_floor(500);
         assert_eq!(table.dedup_floor_ts_ms(), 1_501);
         let gc2 = table.collect_garbage(1_700, &policy);
@@ -869,14 +801,10 @@ mod tests {
             decode_record(&encoded_rec).expect("invariant: decode record"),
             rec
         );
-
-        // Corrupt checksum bit flip must fail closed.
         let mut bad_rec = encoded_rec.clone();
         let last_idx = bad_rec.len() - 1;
         bad_rec[last_idx] ^= 0x01;
         assert_eq!(decode_record(&bad_rec), Err(OpDedupError::ChecksumMismatch));
-
-        // Bad magic and unsupported version rejected.
         let mut bad_magic = encoded_rec.clone();
         bad_magic[0] = b'X';
         assert!(matches!(
@@ -889,8 +817,6 @@ mod tests {
             decode_record(&bad_ver),
             Err(OpDedupError::UnsupportedVersion { version: 99 })
         );
-
-        // Snapshot round-trip preserves entries and dedup_floor_ts_ms.
         let mut table = RangeOpDedupTable::with_floor(9_000);
         table
             .record_applied(sample_record("op-a", 9_100, 10, 2, b"a"))
@@ -902,8 +828,6 @@ mod tests {
         let snap = table.encode_snapshot().expect("invariant: encode snapshot");
         let decoded = decode_snapshot(&snap).expect("invariant: decode snapshot");
         assert_eq!(decoded, table);
-
-        // Monotonic floor guard rejects stale snapshot reload.
         assert_eq!(
             RangeOpDedupTable::decode_snapshot_with_min_floor(&snap, 9_500),
             Err(OpDedupError::FloorRegression {
@@ -911,8 +835,6 @@ mod tests {
                 observed_ts_ms: 9_000,
             })
         );
-
-        // Truncated snapshot rejected.
         assert!(matches!(
             decode_snapshot(&snap[..snap.len() - 4]),
             Err(OpDedupError::ChecksumMismatch | OpDedupError::CorruptEncoding { .. })
@@ -921,8 +843,6 @@ mod tests {
 
     #[test]
     fn op_dedup_survives_owner_crash_and_deduplicates_lost_reply_retry() {
-        // Owner applies op-42 and persists both the snapshot and WAL record before crash,
-        // while the network reply to the client is lost.
         let mut owner_table = RangeOpDedupTable::with_floor(1_000);
         let op41 = sample_record("op-41", 1_100, 41, 1, b"transfer:10");
         owner_table
@@ -934,11 +854,7 @@ mod tests {
 
         let op42 = sample_record("op-42", 1_200, 42, 1, b"transfer:25");
         let wal_op42_bytes = encode_record(&op42).expect("invariant: encode WAL op-42");
-
-        // Owner crashes immediately after remote durability of LSN 42; reply to client lost!
         drop(owner_table);
-
-        // Successor recovers from checkpoint snapshot + WAL replay through sealed LSN 42.
         let mut recovered =
             RangeOpDedupTable::decode_snapshot_with_min_floor(&checkpoint_bytes, 1_000)
                 .expect("invariant: successor restores snapshot");
@@ -946,8 +862,6 @@ mod tests {
         recovered
             .record_applied(replayed_op42)
             .expect("invariant: apply replayed op-42");
-
-        // Before known_committed_lsn advances to 42, retry sees HitInFlight (waits for durability).
         let retry_id = OperationId::new("op-42", 1_200).expect("invariant: valid retry id");
         let retry_fp = compute_request_fingerprint("orders", 7, b"transfer:25");
         assert_eq!(
@@ -956,9 +870,6 @@ mod tests {
                 .expect("invariant: lookup ok"),
             OpDedupLookup::HitInFlight { applied_lsn: 42 }
         );
-
-        // Once recovery seals LSN 42 as committed, client retry resolves to HitCompleted
-        // without re-executing transfer:25.
         assert_eq!(
             recovered
                 .lookup(&retry_id, retry_fp, 42)

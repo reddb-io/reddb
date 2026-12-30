@@ -1,5 +1,3 @@
-//! A checkpoint owns a fresh dictionary per collection. The first 256 short
-//! vocabularies declare slots in encounter order. Only repeat records use RER3.
 use super::*;
 use std::collections::HashMap;
 
@@ -53,8 +51,6 @@ impl<'a> SnapshotNamesReader<'a> {
         let frame = decode_native_entity_record_frame(record)?.ok_or_else(|| {
             RdbFileError::InvalidOperation("invalid compact snapshot frame".into())
         })?;
-        // Each eligible RER2 declares the next slot until the dictionary is full.
-        // The writer uses RER3 for every subsequent use of a registered name set.
         if self.0.len() < 256 {
             if let Some(names) = vocabulary(record) {
                 self.0.push(names);

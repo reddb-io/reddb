@@ -1,16 +1,10 @@
-//! Canonical record projection and sensitivity traversal over admitted records.
 use super::field_resolution::{legacy_runtime_system_alias, resolve_runtime_field};
 use crate::query::{evaluator::EvalError, unified::UnifiedRecord};
 use reddb_rql::ast::{Expr, FieldRef, Filter, Projection};
 use reddb_types::Value;
 
-/// Hosts own expression effects, legacy fallback, literal decoding, error
-/// conversion/redaction and secret output policy. Visibility and authorization
-/// must be enforced before projection; SELECT * retains native secret wrappers.
 pub trait ProjectionHost {
     type Error;
-    /// Retain canonical SELECT expressions instead of reconstructing legacy forms.
-    /// Each expression must describe the same indexed projection and sensitivity.
     fn canonical_expression(&self, _projection_index: usize) -> Option<&Expr> {
         None
     }
@@ -116,16 +110,9 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
                 resolve_runtime_field(source, field, table_name, table_alias)
             }
             Projection::Expression(filter, _) => {
-                // Route through typed evaluator; fall back to filter-boolean path for
-                // shapes the evaluator doesn't cover (CONFIG / KV / ML_* references).
                 if let Some((expr, _)) = reddb_rql::sql_lowering::projection_to_expr(projection) {
                     match host.evaluate_expression(&expr, source) {
                         Ok(value) => Some(value),
-                        // A shape the typed evaluator does not cover (unknown
-                        // function, or an unresolved reference such as a CAST
-                        // target type lowered to a `TYPE:*` pseudo-column) falls
-                        // back to the legacy path. Genuine data errors (JSON
-                        // parse failure, overflow, …) still propagate.
                         Err(EvalError::UnknownFunction { .. })
                         | Err(EvalError::UnknownColumn(_)) => {
                             Some(Value::Boolean(host.try_evaluate_filter(filter, source)?))
@@ -137,17 +124,9 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
                 }
             }
             Projection::Function(ref name, ref args) => {
-                // Route catalog-resolvable functions through the typed evaluator.
-                // Falls back to the legacy dispatcher for CONFIG/KV/ML_*/geo/time
-                // and any shape where argument resolution fails via evaluator.
                 if let Some((expr, _)) = reddb_rql::sql_lowering::projection_to_expr(projection) {
                     match host.evaluate_expression(&expr, source) {
                         Ok(value) => Some(value),
-                        // A shape the typed evaluator does not cover (unknown
-                        // function, or an unresolved reference such as a CAST
-                        // target type lowered to a `TYPE:*` pseudo-column) falls
-                        // back to the legacy dispatcher. Genuine data errors
-                        // (JSON parse failure, overflow, …) still propagate.
                         Err(EvalError::UnknownFunction { .. })
                         | Err(EvalError::UnknownColumn(_)) => {
                             host.try_evaluate_function(name, args, source)?
@@ -159,9 +138,6 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
                 }
             }
             Projection::All => None,
-            // Slice 7b (#590): the window phase has already
-            // materialised this column onto `source` under the
-            // projection's output label; just read it back.
             Projection::Window { name, alias, .. } => {
                 let label: String = alias.clone().unwrap_or_else(|| name.clone());
                 source.get(label.as_str()).cloned()
@@ -196,11 +172,6 @@ pub fn resolve_runtime_projection_value<H: ProjectionHost>(
         .get(column)
         .cloned()
         .or_else(|| {
-            // Explicit `SELECT entity_id` / `red_collection` /
-            // `red_kind` resolves to the rid-envelope field even on the
-            // lean fast paths that don't pre-materialize the legacy alias
-            // column. `SELECT *` never names these, so the envelope stays
-            // clean.
             legacy_runtime_system_alias(column).and_then(|canonical| source.get(canonical).cloned())
         })
         .or_else(|| {
@@ -232,7 +203,6 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
         .collect()
 }
 
-/// The columns of `SELECT *`: every one that some record has.
 pub fn collect_visible_columns(records: &[UnifiedRecord]) -> Vec<String> {
     let mut columns = UnifiedRecord::names_of_all(records);
     columns.retain(|name| !name.starts_with('_'));
@@ -257,8 +227,6 @@ pub fn visible_value_keys(record: &UnifiedRecord) -> Vec<String> {
 
 pub use crate::query::labels::{field_ref_name, projection_name};
 
-/// Sensitivity is determined from the complete expression, including untaken
-/// CASE branches. A projected transformation never turns a secret public.
 pub fn expression_uses_secret(
     expression: &reddb_rql::ast::Expr,
     source: &UnifiedRecord,

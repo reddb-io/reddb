@@ -1,5 +1,5 @@
 use crate::json::{Map, Value as JsonValue};
-use crate::runtime::{RuntimeQueryResult, RuntimeStats};
+use crate::runtime::{QueryEnvelopeMetadata, RuntimeQueryResult, RuntimeStats};
 use crate::storage::query::is_universal_entity_source as is_universal_query_source;
 use crate::storage::query::unified::{QueryStats, UnifiedRecord, UnifiedResult};
 use reddb_rql::ast::QueryExpr;
@@ -33,6 +33,15 @@ pub(crate) fn runtime_query_json(
     entity_types: &Option<Vec<String>>,
     capabilities: &Option<Vec<String>>,
 ) -> JsonValue {
+    runtime_query_json_with_metadata(result, entity_types, capabilities, None)
+}
+
+pub(crate) fn runtime_query_json_with_metadata(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    metadata: Option<&QueryEnvelopeMetadata>,
+) -> JsonValue {
     let records = crate::presentation::query_view::filter_query_records(
         &result.result.records,
         entity_types,
@@ -58,6 +67,18 @@ pub(crate) fn runtime_query_json(
         "engine".to_string(),
         JsonValue::String(result.engine.to_string()),
     );
+    if let Some(freshness) = metadata.and_then(|meta| meta.freshness.as_ref()) {
+        object.insert(
+            "freshness".to_string(),
+            serde_json_to_json_value(freshness.to_json_value()),
+        );
+    }
+    if let Some(range_trace) = metadata.and_then(|meta| meta.range_trace.as_ref()) {
+        object.insert(
+            "range_trace".to_string(),
+            serde_json_to_json_value(range_trace.to_json_value()),
+        );
+    }
     object.insert(
         "record_count".to_string(),
         JsonValue::Number(records.len() as f64),
@@ -101,25 +122,29 @@ pub(crate) fn runtime_query_json(
     JsonValue::Object(object)
 }
 
-/// The shared ASK envelope, or `None` for other statements and for
-/// `ASK ... PLAN`, which has no answer and renders as an ordinary record.
 fn rendered_ask(result: &RuntimeQueryResult, records: &[UnifiedRecord]) -> Option<JsonValue> {
     (result.statement == "ask")
         .then(|| super::query_result::ask_json(records))
         .flatten()
 }
 
-/// Stream the canonical query response envelope directly to `out` without
-/// constructing intermediate `JsonValue` / `BTreeMap` trees for the envelope,
-/// descriptor, stats, or table rows. Emits byte-for-byte identical JSON to
-/// [`runtime_query_json`] followed by `write_compact_to`.
 pub(crate) fn write_runtime_query_json<W: std::fmt::Write + ?Sized>(
     result: &RuntimeQueryResult,
     entity_types: &Option<Vec<String>>,
     capabilities: &Option<Vec<String>>,
     out: &mut W,
 ) -> std::fmt::Result {
-    write_query_json(result, entity_types, capabilities, None, out)
+    write_runtime_query_json_with_metadata(result, entity_types, capabilities, None, out)
+}
+
+pub(crate) fn write_runtime_query_json_with_metadata<W: std::fmt::Write + ?Sized>(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    metadata: Option<&QueryEnvelopeMetadata>,
+    out: &mut W,
+) -> std::fmt::Result {
+    write_query_json(result, entity_types, capabilities, None, metadata, out)
 }
 
 pub(crate) fn write_http_query_json(
@@ -128,8 +153,18 @@ pub(crate) fn write_http_query_json(
     capabilities: &Option<Vec<String>>,
     out: &mut dyn std::fmt::Write,
 ) -> std::fmt::Result {
+    write_http_query_json_with_metadata(result, entity_types, capabilities, None, out)
+}
+
+pub(crate) fn write_http_query_json_with_metadata(
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    metadata: Option<&QueryEnvelopeMetadata>,
+    out: &mut dyn std::fmt::Write,
+) -> std::fmt::Result {
     let schema = shared_row_schema(&result.result.records);
-    write_query_json(result, entity_types, capabilities, schema, out)
+    write_query_json(result, entity_types, capabilities, schema, metadata, out)
 }
 
 fn shared_row_schema(records: &[UnifiedRecord]) -> Option<&[Arc<str>]> {
@@ -154,6 +189,7 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     entity_types: &Option<Vec<String>>,
     capabilities: &Option<Vec<String>>,
     schema: Option<&[Arc<str>]>,
+    metadata: Option<&QueryEnvelopeMetadata>,
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
@@ -163,10 +199,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         entity_types,
         capabilities,
     );
-
-    // Keys emitted in exact BTreeMap alphabetical order:
-    // [affected_rows], [bookmark], capability, descriptor, engine, mode,
-    // [notice], ok, query, record_count, result, selection, statement, [statement_type]
     out.write_str("{")?;
     let mut need_comma = false;
     let write_comma = |out: &mut W, need: &mut bool| -> std::fmt::Result {
@@ -197,6 +229,10 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     out.write_str(",\"engine\":")?;
     write_quoted_string(out, result.engine)?;
 
+    if let Some(freshness) = metadata.and_then(|meta| meta.freshness.as_ref()) {
+        out.write_str(",\"freshness\":")?;
+        serde_json_to_json_value(freshness.to_json_value()).write_compact_to(out)?;
+    }
     out.write_str(",\"mode\":")?;
     write_quoted_string(out, query_mode_name(result.mode))?;
 
@@ -204,10 +240,13 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",\"notice\":")?;
         write_quoted_string(out, notice)?;
     }
-
     out.write_str(",\"ok\":true,\"query\":")?;
     write_quoted_string(out, &result.query)?;
 
+    if let Some(range_trace) = metadata.and_then(|meta| meta.range_trace.as_ref()) {
+        out.write_str(",\"range_trace\":")?;
+        serde_json_to_json_value(range_trace.to_json_value()).write_compact_to(out)?;
+    }
     out.write_str(",\"record_count\":")?;
     write_u64(out, records.len() as u64)?;
 
@@ -217,7 +256,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
             .write_compact_to(out)?,
         None => write_unified_result_json(&result.result, &records, schema, out)?,
     }
-
     out.write_str(",\"selection\":")?;
     write_search_selection_json(entity_types, capabilities, out)?;
 
@@ -230,6 +268,35 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     }
 
     out.write_str("}")
+}
+
+fn serde_json_to_json_value(value: ::serde_json::Value) -> JsonValue {
+    match value {
+        ::serde_json::Value::Null => JsonValue::Null,
+        ::serde_json::Value::Bool(b) => JsonValue::Bool(b),
+        ::serde_json::Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                JsonValue::Integer(i)
+            } else if let Some(u) = num.as_u64() {
+                JsonValue::Decimal(u.to_string())
+            } else if let Some(f) = num.as_f64() {
+                JsonValue::Number(f)
+            } else {
+                JsonValue::Decimal(num.to_string())
+            }
+        }
+        ::serde_json::Value::String(s) => JsonValue::String(s),
+        ::serde_json::Value::Array(items) => {
+            JsonValue::Array(items.into_iter().map(serde_json_to_json_value).collect())
+        }
+        ::serde_json::Value::Object(entries) => {
+            let mut map = Map::new();
+            for (key, val) in entries {
+                map.insert(key, serde_json_to_json_value(val));
+            }
+            JsonValue::Object(map)
+        }
+    }
 }
 
 fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
@@ -267,10 +334,6 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         (false, false, true) => "vector",
         _ => "mixed",
     };
-
-    // Alphabetical keys: columns, counts_by_kind, has_graph, has_metrics,
-    // has_queue, has_table, has_timeseries, has_vector, models_present,
-    // renderer_hints, result_kind
     out.write_str("{\"columns\":[")?;
     for (idx, name) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -324,7 +387,6 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
             out.write_str(label)?;
         }
     }
-
     out.write_str("],\"renderer_hints\":[")?;
     match result_kind {
         "empty" => out.write_str("\"empty\"")?,
@@ -360,8 +422,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
-    // Alphabetical keys: columns, records, stats
     out.write_str("{\"columns\":[")?;
     for (idx, col) in result.columns.iter().enumerate() {
         if idx > 0 {
@@ -369,9 +429,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
         }
         write_quoted_string(out, col)?;
     }
-
-    // Pre-sort and deduplicate column names once per query so each row
-    // serializes `values` in BTreeMap order without allocating a map.
     let mut sorted_columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     sorted_columns.sort_unstable();
     sorted_columns.dedup();
@@ -391,7 +448,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
             layout.as_ref(),
         )?;
     }
-
     out.write_str("],\"stats\":")?;
     write_query_stats_json(&result.stats, out)?;
     out.write_str("}")
@@ -406,9 +462,6 @@ fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
     if stats.vector.is_some() {
         return query_stats_json(stats).write_compact_to(out);
     }
-
-    // Alphabetical keys: edges_scanned, exec_time_us, nodes_scanned,
-    // rows_scanned, segments_pruned, segments_scanned, segments_total
     out.write_str("{\"edges_scanned\":")?;
     write_u64(out, stats.edges_scanned)?;
     out.write_str(",\"exec_time_us\":")?;
@@ -436,8 +489,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
-
-    // Alphabetical keys: [capabilities], [entity_types], scope
     out.write_str("{")?;
     let mut need_comma = false;
     if let Some(caps) = capabilities {
@@ -477,12 +528,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     out.write_str("}")
 }
 
-/// #737 — additive query-result descriptor metadata.
-///
-/// Lets Red UI (and any other client) pick a stable renderer for the
-/// payload without probing rows. Strictly additive — every other
-/// field of the response is unchanged, so legacy clients keep working
-/// unmodified.
 pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord]) -> JsonValue {
     let mut rows = 0usize;
     let mut nodes = 0usize;
@@ -503,11 +548,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     let has_table = rows > 0 || !result.columns.is_empty();
     let has_graph = nodes > 0 || edges > 0 || paths > 0;
     let has_vector = vector_matches > 0;
-    // The query endpoint doesn't return queue / timeseries / metrics
-    // result shapes today. Acceptance criterion #3 requires honest
-    // false flags here rather than "unknown" — the engine *does* know
-    // these shapes are absent because the result envelope has no
-    // carrier for them.
     let has_queue = false;
     let has_timeseries = false;
     let has_metrics = false;
@@ -530,9 +570,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         (false, false, true) => "vector",
         _ => "mixed",
     };
-
-    // Renderer hints — first entry is the primary renderer, the
-    // remainder are fallback renderers the UI can offer as tabs.
     let renderer_hints: Vec<&'static str> = match result_kind {
         "empty" => vec!["empty"],
         "table" => vec!["table"],
@@ -604,16 +641,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     JsonValue::Object(object)
 }
 
-/// Issue #805 / #750 — the descriptor frame emitted FIRST on the
-/// `/query/stream` transport. Builds on the additive #737
-/// [`descriptor_json`] (so the column/type/renderer metadata is
-/// identical to the non-streaming `/query` response a UI already
-/// knows) and adds a `schema_fingerprint`: a stable digest over the
-/// ordered `(name,type)` column pairs. The fingerprint lets a client
-/// detect when a resumed or re-issued stream's column shape diverges
-/// from what it initialised its renderer against, without diffing the
-/// whole column list. Computed from the already-inferred descriptor
-/// columns so it never re-scans records.
 pub(crate) fn stream_query_descriptor_json(
     result: &UnifiedResult,
     records: &[UnifiedRecord],
@@ -629,10 +656,6 @@ pub(crate) fn stream_query_descriptor_json(
     descriptor
 }
 
-/// Stable digest over the descriptor's ordered `(name,type)` column
-/// pairs. Order-sensitive on purpose — two queries projecting the same
-/// columns in a different order are different shapes for a column-bound
-/// renderer. Returns a 16-byte (32 hex char) SHA-256 prefix.
 fn schema_fingerprint(columns: Option<&JsonValue>) -> String {
     let mut material = String::new();
     if let Some(JsonValue::Array(entries)) = columns {
@@ -663,11 +686,6 @@ fn descriptor_columns_json(columns: &[String], records: &[UnifiedRecord]) -> Vec
         .collect()
 }
 
-/// First non-null value of `column` determines its descriptor type.
-/// `nullable=true` when at least one record has the column missing or
-/// `Value::Null`. If no record ever carries a non-null value for the
-/// column we return `("unknown", true)` — acceptance criterion #3
-/// requires a safe unknown rather than a guess.
 fn infer_column_type(column: &str, records: &[UnifiedRecord]) -> (&'static str, bool) {
     infer_values(records.iter().map(|record| record.get(column)))
 }
@@ -694,10 +712,6 @@ fn infer_values<'a>(
     }
 }
 
-/// Map a storage `Value` variant to a coarse JSON-renderer-friendly
-/// type tag. Stays intentionally small — UI rendering cares about
-/// "is this a number / string / object / vector / reference", not
-/// every internal subtype.
 fn coarse_type_for(value: &StorageValue) -> &'static str {
     match value {
         StorageValue::Null => "null",
@@ -1013,7 +1027,6 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
             if result.statement == "join" {
                 return "multi";
             }
-            // Only a read has a table source. The text of a write can be long.
             if matches!(result.statement_type, "insert" | "update" | "delete") {
                 return query_mode_capability(result.mode);
             }
@@ -1027,21 +1040,14 @@ fn query_mode_capability_from_runtime_result(result: &RuntimeQueryResult) -> &'s
     }
 }
 
-/// Fast zero-allocation pre-filter before calling `parse_multi` to detect
-/// `QueryExpr::Join` or universal table sources (`any`, `_any`, `all`,
-/// `entity`, `universal`, `mixed`, `*`). Eliminates a redundant full SQL
-/// lex+parse on every ordinary `SELECT` over HTTP and RedWire.
 fn query_may_be_universal_or_join(query: &str) -> bool {
     let bytes = query.as_bytes();
     if bytes.len() < 4 {
         return false;
     }
-    // Any Join query contains ASCII case-insensitive `JOIN`.
     if crate::utils::contains_ascii_ci(bytes, b"join") {
         return true;
     }
-    // Check tokens immediately following an ASCII case-insensitive `FROM`
-    // keyword boundary.
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut i = 0usize;
     while i + 4 <= bytes.len() {
@@ -1057,7 +1063,6 @@ fn query_may_be_universal_or_join(query: &str) -> bool {
                 break;
             }
             let first = bytes[j];
-            // Comment or parenthesized/subquery/quoted source: fall back to parser.
             if first == b'/' || first == b'-' || first == b'(' || first == b'"' || first == b'`' {
                 return true;
             }
@@ -1099,13 +1104,6 @@ pub(crate) use crate::query_payload_render::unified_record_json;
 
 #[cfg(test)]
 mod descriptor_tests {
-    //! #737 — contract tests for the additive query-result descriptor.
-    //!
-    //! These exercise `descriptor_json` directly against
-    //! `UnifiedResult` fixtures so the contract is pinned independent
-    //! of the SQL/Gremlin executor stack. The seven shapes the brief
-    //! calls out (table-only, document/JSON, graph, vector, queue,
-    //! timeseries-or-metrics, mixed multimodel) each get one test.
     use super::*;
     use crate::storage::query::unified::{
         GraphPath, MatchedEdge, MatchedNode, UnifiedRecord, UnifiedResult, VectorSearchResult,
@@ -1197,10 +1195,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_document_json_record_is_a_table_with_object_column() {
-        // Document/JSON-shaped responses ride the same UnifiedResult
-        // envelope as table responses (one record per document, with
-        // a `Json` payload column). The descriptor must still resolve
-        // them as `table` rather than guess at a "json" kind.
         let schema = arc_schema(&["id", "payload"]);
         let rec = UnifiedRecord::with_schema(
             schema,
@@ -1284,11 +1278,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_queue_shape_is_absent_from_query_envelope() {
-        // The `/query` endpoint can't carry queue payloads — the
-        // engine has no `queue_results` slot on UnifiedResult. The
-        // descriptor must report this as a known false rather than
-        // an unknown, so the UI can confidently hide queue-only
-        // renderers when reading query responses.
         let result = UnifiedResult::empty();
         let d = descriptor(&result);
         assert!(!as_bool(&d, "has_queue"));
@@ -1297,9 +1286,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_timeseries_metrics_shape_is_absent_from_query_envelope() {
-        // Same contract as the queue test: timeseries / metrics
-        // shapes have no query-envelope carrier, so they're known
-        // absent (not unknown).
         let schema = arc_schema(&["ts", "value"]);
         let rec = UnifiedRecord::with_schema(
             schema,
@@ -1312,9 +1298,6 @@ mod descriptor_tests {
         result.push(rec);
 
         let d = descriptor(&result);
-        // Even though the payload *looks like* timeseries, the
-        // query envelope's known-shape flag stays false: we
-        // didn't add a typed carrier for it in this slice.
         assert!(!as_bool(&d, "has_timeseries"));
         assert!(!as_bool(&d, "has_metrics"));
         assert_eq!(as_kind(&d), "table");
@@ -1362,15 +1345,11 @@ mod descriptor_tests {
             .get("renderer_hints")
             .and_then(JsonValue::as_array)
             .unwrap();
-        // mixed → at least 2 renderer hints offered to the UI
         assert!(hints.len() >= 2, "expected multiple hints, got {hints:?}");
     }
 
     #[test]
     fn descriptor_column_with_only_nulls_is_unknown_nullable() {
-        // Acceptance criterion #3: safe unknown when the engine
-        // can't determine the column type. We never observed a
-        // non-null value, so `type=unknown, nullable=true`.
         let schema = arc_schema(&["mystery"]);
         let rec = UnifiedRecord::with_schema(schema, vec![StorageValue::Null]);
         let mut result = UnifiedResult::with_columns(vec!["mystery".into()]);
@@ -1388,9 +1367,6 @@ mod descriptor_tests {
 
     #[test]
     fn descriptor_preserves_existing_query_response_shape() {
-        // Acceptance criterion #2: additive. The base envelope keys
-        // that pre-#737 clients rely on must all still be present,
-        // and `descriptor` is the only new top-level key.
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
 
@@ -1507,9 +1483,6 @@ mod descriptor_tests {
     fn streaming_runtime_query_json_matches_dom_encoder_byte_for_byte() {
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
-
-        // Exercise rich scalar types, special JSON escapes, metadata fields,
-        // graph/vector fields, bookmarks, notices, affected_rows, and filters.
         let schema = arc_schema(&["z_text", "a_num", "m_float", "b_null", "rid"]);
         let mut rec1 = UnifiedRecord::with_schema(
             Arc::clone(&schema),
@@ -1576,8 +1549,6 @@ mod descriptor_tests {
         write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
             .expect("streamed JSON writes cleanly");
         assert_eq!(streamed, expected);
-
-        // Also test universal table source capability detection.
         let mut empty_any = runtime_result;
         empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
         empty_any.affected_rows = 0;
@@ -1590,5 +1561,199 @@ mod descriptor_tests {
             .expect("streamed universal JSON writes cleanly");
         assert_eq!(streamed_any, expected_any);
         assert!(streamed_any.contains("\"capability\":\"multi\""));
+    }
+
+    #[test]
+    fn query_envelope_metadata_none_and_empty_match_default_byte_for_byte() {
+        let mut result = RuntimeQueryResult::ok_records(
+            "SELECT id FROM orders".to_string(),
+            vec!["id".to_string()],
+            vec![vec![("id".to_string(), StorageValue::Integer(7))]],
+            "select",
+        );
+        result.bookmark = Some("rbm2:test".to_string());
+        let empty = QueryEnvelopeMetadata::default();
+
+        let base_dom = runtime_query_json(&result, &None, &None).to_string_compact();
+        let none_dom =
+            runtime_query_json_with_metadata(&result, &None, &None, None).to_string_compact();
+        let empty_dom = runtime_query_json_with_metadata(&result, &None, &None, Some(&empty))
+            .to_string_compact();
+
+        let mut base_stream = String::new();
+        write_runtime_query_json(&result, &None, &None, &mut base_stream).expect("base stream");
+        let mut empty_stream = String::new();
+        write_runtime_query_json_with_metadata(
+            &result,
+            &None,
+            &None,
+            Some(&empty),
+            &mut empty_stream,
+        )
+        .expect("empty metadata stream");
+        let mut http_empty_stream = String::new();
+        write_http_query_json_with_metadata(
+            &result,
+            &None,
+            &None,
+            Some(&empty),
+            &mut http_empty_stream,
+        )
+        .expect("http empty metadata stream");
+
+        assert_eq!(base_dom, none_dom);
+        assert_eq!(base_dom, empty_dom);
+        assert_eq!(base_dom, base_stream);
+        assert_eq!(base_dom, empty_stream);
+        assert_eq!(base_dom, http_empty_stream);
+        assert!(!base_dom.contains("\"range_trace\""));
+        assert!(!base_dom.contains("\"freshness\""));
+    }
+
+    #[test]
+    fn query_envelope_metadata_serializes_freshness_and_range_trace_deterministically() {
+        use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
+        use crate::cluster::scatter_partial::{
+            build_scatter_report, OmittedPartition, RegionFreshnessStatus,
+        };
+        use std::collections::BTreeMap;
+
+        let result = RuntimeQueryResult::ok_records(
+            "SELECT id FROM orders WHERE region = 'eu'".to_string(),
+            vec!["id".to_string()],
+            vec![vec![("id".to_string(), StorageValue::Integer(1))]],
+            "select",
+        );
+
+        let mut trace = QueryRangeTrace::new();
+        trace.record(RangeTouch {
+            collection: "orders".to_string(),
+            logical_partition_id: Some("eu:3600".to_string()),
+            range_id: u64::MAX,
+            owner_id: "eu-1".to_string(),
+            ownership_epoch: 5,
+            kind: RangeTouchKind::PrunedScan,
+        });
+        trace.record(RangeTouch {
+            collection: "orders".to_string(),
+            logical_partition_id: None,
+            range_id: 7,
+            owner_id: "us-1".to_string(),
+            ownership_epoch: 2,
+            kind: RangeTouchKind::ScatterRead,
+        });
+
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            "us-east".to_string(),
+            RegionFreshnessStatus::Present {
+                applied_lsn: 120,
+                lag_ms: 4,
+                max_event_ts_ns: Some(1_700_000_000_000_000_000),
+            },
+        );
+        let omitted = vec![OmittedPartition {
+            collection: "orders".to_string(),
+            range_id: 99,
+            region: "eu-west".to_string(),
+            reason: "region_unreachable".to_string(),
+        }];
+        let freshness = build_scatter_report(true, 17, regions, omitted)
+            .expect("opt-in partial report succeeds");
+
+        let both = QueryEnvelopeMetadata {
+            range_trace: Some(trace.clone()),
+            freshness: Some(freshness.clone()),
+        };
+
+        let expected = runtime_query_json_with_metadata(&result, &None, &None, Some(&both))
+            .to_string_compact();
+        let mut streamed = String::new();
+        write_runtime_query_json_with_metadata(&result, &None, &None, Some(&both), &mut streamed)
+            .expect("streamed with metadata");
+        let mut http_streamed = String::new();
+        write_http_query_json_with_metadata(&result, &None, &None, Some(&both), &mut http_streamed)
+            .expect("http streamed with metadata");
+
+        assert_eq!(streamed, expected);
+        assert_eq!(http_streamed, expected);
+
+        let engine_pos = expected.find("\"engine\":").expect("engine key");
+        let freshness_pos = expected.find("\"freshness\":").expect("freshness key");
+        let mode_pos = expected.find("\"mode\":").expect("mode key");
+        assert!(engine_pos < freshness_pos && freshness_pos < mode_pos);
+
+        let query_pos = expected.find("\"query\":").expect("query key");
+        let trace_pos = expected.find("\"range_trace\":").expect("range_trace key");
+        let count_pos = expected
+            .find("\"record_count\":")
+            .expect("record_count key");
+        assert!(query_pos < trace_pos && trace_pos < count_pos);
+
+        assert!(expected.contains("18446744073709551615"));
+
+        let parsed = crate::json::from_str::<JsonValue>(&expected).expect("valid JSON envelope");
+        let freshness_obj = parsed
+            .get("freshness")
+            .and_then(JsonValue::as_object)
+            .expect("freshness object");
+        assert_eq!(
+            freshness_obj
+                .get("completeness")
+                .and_then(JsonValue::as_str),
+            Some("partial")
+        );
+        assert_eq!(
+            freshness_obj
+                .get("catalog_version")
+                .and_then(JsonValue::as_u64),
+            Some(17)
+        );
+        let eu_region = freshness_obj
+            .get("regions")
+            .and_then(|v| v.get("eu-west"))
+            .and_then(JsonValue::as_object)
+            .expect("eu-west region status");
+        assert_eq!(
+            eu_region.get("status").and_then(JsonValue::as_str),
+            Some("missing")
+        );
+        assert!(!eu_region.contains_key("applied_lsn"));
+
+        let trace_obj = parsed
+            .get("range_trace")
+            .and_then(JsonValue::as_object)
+            .expect("range_trace object");
+        assert_eq!(
+            trace_obj.get("has_scatter").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            trace_obj.get("recorded_events").and_then(JsonValue::as_u64),
+            Some(2)
+        );
+        for partial_meta in [
+            QueryEnvelopeMetadata {
+                range_trace: Some(trace),
+                freshness: None,
+            },
+            QueryEnvelopeMetadata {
+                range_trace: None,
+                freshness: Some(freshness),
+            },
+        ] {
+            let dom = runtime_query_json_with_metadata(&result, &None, &None, Some(&partial_meta))
+                .to_string_compact();
+            let mut writer_out = String::new();
+            write_runtime_query_json_with_metadata(
+                &result,
+                &None,
+                &None,
+                Some(&partial_meta),
+                &mut writer_out,
+            )
+            .expect("partial metadata stream");
+            assert_eq!(writer_out, dom);
+        }
     }
 }

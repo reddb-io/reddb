@@ -1,6 +1,6 @@
-//! Publishing a generation runs a checkpoint, so its thread needs a deeper
-//! stack than the platform default. An overflow aborts the whole server.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::Ordering;
@@ -15,8 +15,6 @@ use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
 const CHILD: &str = "REDDB_GENERATION_STACK_TEST_CHILD";
-/// Default stack of the child's threads: less than a publication or a retention
-/// sweep needs, more than the threads that keep the default need.
 const DEFAULT_STACK_BYTES: usize = 512 * 1024;
 
 fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {
@@ -35,9 +33,7 @@ fn publish_and_restore(root: &Path) {
     let remote_key = remote_key.to_string_lossy().to_string();
     let (writer, plan) = boot(&root.join("a"), &remote_key);
     start_prepared_lease_loop(&writer, plan).expect("claim the lease");
-    writer
-        .execute_query("CREATE TABLE generation_rows (id INT, note TEXT)")
-        .expect("create");
+    writer.exec("CREATE TABLE generation_rows (id INT, note TEXT)");
 
     let archive = writer
         .serverless_wal_archive()
@@ -49,19 +45,15 @@ fn publish_and_restore(root: &Path) {
             .generations_published_total
             .load(Ordering::Relaxed)
     };
-    // The claim publishes the first generation on this thread. The next ones
-    // come from the generation thread.
     let target = published() + 2;
     let note = "n".repeat(1024);
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut written = 0;
     while published() < target {
         assert!(Instant::now() < deadline, "no generation was published");
-        writer
-            .execute_query(&format!(
-                "INSERT INTO generation_rows (id, note) VALUES ({written}, '{note}')"
-            ))
-            .expect("insert");
+        writer.exec(&format!(
+            "INSERT INTO generation_rows (id, note) VALUES ({written}, '{note}')"
+        ));
         written += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -71,11 +63,7 @@ fn publish_and_restore(root: &Path) {
 
     let (restored, plan) = boot(&root.join("b"), &remote_key);
     start_prepared_lease_loop(&restored, plan).expect("claim after the restore");
-    let rows = restored
-        .execute_query("SELECT id FROM generation_rows")
-        .expect("read rows")
-        .result
-        .len();
+    let rows = restored.exec("SELECT id FROM generation_rows").result.len();
     assert_eq!(rows, written, "every confirmed row is restored");
     restored.graceful_shutdown(false).expect("shut down");
 }
@@ -83,7 +71,6 @@ fn publish_and_restore(root: &Path) {
 #[test]
 fn a_generation_does_not_depend_on_the_default_thread_stack() {
     if let Some(root) = std::env::var_os(CHILD) {
-        // The small default applies to the test's own thread too.
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(move || publish_and_restore(Path::new(&root)))
@@ -92,8 +79,6 @@ fn a_generation_does_not_depend_on_the_default_thread_stack() {
             .expect("publish and restore");
         return;
     }
-    // LocalBackend uses filesystem paths as object keys, and a key can't
-    // contain a Windows drive.
     let root = tempfile::tempdir_in(".").expect("root");
     let name = Path::new(root.path().file_name().expect("temporary directory"));
     let output = Command::new(std::env::current_exe().expect("test binary"))

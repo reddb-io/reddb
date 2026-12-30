@@ -7,7 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import reddb
 
-
 def test_native_topology_routing_preserves_values_auth_and_write_safety():
     calls, payloads, auth = [], [], []
     membership = {}
@@ -86,7 +85,6 @@ def test_native_topology_routing_preserves_values_auth_and_write_safety():
             server.server_close()
             thread.join()
 
-
 def test_b118c_python_unified_read_only_and_routing_modes():
     calls, read_only_headers = [], []
     membership = {}
@@ -149,8 +147,6 @@ def test_b118c_python_unified_read_only_and_routing_modes():
         }],
     )
     try:
-        # 1. mode="read-only" routes reads to replica with X-RedDB-Read-Only: true
-        #    and fails closed when max_lag_ms excludes all replicas (zero primary hits).
         ro = reddb.connect(primary, mode="read-only", routing="direct", max_lag_ms=50)
         try:
             assert ro.mode == "read-only"
@@ -171,7 +167,6 @@ def test_b118c_python_unified_read_only_and_routing_modes():
         finally:
             strict_lag.close()
 
-        # 2. routing="single-endpoint" pins strictly to seed without dialing replica.
         calls.clear()
         single = reddb.connect(primary, mode="read-only", routing="single-endpoint")
         try:

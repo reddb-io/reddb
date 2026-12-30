@@ -11,65 +11,34 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
-/// Rows buffered per paced primary staging batch.
-/// Server budgets (`>= 16 MiB` staging budget) use 16,384-row batches to slash
-/// ownership-epoch and manifest fsync cycles during off-lock first publication
-/// (`M-14` Stage 1B). Smaller budgets take as many rows as their batch bytes
-/// hold, and at least 4,096.
 const STAGED_PRIMARY_BATCH_ROWS_EDGE: usize = 4_096;
 const STAGED_PRIMARY_BATCH_ROWS_SERVER: usize = 16_384;
 const STAGED_PRIMARY_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_PRIMARY_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
-/// Postings published together, chosen like the rows above. One publication
-/// writes the whole catalog and waits for the disk several times, however few
-/// postings it carries. A larger one makes the writers wait longer.
 const STAGED_INDEX_BATCH_POSTINGS: usize = 8_192;
 const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 32_768;
 const STAGED_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_INDEX_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
-/// Unpublished primary + spill bytes streamed inside one `publish_staged()`
-/// ownership epoch when no concurrent foreground writers are active (such as
-/// `db.close()` or quiescent bulk-load checkpoints). Individual
-/// `bulk_insert_sorted` chunks stay bounded by `batch_byte_limit` (`<= 8 MiB`),
-/// and `Pager` evicts dirty unpublished pages straight home without DWB frames.
 const STAGED_WAVE_BYTES_QUIET: usize = 256 * 1024 * 1024;
 const STAGED_WAVE_ROWS_QUIET: usize = 524_288;
-/// Shorter staging wave ceiling used when concurrent writers are observed so
-/// foreground OLTP latency stays bounded between waves.
 const STAGED_WAVE_BYTES_CONTENDED: usize = 32 * 1024 * 1024;
 const STAGED_WAVE_ROWS_CONTENDED: usize = 65_536;
 const STAGED_WAVE_TIME_CONTENDED: std::time::Duration = std::time::Duration::from_millis(200);
-/// Coalesced index posting wave ceilings per `publish_staged()` ownership epoch
-/// (RAM per `fill_staged_tree` chunk stays bounded by `IndexBatch`).
 const STAGED_INDEX_WAVE_POSTINGS_QUIET: usize = 2_097_152;
 const STAGED_INDEX_WAVE_BYTES_QUIET: usize = 128 * 1024 * 1024;
 const STAGED_INDEX_WAVE_POSTINGS_CONTENDED: usize = 262_144;
 const STAGED_INDEX_WAVE_BYTES_CONTENDED: usize = 16 * 1024 * 1024;
-/// Memory a buffered row or posting takes besides its own bytes.
 const STAGED_ENTRY_OVERHEAD_BYTES: usize = 80;
-/// Matches `CheckpointVersion::remember_deferred_row`.
 const STAGED_DEFERRED_ROWS_MAX: usize = 1_024;
-/// Maximum bounded off-lock catch-up passes executed after fused initial
-/// staging before entering the final `vault_publication_lock` cut (`M-14` Stage 1B).
 const MAX_OFF_LOCK_CATCHUP_PASSES: usize = 5;
-/// Changed-ID tail size considered small enough to finish directly inside the
-/// final publication cut without another off-lock pass.
 const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
-/// Maximum changed-ID tail allowed to hand off directly to the final cut when
-/// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
-/// of discarding the staged tree and forcing a full synchronous rebuild.
 const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
-/// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
-/// collection so sustained write overload hands off or aborts promptly.
-/// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
-/// deterministic multi-pass catch-up prematurely under parallel CPU load.
 const OFF_LOCK_CATCHUP_TIME_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
     std::time::Duration::from_secs(30)
 } else {
     std::time::Duration::from_secs(5)
 };
-/// Cumulative encoded-byte ceiling for off-lock catch-up passes per collection.
 const OFF_LOCK_CATCHUP_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -199,15 +168,10 @@ impl PreparedPrimary {
     }
 }
 
-/// RAM chunk limits and coalesced publication-wave limits for staged index
-/// postings.
 #[derive(Clone, Copy)]
 struct IndexBatch {
-    /// Per-`fill_staged_tree` chunk limits (keeps RAM bounded).
     postings: usize,
     bytes: usize,
-    /// Per-`publish_staged` ownership-epoch wave limits (amortizes catalog/DWB
-    /// fsync barriers across many chunks).
     wave_postings: usize,
     wave_bytes: usize,
 }
@@ -227,8 +191,6 @@ impl IndexBatch {
     }
 }
 
-/// Lightweight write-activity snapshot used to distinguish quiescent bulk
-/// closes from live concurrent OLTP traffic between staging waves.
 #[derive(Clone, PartialEq, Eq)]
 struct WriteActivityWatermark {
     next_entity_id: u64,
@@ -244,8 +206,6 @@ impl WriteActivityWatermark {
     }
 }
 
-/// Off-lock posting run collector that spills to crash-safe retired B-trees
-/// when index staging exceeds its memory slice.
 #[derive(Default)]
 struct StagedPostingRun {
     bytes: Vec<u8>,
@@ -299,9 +259,6 @@ impl StagedPostingRun {
         Ok(())
     }
 
-    /// Spill buffered postings into a temporary retired B-tree inside the
-    /// caller's already-active `publish_staged()` ownership epoch (zero extra
-    /// catalog/DWB sync barriers).
     fn spill_in_epoch(
         &mut self,
         store: &UnifiedStore,
@@ -354,10 +311,6 @@ impl StagedPostingRun {
         Ok(written_bytes)
     }
 
-    /// Write the buffered postings into `tree` in key order. Each
-    /// `publish_staged()` epoch carries up to one full wave (`wave_postings`,
-    /// `wave_bytes`), fed to `fill_staged_tree` in RAM-bounded chunks
-    /// (`postings`, `bytes`).
     #[cfg(test)]
     fn write_sorted(
         &mut self,
@@ -443,13 +396,10 @@ impl StagedPostingRun {
             })?;
         }
         drop(merger);
-        // Spilled temp trees were already added to `retired_btrees` when written.
         Ok(())
     }
 }
 
-/// Streaming k-way merger combining any spilled temp B-trees with the final
-/// sorted in-memory tail run without paying an extra disk spill for the tail.
 struct SpilledRunMerger {
     target: Arc<BTree>,
     cursors: Vec<BTreeCursor>,
@@ -500,9 +450,6 @@ impl SpilledRunMerger {
         self.heads.is_empty()
     }
 
-    /// Merge into `self.target` inside an active `publish_staged()` ownership
-    /// epoch until either this index finishes (`Ok(true)`) or the wave ceiling
-    /// is reached (`Ok(false)`).
     fn drain_into_wave(
         &mut self,
         store: &UnifiedStore,
@@ -568,10 +515,6 @@ impl SpilledRunMerger {
     }
 }
 
-/// Single-pass off-lock index posting collector fed directly from Phase 2a's
-/// in-memory normalized entities (`M-14` Stage 1B), eliminating the redundant
-/// Phase 2b B-tree scan and record decode while coalescing spills and index
-/// builds into large multi-tree ownership waves.
 struct StagedIndexCollector {
     indexed: bool,
     key_run: StagedPostingRun,
@@ -604,8 +547,6 @@ impl StagedIndexCollector {
         self.total_buffered_bytes >= self.total_budget_bytes
     }
 
-    /// Pure in-memory posting projection (zero locks, zero I/O) safe to run
-    /// inside `SegmentManager::get_with`.
     fn record_entity(&mut self, entity: &UnifiedEntity) -> Result<(), StoreError> {
         if self.indexed {
             if matches!(&entity.data, EntityData::Row(row) if row.named.is_none()
@@ -642,9 +583,6 @@ impl StagedIndexCollector {
         Ok(())
     }
 
-    /// Spill oversized buffered runs into temporary retired B-trees inside the
-    /// caller's already-active `publish_staged()` ownership epoch so spills
-    /// never pay separate catalog/DWB sync barriers.
     fn maybe_spill_in_epoch(
         &mut self,
         store: &UnifiedStore,
@@ -657,9 +595,6 @@ impl StagedIndexCollector {
         let num_runs = 1 + self.sec_builds.len();
         let spill_floor = (self.total_budget_bytes / (num_runs * 2)).clamp(64 * 1024, 512 * 1024);
         let mut spilled_bytes = 0usize;
-
-        // First spill every run above `spill_floor` so tiny/nullable indexes do
-        // not spawn redundant temp B-trees.
         if self.indexed && self.key_run.bytes() >= spill_floor {
             let before = self.key_run.bytes();
             spilled_bytes = spilled_bytes.saturating_add(self.key_run.spill_in_epoch(
@@ -682,9 +617,6 @@ impl StagedIndexCollector {
                 self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(before);
             }
         }
-
-        // If many small runs still keep buffered memory above half the budget,
-        // flush remaining non-empty runs so memory stays strictly bounded.
         let target_remaining = self.total_budget_bytes / 2;
         if self.total_buffered_bytes > target_remaining {
             if self.indexed && !self.key_run.spans.is_empty() {
@@ -730,9 +662,6 @@ impl StagedIndexCollector {
         for (name, spec, run) in self.sec_builds {
             sec_trees.push((name, spec, UnifiedStore::new_derived_btree(pager)?, run));
         }
-
-        // Partition runs and pre-sort all buffered spans off-lock without
-        // duplicating posting bytes into an extra `Vec<(Vec<u8>, Vec<u8>)>`.
         let mut non_spilled: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
         let mut spilled_runs: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
 
@@ -757,9 +686,6 @@ impl StagedIndexCollector {
                 spilled_runs.push((Arc::clone(tree), run));
             }
         }
-
-        // Stream all non-spilled runs across key + secondary trees in large
-        // coalesced waves while keeping per-`fill_staged_tree` chunk RAM bounded.
         if !non_spilled.is_empty() {
             let chunk_postings = batch.postings.max(1);
             let chunk_bytes_cap = batch.bytes.max(1);
@@ -811,7 +737,6 @@ impl StagedIndexCollector {
                             part.clear();
                         }
                         if span_idx >= run.spans.len() {
-                            // Release finished run's posting buffer immediately.
                             run.clear_buffered();
                             run_idx += 1;
                             span_idx = 0;
@@ -825,9 +750,6 @@ impl StagedIndexCollector {
                 *watermark = WriteActivityWatermark::capture(store, manager);
             }
         }
-
-        // Coalesce k-way merges across spilled runs into large waves while
-        // holding at most one index's spilled cursors open at a time.
         if !spilled_runs.is_empty() {
             let mut remaining = spilled_runs.into_iter();
             let mut active_merger: Option<SpilledRunMerger> = None;
@@ -894,13 +816,6 @@ impl StagedIndexCollector {
 }
 
 impl PreparedCollection {
-    /// Catch up this off-lock staged collection to the authoritative state
-    /// under `vault_publication_lock` and the active checkpoint ownership epoch.
-    ///
-    /// Returns `Ok(None)` (fail closed to full synchronous rebuild) only if
-    /// segment consolidation/overflow invalidated mutation tracking, the
-    /// backing changed concurrently, a row references a hidden graph record,
-    /// or more than `CHECKPOINT_MUTATIONS_MAX` rows changed during staging.
     pub(super) fn catch_up_in_checkpoint(
         &self,
         store: &UnifiedStore,
@@ -970,12 +885,6 @@ impl PreparedCollection {
 
         let specs_guard = store.secondary_index_specs.read();
         let specs = specs_guard.get(&self.collection);
-
-        // Check whether every currently declared secondary index spec is
-        // already present in our staged key & secondary index generation.
-        // Extra pre-staged trees (e.g. speculative count index on direct
-        // `store.persist()` calls, or an index dropped during staging) are
-        // simply omitted and stay in `retired_btrees` for reclamation.
         let mut active_secondary_names: Vec<String> = Vec::new();
         let mut relabeled: HashMap<String, SecondaryIndexIdentity> = HashMap::new();
         let mut can_reuse_key_index = self.key_index.as_ref().is_some_and(|pki| {
@@ -1019,8 +928,6 @@ impl PreparedCollection {
                     secondary,
                 }
             };
-
-        // Fast path: zero post-cutoff changes and zero deferred rows to revisit.
         if delta_ids.is_empty() {
             let key_index = if can_reuse_key_index {
                 self.key_index
@@ -1059,8 +966,6 @@ impl PreparedCollection {
             let old_bytes = probe
                 .get(&key_bytes, read_limit)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
-            // Load current authoritative entity + metadata from the manager.
             let mut current_entity = manager.get_with(id, |entity| entity.clone());
             let mut current_metadata = if current_entity.is_some() {
                 manager.get_metadata(id)
@@ -1077,9 +982,6 @@ impl PreparedCollection {
                     current_metadata = manager.try_get_metadata(id, read_limit)?;
                 }
             }
-
-            // Decode old staged entity when needed for hidden-xmin verification
-            // or index posting reconciliation.
             let mut old_entity: Option<UnifiedEntity> = None;
             let need_old_decode = old_bytes.is_some()
                 && (can_reuse_key_index
@@ -1130,10 +1032,6 @@ impl PreparedCollection {
                     version.remember_deferred_row(entity.id);
                 }
                 if hidden {
-                    // If our off-lock scan accidentally captured this
-                    // uncommitted row (matching xmin), remove it from the
-                    // staged tree; otherwise fail closed so we never drop an
-                    // older committed image.
                     if old_bytes.is_some() {
                         let old_xmin = match &old_entity {
                             Some(e) => Some(e.xmin),
@@ -1181,7 +1079,6 @@ impl PreparedCollection {
 
             match (&old_bytes, &new_bytes) {
                 (Some(old), Some(new)) if old == new => {
-                    // Identical published image — no data or index update needed.
                     continue;
                 }
                 (None, None) => {
@@ -1235,15 +1132,9 @@ impl PreparedCollection {
             }
         }
         drop(probe);
-
-        // Validate posting plan against staged index trees BEFORE mutating any
-        // tree; any discrepancy cleanly falls back to `checkpoint_key_indices`.
         if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
             can_reuse_key_index = false;
         }
-
-        // Apply post-cutoff data delta to the unpublished staged primary tree
-        // inside the checkpoint's active ownership epoch.
         let mut batch = Vec::new();
         let mut batch_bytes = 0usize;
         for (key, value) in upserts {
@@ -1300,14 +1191,6 @@ impl PreparedCollection {
         }))
     }
 
-    /// Bounded live-migration multi-pass catch-up executed completely outside
-    /// the final publication fence (`M-14` Stage 1).
-    ///
-    /// Keeps the last proven durable cut untouched on disk: every write targets
-    /// only unpublished `retired_btrees` inside brief page-ownership epochs.
-    /// Returns `Ok(true)` once the remaining tail converges (or fits the final
-    /// cut budget), or `Ok(false)` to cleanly abandon speculative staging and
-    /// fall back to the authoritative checkpoint path.
     fn catch_up_off_lock_bounded(
         &mut self,
         store: &UnifiedStore,
@@ -1326,8 +1209,6 @@ impl PreparedCollection {
             #[cfg(test)]
             fire_catchup_pass_hook(&self.collection, pass);
             let pass_started = std::time::Instant::now();
-
-            // Brief metadata-only capture under `vault_publication_lock`.
             let snapshot_state = {
                 let _publication = store.vault_publication_lock.lock();
                 let (_, excluded, untracked_visibility_revision) =
@@ -1403,10 +1284,6 @@ impl PreparedCollection {
                     || (pass >= 2 && delta_len >= prev_delta_len)
                 {
                     if delta_len <= OFF_LOCK_FINAL_CUT_HANDOFF_MAX {
-                        // Tail already fits cleanly within half of
-                        // `CHECKPOINT_MUTATIONS_MAX`: hand off directly to
-                        // `catch_up_in_checkpoint` instead of discarding the
-                        // staged tree and triggering a full synchronous rebuild.
                         return Ok(true);
                     }
                     let mut t = store.paced_primary_telemetry.lock();
@@ -1416,9 +1293,6 @@ impl PreparedCollection {
                     return Ok(false);
                 }
                 let next_revisions = manager.checkpoint_revisions();
-                // Atomically commit the drain accumulator to `next_revisions`
-                // while holding `vault_publication_lock` so new writes arriving
-                // during this off-lock pass accumulate cleanly for the next pass.
                 if let Some(guard) = &self._staging_first_pub_guard {
                     guard.reset_to_revisions(&next_revisions);
                 }
@@ -1449,12 +1323,6 @@ impl PreparedCollection {
             ) = snapshot_state;
             let delta_len = delta_ids.len();
             let next_removed_set: HashSet<EntityId> = next_removed_vec.into_iter().collect();
-
-            // Check whether staged index trees still cover all active secondary specs.
-            // We update EVERY spec in `self.staged_secondary_specs` (including
-            // pre-staged `red.count`, which may not be registered in
-            // `store.secondary_index_specs` yet before `prepare_paged_counts()`)
-            // so all staged index trees remain 100% in lockstep with `self.tree`.
             let mut can_reuse_key_index = self.key_index.as_ref().is_some_and(|pki| {
                 let Some(specs) = specs.as_ref() else {
                     return true;
@@ -1469,9 +1337,6 @@ impl PreparedCollection {
                 }
                 true
             });
-
-            // Build primary + posting delta completely off-lock against our
-            // exclusively owned staged trees.
             let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut deletes: Vec<EntityId> = Vec::new();
             let mut next_deferred_rows: Vec<EntityId> = Vec::new();
@@ -1486,7 +1351,6 @@ impl PreparedCollection {
                 let old_bytes = probe
                     .get(&key_bytes, read_limit)
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
                 let mut current_entity = manager.get_with(id, |entity| entity.clone());
                 let mut current_metadata = if current_entity.is_some() {
                     manager.get_metadata(id)
@@ -1503,7 +1367,6 @@ impl PreparedCollection {
                         current_metadata = manager.try_get_metadata(id, read_limit)?;
                     }
                 }
-
                 let mut old_entity: Option<UnifiedEntity> = None;
                 let need_old_decode = old_bytes.is_some()
                     && (can_reuse_key_index
@@ -1671,10 +1534,6 @@ impl PreparedCollection {
             if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
                 can_reuse_key_index = false;
             }
-
-            // Apply primary delta AND staged index postings together in a
-            // single coalesced ownership epoch whenever they fit in one chunk
-            // (cutting `vault_publication_lock` holds and registry fsyncs in half).
             let postings_for_epoch = if can_reuse_key_index && !postings.is_empty() {
                 Some(postings)
             } else {
@@ -1717,9 +1576,6 @@ impl PreparedCollection {
                 t.catchup_rows_applied = t.catchup_rows_applied.saturating_add(delta_len as u64);
             }
         }
-
-        // After exhausting MAX_OFF_LOCK_CATCHUP_PASSES, verify the remaining
-        // tail still fits within CHECKPOINT_MUTATIONS_MAX before handing off.
         let _publication = store.vault_publication_lock.lock();
         let Some(mutated_ids) = (match &self._staging_first_pub_guard {
             Some(guard) => guard
@@ -1754,15 +1610,6 @@ impl UnifiedStore {
         *self.paced_primary_telemetry.lock()
     }
 
-    /// Stage every large changed collection whose delta cannot be applied in
-    /// place, along with its key index and declared secondary indexes, outside
-    /// `vault_publication_lock`.
-    ///
-    /// Each completed batch is owned by the durable retired-tree ledger so any
-    /// interruption leaves zero unclassified pages. Foreground writers commit
-    /// freely between batches — even to the same collection being staged — and
-    /// `persist_checkpoint_scoped` catches up only the bounded post-cutoff delta
-    /// under the final lock.
     pub(crate) fn prepare_paced_primary(
         &self,
         budget: usize,
@@ -1829,9 +1676,6 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .and_then(|limit| usize::try_from(limit).ok())
             .unwrap_or(usize::MAX);
-
-        // Phase 1 (T0): brief metadata-only snapshot under `vault_publication_lock`.
-        // Zero row iteration and zero serialization while holding the fence.
         let (
             candidates,
             sparse_delta_candidates,
@@ -1879,20 +1723,12 @@ impl UnifiedStore {
                 {
                     continue;
                 }
-                // Skip collections whose base is actively held by a scan: a
-                // deferring checkpoint will leave them unpublished anyway.
                 if manager.has_backing() && !manager.backing_is_free() {
                     continue;
                 }
                 let before = versions
                     .get(&name)
                     .map_or(&[][..], |v| v.segments.as_slice());
-                // Copying a collection in durable batches is the expensive way
-                // to publish it. Leave to the incremental checkpoint every
-                // delta it is certain to have the means to apply — while still
-                // pre-verifying and pre-sorting eligible cold deltas off-lock
-                // (`M-14` `c3`) so the final publication fence only applies
-                // validated images and sorted postings.
                 let reason = match manager.checkpoint_mutations_since(before) {
                     None => "the mutation journal no longer reaches the previous checkpoint",
                     Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
@@ -1927,12 +1763,6 @@ impl UnifiedStore {
                     manager.backing_removed_rows().into_iter().collect();
                 let base = manager.backing_source();
                 let mut secondary_specs = all_specs.get(&name).cloned().unwrap_or_default();
-                // `RedDBRuntime::checkpoint_local_with` registers the internal
-                // COUNT visibility projection inside `vault_publication_lock`
-                // AFTER `prepare_paced_primary` returns. Pre-stage it here in
-                // the same single off-lock scan so first-publication
-                // checkpoints reuse ALL index trees instead of rebuilding
-                // everything synchronously under `vault_publication_lock`.
                 if !secondary_specs.contains_key(super::super::count_index::NAME) {
                     let schema = manager.column_schema();
                     let count_identity =
@@ -1987,14 +1817,8 @@ impl UnifiedStore {
             let mut t = self.paced_primary_telemetry.lock();
             t.eligible = t.eligible.saturating_add(candidates.len() as u64);
         }
-
-        // Phase 2 ([T0, T1]): build each staged primary tree + key index +
-        // secondary indexes off-lock in paced durable batches, followed by
-        // bounded multi-pass catch-up so concurrent writers stay within the
-        // 16,384 changed-ID final cut window (`M-14` Stage 1).
         let mut prepared_collections = HashMap::with_capacity(candidates.len());
         for candidate in candidates {
-            // The checkpoint leaves it for later too, or it is refused.
             let last = self
                 .btree_indices
                 .read()
@@ -2022,9 +1846,6 @@ impl UnifiedStore {
                 prepared_collections.insert(staged.collection.clone(), staged);
             }
         }
-
-        // Phase 2b (`M-14` `c3`): pre-verify WAL images and pre-sort/probe
-        // index postings off-lock for eligible published sparse deltas.
         let mut prepared_sparse_deltas = HashMap::with_capacity(sparse_delta_candidates.len());
         for (name, manager) in sparse_delta_candidates {
             if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, budget)? {
@@ -2061,9 +1882,6 @@ impl UnifiedStore {
         super::impl_pages::note_staged_copy(&candidate.collection);
 
         let mut watermark = WriteActivityWatermark::capture(self, &candidate.manager);
-
-        // Collect only resident EntityIds off-lock (8 bytes per dirty row)
-        // instead of buffering all serialized row payloads in RAM.
         let mut resident_ids: Vec<EntityId> = Vec::new();
         candidate.manager.for_each_entity(|entity| {
             resident_ids.push(entity.id);
@@ -2078,11 +1896,6 @@ impl UnifiedStore {
         let mut deferred_overflow = false;
         let mut read_limit_aborted = false;
         let mut staged_entity_count: u64 = 0;
-
-        // Single-pass fused Phase 2a + 2b (`M-14` Stage 1B): collect key and
-        // secondary-index postings directly from the in-memory normalized
-        // entities we already serialize here, eliminating the redundant
-        // Phase 2b B-tree scan and record decode.
         let mut index_collector = self
             .config
             .resident_memory_bytes_max
@@ -2124,8 +1937,6 @@ impl UnifiedStore {
                         .to_mut()
                         .retain_branch_deletions(|xid| !t0_excluded.contains(&xid));
                 }
-                // Pure in-memory posting projection (zero locks/I/O) while we
-                // already hold `&normalized`; any spill happens AFTER `get_with`.
                 if let Some(col) = collector.as_mut() {
                     col.record_entity(&normalized)?;
                 }
@@ -2142,12 +1953,6 @@ impl UnifiedStore {
                 None => Ok(None),
             }
         };
-
-        // Stream merged ascending EntityIds from `base` + `resident_ids` in
-        // coalesced `publish_staged()` waves. Each wave buffers at most one
-        // RAM-bounded chunk (`<= batch_byte_limit`) at a time, runs any
-        // triggered index spills inside the same ownership epoch, and yields
-        // `vault_publication_lock` between waves.
         {
             let base = candidate.base.take();
             let mut base_cursor = base.as_ref().map(|source| source.cursor()).transpose()?;
@@ -2237,10 +2042,6 @@ impl UnifiedStore {
 
                 let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 while !stream_exhausted && !deferred_overflow && !read_limit_aborted {
-                    // Pre-encode the wave's first RAM-bounded chunk completely
-                    // off-lock so small/medium tables pay zero row serialization
-                    // inside `vault_publication_lock`, and aborted/empty streams
-                    // never open an ownership epoch.
                     records.clear();
                     let mut initial_chunk_bytes = 0usize;
                     while records.len() < primary_batch_rows
@@ -2369,8 +2170,6 @@ impl UnifiedStore {
                     }
                 }
             }
-            // `base_cursor` and `base` drop right here so `backing_is_free()`
-            // is immediately true before building indexes or entering checkpoint!
             drop(base_cursor);
             drop(base);
         }
@@ -2378,9 +2177,6 @@ impl UnifiedStore {
         if deferred_overflow || read_limit_aborted || staged_entity_count == 0 {
             return Ok(None);
         }
-
-        // Flush all key + secondary index postings collected in-pass into
-        // minimal joint multi-tree ownership waves (zero disk re-scan!).
         let key_index = match index_collector {
             Some(collector) => Some(collector.finish(
                 self,
@@ -2408,11 +2204,6 @@ impl UnifiedStore {
             staged_entity_count,
             _staging_first_pub_guard: candidate._staging_first_pub_guard,
         };
-
-        // Phase 2c (`M-14` Stage 1B): bounded off-lock multi-pass catch-up
-        // updating primary + index trees in coalesced epochs and advancing
-        // the first-publication headroom watermark after each pass so
-        // sustained concurrent write floods converge deterministically.
         if !prepared.catch_up_off_lock_bounded(
             self,
             &candidate.manager,
@@ -2426,7 +2217,6 @@ impl UnifiedStore {
         Ok(Some(prepared))
     }
 
-    /// Append sorted records to a staged tree, inside `publish_staged`.
     fn fill_staged_tree(
         &self,
         tree: &Arc<BTree>,
@@ -2441,8 +2231,6 @@ impl UnifiedStore {
         Ok(())
     }
 
-    /// Run `fill` in an ownership epoch of its own and publish the catalog
-    /// with the trees it wrote: a crash then frees them, or keeps them whole.
     fn publish_staged(
         &self,
         fill: impl FnOnce() -> Result<(), StoreError>,
@@ -2450,9 +2238,6 @@ impl UnifiedStore {
         #[cfg(test)]
         STAGED_PUBLICATIONS.with(|count| count.set(count.get() + 1));
         let commit = self.commit.as_ref().expect("logged checkpoint");
-        // Pre-drain any large pending WAL burst BEFORE acquiring
-        // `vault_publication_lock` so foreground writers aren't stalled behind
-        // an unrelated group-commit fsync.
         commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.vault_publication_lock.lock();
         self.end_prewrite_epoch()?;
@@ -2498,9 +2283,6 @@ impl UnifiedStore {
         {
             return Ok(());
         }
-        // Apply upserts in bounded ownership-epoch chunks and coalesce deletes
-        // plus index postings into the final primary epoch so a catch-up pass
-        // pays only one `vault_publication_lock` + registry flush cycle.
         let mut idx = 0usize;
         while idx < upserts.len() {
             let mut end = idx;
@@ -2624,10 +2406,9 @@ mod tests {
                 .map(|id| format!("({id}, {}, 'v-{id}')", id % 16))
                 .collect::<Vec<_>>()
                 .join(",");
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO {table} (id, grp, val) VALUES {values}"
-            ))
-            .expect("bulk insert");
+            ));
         }
     }
 
@@ -2654,8 +2435,6 @@ mod tests {
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 
-    /// A one-row update is logged, and commits its xid a moment later. A
-    /// checkpoint in between cuts the log, and must save the update (B-739).
     #[test]
     fn a_checkpoint_saves_an_update_that_is_logged_and_not_yet_committed() {
         let mut failed = Vec::new();
@@ -2670,7 +2449,7 @@ mod tests {
                         && (mode == DurabilityMode::Strict
                             || (single_file && mode == DurabilityMode::Async))
                     {
-                        continue; // It commits before it gives back the lock.
+                        continue;
                     }
                     let case = || {
                         checkpoint_between_log_and_commit(mode, single_file, automatic, fast);
@@ -2733,15 +2512,12 @@ mod tests {
             let rows: Vec<String> = (0..100)
                 .map(|id| format!("({id}, {id}, 'v-{id}', 0)"))
                 .collect();
-            rt.execute_query(&format!(
+            rt.exec(&format!(
                 "INSERT INTO logged (id, grp, val, n) VALUES {}",
                 rows.join(",")
-            ))
-            .expect("rows");
+            ));
             rt.checkpoint().expect("publish the table");
             rt.checkpoint().expect("publish its indexes");
-
-            // Both ways a one-row update can take.
             let (id, engine, condition) = if fast {
                 (7, "runtime-dml-fast", "id = 7")
             } else {
@@ -2771,7 +2547,6 @@ mod tests {
             let update =
                 || rt.execute_query(&format!("UPDATE logged SET n = n + 1 WHERE {condition}"));
             std::thread::scope(|scope| {
-                // An open transaction and a hook turn the fast way off.
                 let writer = if engine == "runtime-dml-fast" {
                     let update = &update;
                     scope.spawn(move || {
@@ -2795,13 +2570,11 @@ mod tests {
                     begin_reader();
                 }
                 if automatic {
-                    // As the server does it by itself after many changes.
                     rt.checkpoint_for_volume_delta(|| {})
                 } else {
                     rt.checkpoint()
                 }
                 .expect("checkpoint in between");
-                // The files as a kill at this moment would leave them.
                 for file in std::fs::read_dir(dir.path()).expect("list files") {
                     let file = file.expect("file");
                     if file.file_type().expect("file type").is_file() {
@@ -2809,7 +2582,6 @@ mod tests {
                             .expect("copy");
                     }
                 }
-                // Not confirmed yet, so nobody sees it.
                 assert_eq!(numbers(&rt, &row), [0]);
                 assert_eq!(numbers(&rt, "").len(), 100);
                 assert_eq!(old_reader("SELECT 1"), [0]);
@@ -2848,8 +2620,6 @@ mod tests {
         });
     }
 
-    /// Work can be prepared, and used, before, while and after an update is
-    /// logged and not yet committed. The checkpoint must save it (B-730, B-739).
     #[test]
     fn prepared_work_and_an_update_that_is_logged_and_not_yet_committed() {
         for id in [100, 2_500] {
@@ -2859,15 +2629,12 @@ mod tests {
         }
     }
 
-    /// Row 100 is in the data file, row 2,500 only in the log. The steps are
-    /// 0 before the update, 1 while it is logged, 2 after its commit.
     fn prepared_around_a_logged_update(id: usize, prepare: usize, publish: usize) {
         run_with_server_stack(move || {
             use crate::runtime::MutationTestPhase;
             use std::sync::{mpsc, Arc, Mutex};
             let case = format!("row {id}, prepared at {prepare}, published at {publish}");
             let dir = tempfile::tempdir().expect("tempdir");
-            // In `Strict` mode this update commits before it gives back the lock.
             let mode = DurabilityMode::WalDurableGrouped;
             let rt = open_disk_runtime_with(&dir.path().join("logged.rdb"), mode);
             for sql in [
@@ -2964,9 +2731,6 @@ mod tests {
         });
     }
 
-    /// Under load, other transactions are open when a checkpoint stops the
-    /// writers than when it prepared its work. The work must be used, without
-    /// the rows of a transaction that is open or was rolled back (B-730).
     #[test]
     fn prepared_work_is_used_although_other_transactions_are_open() {
         run_with_server_stack(|| {
@@ -2975,8 +2739,7 @@ mod tests {
             let rt = open_disk_runtime(&dir.path().join("kept.rdb"));
             let run = |connection: u64, sql: &str| {
                 set_current_connection_id(connection);
-                rt.execute_query(sql)
-                    .unwrap_or_else(|error| panic!("{sql}: {error}"));
+                rt.exec(sql);
             };
             run(1, "CREATE TABLE kept (id INTEGER, grp INTEGER, val TEXT)");
             run(1, "CREATE UNIQUE INDEX kept_val ON kept (val)");
@@ -3012,7 +2775,6 @@ mod tests {
                 5,
                 "INSERT INTO kept (id, grp, val) VALUES (5003, 1, 'began later')",
             );
-            // A prepared row that an open transaction changes again.
             run(6, "BEGIN");
             run(6, "UPDATE kept SET grp = 77 WHERE id = 2500");
             let before = store.volume_delta_telemetry();
@@ -3031,8 +2793,6 @@ mod tests {
                 (before.off_lock_consumed + 1, before.off_lock_aborted),
                 "the prepared work was thrown away"
             );
-
-            // What this checkpoint left on disk, not what closing would add.
             let copy = tempfile::tempdir().expect("copy directory");
             for file in std::fs::read_dir(dir.path()).expect("list files") {
                 let file = file.expect("file");
@@ -3078,9 +2838,6 @@ mod tests {
         });
     }
 
-    /// The check ahead of a checkpoint may find a row published as it is and
-    /// leave its table to a delta (B-538). A row that changes after the check
-    /// must still be written.
     #[test]
     fn a_row_that_changes_after_the_check_is_published_with_its_change() {
         run_with_server_stack(|| {
@@ -3096,9 +2853,6 @@ mod tests {
             insert_rows(&rt, "late", 0..2_048);
             rt.checkpoint().expect("publish the table");
             insert_rows(&rt, "late", 2_048..3_072);
-
-            // Rows 0 and 1: loaded from disk by a removal that a walk of the
-            // table keeps out. Row 2: replaced by an open transaction.
             let store = rt.db().store();
             let manager = store.get_collection("late").expect("collection");
             let mut ids = Vec::new();
@@ -3149,8 +2903,6 @@ mod tests {
                     &HashMap::new(),
                 )
                 .expect("publication");
-
-            // What this checkpoint left on disk, not what closing would add.
             let copy = tempfile::tempdir().expect("copy directory");
             for file in std::fs::read_dir(dir.path()).expect("list files") {
                 let file = file.expect("file");
@@ -3195,15 +2947,12 @@ mod tests {
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)"
-                    ))
-                    .expect("create table");
-                    rt.execute_query(&format!("CREATE INDEX idx_{tbl}_grp ON {tbl} (grp)"))
-                        .expect("create index");
+                    ));
+                    rt.exec(&format!("CREATE INDEX idx_{tbl}_grp ON {tbl} (grp)"));
                     insert_rows(&rt, tbl, 0..rows);
                 }
-
                 let store = rt.db().store();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
@@ -3227,22 +2976,16 @@ mod tests {
                         "{tbl} secondary index should be staged"
                     );
                 }
-
-                // Concurrent writes arrive on BOTH staged collections AFTER staging
-                // completes and BEFORE final publication.
                 for tbl in ["multi_a", "multi_b"] {
                     for id in rows..rows + 64 {
-                        rt.execute_query(&format!(
+                        rt.exec(&format!(
                             "INSERT INTO {tbl} (id, grp, val) VALUES ({id}, 99, 'post-{id}')"
-                        ))
-                        .expect("post-cutoff insert");
+                        ));
                     }
-                    rt.execute_query(&format!(
+                    rt.exec(&format!(
                         "UPDATE {tbl} SET grp = 77, val = 'updated' WHERE id >= 10 AND id < 20"
-                    ))
-                    .expect("post-cutoff update");
-                    rt.execute_query(&format!("DELETE FROM {tbl} WHERE id >= 20 AND id < 30"))
-                        .expect("post-cutoff delete");
+                    ));
+                    rt.exec(&format!("DELETE FROM {tbl} WHERE id >= 20 AND id < 30"));
                 }
 
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
@@ -3268,14 +3011,11 @@ mod tests {
 
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
-            // Reopen and verify all pre-cutoff + post-cutoff rows and secondary indexes.
             {
                 let rt = open_disk_runtime(&path);
                 for tbl in ["multi_a", "multi_b"] {
                     let cnt = rt
-                        .execute_query(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
-                        .expect("count")
+                        .exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"))
                         .result
                         .records[0]
                         .get("c")
@@ -3288,15 +3028,13 @@ mod tests {
                     );
 
                     let post_rows = rt
-                        .execute_query(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
-                        .expect("secondary index post-cutoff inserts")
+                        .exec(&format!("SELECT id FROM {tbl} WHERE grp = 99"))
                         .result
                         .records;
                     assert_eq!(post_rows.len(), 64, "{tbl} post-cutoff inserts via index");
 
                     let updated_rows = rt
-                        .execute_query(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
-                        .expect("secondary index post-cutoff updates")
+                        .exec(&format!("SELECT id, val FROM {tbl} WHERE grp = 77"))
                         .result
                         .records;
                     assert_eq!(
@@ -3306,8 +3044,7 @@ mod tests {
                     );
 
                     let deleted_rows = rt
-                        .execute_query(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
-                        .expect("deleted check")
+                        .exec(&format!("SELECT id FROM {tbl} WHERE id >= 20 AND id < 30"))
                         .result
                         .records;
                     assert!(deleted_rows.is_empty(), "{tbl} deleted rows resurrected");
@@ -3331,14 +3068,9 @@ mod tests {
 
             {
                 let rt = Arc::new(open_disk_runtime(&path));
-                rt.execute_query(
-                    "CREATE TABLE hot_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create hot_tbl");
-                rt.execute_query("CREATE INDEX idx_hot_grp ON hot_tbl (grp)")
-                    .expect("create hot index");
-                rt.execute_query("CREATE TABLE side_tbl (id INTEGER PRIMARY KEY, val INTEGER)")
-                    .expect("create side_tbl");
+                rt.exec("CREATE TABLE hot_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_hot_grp ON hot_tbl (grp)");
+                rt.exec("CREATE TABLE side_tbl (id INTEGER PRIMARY KEY, val INTEGER)");
 
                 insert_rows(&rt, "hot_tbl", 0..base_rows);
 
@@ -3354,21 +3086,18 @@ mod tests {
                 while !stop_hot.load(Ordering::Acquire) && inserted.len() < 300 {
                     let t0 = Instant::now();
                     rt_hot
-                        .execute_query(&format!(
+                        .exec(&format!(
                             "INSERT INTO hot_tbl (id, grp, val) VALUES ({next_id}, 88, 'live-{next_id}')"
-                        ))
-                        .expect("concurrent hot insert");
+                        ));
                     max_write_ms = max_write_ms.max(t0.elapsed().as_millis() as u64);
                     inserted.push(next_id);
                     next_id += 1;
-                    // Also mix in updates to previously loaded rows on the same table.
                     if inserted.len() % 10 == 0 {
                         let target = (inserted.len() as i64) * 3;
                         rt_hot
-                            .execute_query(&format!(
+                            .exec(&format!(
                                 "UPDATE hot_tbl SET grp = 55, val = 'upd-{target}' WHERE id = {target}"
-                            ))
-                            .expect("concurrent hot update");
+                            ));
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -3385,12 +3114,10 @@ mod tests {
                         let mut max_write_ms = 0u64;
                         while !stop_side.load(Ordering::Acquire) && inserted.len() < 300 {
                             let t0 = Instant::now();
-                            rt_side
-                                .execute_query(&format!(
-                                    "INSERT INTO side_tbl (id, val) VALUES ({next_id}, {})",
-                                    next_id * 10
-                                ))
-                                .expect("concurrent side insert");
+                            rt_side.exec(&format!(
+                                "INSERT INTO side_tbl (id, val) VALUES ({next_id}, {})",
+                                next_id * 10
+                            ));
                             max_write_ms = max_write_ms.max(t0.elapsed().as_millis() as u64);
                             inserted.push(next_id);
                             next_id += 1;
@@ -3398,8 +3125,6 @@ mod tests {
                         }
                         (inserted, max_write_ms)
                     });
-
-                // Let writers warm up, then run checkpoint concurrently.
                 std::thread::sleep(Duration::from_millis(20));
                 super::impl_pages::CHECKPOINT_SERIALIZED_ROWS.with(|c| c.set(0));
                 let cp_started = Instant::now();
@@ -3435,16 +3160,9 @@ mod tests {
 
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
-            // Reopen from disk + WAL replay and verify zero lost writes, zero duplicates,
-            // consistent secondary index, and clean offline scrub.
             {
                 let rt = open_disk_runtime(&path);
-                let hot_cnt = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM hot_tbl")
-                    .expect("hot count")
-                    .result
-                    .records[0]
+                let hot_cnt = rt.exec("SELECT COUNT(*) AS c FROM hot_tbl").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3454,26 +3172,20 @@ mod tests {
                 );
 
                 let live_via_idx = rt
-                    .execute_query("SELECT id FROM hot_tbl WHERE grp = 88")
-                    .expect("secondary index scan for live inserts")
+                    .exec("SELECT id FROM hot_tbl WHERE grp = 88")
                     .result
                     .records
                     .len();
                 assert_eq!(live_via_idx, expected_hot_inserts.len());
 
                 let updated_via_idx = rt
-                    .execute_query("SELECT id FROM hot_tbl WHERE grp = 55")
-                    .expect("secondary index scan for live updates")
+                    .exec("SELECT id FROM hot_tbl WHERE grp = 55")
                     .result
                     .records
                     .len();
                 assert_eq!(updated_via_idx, expected_hot_inserts.len() / 10);
 
-                let side_cnt = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM side_tbl")
-                    .expect("side count")
-                    .result
-                    .records[0]
+                let side_cnt = rt.exec("SELECT COUNT(*) AS c FROM side_tbl").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3499,60 +3211,39 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE mvcc_t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
-                rt.execute_query("CREATE INDEX idx_mvcc_grp ON mvcc_t (grp)")
-                    .expect("create index");
+                rt.exec("CREATE TABLE mvcc_t (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_mvcc_grp ON mvcc_t (grp)");
                 insert_rows(&rt, "mvcc_t", 0..base_rows);
-
-                // Conn 1: starts BEFORE staging, commits BEFORE final publication.
                 set_current_connection_id(101);
-                rt.execute_query("BEGIN").expect("begin c1");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 41, 'c1-ins')",
                     base_rows + 1
-                ))
-                .expect("c1 insert");
-                rt.execute_query("UPDATE mvcc_t SET grp = 41, val = 'c1-upd' WHERE id = 1")
-                    .expect("c1 update");
-
-                // Conn 2: starts BEFORE staging, stays OPEN across publication, rolls back AFTER.
+                ));
+                rt.exec("UPDATE mvcc_t SET grp = 41, val = 'c1-upd' WHERE id = 1");
                 set_current_connection_id(102);
-                rt.execute_query("BEGIN").expect("begin c2");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 42, 'c2-ins')",
                     base_rows + 2
-                ))
-                .expect("c2 insert");
-                rt.execute_query("UPDATE mvcc_t SET grp = 42, val = 'c2-upd' WHERE id = 2")
-                    .expect("c2 update");
+                ));
+                rt.exec("UPDATE mvcc_t SET grp = 42, val = 'c2-upd' WHERE id = 2");
                 clear_current_connection_id();
-
-                // Stage off-lock while both Conn 1 and Conn 2 are uncommitted.
                 let store = rt.db().store();
                 let prepared = store
                     .prepare_paced_primary(32 * 1024 * 1024)
                     .expect("stage")
                     .expect("expected staged mvcc_t");
                 assert!(prepared.collections.contains_key("mvcc_t"));
-
-                // Commit Conn 1 before final publication.
                 set_current_connection_id(101);
-                rt.execute_query("COMMIT").expect("commit c1");
-
-                // Conn 3: starts AFTER staging, stays OPEN across publication, commits AFTER.
+                rt.exec("COMMIT");
                 set_current_connection_id(103);
-                rt.execute_query("BEGIN").expect("begin c3");
-                rt.execute_query(&format!(
+                rt.exec("BEGIN");
+                rt.exec(&format!(
                     "INSERT INTO mvcc_t (id, grp, val) VALUES ({}, 43, 'c3-ins')",
                     base_rows + 3
-                ))
-                .expect("c3 insert");
+                ));
                 clear_current_connection_id();
-
-                // Publish staged checkpoint with Conn 1 committed, Conn 2 & 3 open.
                 store
                     .persist_checkpoint(
                         false,
@@ -3562,32 +3253,25 @@ mod tests {
                         &HashMap::new(),
                     )
                     .expect("publish checkpoint");
-
-                // Roll back Conn 2 and commit Conn 3 AFTER publication.
                 set_current_connection_id(102);
-                rt.execute_query("ROLLBACK").expect("rollback c2");
+                rt.exec("ROLLBACK");
                 set_current_connection_id(103);
-                rt.execute_query("COMMIT").expect("commit c3");
+                rt.exec("COMMIT");
                 clear_current_connection_id();
-
-                // Verify live visibility and run a follow-up checkpoint.
                 let c1 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
-                    .expect("c1 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 41 ORDER BY id")
                     .result
                     .records;
                 assert_eq!(c1.len(), 2, "c1 insert + update must be visible");
 
                 let c2 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 42")
-                    .expect("c2 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 42")
                     .result
                     .records;
                 assert!(c2.is_empty(), "rolled-back c2 must be invisible");
 
                 let c3 = rt
-                    .execute_query("SELECT id FROM mvcc_t WHERE grp = 43")
-                    .expect("c3 query")
+                    .exec("SELECT id FROM mvcc_t WHERE grp = 43")
                     .result
                     .records;
                 assert_eq!(c3.len(), 1, "committed c3 must be visible");
@@ -3595,15 +3279,12 @@ mod tests {
                 rt.checkpoint().expect("second checkpoint");
                 rt.graceful_shutdown(false).expect("shutdown");
             }
-
-            // Reopen and verify MVCC durability + index agreement + clean scrub.
             {
                 let rt = open_disk_runtime(&path);
                 let mut by_grp: BTreeMap<i64, usize> = BTreeMap::new();
                 for grp in [41, 42, 43] {
                     let n = rt
-                        .execute_query(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
-                        .expect("reopened grp query")
+                        .exec(&format!("SELECT id FROM mvcc_t WHERE grp = {grp}"))
                         .result
                         .records
                         .len();
@@ -3613,11 +3294,7 @@ mod tests {
                 assert_eq!(by_grp[&42], 0, "c2 rolled back");
                 assert_eq!(by_grp[&43], 1, "c3 durable");
 
-                let total = rt
-                    .execute_query("SELECT COUNT(*) AS c FROM mvcc_t")
-                    .expect("total count")
-                    .result
-                    .records[0]
+                let total = rt.exec("SELECT COUNT(*) AS c FROM mvcc_t").result.records[0]
                     .get("c")
                     .unwrap()
                     .clone();
@@ -3675,9 +3352,6 @@ mod tests {
         assert_scrub_clean(&path, "direct store.persist() auto-staging");
     }
 
-    /// Every publication waits for the disk many times. The postings of one
-    /// index were published 8,192 at a time, first as runs and again when the
-    /// runs were merged: hundreds of publications for a million rows (B-902).
     #[test]
     fn spilled_index_postings_are_published_in_full_batches() {
         const POSTINGS: u32 = 100_000;
@@ -3702,7 +3376,6 @@ mod tests {
         let mut run = StagedPostingRun::default();
         STAGED_PUBLICATIONS.with(|count| count.set(0));
         for number in 0..POSTINGS {
-            // Not in key order: 7,919 and 100,000 have no common divisor.
             let key = (u64::from(number) * 7_919 % u64::from(POSTINGS)) as u32;
             let mut posting = [0u8; 24];
             posting[..4].copy_from_slice(&key.to_be_bytes());
@@ -3740,12 +3413,8 @@ mod tests {
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
-                    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
-                rt.execute_query("CREATE INDEX idx_accounts_grp ON accounts (grp)")
-                    .expect("create secondary index");
+                rt.exec("CREATE TABLE accounts (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)");
+                rt.exec("CREATE INDEX idx_accounts_grp ON accounts (grp)");
                 insert_rows(&rt, "accounts", 0..initial_rows);
 
                 let rt_hook = rt.clone();
@@ -3755,33 +3424,26 @@ mod tests {
                     }
                     match pass {
                         0 => {
-                            // Mid-stage between Phase 2a and Phase 2b: +10,000 rows + updates + deletes.
                             insert_rows(
                                 &rt_hook,
                                 "accounts",
                                 initial_rows..initial_rows + pass0_rows,
                             );
                             rt_hook
-                                .execute_query(
+                                .exec(
                                     "UPDATE accounts SET grp = 77, val = 'p0' WHERE id >= 10 AND id < 20",
-                                )
-                                .expect("pass0 update");
-                            rt_hook
-                                .execute_query("DELETE FROM accounts WHERE id >= 20 AND id < 30")
-                                .expect("pass0 delete");
+                                );
+                            rt_hook.exec("DELETE FROM accounts WHERE id >= 20 AND id < 30");
                         }
                         1 => {
-                            // After Phase 2b (Catch-Up Pass 1): +10,000 more rows (total 20,000 > 16,384!).
                             let start = initial_rows + pass0_rows;
                             insert_rows(&rt_hook, "accounts", start..start + pass1_rows);
                             rt_hook
-                                .execute_query(
+                                .exec(
                                     "UPDATE accounts SET grp = 88, val = 'p1' WHERE id >= 30 AND id < 40",
-                                )
-                                .expect("pass1 update");
+                                );
                         }
                         2 => {
-                            // After Catch-Up Pass 1 (Catch-Up Pass 2): +3,000 more rows (total 23,000!).
                             let start = initial_rows + pass0_rows + pass1_rows;
                             insert_rows(&rt_hook, "accounts", start..start + pass2_rows);
                         }
@@ -3831,35 +3493,24 @@ mod tests {
                 assert_eq!(tel.cut_aborted_delta_limit, 0);
                 assert_eq!(tel.cut_aborted_journal_lost, 0);
             }
-
-            // Reopen from disk and verify exact row count, updates, deletes, secondary index, and COUNT.
             let reopened = open_disk_runtime(&path);
-            let expected_count = total_inserted - 10; // deleted ids 20..30
-            let cnt = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts")
-                .expect("count after reopen");
+            let expected_count = total_inserted - 10;
+            let cnt = reopened.exec("SELECT COUNT(*) AS c FROM accounts");
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(expected_count))
             );
-            let p0 = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE grp = 77")
-                .expect("grp=77 index query");
+            let p0 = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE grp = 77");
             assert_eq!(p0.result.records[0].get("c"), Some(&Value::Integer(10)));
-            let p1 = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE grp = 88")
-                .expect("grp=88 index query");
+            let p1 = reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE grp = 88");
             assert_eq!(p1.result.records[0].get("c"), Some(&Value::Integer(10)));
-            let deleted = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE id >= 20 AND id < 30")
-                .expect("deleted range");
+            let deleted =
+                reopened.exec("SELECT COUNT(*) AS c FROM accounts WHERE id >= 20 AND id < 30");
             assert_eq!(deleted.result.records[0].get("c"), Some(&Value::Integer(0)));
-            let tail = reopened
-                .execute_query(&format!(
-                    "SELECT id, val FROM accounts WHERE id = {}",
-                    total_inserted - 1
-                ))
-                .expect("tail row");
+            let tail = reopened.exec(&format!(
+                "SELECT id, val FROM accounts WHERE id = {}",
+                total_inserted - 1
+            ));
             assert_eq!(tail.result.records.len(), 1);
             assert_eq!(
                 tail.result.records[0].get("val"),
@@ -3878,14 +3529,13 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("m14_stage1_overflow.rdb");
             let initial_rows = 33_000i64;
-            let burst_rows = 17_000i64; // > CHECKPOINT_MUTATIONS_MAX (16,384) in a single interval!
+            let burst_rows = 17_000i64;
 
             {
                 let rt = open_disk_runtime(&path);
-                rt.execute_query(
+                rt.exec(
                     "CREATE TABLE overflow_tbl (id INTEGER PRIMARY KEY, grp INTEGER, val TEXT)",
-                )
-                .expect("create table");
+                );
                 insert_rows(&rt, "overflow_tbl", 0..initial_rows);
 
                 let rt_hook = rt.clone();
@@ -3914,15 +3564,10 @@ mod tests {
                     "expected abort telemetry counter, got {tel:?}"
                 );
                 assert!(tel.last_fallback_reason.is_some());
-
-                // Authoritative checkpoint recovers cleanly and reclaims speculative retired pages.
                 rt.checkpoint().expect("fallback authoritative checkpoint");
             }
-
             let reopened = open_disk_runtime(&path);
-            let cnt = reopened
-                .execute_query("SELECT COUNT(*) AS c FROM overflow_tbl")
-                .expect("count after fallback checkpoint");
+            let cnt = reopened.exec("SELECT COUNT(*) AS c FROM overflow_tbl");
             assert_eq!(
                 cnt.result.records[0].get("c"),
                 Some(&Value::Integer(initial_rows + burst_rows))
@@ -3939,10 +3584,7 @@ mod tests {
         run_with_server_stack(|| {
             let dir = tempfile::tempdir().expect("invariant: create temp dir");
             let path = dir.path().join("coalesced_bulk.rdb");
-            // Stay below the 32,768-row / 32 MiB volume-delta auto-flush
-            // threshold while keeping ~20 MiB of primary + index payload so
-            // `prepare_paced_primary` exercises first-publication staging.
-            let total_rows = 24_576i64; // Exact multiple of 32, 64, and 512.
+            let total_rows = 24_576i64;
             let pad = "p".repeat(800);
 
             {
@@ -3968,7 +3610,6 @@ mod tests {
                     ))
                     .expect("invariant: seed bulk_stage chunk");
                 }
-
                 let store = rt.db().store();
                 assert!(
                     !store
@@ -4001,7 +3642,6 @@ mod tests {
                 rt.graceful_shutdown(false)
                     .expect("invariant: graceful shutdown");
             }
-
             {
                 let reopened = open_disk_runtime(&path);
                 let cnt = reopened
@@ -4070,10 +3710,6 @@ mod tests {
                     ))
                     .expect("invariant: seed spill_stage chunk");
                 }
-
-                // 2 MiB budget -> 1 MiB total index-run buffer, forcing multiple
-                // spills across 5 runs that all coalesce inside the primary wave
-                // epoch and merge in a single coalesced finish wave.
                 let store = rt.db().store();
                 STAGED_PUBLICATIONS.with(|count| count.set(0));
                 let prepared = store
@@ -4099,7 +3735,6 @@ mod tests {
                 rt.graceful_shutdown(false)
                     .expect("invariant: graceful shutdown");
             }
-
             {
                 let reopened = open_disk_runtime(&path);
                 let cnt = reopened

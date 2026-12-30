@@ -1,4 +1,3 @@
-//! Startup and introspection of a PostgreSQL logical replication connection.
 pub(super) mod output;
 mod subscription_catalog;
 use super::protocol::{write_frame, BackendMessage, ColumnDescriptor, PgWireError, StartupParams};
@@ -188,12 +187,10 @@ async fn rows<S: AsyncWrite + Unpin>(
                 .iter()
                 .map(|field| ColumnDescriptor {
                     name: (*field).into(),
-                    table_oid: 0,
-                    column_attr: 0,
                     type_oid: 25,
                     type_size: -1,
                     type_mod: -1,
-                    format: 0,
+                    ..Default::default()
                 })
                 .collect(),
         ),
@@ -240,7 +237,6 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
         return Ok(true);
     }
     if norm == "show data_directory_mode" {
-        // libpq uses this mode to choose restrictive permissions for local output files.
         rows(
             stream,
             &["data_directory_mode"],
@@ -303,12 +299,10 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
                         .into_iter()
                         .map(|(name, type_oid, type_size)| ColumnDescriptor {
                             name: name.into(),
-                            table_oid: 0,
-                            column_attr: 0,
                             type_oid,
                             type_size,
                             type_mod: -1,
-                            format: 0,
+                            ..Default::default()
                         })
                         .collect();
                     write_frame(stream, &BackendMessage::RowDescription(descriptors)).await?;
@@ -487,11 +481,10 @@ pub(super) async fn command<S: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::RedDBOptions;
 
     #[test]
     fn ordinary_startup_and_replication_modes_are_distinct() {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let startup = |mode: &str| StartupParams {
             version: super::super::protocol::PG_PROTOCOL_V3,
             params: vec![("replication".into(), mode.into())],

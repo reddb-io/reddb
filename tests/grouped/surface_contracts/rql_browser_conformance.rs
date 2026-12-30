@@ -1,4 +1,3 @@
-//! Opt-in parity gate for the public browser SDK, using the native SQLLogicTest corpus.
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};

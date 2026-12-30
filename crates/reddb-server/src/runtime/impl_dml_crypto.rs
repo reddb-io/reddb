@@ -1,11 +1,3 @@
-//! DML crypto / secret-payload helpers extracted from `impl_dml`.
-//!
-//! Behaviour-preserving move (issue #1634). Names and behaviour are unchanged
-//! from `impl_dml`; `resolve_crypto_sentinel` stays `pub(crate)` (called from
-//! `impl_dml` and `impl_dml_support`) and `decrypt_secret_payload` stays
-//! `pub(crate)` and importable at a stable path — its single external import
-//! in `impl_core` is updated to `super::impl_dml_crypto::decrypt_secret_payload`.
-
 use super::*;
 
 use crate::storage::unified::store::secret_guard::{has_plaintext_marker, PLAINTEXT_SENTINEL};
@@ -54,9 +46,6 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn secret_query_input(&self, value: Value) -> Option<Value> {
-        // Optional compatibility adapters have not all acquired an operating
-        // error channel yet. Keep their existing behavior until each is moved
-        // to the fallible evaluator; never turn a new limit failure into NULL.
         self.decode_secret_query_input(value, usize::MAX)
             .ok()
             .flatten()
@@ -119,8 +108,6 @@ impl RedDBRuntime {
         Ok((consumed == plain.len()).then_some(value))
     }
 
-    /// Intermediate expressions are encrypted as typed values. They can pass
-    /// through CTEs and subqueries without losing their sensitivity or type.
     pub(crate) fn secret_query_output(&self, value: Value) -> RedDBResult<Value> {
         let key = self.secret_aes_key().ok_or_else(|| {
             RedDBError::Query("secret expression requires an available vault key".into())
@@ -140,11 +127,6 @@ impl RedDBRuntime {
         payload.extend_from_slice(&ciphertext);
         Ok(Value::Secret(payload))
     }
-    /// Strip the plaintext sentinel from a `Value::Password` or
-    /// `Value::Secret` produced by the parser and apply the real
-    /// crypto transform. `Password` is always hashed with argon2id.
-    /// `Secret` is encrypted with AES-256-GCM keyed by the vault
-    /// when `secret.auto_encrypt = true` (default).
     pub(crate) fn resolve_crypto_sentinel(&self, value: Value) -> RedDBResult<Value> {
         match value {
             Value::Password(marked) => {
@@ -187,8 +169,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// Encrypt or hash the `SECRET()` and `PASSWORD()` literals of a statement.
-    /// Call it once per statement, before any path that writes the values.
     pub(crate) fn resolve_crypto_sentinels<'a>(
         &self,
         values: impl IntoIterator<Item = &'a mut Value>,
@@ -202,8 +182,6 @@ impl RedDBRuntime {
     }
 }
 
-/// Encode an AES-256-GCM ciphertext as `[12-byte nonce][ciphertext||tag]`.
-/// This is the on-disk representation of `Value::Secret`.
 pub(super) fn encrypt_secret_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let nonce_bytes = crate::auth::store::random_bytes(12);
     let mut nonce = [0u8; 12];
@@ -215,9 +193,6 @@ pub(super) fn encrypt_secret_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8
     out
 }
 
-/// Decode a `Value::Secret` payload back to plaintext. Returns
-/// `None` when the payload is too short or AES-GCM authentication
-/// fails (tampered or wrong key).
 pub(crate) fn decrypt_secret_payload(key: &[u8; 32], payload: &[u8]) -> Option<Vec<u8>> {
     if payload.len() < 12 {
         return None;

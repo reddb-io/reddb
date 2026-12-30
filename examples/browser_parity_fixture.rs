@@ -1,11 +1,9 @@
-//! Create native data whose ingestion API is outside the embedded SQL/RPC driver.
 #[path = "../tests/support/prometheus.rs"]
 pub mod prometheus;
 
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 fn main() {
-    // Match the native CLI/FFI worker stack when building on Windows.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
         .spawn(create_fixture)

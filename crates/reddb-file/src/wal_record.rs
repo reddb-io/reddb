@@ -1,21 +1,8 @@
-//! Main WAL record byte contract.
-//!
-//! Runtime code owns the semantic meaning of each record. This module owns the
-//! persisted record tags, body framing, compression tag, term envelope, and
-//! record checksum.
-//!
-//! Main WAL files are a sequence of frames after the file header. Every frame
-//! starts with a stable record type tag, carries a versioned body, and ends with
-//! a CRC32 checksum over the persisted bytes that precede the checksum.
-
 use crate::store_wal::store_wal_action_end;
 use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-/// What a length or a count read from the log may reserve before the bytes
-/// themselves have been read. These are no limits for the log: the writer has
-/// none, so whatever it wrote has to be readable (B-904).
 const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
     1024 * 1024
 } else {
@@ -120,13 +107,6 @@ pub enum MainWalRecordFrame {
     },
 }
 
-/// Borrowed view of a [`MainWalRecordFrame`].
-///
-/// The append path encodes straight out of the runtime record, so the payload
-/// of a `PageWrite`, `FullPageImage` or `TxCommitBatch` never has to be cloned
-/// into an owned frame first. The encoder works exclusively on this view — the
-/// owned frame encodes by borrowing itself — so both paths emit the same bytes
-/// by construction, not by convention.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MainWalRecordFrameRef<'a> {
     PageOwnership {
@@ -252,10 +232,6 @@ pub fn encode_main_wal_record_frame(frame: &MainWalRecordFrame, term: u64) -> io
     )
 }
 
-/// Immutable encoded WAL action payload paired with its precomputed
-/// `crc32fast::Hasher` state over `[action_len: u32 || action_bytes]`, ready
-/// for O(1) `Hasher::combine` framing into a WAL staging buffer under lock
-/// (`M-15` Slice 2).
 #[derive(Clone)]
 pub struct PreframedCommitAction {
     bytes: Vec<u8>,
@@ -263,8 +239,6 @@ pub struct PreframedCommitAction {
 }
 
 impl PreframedCommitAction {
-    /// Validate length and compute the immutable `[len: u32 || bytes]` CRC32
-    /// state off-lock so the staging mutex never hashes bulk payload bytes.
     pub fn new(bytes: Vec<u8>) -> io::Result<Self> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "main wal action length"))?;
@@ -298,14 +272,6 @@ impl PreframedCommitAction {
     }
 }
 
-/// Encode a `TxCommitBatch` WAL frame directly into `out` from a pre-hashed
-/// primary action and optional tiny trailing actions (`M-15` Slice 2).
-///
-/// Produces byte-for-byte identical output to
-/// [`encode_main_wal_record_frame_into`] while avoiding both an intermediate
-/// frame allocation and hashing `primary.bytes()` under the staging mutex via
-/// O(1) [`crc32fast::Hasher::combine`]. Returns the byte offset of
-/// `primary.bytes()[0]` relative to the start of the appended frame.
 pub fn encode_preframed_tx_commit_batch_into(
     tx_id: u64,
     primary: &PreframedCommitAction,
@@ -320,7 +286,6 @@ pub fn encode_preframed_tx_commit_batch_into(
         .iter()
         .try_fold(0usize, |acc, a| acc.checked_add(4)?.checked_add(a.len()))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "main wal action length"))?;
-    // 17 (type+term+ownership_epoch) + 8 (tx_id) + 4 (count) + 4 (primary len) + primary + extra + 4 (crc)
     let total_len = 37usize
         .checked_add(primary.bytes.len())
         .and_then(|n| n.checked_add(extra_bytes))
@@ -353,8 +318,6 @@ pub fn encode_preframed_tx_commit_batch_into(
     Ok(primary_offset)
 }
 
-/// Encode the ordinary commit frame and visit each action's offset in it.
-/// Framing widths and the trailing checksum stay owned by this module.
 pub fn encode_main_wal_commit_batch_with_visitor(
     tx_id: u64,
     actions: &[Vec<u8>],
@@ -372,10 +335,6 @@ pub fn encode_main_wal_commit_batch_with_visitor(
     Ok(bytes)
 }
 
-/// Visit each action's offset in an ordinary commit frame of `frame_len`
-/// bytes that carries `actions`: the frame ends with one length-prefixed
-/// entry per action and its checksum. A reader that decoded the frame gets
-/// the offsets the encoder reported when it wrote it.
 pub fn visit_main_wal_commit_batch_actions(
     frame_len: usize,
     actions: &[Vec<u8>],
@@ -412,9 +371,6 @@ pub fn encode_main_wal_record_frame_with_authority(
     Ok(out)
 }
 
-/// Encode a frame into `out`. Accepts an owned `&MainWalRecordFrame` or a
-/// borrowed [`MainWalRecordFrameRef`] — the append path passes the latter, so
-/// the payload is written straight from the caller's buffers with no copy.
 pub fn encode_main_wal_record_frame_into<'a>(
     frame: impl Into<MainWalRecordFrameRef<'a>>,
     term: u64,
@@ -430,8 +386,6 @@ pub fn encode_main_wal_record_frame_into<'a>(
     )
 }
 
-/// The single encoder. Every other encode entry point funnels here, so the
-/// owned and borrowed paths cannot drift in the bytes they persist.
 pub fn encode_main_wal_record_frame_with_authority_into<'a>(
     frame: impl Into<MainWalRecordFrameRef<'a>>,
     authority: MainWalRecordAuthority,
@@ -571,8 +525,6 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     format_version: u8,
     default_authority: MainWalRecordAuthority,
 ) -> io::Result<Option<(MainWalRecordAuthority, MainWalRecordFrame)>> {
-    // Hash the encoded bytes as the parser consumes them. Large records
-    // already own their decoded payloads and do not need a second copy.
     let mut checksum = crc32fast::Hasher::new();
     let mut type_buf = [0u8; 1];
     match reader.read_exact(&mut type_buf) {
@@ -580,9 +532,6 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(err) => return Err(err),
     }
-
-    // In V4 preallocated WAL files, unused pre-zeroed tail space starts with
-    // `0x00` (which is never a valid MainWalRecordType discriminant).
     if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
         return Ok(None);
     }
@@ -824,8 +773,6 @@ fn read_bytes_tracked<R: Read>(
     Ok(bytes)
 }
 
-/// `len` bytes, or fewer if the log ends before. `len` may be the bytes of a
-/// damaged log, so the memory grows with the bytes that are really there.
 fn read_up_to<R: Read>(reader: &mut R, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; len.min(RESERVED_PAYLOAD_BYTES)];
     let mut filled = 0;
@@ -848,9 +795,6 @@ fn ends_early(text: String) -> io::Error {
     io::Error::new(io::ErrorKind::UnexpectedEof, text)
 }
 
-/// The end of the log inside a record is a write that a crash cut off, and
-/// recovery drops it. That must not happen for a length that no writer is
-/// known to give and nothing confirms: good records may follow it.
 fn damaged_if(implausible: bool, error: io::Error) -> io::Error {
     if implausible && error.kind() == io::ErrorKind::UnexpectedEof {
         return io::Error::new(
@@ -887,11 +831,6 @@ fn read_actions_tracked<R: Read>(
     Ok(actions)
 }
 
-/// The log ends inside a commit of `count` actions. A crash can do that while
-/// the commit is written, and then nobody was told that it is stored. But a
-/// damaged length or count looks the same, and then this commit and all behind
-/// it were confirmed. The actions give their own lengths, and the checksum
-/// stands behind the last one: both show the difference.
 fn cut_off_or_damaged(
     mut before: crc32fast::Hasher,
     count: usize,
@@ -1043,10 +982,6 @@ mod tests {
         }
     }
 
-    /// A file that ends inside an ownership record reads as a WAL tail, like
-    /// any other frame: whether recovery may continue from it is decided by
-    /// the store, which knows that no page is written before its ownership
-    /// record is durable.
     #[test]
     fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
@@ -1187,12 +1122,9 @@ mod tests {
             _ => panic!("not a commit"),
         }
     }
-
-    /// A commit has its type, term, ownership and transaction before these.
     const COUNT_AT: usize = 1 + 8 + 8 + 8;
     const LENGTH_AT: usize = COUNT_AT + 4;
 
-    /// Actions of every kind that the store writes.
     fn store_actions() -> Vec<Vec<u8>> {
         use crate::StoreWalActionFrame as Action;
         let collection = String::from("t\u{e4}ble");
@@ -1261,7 +1193,6 @@ mod tests {
             let what = format!("cut off at {end}");
             assert_kind(&encoded[..end], io::ErrorKind::UnexpectedEof, &what);
         }
-        // More than is reserved at once: in one action, and in many.
         let large = crate::StoreWalActionFrame::BulkUpsertEntityRecords {
             collection: "t".into(),
             records: vec![vec![1; 1000]; 2 * RESERVED_PAYLOAD_BYTES / 1000],
@@ -1281,8 +1212,6 @@ mod tests {
         }
     }
 
-    /// Confirmed commits stand behind the damaged one: they must not vanish
-    /// without a word.
     #[test]
     fn a_damaged_length_or_count_never_ends_the_log() {
         for action in store_actions() {
@@ -1367,8 +1296,6 @@ mod tests {
                 let mut all_actions = Vec::with_capacity(1 + extras.len());
                 all_actions.push(primary_bytes.clone());
                 all_actions.extend(extras.iter().cloned());
-
-                // Pre-populate both buffers with an existing prefix to verify staging reuse.
                 let prefix = b"prior-wal-wave-bytes";
                 let mut standard = prefix.to_vec();
                 encode_main_wal_record_frame_into(
@@ -1397,8 +1324,6 @@ mod tests {
                     primary_bytes.as_slice(),
                     "primary_offset does not locate primary action bytes"
                 );
-
-                // Round-trip through the real WAL frame decoder.
                 let mut cursor = Cursor::new(frame_slice);
                 let (decoded_term, decoded) =
                     decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)

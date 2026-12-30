@@ -1,9 +1,3 @@
-//! Primary-replica file planning.
-//!
-//! The primary-replica profile treats WAL as a shipped, retained timeline.
-//! Base backups provide bounded catch-up points; replicas then consume WAL
-//! segments after the backup LSN.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1224,10 +1218,6 @@ mod tests {
         let err = manifest
             .verify_snapshot_parts(plan.basebackup_dir())
             .expect_err("missing chunk rejected");
-        // Assert the error *kind*, not the OS message: the prose is
-        // platform-specific (POSIX says "No such file or directory",
-        // Windows says "The system cannot find the file specified") and
-        // localised. The kind is the thing the caller actually branches on.
         assert!(
             matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
             "{err}"

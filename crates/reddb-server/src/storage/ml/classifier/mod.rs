@@ -1,25 +1,3 @@
-//! Classifier subsystem (ML Feature 5).
-//!
-//! Two algorithms ship in this sprint, both trivially incremental
-//! (support `partial_fit` over a single example or a mini-batch
-//! without replaying the full training set):
-//!
-//! * [`LogisticRegression`] — binary SGD; update per-example,
-//!   optional L2. Used for text + numerical features.
-//! * [`MultinomialNaiveBayes`] — count-based; `partial_fit`
-//!   literally adds the new counts to the existing tables. Works
-//!   perfectly over a data stream.
-//!
-//! Incremental training is a first-class operation, not an
-//! afterthought: every classifier exposes both `fit` (fresh model)
-//! and `partial_fit` (update existing weights with new examples).
-//! The surrounding `Classifier` enum routes both calls uniformly
-//! so callers don't special-case algorithm choice.
-//!
-//! Serialisation: each model has a compact JSON representation
-//! so `ModelRegistry` can store versions side-by-side with other
-//! model types.
-
 pub mod features;
 pub mod logreg;
 pub mod naive_bayes;
@@ -30,43 +8,28 @@ pub use naive_bayes::{MultinomialNaiveBayes, NaiveBayesConfig};
 
 use crate::json::{Map, Value as JsonValue};
 
-/// Generic training example: feature vector + integer class label.
 #[derive(Debug, Clone)]
 pub struct TrainingExample {
     pub features: Vec<f32>,
     pub label: u32,
 }
 
-/// Common surface every classifier exposes.
 pub trait IncrementalClassifier {
-    /// Train from scratch. Any previous weights are discarded.
     fn fit(&mut self, examples: &[TrainingExample]);
 
-    /// Incrementally update with a mini-batch. Previous weights are
-    /// preserved; this is the online-learning entrypoint.
     fn partial_fit(&mut self, examples: &[TrainingExample]);
 
-    /// Predict the most likely class for one example.
     fn predict(&self, features: &[f32]) -> Option<u32>;
 
-    /// Predict a probability per class (0..num_classes).
     fn predict_proba(&self, features: &[f32]) -> Vec<f32>;
 
-    /// Number of distinct classes seen so far.
     fn num_classes(&self) -> usize;
 
-    /// Number of features the model expects. 0 until `fit`/
-    /// `partial_fit` has been called with at least one example.
     fn num_features(&self) -> usize;
 
-    /// Total number of training examples the model has seen over
-    /// its lifetime — incremented by both `fit` (reset to N) and
-    /// `partial_fit` (additive). Useful for lineage + rate-limiting.
     fn samples_seen(&self) -> u64;
 }
 
-/// Evaluation metrics for a classifier. Always populated by
-/// `evaluate()`; serialised into the model version's `metrics_json`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassifierMetrics {
     pub accuracy: f32,
@@ -141,8 +104,6 @@ impl ClassifierMetrics {
     }
 }
 
-/// Compute accuracy + per-class precision/recall/F1 + confusion
-/// matrix against a held-out slice of examples.
 pub fn evaluate<C: IncrementalClassifier>(
     model: &C,
     examples: &[TrainingExample],
@@ -213,8 +174,6 @@ mod tests {
         fn fit(&mut self, _: &[TrainingExample]) {}
         fn partial_fit(&mut self, _: &[TrainingExample]) {}
         fn predict(&self, features: &[f32]) -> Option<u32> {
-            // "predict the class whose index best matches the first
-            // feature" — enough to drive metrics tests.
             let raw = features.first().copied().unwrap_or(0.0);
             Some(raw.round().max(0.0) as u32)
         }

@@ -14,8 +14,6 @@ pub(super) struct RepairSlots {
 impl RepairSlots {
     pub(super) fn start_pass(&self, now_ms: u64, live: &BTreeSet<String>) -> bool {
         let mut last = self.last_pass.lock();
-        // A returning data member can repair quorum immediately. The
-        // per-mirror stall deadline and the active-pass guard still apply.
         if now_ms.saturating_sub(last.0) < 250 && last.1 == *live {
             return false;
         }
@@ -54,14 +52,9 @@ impl RepairSlots {
         };
         let (done, mut finished) = oneshot::channel::<()>();
         let background = async {
-            // A priority queue alone starts background copies as soon as the
-            // last urgent repair is dequeued, while its publication is in flight.
             if !full_cluster {
                 let blocked: Vec<_> = queue.lock().iter().filter(|r| urgent(r)).cloned().collect();
                 tokio::join!(worker(true), worker(true), worker(true), worker(true));
-                // The owner still has to observe the new catalog and commit
-                // the waiting batch. Yield only background work, at most one
-                // reconciliation interval, even if a remote hint goes stale.
                 if !queue.lock().is_empty() {
                     let _ = tokio::time::timeout(Duration::from_millis(250), async {
                         while blocked.iter().any(urgent) && !queue.lock().iter().any(urgent) {
@@ -71,8 +64,6 @@ impl RepairSlots {
                     .await;
                 }
             }
-            // In a degraded cluster reserve the extra two slots for work
-            // blocking actual writes. Never boost unrelated background copies.
             tokio::join!(
                 worker(false),
                 worker(false),
@@ -81,8 +72,6 @@ impl RepairSlots {
             );
             drop(done);
         };
-        // Only one transfer can lend its slot. The urgent transfer runs to
-        // completion even if the lender's bounded pause expires or it disconnects.
         let priority = async {
             loop {
                 let (offer, take) = oneshot::channel();
@@ -109,7 +98,6 @@ impl RepairSlots {
         tokio::join!(biased; priority, background);
     }
 
-    // Called before the next RPC block, never under a storage or range lock.
     pub(super) async fn yield_block(&self) {
         let Some(offer) = self.handoff.lock().take() else {
             return;
@@ -190,7 +178,6 @@ mod tests {
             _ = &mut run => panic!("range 5 is still awaiting publication"),
             _ = std::future::ready(()) => {}
         }
-        // The fast repairs finished, but range 5 still blocks the batch.
         assert_eq!(*started.lock(), [5, 9, 11]);
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), run)

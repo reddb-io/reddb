@@ -1,7 +1,4 @@
-//! `JOIN (SELECT ...) AS name` (B-858). `view_select.rs` compares many of them
-//! with a join over a table with the same rows.
-
-use reddb_server::{RedDBOptions, RedDBRuntime};
+use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -11,7 +8,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     for sql in [
         "CREATE TABLE shops (code TEXT, city TEXT, area INT)",
         "INSERT INTO shops (code, city, area) VALUES ('a', 'Rio', 1), ('b', 'Lima', 2), ('c', 'Oslo', 3)",
@@ -28,7 +25,6 @@ fn runtime() -> RedDBRuntime {
     runtime
 }
 
-/// The rows of `sql` as `x|y`, sorted.
 fn rows(runtime: &RedDBRuntime, sql: &str, params: &[Value]) -> Result<Vec<String>, String> {
     let result = if params.is_empty() {
         runtime.execute_query(sql)
@@ -103,7 +99,6 @@ fn every_kind_of_join_takes_a_select() {
                 .into(),
             &["a|40"],
         ),
-        // The SELECT hides a table of the join that has the same name.
         (
             "SELECT s.code AS x, w.city AS y FROM shops s \
              JOIN (SELECT s.code, s.city FROM shops s WHERE s.area > 1) w ON w.code = s.code"
@@ -173,7 +168,6 @@ fn values_reach_a_joined_select() {
         let params = params.map(Value::Integer);
         assert_rows(&runtime, sql, &params, expected);
     }
-    // The same statement again with other constants, as from the plan cache.
     for (least, expected) in [
         (6, &["a|10", "a|30"][..]),
         (20, &["a|30"]),
@@ -187,7 +181,6 @@ fn values_reach_a_joined_select() {
     }
 }
 
-/// Each of these would read a NULL that no row has.
 #[test]
 fn a_name_that_the_select_does_not_have_is_an_error() {
     let runtime = runtime();
@@ -259,7 +252,6 @@ fn a_name_that_the_select_does_not_have_is_an_error() {
             "SELECT s.code AS x FROM shops s JOIN (VALUES (1)) w ON w.a = s.area".into(),
             "must start with SELECT",
         ),
-        // As for a view.
         (
             "SELECT s.city AS x FROM shops s JOIN (SELECT code FROM shops) w USING (code)".into(),
             "JOIN USING requires",
@@ -272,7 +264,6 @@ fn a_name_that_the_select_does_not_have_is_an_error() {
     }
 }
 
-/// That takes LATERAL.
 #[test]
 fn a_joined_select_cannot_read_the_other_side() {
     let runtime = runtime();
@@ -283,7 +274,6 @@ fn a_joined_select_cannot_read_the_other_side() {
         ("SELECT s.code AS x FROM shops s JOIN (SELECT shop FROM sales WHERE id = t.area) w ON w.shop = s.code JOIN shops t ON t.code = s.code", "LATERAL"),
         ("SELECT s.code AS x FROM shops s JOIN (SELECT shop FROM (SELECT shop FROM sales WHERE id = s.area) q) w ON w.shop = s.code", "LATERAL"),
         ("SELECT s.code AS x FROM shops s JOIN (SELECT shop FROM sales WHERE id IN (SELECT area FROM shops z WHERE z.code = s.code)) w ON w.shop = s.code", "LATERAL"),
-        // Without the name of the table: only `shops` has the column.
         ("SELECT s.code AS x FROM shops s JOIN (SELECT shop FROM sales WHERE id = area) w ON w.shop = s.code", "'area' is not in"),
         ("SELECT q.x AS x FROM (SELECT s.code AS x FROM shops s JOIN (SELECT shop FROM sales WHERE id = area) w ON w.shop = s.code) q", "'area' is not in"),
         ("SELECT v.n AS x FROM visits v JOIN (SELECT shop FROM sales WHERE id = floor) w ON w.shop = v.shop", "'floor' is not in"),
@@ -298,7 +288,6 @@ fn a_joined_select_cannot_read_the_other_side() {
     assert_rows(&runtime, lateral, &[], &["a|1", "b|2", "c|3"]);
 }
 
-/// A name that is also an SQL word is right or an error, and never NULL.
 #[test]
 fn a_column_named_like_an_sql_word_is_never_null() {
     let runtime = runtime();
@@ -337,7 +326,6 @@ fn a_column_named_like_an_sql_word_is_never_null() {
     assert_rows(&runtime, sql, &[], &["b|k3"]);
 }
 
-/// The rows of the SELECT are kept in memory, so its limit is that of a view.
 #[test]
 fn a_joined_select_keeps_the_limits_of_a_joined_view() {
     let runtime = runtime();

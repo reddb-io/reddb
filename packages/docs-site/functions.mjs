@@ -1,7 +1,3 @@
-// Every call in these tables runs against the packaged engine in docs.test.mjs, and
-// scripts/docs-coverage.test.mjs fails when the engine gains a function that is missing here.
-// Entry: [call, what it does, result, other names]. Leave the result out when it changes per run.
-// `from` replaces the table that the test reads.
 export const demoFlights = `CREATE TABLE demo_flights (
   id INTEGER, origin TEXT, carrier TEXT,
   minutes INTEGER, delay FLOAT
@@ -242,11 +238,17 @@ FROM demo_flights;`,
       ['TDIGEST_STATE(minutes)', 'State of a percentile, to store in a <code>BLOB</code> column.'],
       ['TDIGEST_QUANTILE(TDIGEST_MERGE(state), 0.5)', '<code>TDIGEST_MERGE</code> combines stored states. <code>TDIGEST_QUANTILE</code> reads a percentile.', '80', [],
         { from: '(SELECT carrier, TDIGEST_STATE(minutes) AS state FROM demo_flights GROUP BY carrier) AS states' }],
+      ['HISTOGRAM_STATE(minutes, 100, 160)', 'Explicit-bucket histogram state, to store in a <code>BLOB</code> column.'],
+      ['HISTOGRAM_QUANTILE(HISTOGRAM_MERGE(state), 0.5)', '<code>HISTOGRAM_MERGE</code> combines stored states. <code>HISTOGRAM_QUANTILE</code> estimates a percentile from the bucket bounds.', undefined, [],
+        { from: '(SELECT carrier, HISTOGRAM_STATE(minutes, 100, 160) AS state FROM demo_flights GROUP BY carrier) AS states' }],
+      ['HISTOGRAM_MEAN(HISTOGRAM_MERGE(state))', 'Average of the observations recorded in merged histogram states.', '120', [],
+        { from: '(SELECT carrier, HISTOGRAM_STATE(minutes, 100, 160) AS state FROM demo_flights GROUP BY carrier) AS states' }],
+      ['HISTOGRAM_COUNT(HISTOGRAM_MERGE(state))', 'Number of observations recorded in merged histogram states.', '4', [],
+        { from: '(SELECT carrier, HISTOGRAM_STATE(minutes, 100, 160) AS state FROM demo_flights GROUP BY carrier) AS states' }],
     ],
   },
 ]
 
-// The statements that prove the tables above, for the browser test and for a server.
 export const functionSetup = [
   ...demoFlights.split(';').filter(part => part.trim()),
   'CREATE TABLE demo_logins (pw PASSWORD)',

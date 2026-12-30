@@ -1,13 +1,10 @@
 type Query = (sql: string, params?: unknown[]) => Promise<{ rows: unknown[][] }>
 type Database = { query: Query }
-// Materializing the full 72,220-edge itinerary exceeds the 256 MiB default.
 export const flightSampleMemoryBytes = 512 * 1024 * 1024
 const started = 'native-flight-models-started-v1'
 const completed = 'native-flight-models-v1'
 const targets = { flight_network: 'graph', airport_guides: 'document', country_names: 'kv' }
 
-// The exclusive file handle serializes migration with edits. Model DDL and model
-// writes can survive a rollback, so resume from the natural keys already copied.
 export async function migrateFlightModels(db: Database, report?: (label: string, fraction?: number) => void) {
   const markers = new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(([step]) => step))
   if (markers.has(completed)) return
@@ -27,7 +24,6 @@ export async function migrateFlightModels(db: Database, report?: (label: string,
   const existing = async (sql: string) => new Set((await db.query(sql)).rows.map(([key]) => key))
   const routes = (await db.query('SELECT id, origin, destination, minutes, fare_cents FROM flight_routes ORDER BY id')).rows
   const airports = await existing('SELECT code FROM flight_airports')
-  // Keep routes whose airport directory entry was removed locally.
   for (const [, from, to] of routes) { airports.add(from); airports.add(to) }
   const nodeIds = new Map((await db.query('SELECT label, rid FROM flight_network WHERE route_id IS NULL')).rows.map(([label, rid]) => [label, rid]))
   const insert = async (prefix: string, rows: unknown[][], label: string) => {

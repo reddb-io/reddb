@@ -1,8 +1,3 @@
-//! Streaming recovery of the existing native store dump.
-//!
-//! Hosts rebuild their own collection managers, derived indexes and catalog.
-//! Callbacks must populate a private recovery target: an error can follow an
-//! earlier callback, so a partially restored target must never be published.
 use super::{
     entity::UnifiedEntity,
     entity_codec::SnapshotRowDecodeContext,
@@ -17,19 +12,12 @@ use std::sync::Arc;
 
 pub trait SnapshotVisitor {
     fn collection(&mut self, name: &str) -> Result<(), String>;
-    /// A collection header exposes the persisted record count before visiting
-    /// its contents. Existing visitors can continue to use `collection`.
     fn collection_with_count(&mut self, name: &str, _entity_count: u32) -> Result<(), String> {
         self.collection(name)
     }
-    /// Opt-in hook allowing private store restoration to receive pre-compacted
-    /// columnar rows (aligned with declared table schemas when available in V10+
-    /// auxiliary metadata) and flush each collection as one batch.
     fn accepts_precompacted_rows(&self) -> bool {
         false
     }
-    /// Called immediately after `collection_with_count` when pre-peeked V10+
-    /// contracts declare a unique column schema for the collection.
     fn declared_schema(&mut self, _collection: &str, _schema: Arc<Vec<String>>) {}
     fn entity(
         &mut self,
@@ -37,7 +25,6 @@ pub trait SnapshotVisitor {
         entity: UnifiedEntity,
         metadata: Option<Metadata>,
     ) -> Result<(), String>;
-    /// Called after every entity in the current collection has been visited.
     fn finish_collection(&mut self, _name: &str) -> Result<(), String> {
         Ok(())
     }
@@ -46,10 +33,6 @@ pub trait SnapshotVisitor {
     fn auxiliary(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
 
-/// Fast O(N_records) framing-only pre-scan for V10+ snapshots that locates the
-/// trailing `auxiliary` collection-contract blob before decoding collection
-/// records. Any parse or framing error is silently ignored so the authoritative
-/// main pass reports the canonical error at its exact offset.
 fn peek_snapshot_declared_schemas(bytes: &[u8], version: u32) -> HashMap<String, Arc<Vec<String>>> {
     let mut schemas = HashMap::new();
     if version < reddb_file::STORE_VERSION_V10 {
@@ -121,8 +104,6 @@ fn peek_snapshot_declared_schemas(bytes: &[u8], version: u32) -> HashMap<String,
     schemas
 }
 
-/// Validate integrity before visiting collections, then decode one record at a
-/// time. Empty collections and the optional legacy tails retain native behavior.
 pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Result<u32, String> {
     let version = reddb_file::decode_native_store_header(bytes).map_err(|err| err.to_string())?;
     let payload =
@@ -138,7 +119,6 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
     let mut position = 8;
     let count = reddb_file::decode_native_dump_count(bytes, &mut position)
         .map_err(|err| err.to_string())?;
-    // Each collection header has at least a name length and an entity count.
     check_count(count, bytes, position, 2)?;
     let is_compact = matches!(
         version,
@@ -157,7 +137,6 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
             }
             decode_ctx.reset_collection(canonical, declared);
         }
-        // V7+ records have a u32 length; legacy entities use at least one byte.
         check_count(
             collection.entity_count,
             bytes,
@@ -203,7 +182,6 @@ pub fn visit_snapshot(bytes: &[u8], visitor: &mut impl SnapshotVisitor) -> Resul
     if position < bytes.len() {
         let count = reddb_file::decode_native_dump_count(bytes, &mut position)
             .map_err(|err| err.to_string())?;
-        // Source, target, type and target-collection length are each >= 1 byte.
         check_count(count, bytes, position, 4)?;
         for _ in 0..count {
             let cross_ref = reddb_file::decode_native_dump_cross_ref(bytes, &mut position)

@@ -1,44 +1,17 @@
-//! Main WAL file header contract.
-//!
-//! The storage engine owns WAL record semantics. This module owns the file
-//! header bytes that let readers identify and version a WAL artifact.
-//!
-//! ```text
-//! [magic    4 bytes = b"RDBW"]
-//! [version  1 byte  = current format version]
-//! [marked   1 byte  = 1 if every write to the log begins with a mark]
-//! [reserved 2 bytes = zero]
-//! ```
-
 use std::io::{self, Read};
 
 pub const WAL_FILE_MAGIC: &[u8; 4] = b"RDBW";
 pub const WAL_FILE_VERSION: u8 = 3;
 pub const WAL_FILE_VERSION_V2: u8 = 2;
-/// Preallocated fixed-VDL WAL format whose record framing matches V3 while
-/// treating `0x00` bytes past the append frontier as a clean end-of-log
-/// sentinel so writers can overwrite pre-zeroed extents with
-/// `FILE_FLAG_WRITE_THROUGH` / `O_DSYNC` without extending EOF/VDL.
 pub const WAL_FILE_VERSION_V4: u8 = 4;
 pub const WAL_FILE_HEADER_BYTES: usize = 8;
 const MARKED_BYTE: usize = 5;
-/// Initial zero-filled size of a V4 preallocated main-engine WAL file.
-/// Small enough to keep empty/small databases compact (~256 KiB, < 0.2 ms init)
-/// while absorbing ~800+ OLTP commits before the first growth step.
 pub const PREALLOC_WAL_INITIAL_BYTES: u64 = 256 * 1024;
-/// Size of one main-engine WAL segment/preallocation extent.
-///
-/// This is the file-contract boundary used by the server writer when it
-/// reserves disk blocks ahead of the append frontier. Runtime buffering and
-/// fsync policy stay in `reddb-server`; segment sizing lives here with the WAL
-/// artifact contract.
 pub const MAIN_WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalFileHeader {
     pub version: u8,
-    /// The first write to the empty log begins with a mark, see `wal_waves`.
-    /// Versions without marks keep this byte and ignore it.
     pub marked: bool,
 }
 
@@ -56,7 +29,6 @@ pub fn encode_wal_file_header_v4() -> [u8; WAL_FILE_HEADER_BYTES] {
     header
 }
 
-/// The header of a V4 log whose writer marks the beginning of every write.
 pub fn encode_marked_wal_file_header() -> [u8; WAL_FILE_HEADER_BYTES] {
     let mut header = encode_wal_file_header_v4();
     header[MARKED_BYTE] = 1;
@@ -88,9 +60,6 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
     })
 }
 
-/// Read the header at the beginning of a log. `None` means that the log is
-/// empty: the file ends before its first record could begin, and has no header
-/// or only the zeros a power cut can leave in its place.
 pub fn read_wal_file_header<R: Read>(reader: &mut R) -> io::Result<Option<WalFileHeader>> {
     let mut start = Vec::with_capacity(WAL_FILE_HEADER_BYTES + 1);
     reader
@@ -107,11 +76,6 @@ pub fn read_wal_file_header<R: Read>(reader: &mut R) -> io::Result<Option<WalFil
     decode_wal_file_header(&header).map(Some)
 }
 
-/// Compute the next preallocated V4 WAL file size strictly `>= needed` using
-/// 2x geometric growth up to `target_cap` (default 8 MiB, clamped to
-/// `[512 KiB, 16 MiB]` when hardware-tuned by `AutoTuningPlan::wal_prealloc_bytes`)
-/// and `min(target_cap / 2, 4 MiB)` linear steps thereafter so cold boot stays
-/// compact (256 KiB) while sustained NVMe ingest amortizes V4 extension syncs.
 pub fn next_prealloc_wal_size_with_cap(needed: u64, target_cap: Option<u64>) -> u64 {
     let cap = match target_cap {
         Some(raw) if raw > 0 => raw.clamp(512 * 1024, MAIN_WAL_SEGMENT_BYTES),
@@ -136,19 +100,10 @@ pub fn next_prealloc_wal_size_with_cap(needed: u64, target_cap: Option<u64>) -> 
     }
 }
 
-/// Compute the next preallocated V4 WAL file size strictly `>= needed` using
-/// 2x geometric growth up to 8 MiB (`256 KiB -> 512 KiB -> 1 MiB -> 2 MiB ->
-/// 4 MiB -> 8 MiB`) and `+4 MiB` steps thereafter so bulk loads never over-
-/// allocate 12+ MiB of empty zero slack.
 pub fn next_prealloc_wal_size(needed: u64) -> u64 {
     next_prealloc_wal_size_with_cap(needed, None)
 }
 
-/// Next main-WAL segment boundary strictly above `pos`.
-///
-/// `pos` already at a boundary still rounds up to the following one, so a
-/// writer using this for preallocation always keeps at least one boundary ahead
-/// of the current append frontier.
 pub fn next_main_wal_segment_boundary(pos: u64) -> u64 {
     (pos / MAIN_WAL_SEGMENT_BYTES + 1) * MAIN_WAL_SEGMENT_BYTES
 }
@@ -165,7 +120,6 @@ mod tests {
         }
         let read = read_wal_file_header(&mut &header[..]).expect("header");
         assert!(read.is_some_and(|header| header.marked));
-        // Zeros in front of something else are damage.
         for behind in [0, 1] {
             let damaged = [0, 0, 0, 0, 0, 0, 0, 0, behind];
             assert!(read_wal_file_header(&mut &damaged[..]).is_err());

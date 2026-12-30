@@ -1,50 +1,27 @@
-//! Vector-metadata AST leaves (ADR 0053, RQL Phase 2 S4b).
-//!
-//! [`MetadataFilter`] is referenced by the canonical SQL AST
-//! (`VectorQuery.filter`). It and its data dependencies — [`MetadataValue`] and
-//! [`MetadataEntry`] — are re-homed here so the AST resolves entirely against
-//! `reddb-io-types`. Their inherent comparison methods depend only on [`Value`],
-//! the [`canonical_key`](crate::canonical_key) ordering, and
-//! [`partial_compare_values`](crate::value_compare) — all already neutral — so
-//! the move is byte-faithful and does **not** drag the vector engine across.
-//!
-//! The server-side inverted index (`KeyIndex` / `MetadataStore`) stays in
-//! `storage::engine::vector_metadata`, which keeps a re-export shim and
-//! consumes [`metadata_value_to_canonical_key`] from here.
-
 use crate::canonical_key::{value_to_canonical_key, CanonicalKey};
 use crate::types::Value;
 use crate::value_compare::partial_compare_values;
 
-/// A metadata value that can be one of several types
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataValue {
-    /// String value
     String(String),
-    /// Integer value
     Integer(i64),
-    /// Floating point value
     Float(f64),
-    /// Boolean value
     Bool(bool),
-    /// Null value
     Null,
 }
 
 impl MetadataValue {
-    /// Check if this value matches another for equality
     pub fn matches_eq(&self, other: &MetadataValue) -> bool {
         compare_metadata_values(self, other)
             .map(|ord| ord == std::cmp::Ordering::Equal)
             .unwrap_or(false)
     }
 
-    /// Compare for ordering (returns None for incompatible types)
     pub fn compare(&self, other: &MetadataValue) -> Option<std::cmp::Ordering> {
         compare_metadata_values(self, other)
     }
 
-    /// Check if this string value contains a substring
     pub fn contains_str(&self, needle: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.contains(needle),
@@ -52,7 +29,6 @@ impl MetadataValue {
         }
     }
 
-    /// Check if this string value starts with a prefix
     pub fn starts_with(&self, prefix: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.starts_with(prefix),
@@ -60,7 +36,6 @@ impl MetadataValue {
         }
     }
 
-    /// Check if this string value ends with a suffix
     pub fn ends_with(&self, suffix: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.ends_with(suffix),
@@ -69,7 +44,6 @@ impl MetadataValue {
     }
 }
 
-/// A [`MetadataValue`] that is not null, borrowed from where it is stored.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MetadataValueRef<'a> {
     String(&'a str),
@@ -79,7 +53,6 @@ pub enum MetadataValueRef<'a> {
 }
 
 impl MetadataValue {
-    /// Borrow the value. Null is `None`.
     pub fn borrowed(&self) -> Option<MetadataValueRef<'_>> {
         match self {
             MetadataValue::String(s) => Some(MetadataValueRef::String(s)),
@@ -92,7 +65,6 @@ impl MetadataValue {
 }
 
 impl<'a> MetadataValueRef<'a> {
-    /// Same order as [`MetadataValue::compare`].
     pub fn compare(self, other: &MetadataValue) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Self::String(a), MetadataValue::String(b)) => Some(a.cmp(b.as_str())),
@@ -172,9 +144,6 @@ fn metadata_value_to_storage_value(value: &MetadataValue) -> Value {
     }
 }
 
-/// Map a [`MetadataValue`] to its canonical secondary-index key, when the
-/// value participates in the ordered index. Consumed by the server-side
-/// inverted index (`KeyIndex`).
 pub fn metadata_value_to_canonical_key(value: &MetadataValue) -> Option<CanonicalKey> {
     let storage_value = metadata_value_to_storage_value(value);
     value_to_canonical_key(&storage_value)
@@ -193,26 +162,19 @@ fn compare_metadata_values(
     })
 }
 
-/// A metadata entry containing key-value pairs organized by type
 #[derive(Debug, Clone, Default)]
 pub struct MetadataEntry {
-    /// String metadata values
     pub strings: std::collections::HashMap<String, String>,
-    /// Integer metadata values
     pub integers: std::collections::HashMap<String, i64>,
-    /// Float metadata values
     pub floats: std::collections::HashMap<String, f64>,
-    /// Boolean metadata values
     pub bools: std::collections::HashMap<String, bool>,
 }
 
 impl MetadataEntry {
-    /// Create a new empty metadata entry
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Insert a metadata value
     pub fn insert(&mut self, key: impl Into<String>, value: MetadataValue) {
         let key = key.into();
         match value {
@@ -229,7 +191,6 @@ impl MetadataEntry {
                 self.bools.insert(key, b);
             }
             MetadataValue::Null => {
-                // Remove from all maps
                 self.strings.remove(&key);
                 self.integers.remove(&key);
                 self.floats.remove(&key);
@@ -238,12 +199,10 @@ impl MetadataEntry {
         }
     }
 
-    /// Get a metadata value by key
     pub fn get(&self, key: &str) -> Option<MetadataValue> {
         self.get_ref(key).map(MetadataValue::from)
     }
 
-    /// Borrow a metadata value by key
     pub fn get_ref(&self, key: &str) -> Option<MetadataValueRef<'_>> {
         if let Some(s) = self.strings.get(key) {
             return Some(MetadataValueRef::String(s));
@@ -257,7 +216,6 @@ impl MetadataEntry {
         self.bools.get(key).map(|b| MetadataValueRef::Bool(*b))
     }
 
-    /// Check if a key exists
     pub fn contains_key(&self, key: &str) -> bool {
         self.strings.contains_key(key)
             || self.integers.contains_key(key)
@@ -265,7 +223,6 @@ impl MetadataEntry {
             || self.bools.contains_key(key)
     }
 
-    /// Get all keys
     pub fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = Vec::new();
         keys.extend(self.strings.keys().cloned());
@@ -275,7 +232,6 @@ impl MetadataEntry {
         keys
     }
 
-    /// Check if empty
     pub fn is_empty(&self) -> bool {
         self.strings.is_empty()
             && self.integers.is_empty()
@@ -284,112 +240,77 @@ impl MetadataEntry {
     }
 }
 
-/// Metadata filter operators
 #[derive(Debug, Clone)]
 pub enum MetadataFilter {
-    /// Equal: key == value
     Eq(String, MetadataValue),
-    /// Not equal: key != value
     Ne(String, MetadataValue),
-    /// Greater than: key > value
     Gt(String, MetadataValue),
-    /// Greater than or equal: key >= value
     Gte(String, MetadataValue),
-    /// Less than: key < value
     Lt(String, MetadataValue),
-    /// Less than or equal: key <= value
     Lte(String, MetadataValue),
-    /// In set: key in [values]
     In(String, Vec<MetadataValue>),
-    /// Not in set: key not in [values]
     NotIn(String, Vec<MetadataValue>),
-    /// String contains: key contains substring
     Contains(String, String),
-    /// String starts with: key starts with prefix
     StartsWith(String, String),
-    /// String ends with: key ends with suffix
     EndsWith(String, String),
-    /// Geographic radius predicate over a metadata field.
     GeoRadius {
         key: String,
         center_lat: f64,
         center_lon: f64,
         radius_km: f64,
     },
-    /// Key exists
     Exists(String),
-    /// Key does not exist
     NotExists(String),
-    /// Logical AND of filters
     And(Vec<MetadataFilter>),
-    /// Logical OR of filters
     Or(Vec<MetadataFilter>),
-    /// Logical NOT of filter
     Not(Box<MetadataFilter>),
 }
 
 impl MetadataFilter {
-    /// Create an equality filter
     pub fn eq(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Eq(key.into(), value.into())
     }
 
-    /// Create a not-equal filter
     pub fn ne(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Ne(key.into(), value.into())
     }
 
-    /// Create a greater-than filter
     pub fn gt(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Gt(key.into(), value.into())
     }
 
-    /// Create a greater-than-or-equal filter
     pub fn gte(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Gte(key.into(), value.into())
     }
 
-    /// Create a less-than filter
     pub fn lt(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Lt(key.into(), value.into())
     }
 
-    /// Create a less-than-or-equal filter
     pub fn lte(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Lte(key.into(), value.into())
     }
 
-    /// Create an AND filter
     pub fn and(filters: Vec<MetadataFilter>) -> Self {
         MetadataFilter::And(filters)
     }
 
-    /// Create an OR filter
     pub fn or(filters: Vec<MetadataFilter>) -> Self {
         MetadataFilter::Or(filters)
     }
-
-    /// Create a NOT filter
-    // Constructor wrapping a value in `MetadataFilter::Not`; unrelated to
-    // `std::ops::Not`, so that trait is intentionally not implemented.
     #[allow(clippy::should_implement_trait)]
     pub fn not(filter: MetadataFilter) -> Self {
         MetadataFilter::Not(Box::new(filter))
     }
 
-    /// Check if a metadata entry matches this filter
     pub fn matches(&self, entry: &MetadataEntry) -> bool {
         self.matches_with(&|key| entry.get_ref(key))
     }
 
-    /// Check the filter against the fields that `field` returns, without
-    /// copying them. `None` is a field that is missing or null.
     pub fn matches_with<'v>(&self, field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>) -> bool {
         self.evaluate_with(field) == Some(true)
     }
 
-    /// `None` is unknown, as in SQL: a missing value is neither equal to another
-    /// one nor different from it, and `NOT` keeps it unknown.
     pub fn evaluate_with<'v>(
         &self,
         field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>,
@@ -444,7 +365,6 @@ impl MetadataFilter {
     }
 }
 
-/// `AND` over conditions that can be unknown.
 pub fn all_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     let mut result = Some(true);
     for condition in conditions {
@@ -457,7 +377,6 @@ pub fn all_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> 
     result
 }
 
-/// `OR` over conditions that can be unknown.
 pub fn any_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> {
     all_true(conditions.map(|condition| condition.map(|matched| !matched))).map(|none| !none)
 }
@@ -589,7 +508,6 @@ mod tests {
         assert!(MetadataFilter::EndsWith("title".to_string(), "Guide".to_string()).matches(&entry));
     }
 
-    /// `field` has the value 5 or none.
     #[test]
     fn a_missing_value_makes_a_condition_unknown() {
         use MetadataFilter as F;

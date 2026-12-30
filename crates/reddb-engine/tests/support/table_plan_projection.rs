@@ -1,4 +1,3 @@
-//! Test-only host over recovered records using the canonical planner and executor.
 use super::*;
 use reddb_engine::query::{
     logical_plan::{AccessPathDecision, CanonicalLogicalNode, CardinalityEstimate},

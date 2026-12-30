@@ -5,7 +5,6 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use super::Stream;
 use crate::error::{ClientError, ErrorCode, Result};
 
-/// Bound the bridge and reuse the identical RedWire handshake and codecs.
 pub(super) async fn connect(url: &str, options: &super::ConnectOptions) -> Result<Stream> {
     let mut request = url.into_client_request().map_err(network_error)?;
     request.headers_mut().insert(

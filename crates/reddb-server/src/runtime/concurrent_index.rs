@@ -1,7 +1,3 @@
-//! Online build of ordinary SQL BTREE indexes. Only a complete candidate is
-//! published. Segment journals cover concurrent changes to resident versions;
-//! the immutable base and its removal set cover cold rows.
-
 use super::index_store::{IndexMethodKind, IndexStore, RegisteredIndex};
 use super::mvcc::current_connection_id;
 use super::*;
@@ -118,9 +114,6 @@ impl RedDBRuntime {
             )
             .map_err(RedDBError::Internal)?;
         prepared.register(descriptor.clone());
-
-        // Copy resident IDs, then release the segment read locks. Key extraction,
-        // physical index insertion and reads of the immutable base allow writers.
         let mut ids = Vec::new();
         let mut admitted = true;
         manager.for_each_entity(|row| {
@@ -144,7 +137,6 @@ impl RedDBRuntime {
                     std::slice::from_ref(&fields),
                     &query.columns,
                 );
-                // Retain the old key for sparse repair, plus the ordered and equality postings.
                 if !workspace.try_grow((bytes as usize).saturating_mul(4)) {
                     return Err(budget_error());
                 }
@@ -234,9 +226,6 @@ impl RedDBRuntime {
                     .map_err(RedDBError::Internal)?;
             }
         }
-
-        // The durable descriptor can reconstruct the index after a crash.
-        // Publication below only moves completed in-memory backings.
         self.append_runtime_index_descriptor(&descriptor)?;
         live.bind_uuid_columns(table, &self.db());
         self.snapshot_manager().index_built(table);

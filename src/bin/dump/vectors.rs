@@ -1,12 +1,8 @@
-//! Before v1.62.26, a `VECTOR(n)` column accepted vectors of every length.
-//! `red restore` keeps such rows as they are and counts them.
-
 use std::collections::{BTreeMap, HashMap};
 
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-/// A table, a column and its declared length.
 type Column = (String, String, usize);
 
 #[derive(Default)]
@@ -16,7 +12,6 @@ pub(crate) struct OddVectors {
 }
 
 impl OddVectors {
-    /// The columns of one row whose vector has another length than declared.
     pub(crate) fn find(
         &mut self,
         rt: &RedDBRuntime,

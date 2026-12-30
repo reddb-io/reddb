@@ -1,9 +1,3 @@
-//! SQL DDL roundtrip for IAM policies.
-//!
-//! Parser-only assertions (no runtime). Validates the new IAM-flavoured
-//! tokens land in the right `QueryExpr` variants and that arguments
-//! survive the lexer + parser pipeline.
-
 use reddb_rql::ast::{PolicyPrincipalRef, QueryExpr};
 use reddb_rql::Parser;
 
@@ -15,9 +9,6 @@ fn parse(sql: &str) -> QueryExpr {
 #[test]
 fn create_iam_policy_parses() {
     let json = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-    // Pass the body as a single-quoted SQL string literal — the lexer
-    // tolerates inner double quotes inside `'...'` so we can embed JSON
-    // verbatim.
     let sql = format!("CREATE POLICY 'p1' AS '{}'", json);
     let expr = parse(&sql);
     match expr {

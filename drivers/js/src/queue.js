@@ -14,8 +14,6 @@ export class QueueClient {
     return new ScopedQueueClient(this, requiredQueueName(queue))
   }
 
-  // Spec §6.1 `queues.create`: idempotent (CREATE QUEUE IF NOT EXISTS) so
-  // conformance fixtures can prime a queue the same way the Rust/Go harnesses do.
   create(queue) {
     return this.client.call('query', {
       sql: `CREATE QUEUE IF NOT EXISTS ${queueIdentifier(queue)}`,
@@ -56,14 +54,6 @@ export class QueueClient {
     })
   }
 
-  // Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks until
-  // a message is available for `consumer` on `queue` (optionally scoped
-  // to `group`), the wait budget elapses, or the server cancels.
-  //
-  // Timeout returns the same empty array as a non-waiting empty pop —
-  // never an exception. `waitMs` is required; there is no infinite-wait
-  // default. Server-side cancellation, transport cancellation, and cap
-  // rejection surface as RedDBErrors from the transport path.
   async readWait(queue, consumer, options = {}) {
     return queuePayloads({ rows: await this.readWaitEntries(queue, consumer, options) })
   }

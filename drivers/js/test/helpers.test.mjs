@@ -1,14 +1,3 @@
-/**
- * SDK Helper Spec — helper-surface unit tests (no binary required).
- *
- * These exercise the spec-conformant additions made for issue #559 against a
- * fake RPC client so they run everywhere `node --test` does:
- *   - HELPER_SPEC_VERSION / db.helperSpecVersion (spec §14)
- *   - kv.set alias + kv.delete `{ affected, deleted }` envelope (spec §5)
- *   - queues.create idempotent SQL + `db.queues` alias (spec §6)
- *   - tx.begin / commit / rollback + tx.run commit / rollback / nested reject (spec §7)
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 

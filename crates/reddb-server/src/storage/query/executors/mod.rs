@@ -1,15 +1,3 @@
-//! Multi-Mode Query Executors
-//!
-//! Specialized executors for each query language mode:
-//! - Gremlin: Traverser-based execution with path state tracking
-//! - SPARQL: Pattern matching with variable bindings
-//! - Natural: Translation + execution with explanation
-//! - Vector: HNSW-based similarity search with metadata filtering
-//! - Hybrid: Combined structured + vector search with fusion strategies
-//!
-//! Each executor converts its native AST to execution operations,
-//! leveraging the unified executor for common operations.
-
 pub mod agg_spill;
 pub mod bitmap_scan;
 pub mod cte;
@@ -20,7 +8,6 @@ pub mod parallel_scan;
 pub mod sparql;
 pub mod vector;
 
-// Native public paths alias the same portable modules and types (ADR 0077).
 pub(crate) use reddb_engine::query::executors::value_compare;
 pub use reddb_engine::query::executors::{aggregation, join, set_ops, subquery, window};
 
@@ -56,20 +43,14 @@ use crate::storage::engine::graph_store::GraphStore;
 use crate::storage::engine::graph_table_index::GraphTableIndex;
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 
-/// Multi-mode executor that routes to specialized executors
 pub struct MultiModeExecutor {
-    /// Underlying unified executor for common operations
     unified: UnifiedExecutor,
-    /// Gremlin executor for traversal queries
     gremlin: GremlinExecutor,
-    /// SPARQL executor for triple pattern queries
     sparql: SparqlExecutor,
-    /// Natural language executor
     natural: NaturalExecutor,
 }
 
 impl MultiModeExecutor {
-    /// Create a new multi-mode executor
     pub fn new(graph: Arc<GraphStore>, index: Arc<GraphTableIndex>) -> Self {
         let unified = UnifiedExecutor::new(Arc::clone(&graph), Arc::clone(&index));
         let gremlin = GremlinExecutor::new(Arc::clone(&graph));
@@ -84,13 +65,11 @@ impl MultiModeExecutor {
         }
     }
 
-    /// Execute a query string, auto-detecting the mode
     pub fn execute(&self, query: &str) -> Result<ExecuteResult, ExecutionError> {
         let mode = detect_mode(query);
 
         match mode {
             QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => {
-                // Use unified executor for these modes
                 let ast = parse_multi(query).map_err(|e| ExecutionError::new(e.to_string()))?;
                 let result = self.unified.execute(&ast)?;
                 Ok(ExecuteResult {
@@ -134,7 +113,6 @@ impl MultiModeExecutor {
         }
     }
 
-    /// Execute with explicit mode
     pub fn execute_as(
         &self,
         query: &str,
@@ -179,19 +157,14 @@ impl MultiModeExecutor {
     }
 }
 
-/// Result of executing a query with mode information
 #[derive(Debug)]
 pub struct ExecuteResult {
-    /// The query result
     pub result: UnifiedResult,
-    /// The detected/used query mode
     pub mode: QueryMode,
-    /// Explanation (for natural language queries)
     pub explanation: Option<String>,
 }
 
 impl ExecuteResult {
-    /// Check if an explanation is available
     pub fn has_explanation(&self) -> bool {
         self.explanation.is_some()
     }

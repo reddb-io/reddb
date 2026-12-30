@@ -1,4 +1,3 @@
-//! Lowercase hexadecimal for stored values, wire payloads and identifiers.
 use std::fmt;
 
 const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -47,7 +46,6 @@ pub fn encode(bytes: impl AsRef<[u8]>) -> String {
     String::from_utf8(out).expect("hex digits are ASCII")
 }
 
-/// Append directly to an existing wire buffer.
 pub fn append(bytes: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + bytes.len() * 2, 0);

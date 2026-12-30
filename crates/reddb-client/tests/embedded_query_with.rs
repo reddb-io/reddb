@@ -1,11 +1,5 @@
 #![cfg(feature = "embedded")]
 
-//! Integration coverage for `EmbeddedClient::query_with` (#364).
-//!
-//! Exercises int/text/null/vector params end-to-end through the
-//! engine's `user_params::bind` path. Mirrors the cross-driver
-//! integration contract in PRD #351.
-
 use reddb_client::embedded::EmbeddedClient;
 use reddb_client::{JsonValue, Value};
 
@@ -79,11 +73,6 @@ async fn query_with_limit_param_bounds_results() {
 
 #[tokio::test]
 async fn query_with_vector_param_serializes_to_engine_value() {
-    // Tracer half of #355 — `Value::Vector` survives the driver-side
-    // conversion to the engine's `SchemaValue::Vector`. Full executor
-    // round-trip for `SEARCH SIMILAR $1` is covered by the engine-side
-    // `user_params::bind_search_similar_vector_param` test; the driver
-    // contract verified here is that the conversion preserves bytes.
     let v = Value::Vector(vec![0.1, 0.2, 0.3]);
     let schema = v.into_schema_value();
     match schema {
@@ -123,10 +112,6 @@ async fn query_with_arity_mismatch_surfaces_error() {
 
 #[tokio::test]
 async fn query_with_intovalue_ergonomic_form() {
-    // Reddb::query_with takes anything implementing IntoValue. We don't
-    // construct a Reddb here (avoids the async URL parser) — instead we
-    // pre-build Values via IntoValue and feed them to EmbeddedClient
-    // directly, which is the same path Reddb::Embedded forwards through.
     use reddb_client::IntoValue;
     let c = open();
     make_users(&c);

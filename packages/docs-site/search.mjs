@@ -3,7 +3,6 @@ import { writeFile } from 'node:fs/promises'
 import { decodeHTML } from 'entities'
 import { resolve } from 'node:path'
 
-// Only articles supplied by the public documentation catalog enter this index.
 export async function writeSearchIndex(pages, output) {
   const { index, errors } = await pagefind.createIndex({
     rootSelector: 'article', forceLanguage: 'en', writePlayground: false,
@@ -13,8 +12,6 @@ export async function writeSearchIndex(pages, output) {
   try {
     if (errors.length) throw new Error(errors.join('\n'))
     for (const { path, title, article } of pages) {
-      // Each rendered heading is a search destination, including headings inside a reference.
-      // The renderer escapes code examples, so literal HTML in a sample stays plain text.
       const headings = [...article.matchAll(/<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>/gi)]
       for (const [i, heading] of headings.entries()) {
         const [, level, attributes, label] = heading

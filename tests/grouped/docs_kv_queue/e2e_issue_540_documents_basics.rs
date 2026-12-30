@@ -1,27 +1,16 @@
-// Regression coverage for issue #540 — Documents: CREATE DOCUMENT DDL +
-// insert (SQL/HTTP) + GET by id + persistence.
-//
-// Each test in this file maps to one bullet in the issue's `## Acceptance`
-// list, so a future regression is traceable back to the specific public
-// promise it broke.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{http_request, rt as runtime};
 #[path = "../../support/mod.rs"]
 mod support;
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
-use serde_json::{json, Value as JsonValue};
+use serde_json::json;
 use support::{checkpoint_and_reopen, PersistentDbPath};
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
 
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
@@ -55,56 +44,12 @@ fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     (db, rt, addr)
 }
 
-fn http_request(addr: &str, method: &str, path: &str, body: Option<JsonValue>) -> (u16, JsonValue) {
-    let body_text = body.map(|body| body.to_string());
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    if let Some(body_text) = &body_text {
-        request.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body_text.len(),
-            body_text
-        ));
-    } else {
-        request.push_str("\r\n");
-    }
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
-    let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    let status = response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|part| part.parse::<u16>().ok())
-        .unwrap_or(0);
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, body)| body)
-        .unwrap_or_default();
-    let parsed = serde_json::from_str(body).unwrap_or_else(|_| json!({ "raw": body }));
-    (status, parsed)
-}
-
-// Acceptance: CREATE DOCUMENT <name> DDL parses, runs, and registers a
-// document-model `Collection`.
 #[test]
 fn create_document_ddl_registers_document_model_collection() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT issue540_events")
-        .expect("CREATE DOCUMENT should parse and run");
+    rt.exec("CREATE DOCUMENT issue540_events");
 
-    let catalog = rt
-        .execute_query("SELECT name, model FROM red.collections WHERE name = 'issue540_events'")
-        .expect("catalog query should succeed");
+    let catalog = rt.exec("SELECT name, model FROM red.collections WHERE name = 'issue540_events'");
     assert_eq!(catalog.result.records.len(), 1);
     assert_eq!(
         text_field(&catalog.result.records[0], "model"),
@@ -113,33 +58,24 @@ fn create_document_ddl_registers_document_model_collection() {
     );
 }
 
-// Acceptance: SQL INSERT stores a JSON document.
 #[test]
 fn sql_insert_stores_json_document_and_get_by_id_returns_it() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT issue540_sql_events")
-        .expect("CREATE DOCUMENT");
+    rt.exec("CREATE DOCUMENT issue540_sql_events");
 
-    let inserted = rt
-        .execute_query(
-            r#"INSERT INTO issue540_sql_events DOCUMENT
+    let inserted = rt.exec(
+        r#"INSERT INTO issue540_sql_events DOCUMENT
                VALUES ({"event_type":"login","attempts":2,"meta":{"ip":"10.0.0.1"}})
                RETURNING *"#,
-        )
-        .expect("SQL insert should succeed");
+    );
     assert_eq!(inserted.affected_rows, 1);
     let inserted_record = &inserted.result.records[0];
     let rid = rid_field(inserted_record);
     assert_eq!(text_field(inserted_record, "event_type"), "login");
     assert_eq!(number_field(inserted_record, "attempts"), 2.0);
-
-    // GET by id via SQL — WHERE rid = <id> is the documented document
-    // by-id lookup form alongside the HTTP /entities/{id} surface.
-    let by_id = rt
-        .execute_query(&format!(
-            "SELECT event_type, attempts FROM issue540_sql_events WHERE rid = {rid}"
-        ))
-        .expect("SQL GET by id should succeed");
+    let by_id = rt.exec(&format!(
+        "SELECT event_type, attempts FROM issue540_sql_events WHERE rid = {rid}"
+    ));
     assert_eq!(by_id.result.records.len(), 1);
     assert_eq!(text_field(&by_id.result.records[0], "event_type"), "login");
     assert_eq!(number_field(&by_id.result.records[0], "attempts"), 2.0);
@@ -163,7 +99,7 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
         r#"INSERT INTO join_docs DOCUMENT VALUES ({"owner":1,"seq":10}),({"owner":1.0,"seq":11}),({"seq":12})"#,
         "CREATE INDEX doc_owner ON join_docs (owner) USING HASH",
     ] {
-        runtime.execute_query(sql).expect("fixture SQL");
+        runtime.exec(sql);
     }
     let read = |runtime: &RedDBRuntime| {
         let sql = concat!(
@@ -171,8 +107,7 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
             "LEFT JOIN join_docs d ON t.id = d.owner ORDER BY label, seq",
         );
         runtime
-            .execute_query(sql)
-            .expect("join")
+            .exec(sql)
             .result
             .records
             .into_iter()
@@ -193,11 +128,7 @@ fn paged_document_join_preserves_duplicates_and_qualifier_shadowing() {
     let runtime = open();
     assert_eq!(read(&runtime), expected);
 
-    runtime
-        .execute_query(
-            r#"INSERT INTO join_docs DOCUMENT VALUES ({"d.owner":2,"owner":99,"seq":13})"#,
-        )
-        .expect("alias-shadowing document");
+    runtime.exec(r#"INSERT INTO join_docs DOCUMENT VALUES ({"d.owner":2,"owner":99,"seq":13})"#);
     let with_shadow = read(&runtime);
     assert_eq!(with_shadow.len(), 5);
     assert_eq!(with_shadow[4], ("c".to_string(), Some(Value::Integer(13))));
@@ -232,7 +163,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
           ({"owner":1,"seq":80}),({"owner":true,"seq":81}),({"owner":null,"seq":82}),({"seq":83})"#,
         "CREATE INDEX doc_text_owner ON text_docs (owner) USING HASH",
     ] {
-        runtime.execute_query(sql).expect("fixture SQL");
+        runtime.exec(sql);
     }
     let rows = |runtime: &RedDBRuntime| {
         let sql = concat!(
@@ -240,8 +171,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
             "LEFT JOIN text_docs d ON t.id = d.owner ORDER BY label, seq",
         );
         runtime
-            .execute_query(sql)
-            .expect("text join")
+            .exec(sql)
             .result
             .records
             .into_iter()
@@ -277,13 +207,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
         "DELETE FROM text_docs WHERE seq = 8",
         r#"INSERT INTO text_docs DOCUMENT VALUES ({"owner":"café","seq":9})"#,
     ] {
-        assert_eq!(
-            runtime
-                .execute_query(sql)
-                .expect("pending write")
-                .affected_rows,
-            1
-        );
+        assert_eq!(runtime.exec(sql).affected_rows, 1);
     }
     let extra = (10..310)
         .map(|seq| format!(r#"({{"owner":"pending-only","seq":{seq}}})"#))
@@ -291,8 +215,7 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
         .join(",");
     assert_eq!(
         runtime
-            .execute_query(&format!("INSERT INTO text_docs DOCUMENT VALUES {extra}"))
-            .expect("extra pending inserts")
+            .exec(&format!("INSERT INTO text_docs DOCUMENT VALUES {extra}"))
             .affected_rows,
         300
     );
@@ -311,7 +234,6 @@ fn paged_document_text_join_preserves_exact_keys_after_reopen() {
     assert_eq!(rows(&open()), dirty);
 }
 
-// Acceptance: HTTP POST stores a JSON document and HTTP GET by id returns it.
 #[test]
 fn http_post_stores_document_and_http_get_by_id_returns_it() {
     let (_db, _rt, addr) = spawn_http_server();
@@ -353,26 +275,20 @@ fn http_post_stores_document_and_http_get_by_id_returns_it() {
     );
 }
 
-// Acceptance: document persists across an engine reopen.
 #[test]
 fn document_survives_engine_reopen() {
     let path = PersistentDbPath::new("issue540_reopen");
     let rt = path.open_runtime();
-    rt.execute_query("CREATE DOCUMENT issue540_persist")
-        .expect("CREATE DOCUMENT");
-    rt.execute_query(
+    rt.exec("CREATE DOCUMENT issue540_persist");
+    rt.exec(
         r#"INSERT INTO issue540_persist DOCUMENT
            VALUES ({"event_type":"durable","attempts":3})"#,
-    )
-    .expect("INSERT");
+    );
 
     let reopened = checkpoint_and_reopen(&path, rt);
 
     let after = reopened
-        .execute_query(
-            "SELECT event_type, attempts FROM issue540_persist WHERE event_type = 'durable'",
-        )
-        .expect("post-reopen query");
+        .exec("SELECT event_type, attempts FROM issue540_persist WHERE event_type = 'durable'");
     assert_eq!(after.result.records.len(), 1);
     assert_eq!(
         text_field(&after.result.records[0], "event_type"),
@@ -381,28 +297,17 @@ fn document_survives_engine_reopen() {
     assert_eq!(number_field(&after.result.records[0], "attempts"), 3.0);
 }
 
-// Acceptance: README example for documents has at least one automated test
-// backing it. The README at the repo root shows:
-//
-//   INSERT INTO logs DOCUMENT VALUES ({"level":"info","msg":"login"})
-//
-// This test exercises that exact statement end-to-end.
 #[test]
 fn readme_documents_example_runs_end_to_end() {
     let rt = runtime();
-    rt.execute_query("CREATE DOCUMENT logs")
-        .expect("CREATE DOCUMENT logs");
-    let inserted = rt
-        .execute_query(
-            r#"INSERT INTO logs DOCUMENT
+    rt.exec("CREATE DOCUMENT logs");
+    let inserted = rt.exec(
+        r#"INSERT INTO logs DOCUMENT
                VALUES ({"level":"info","msg":"login"}) RETURNING *"#,
-        )
-        .expect("README INSERT should succeed");
+    );
     assert_eq!(inserted.affected_rows, 1);
 
-    let selected = rt
-        .execute_query("SELECT level, msg FROM logs WHERE level = 'info'")
-        .expect("README-style SELECT should succeed");
+    let selected = rt.exec("SELECT level, msg FROM logs WHERE level = 'info'");
     assert_eq!(selected.result.records.len(), 1);
     assert_eq!(text_field(&selected.result.records[0], "level"), "info");
     assert_eq!(text_field(&selected.result.records[0], "msg"), "login");

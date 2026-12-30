@@ -1,6 +1,3 @@
-//! `COPY <table> FROM '<file>'`: a CSV file of the server's host, stored by the
-//! same statement path as `INSERT`.
-
 use super::lock_order::ThisCollection;
 use super::memory_admission::WritePaceScope;
 use super::statement_frame::lock_statement;
@@ -11,14 +8,10 @@ use crate::storage::import::csv::{guess_value, CsvField, CsvRecords};
 use reddb_rql::ast::{CopyFromQuery, InsertEntityType, InsertQuery, QueryExpr};
 use reddb_types::{DataType, Value};
 
-/// Every batch commits on its own, so a checkpoint can run between two of them.
 const BATCH_ROWS: usize = 2_000;
 
-/// How the text of a field becomes a value.
 enum Column {
-    /// Text, which `INSERT` turns into the declared type.
     Declared,
-    /// `INSERT` takes no text for a JSON column.
     Json,
     Undeclared,
 }
@@ -27,7 +20,6 @@ thread_local! {
     static STORING_A_FILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Marks the rows of a file, as long as it lives.
 struct StoringAFile;
 
 impl StoringAFile {
@@ -43,18 +35,11 @@ impl Drop for StoringAFile {
     }
 }
 
-/// Whether this thread stores the rows of a file. An export has the values of
-/// generated columns too.
 pub(super) fn storing_a_file() -> bool {
     STORING_A_FILE.get()
 }
 
 impl RedDBRuntime {
-    /// Reads the whole file before it stores a row: a file that can't be read
-    /// changes nothing. A refused batch keeps the batches before it.
-    ///
-    /// Only a batch keeps definitions waiting, not the whole file. So each one
-    /// looks whether the table is still the one that `COPY` began with.
     pub(super) fn execute_copy_from(
         &self,
         raw_query: &str,
@@ -144,17 +129,7 @@ impl RedDBRuntime {
                 entity_type: InsertEntityType::Row,
                 columns: names.clone(),
                 values,
-                value_exprs: Vec::new(),
-                source: None,
-                on_conflict: None,
-                returning: None,
-                // The names of the file are exact.
-                keyword_names: Vec::new(),
-                ttl_ms: None,
-                expires_at_ms: None,
-                with_metadata: Vec::new(),
-                auto_embed: None,
-                suppress_events: false,
+                ..Default::default()
             });
             #[cfg(test)]
             if stored > 0 {
@@ -212,7 +187,6 @@ fn value(field: &CsvField<'_>, column: &Column) -> RedDBResult<Value> {
     }
 }
 
-/// Adds the number of stored rows to the error of a later batch.
 fn stopped(error: RedDBError, stored: usize) -> RedDBError {
     let add = |reason: String| {
         format!("{reason} (COPY stopped: the first {stored} rows of the file are stored)")
@@ -224,7 +198,6 @@ fn stopped(error: RedDBError, stored: usize) -> RedDBError {
         RedDBError::ReadOnly(reason) => RedDBError::ReadOnly(add(reason)),
         RedDBError::Engine(reason) => RedDBError::Engine(add(reason)),
         RedDBError::Internal(reason) => RedDBError::Internal(add(reason)),
-        // The last batch is in this server, but maybe not in enough replicas.
         RedDBError::CommitUncertain { lsn, detail } => RedDBError::CommitUncertain {
             lsn,
             detail: add(detail),

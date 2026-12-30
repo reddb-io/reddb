@@ -18,16 +18,11 @@ pub struct NodePorts {
     pub wire: u16,
 }
 
-/// Bind an ephemeral TCP listener on loopback and return the assigned port.
 pub fn bind_free_port() -> io::Result<u16> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     Ok(listener.local_addr()?.port())
 }
 
-/// Reserve `count` pairwise-distinct ephemeral loopback TCP ports.
-///
-/// All listeners remain bound until the full batch is allocated so the OS
-/// cannot assign the same port twice within one reservation call.
 pub fn reserve_ports(count: usize) -> io::Result<Vec<u16>> {
     let mut listeners = Vec::with_capacity(count);
     let mut ports = Vec::with_capacity(count);
@@ -41,7 +36,6 @@ pub fn reserve_ports(count: usize) -> io::Result<Vec<u16>> {
     Ok(ports)
 }
 
-/// Reserve distinct `(http, grpc, wire)` port triples for `node_count` nodes.
 pub fn reserve_node_ports(node_count: usize) -> io::Result<Vec<NodePorts>> {
     let total_port_count = node_count
         .checked_mul(3)
@@ -58,7 +52,6 @@ pub fn reserve_node_ports(node_count: usize) -> io::Result<Vec<NodePorts>> {
     Ok(allocated)
 }
 
-/// Auto-cleaning unique directory guard created under `std::env::temp_dir()`.
 #[derive(Debug)]
 pub struct TempDirGuard {
     path: PathBuf,
@@ -130,14 +123,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Resolve the `red` server executable for live ADR 0089 cluster tests.
-///
-/// Resolution order:
-/// 1. Runtime `RED_BIN` override (fails explicitly if set to a missing path).
-/// 2. Runtime `CARGO_BIN_EXE_red` override (fails explicitly if set to a missing path).
-/// 3. Compile-time `option_env!("CARGO_BIN_EXE_red")` when built in the root crate.
-/// 4. Sibling binary beside the running test executable under `target/<profile>/`.
-/// 5. `CARGO_TARGET_DIR` or workspace `target/{debug,release}/red[.exe]`.
 pub fn locate_red_binary() -> Result<PathBuf, String> {
     if let Some(explicit) = std::env::var_os("RED_BIN") {
         return require_binary_file(PathBuf::from(explicit), "RED_BIN");

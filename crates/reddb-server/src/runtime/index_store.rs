@@ -1,11 +1,3 @@
-//! Unified Index Store
-//!
-//! Holds all user-created secondary indices (Hash, Bitmap, BTree, H3) and
-//! provides a single point of access for the query executor.
-//!
-//! The executor calls `lookup()` with a collection, column, and value —
-//! the IndexStore finds the right index and returns matching entity IDs.
-
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,13 +27,8 @@ fn write_unpoisoned<'a, T>(lock: &'a RwLock<T>) -> RwLockWriteGuard<'a, T> {
     lock.write()
 }
 
-/// Per-entry constant charged to a `BTreeMap` entry: node slot, the `Vec`
-/// header of its posting list, and allocator overhead. Matches the constant
-/// the hash and bitmap estimators already use so the `index_memory` pool sums
-/// comparable numbers across families (ADR 0073 §2).
 const BTREE_ENTRY_OVERHEAD_BYTES: usize = 48;
 
-/// Heap bytes a canonical key owns beyond its inline enum footprint.
 fn canonical_key_bytes(key: &CanonicalKey) -> usize {
     let heap = match key {
         CanonicalKey::Text(_, text) => text.len(),
@@ -62,8 +49,6 @@ fn canonical_key_bytes(key: &CanonicalKey) -> usize {
     std::mem::size_of::<CanonicalKey>() + heap
 }
 
-/// Approximate bytes for one sorted-index entry: its key (single or composite)
-/// plus the entity IDs posted under it.
 fn btree_entry_bytes<'a>(
     key_parts: impl Iterator<Item = &'a CanonicalKey>,
     posted_ids: usize,
@@ -73,17 +58,9 @@ fn btree_entry_bytes<'a>(
         + BTREE_ENTRY_OVERHEAD_BYTES
 }
 
-/// In-memory sorted index for exact range scans over a single canonical family.
-///
-/// Point lookups remain safe even when the column contains mixed families,
-/// because BTree seeks are exact on the canonical key. Range scans are only
-/// enabled when every indexed value for the column belongs to the same family.
 pub struct SortedColumnIndex {
-    /// Sorted entries: canonical key → compact posting list
     entries: BTreeMap<CanonicalKey, CompactPostings>,
     entry_memory_bytes: usize,
-    /// Family seen in this index. Mixed families keep exact lookup safe but
-    /// disable range pushdown.
     range_family: Option<CanonicalKeyFamily>,
     has_mixed_families: bool,
     families: BTreeSet<CanonicalKeyFamily>,
@@ -121,8 +98,6 @@ impl SortedColumnIndex {
         !self.has_mixed_families && self.range_family == Some(family)
     }
 
-    /// Whether a lookup by this key finds every row that is equal to it. Rows
-    /// with another type can be equal too, such as `7` and `7.0`.
     fn finds_every_equal(&self, key: &CanonicalKey) -> bool {
         self.families
             .iter()
@@ -143,7 +118,6 @@ impl SortedColumnIndex {
             })
     }
 
-    /// Range scan: returns all entity IDs where key is in [low, high].
     pub fn range(&self, low: CanonicalKey, high: CanonicalKey) -> Option<Vec<EntityId>> {
         if !self.range_enabled(low.family()) || low.family() != high.family() {
             return None;
@@ -154,7 +128,6 @@ impl SortedColumnIndex {
         Some(self.collect_range(low..=high))
     }
 
-    /// Greater than: returns all entity IDs where key > threshold.
     pub fn greater_than(&self, threshold: CanonicalKey) -> Option<Vec<EntityId>> {
         if !self.range_enabled(threshold.family()) {
             return None;
@@ -187,16 +160,10 @@ impl SortedColumnIndex {
         self.entries.values().map(|v| v.len()).sum()
     }
 
-    /// Approximate resident bytes (ADR 0073 §2). Same shape as the hash and
-    /// bitmap estimators: keys plus posting lists plus a per-node constant.
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entry_memory_bytes
     }
 
-    /// Range scan with early stop at `limit` entity IDs.
-    /// Iterates the BTree in key order — cheaper than `range()` for LIMIT-bounded
-    /// queries because it stops as soon as enough IDs are collected.
-    /// Returns None when float values make ordering unsafe.
     pub fn range_limited(
         &self,
         low: CanonicalKey,
@@ -230,7 +197,6 @@ impl SortedColumnIndex {
         Some(self.collect_range_limited(low..=high, limit))
     }
 
-    /// Greater-than scan with early stop at `limit`.
     pub fn greater_than_limited(
         &self,
         threshold: CanonicalKey,
@@ -242,7 +208,6 @@ impl SortedColumnIndex {
         Some(self.collect_range_limited((Excluded(threshold), Unbounded), limit))
     }
 
-    /// Greater-or-equal scan with early stop at `limit`.
     pub fn greater_equal_limited(
         &self,
         threshold: CanonicalKey,
@@ -254,7 +219,6 @@ impl SortedColumnIndex {
         Some(self.collect_range_limited((Included(threshold), Unbounded), limit))
     }
 
-    /// Less-than scan with early stop at `limit`.
     pub fn less_than_limited(
         &self,
         threshold: CanonicalKey,
@@ -266,7 +230,6 @@ impl SortedColumnIndex {
         Some(self.collect_range_limited((Unbounded, Excluded(threshold)), limit))
     }
 
-    /// Less-or-equal scan with early stop at `limit`.
     pub fn less_equal_limited(
         &self,
         threshold: CanonicalKey,
@@ -278,13 +241,6 @@ impl SortedColumnIndex {
         Some(self.collect_range_limited((Unbounded, Included(threshold)), limit))
     }
 
-    /// IN-list multi-point lookup: performs one BTree point-lookup per value
-    /// (O(log n) each) instead of a range scan — matches MongoDB's
-    /// `IndexBoundsChecker` MUST_ADVANCE / multi-interval seek behaviour.
-    ///
-    /// `values` need not be sorted; the method sorts internally.
-    /// Stops after collecting `limit` entity IDs total.
-    /// Returns `None` when inexact numeric values make the index unsafe.
     pub fn in_lookup_limited(
         &self,
         values: &[CanonicalKey],
@@ -308,8 +264,6 @@ impl SortedColumnIndex {
         Some(result)
     }
 
-    /// Like `in_lookup_limited` but only returns IDs also present in `filter_set`.
-    /// Used for bitmap-AND of a hash-index predicate + an IN-list sorted-index predicate.
     pub fn in_lookup_limited_filtered_by_set(
         &self,
         values: &[CanonicalKey],
@@ -336,10 +290,6 @@ impl SortedColumnIndex {
         Some(result)
     }
 
-    /// Covered-query projection: return the BTree **keys** (= column values) for a range.
-    /// The key IS the value — no entity fetch needed for `SELECT col FROM t WHERE col op x`.
-    /// Stops after `limit` distinct keys (each key may have multiple entity IDs, but for
-    /// covered queries we only need the value once per distinct key).
     pub fn range_lookup_values<R>(&self, range: R, limit: usize) -> Vec<CanonicalKey>
     where
         R: std::ops::RangeBounds<CanonicalKey>,
@@ -351,7 +301,6 @@ impl SortedColumnIndex {
             .collect()
     }
 
-    /// Covered-query projection for IN-lists: return BTree keys for the given values.
     pub fn in_lookup_values(&self, values: &[CanonicalKey], limit: usize) -> Vec<CanonicalKey> {
         let mut sorted_vals = values.to_vec();
         sorted_vals.sort_unstable();
@@ -395,14 +344,6 @@ impl SortedColumnIndex {
         result
     }
 
-    /// Bitmap AND: iterate the sorted range and collect only IDs present in
-    /// `filter_set` (a hash-index candidate set from an equality predicate).
-    /// Stops after `limit` results — matching PG's bitmap heap scan behaviour
-    /// where the intersection is fetched in physical order.
-    ///
-    /// This avoids fetching ALL hash-index candidates when the range predicate
-    /// is highly selective (e.g. `city='X'` ∩ `age > 30` → ~1K not 50K).
-    /// Returns None when float values make the ordering unsafe.
     pub fn collect_range_filtered_by_set<R>(
         &self,
         range: R,
@@ -430,41 +371,22 @@ impl SortedColumnIndex {
     }
 }
 
-/// Default maximum distinct prefix jumps a composite B-tree skip scan will
-/// perform before yielding cleanly to a sequential / morsel-parallel scan
-/// (PG 18/19 stress-first high-cardinality guardrail — e.g. UUID leading columns).
 pub const DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS: usize = 256;
 
-/// Selectivity divisor for unbounded in-memory composite skip scans: when a
-/// query would return more than `total_rows / SKIP_SCAN_SELECTIVITY_DIVISOR`
-/// rows (with floor `SKIP_SCAN_MIN_CANDIDATES`), prefer sequential/morsel scan.
 const SKIP_SCAN_SELECTIVITY_DIVISOR: usize = 8;
 const SKIP_SCAN_MIN_CANDIDATES: usize = 128;
 
-/// Telemetry returned by a composite B-tree skip scan (`O(D * log N)` proof).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SkipScanStats {
-    /// Number of distinct leading prefix hops executed.
     pub prefix_jumps: usize,
-    /// Number of distinct B-tree key entries inspected (probes + matching keys).
     pub keys_visited: usize,
-    /// Number of matching entity IDs collected.
     pub matched_ids: usize,
 }
 
-/// Compact composite key for [`SortedCompositeIndex`].
-///
-/// Two-column composite indexes (the overwhelmingly common case, e.g.
-/// `(account_id, created_at)`) store both `CanonicalKey` elements inline with
-/// zero heap allocation per indexed row; other arities (including 1-column
-/// prefix seeks) use an exact-sized `Box<[CanonicalKey]>`.
 #[derive(Debug, Clone)]
 enum CompositeKey {
     Pair([CanonicalKey; 2]),
     Many(Box<[CanonicalKey]>),
-    /// Seek-only sentinel strictly greater than every real key that starts with
-    /// the inner prefix slice, and strictly less than every real key whose
-    /// prefix sorts after it. Never inserted into the `BTreeMap`.
     AfterPrefix(Box<[CanonicalKey]>),
 }
 
@@ -479,7 +401,6 @@ impl CompositeKey {
             Self::Many(keys.into_boxed_slice())
         }
     }
-
     #[inline]
     fn from_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
         if prefix.len() == 1 {
@@ -491,12 +412,10 @@ impl CompositeKey {
             Self::from_vec(key)
         }
     }
-
     #[inline]
     fn after_prefix(prefix: &[CanonicalKey]) -> Self {
         Self::AfterPrefix(prefix.to_vec().into_boxed_slice())
     }
-
     #[inline]
     fn after_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
         let mut key = Vec::with_capacity(prefix.len() + 1);
@@ -504,7 +423,6 @@ impl CompositeKey {
         key.push(tail);
         Self::AfterPrefix(key.into_boxed_slice())
     }
-
     #[inline]
     fn from_slice(keys: &[CanonicalKey]) -> Self {
         if keys.len() == 2 {
@@ -513,7 +431,6 @@ impl CompositeKey {
             Self::Many(keys.to_vec().into_boxed_slice())
         }
     }
-
     #[inline]
     fn as_slice(&self) -> &[CanonicalKey] {
         match self {
@@ -521,7 +438,6 @@ impl CompositeKey {
             Self::Many(slice) | Self::AfterPrefix(slice) => slice,
         }
     }
-
     #[inline]
     fn cmp_keys(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
@@ -543,12 +459,10 @@ impl CompositeKey {
             (a, b) => a.as_slice().cmp(b.as_slice()),
         }
     }
-
     #[inline]
     fn iter(&self) -> std::slice::Iter<'_, CanonicalKey> {
         self.as_slice().iter()
     }
-
     #[inline]
     fn len(&self) -> usize {
         self.as_slice().len()
@@ -580,8 +494,6 @@ impl Ord for CompositeKey {
 
 #[inline]
 fn float_bits_to_ordered_u64(bits: u64) -> u64 {
-    // Bijective order-preserving map matching `f64::total_cmp`:
-    // negative floats flip all bits; non-negative floats flip the sign bit.
     let mask = if (bits >> 63) != 0 {
         u64::MAX
     } else {
@@ -629,17 +541,10 @@ fn scalar_to_canonical_key(family: CanonicalKeyFamily, ord: u64) -> CanonicalKey
     }
 }
 
-/// Estimated per-entry bytes for the compact `(u64, u64)` scalar pair B-tree
-/// (`16 B` key + `16 B` `CompactPostings` + B-tree node/allocator overhead).
 const PAIR_SCALAR_ENTRY_BYTES: usize = 40;
 
 enum CompositeEntries {
     Empty,
-    /// Specialized 2-column fixed-width scalar composite B-tree (e.g.
-    /// `(org_id BIGINT, score FLOAT)`). Stores the two `CanonicalKeyFamily`
-    /// tags once at the index level and packs keys as `(u64, u64)` (16 B
-    /// instead of 48–64 B `CompositeKey::Pair`). Promotes transparently to
-    /// `Generic` if any non-scalar, mixed-family, or >2-column key arrives.
     PairScalar {
         f0: CanonicalKeyFamily,
         f1: CanonicalKeyFamily,
@@ -648,23 +553,11 @@ enum CompositeEntries {
     Generic(BTreeMap<CompositeKey, CompactPostings>),
 }
 
-/// In-memory sorted index over a TUPLE of canonical keys — the composite
-/// index used to accelerate `WHERE col_a = X AND col_b > Y LIMIT N` style
-/// queries where a single-column index would force a post-filter scan.
-///
-/// Ordering is lexicographic over the key tuple (`&[CanonicalKey]`), which
-/// matches how PostgreSQL's multi-column B-tree behaves for prefix-seek
-/// + trailing-range queries.
 pub struct SortedCompositeIndex {
     entries: CompositeEntries,
     entry_memory_bytes: usize,
-    /// Per-column first observed non-NULL canonical family (for safe range/skip
-    /// coercion checks without false mixed-family rejections on nullable columns).
     col_non_null_families: Vec<Option<CanonicalKeyFamily>>,
-    /// Per-column flag set when two distinct non-NULL families are observed.
     col_mixed_families: Vec<bool>,
-    /// Count of rows that failed key extraction (missing column or unsupported
-    /// value like NaN/Vector). Non-zero forces skip-scan fallback to full scan.
     unindexed_rows: usize,
 }
 
@@ -678,7 +571,6 @@ impl SortedCompositeIndex {
             unindexed_rows: 0,
         }
     }
-
     #[inline]
     fn record_key_families(&mut self, key: &CompositeKey) {
         let slice = key.as_slice();
@@ -791,8 +683,6 @@ impl SortedCompositeIndex {
         true
     }
 
-    /// Direct 2-column removal from borrowed `&Value`s (zero `CompositeKey`
-    /// heap allocation on `PairScalar` numeric composite BTrees).
     pub(crate) fn remove_pair_values(&mut self, v0: &Value, v1: &Value, entity_id: EntityId) {
         let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0) else {
             return;
@@ -803,8 +693,6 @@ impl SortedCompositeIndex {
         self.remove_key(&CompositeKey::Pair([k0, k1]), entity_id);
     }
 
-    /// Bulk O(total_postings) sweep for large deletes over low-cardinality
-    /// composite indexes where per-row `retain` would degrade to O(N^2 / K).
     pub(crate) fn remove_entity_ids_bulk(&mut self, removed: &std::collections::HashSet<EntityId>) {
         if removed.is_empty() {
             return;
@@ -907,9 +795,6 @@ impl SortedCompositeIndex {
         }
     }
 
-    /// Compute the inclusive `(u64, u64)` range bounds on a `PairScalar` map
-    /// that exactly match `CompositeKey` lexicographic ordering for
-    /// `(prefix, low..=high)`, returning `None` when the range is empty.
     fn pair_scalar_bounds(
         f0: CanonicalKeyFamily,
         f1: CanonicalKeyFamily,
@@ -943,13 +828,6 @@ impl SortedCompositeIndex {
             return None;
         }
         Some(((p_ord, lo_ord), (p_ord, hi_ord)))
-    }
-
-    fn extract_composite_key(
-        columns: &[String],
-        fields: &[(String, Value)],
-    ) -> Option<CompositeKey> {
-        Self::extract_composite_key_for_entity(columns, fields, false, EntityId::new(0))
     }
 
     fn extract_composite_key_for_entity(
@@ -1005,19 +883,10 @@ impl SortedCompositeIndex {
         }
     }
 
-    /// Approximate resident bytes (ADR 0073 §2). Every column of the composite
-    /// key is charged, so a wide index costs what it weighs.
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.entry_memory_bytes
     }
 
-    /// Range scan with an exact prefix on the first `prefix.len()` columns
-    /// and a range on the column at index `prefix.len()`. Returns up to
-    /// `limit` entity IDs in key order.
-    ///
-    /// Preconditions — caller must ensure:
-    /// - `prefix.len()` is < composite arity (strictly a prefix)
-    /// - `low.family() == high.family()` so range semantics are well-defined
     pub fn prefix_range(
         &self,
         prefix: &[CanonicalKey],
@@ -1059,10 +928,6 @@ impl SortedCompositeIndex {
         out
     }
 
-    /// Exact-prefix equality scan: returns entity IDs for every key
-    /// whose first `prefix.len()` components match `prefix` exactly.
-    /// Used by `WHERE col_a = X AND col_b = Y` on a `(col_a, col_b)`
-    /// composite — treated as a prefix-only seek with no trailing range.
     pub fn prefix_eq(&self, prefix: &[CanonicalKey], limit: usize) -> Vec<EntityId> {
         if limit == 0 || prefix.is_empty() {
             return Vec::new();
@@ -1123,9 +988,6 @@ impl SortedCompositeIndex {
         out
     }
 
-    /// Copy a bounded window of `EntityId`s from a composite prefix + range
-    /// scan (either ascending or descending via `.rev()`) into `dst` without
-    /// scanning past `skip + dst.len()`. Returns `(copied, exhausted)`.
     pub fn prefix_range_window(
         &self,
         prefix: &[CanonicalKey],
@@ -1216,14 +1078,10 @@ impl SortedCompositeIndex {
         }
     }
 
-    /// Whether column `col_idx` safely supports skip-scan comparisons against
-    /// `target_family` (no missing/unindexed rows and homogeneous non-NULL family).
     fn supports_skip_seek_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
         self.unindexed_rows == 0 && self.stores_only_family(col_idx, target_family)
     }
 
-    /// Whether every non-NULL key of the column belongs to `target_family`. The
-    /// index cannot answer for a value of another type.
     fn stores_only_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
         if self
             .col_mixed_families
@@ -1234,15 +1092,10 @@ impl SortedCompositeIndex {
             return false;
         }
         match self.col_non_null_families.get(col_idx).copied().flatten() {
-            // Empty or all-NULL column: safe (returns 0 rows for non-NULL seek).
             None => true,
             Some(stored) => stored == target_family,
         }
     }
-
-    /// Adaptive maximum distinct prefix jumps for a table of `total_entries`
-    /// rows so high-cardinality leading columns (e.g. UUIDs) abort early and
-    /// defer to sequential/morsel scan.
     #[inline]
     fn effective_skip_jump_limit(total_entries: usize, max_prefix_jumps: usize) -> usize {
         if total_entries >= 64 {
@@ -1251,27 +1104,6 @@ impl SortedCompositeIndex {
             max_prefix_jumps
         }
     }
-
-    /// PG 18/19-style **B-Tree Skip Scan** over a composite B-tree index.
-    ///
-    /// Handles queries constraining column `seek_col` (`seek_col > fixed_prefix.len()`)
-    /// while skipping over distinct values of the unconstrained (or range-bounded)
-    /// intermediate column(s) `fixed_prefix.len()..seek_col`:
-    ///
-    /// - `(a, b)` with `WHERE b = $1` or `WHERE b BETWEEN $1 AND $2` (`fixed_prefix = []`, `seek_col = 1`)
-    /// - `(a, b, c)` with `WHERE a = $1 AND c = $2` (`fixed_prefix = [a]`, `seek_col = 2`)
-    /// - `(a, b)` with `WHERE a BETWEEN lo AND hi AND b = $1` (`skip_bounds = Some((lo, hi))`, `seek_col = 1`)
-    /// - Nullable leading values (`CanonicalKey::Null` sorts first and is hopped identically).
-    ///
-    /// Jumps strictly past each distinct prefix via `O(log N)` seeks
-    /// (`Excluded((cur_a, u64::MAX))` on zero-alloc `PairScalar`,
-    /// `Excluded(CompositeKey::AfterPrefix(prefix))` on `Generic`), visiting
-    /// `O(D * log N + M)` keys instead of `O(N)`.
-    ///
-    /// Returns `None` (fail closed to full/morsel scan) when:
-    /// - unindexed rows or mixed non-NULL families exist in `seek_col`,
-    /// - distinct prefix jumps exceed the adaptive `max_prefix_jumps` guardrail, or
-    /// - unbounded result selectivity exceeds `total_entries / 8` (floor 128).
     #[allow(clippy::too_many_arguments)]
     pub fn skip_scan(
         &self,
@@ -1296,8 +1128,6 @@ impl SortedCompositeIndex {
         if limit == 0 {
             return Some((Vec::new(), SkipScanStats::default()));
         }
-
-        // Determine the seek column's target family and validate bound ordering.
         let target_family = match (seek_bounds.0, seek_bounds.1) {
             (Bound::Included(lo), Bound::Included(hi)) => {
                 if lo.family() != hi.family() {
@@ -1376,14 +1206,12 @@ impl SortedCompositeIndex {
         match &self.entries {
             CompositeEntries::Empty => return Some((out, stats)),
             CompositeEntries::PairScalar { f0, f1, map } => {
-                // PairScalar is strictly 2 columns: fixed_prefix must be empty and seek_col == 1.
                 if !fixed_prefix.is_empty() || seek_col != 1 {
                     return None;
                 }
                 if *f1 != target_family {
                     return None;
                 }
-                // Translate seek_bounds on col 1 into inclusive u64 range [target_lo..=target_hi].
                 let target_lo = match seek_bounds.0 {
                     Bound::Unbounded => 0u64,
                     Bound::Included(k) => canonical_key_to_scalar(k)?.1,
@@ -1403,8 +1231,6 @@ impl SortedCompositeIndex {
                 if target_lo > target_hi {
                     return Some((out, stats));
                 }
-
-                // Translate optional skip_bounds on col 0 into inclusive u64 range [skip_lo..=skip_hi].
                 let (skip_lo, skip_hi) = match skip_bounds {
                     None => (0u64, u64::MAX),
                     Some((lo_b, hi_b)) => {
@@ -1464,8 +1290,6 @@ impl SortedCompositeIndex {
                     if stats.prefix_jumps > jump_cap {
                         return None;
                     }
-
-                    // Direct O(log N) range seek strictly within (cur_a, target_lo..=target_hi).
                     for (_, ids) in map.range((cur_a, target_lo)..=(cur_a, target_hi)) {
                         stats.keys_visited += 1;
                         for &id in ids.iter() {
@@ -1482,8 +1306,6 @@ impl SortedCompositeIndex {
                             }
                         }
                     }
-
-                    // Skip directly past all remaining keys with prefix `cur_a`.
                     match cur_a.checked_add(1) {
                         Some(after) if after <= skip_hi => next_a = after,
                         _ => break,
@@ -1491,7 +1313,6 @@ impl SortedCompositeIndex {
                 }
             }
             CompositeEntries::Generic(map) => {
-                // Compute outer prefix search bounds [prefix_lower, prefix_upper].
                 let mut prefix_lower: Bound<CompositeKey> = match skip_bounds {
                     Some((Bound::Included(lo), _)) => Bound::Included(
                         CompositeKey::from_prefix_and_tail(fixed_prefix, lo.clone()),
@@ -1534,8 +1355,6 @@ impl SortedCompositeIndex {
                         }
                     }
                 };
-
-                // Reject empty outer prefix range early.
                 if let (
                     Bound::Included(lo) | Bound::Excluded(lo),
                     Bound::Included(hi) | Bound::Excluded(hi),
@@ -1563,9 +1382,6 @@ impl SortedCompositeIndex {
                     if stats.prefix_jumps > jump_cap {
                         return None;
                     }
-
-                    // Build exact seek bounds for `[cur_prefix..., seek_bounds]` supporting
-                    // both final-column and middle-column seeks (when columns follow `seek_col`).
                     let inner_lower = match seek_bounds.0 {
                         Bound::Included(lo) => Bound::Included(CompositeKey::from_prefix_and_tail(
                             &cur_prefix,
@@ -1600,8 +1416,6 @@ impl SortedCompositeIndex {
 
                     for (k, ids) in map.range((inner_lower, inner_upper)) {
                         stats.keys_visited += 1;
-                        // Guard against matching NULL when `seek_bounds.0 == Unbounded`
-                        // (e.g. `b < 10`): SQL comparisons never match NULL.
                         if k.as_slice()
                             .get(seek_col)
                             .is_some_and(|v| v.family() != target_family)
@@ -1622,8 +1436,6 @@ impl SortedCompositeIndex {
                             }
                         }
                     }
-
-                    // Jump directly past EVERY key sharing `cur_prefix` in O(log N)!
                     prefix_lower = Bound::Excluded(CompositeKey::after_prefix(&cur_prefix));
                     if let Bound::Excluded(ref hi) | Bound::Included(ref hi) = prefix_upper {
                         if let Bound::Excluded(ref lo) = prefix_lower {
@@ -1640,8 +1452,6 @@ impl SortedCompositeIndex {
         Some((out, stats))
     }
 
-    /// Lightweight bounded probe used by `EXPLAIN` to verify that a composite
-    /// index's leading prefix cardinality is within the skip-scan cost guardrail.
     pub fn skip_scan_is_viable(
         &self,
         fixed_prefix: &[CanonicalKey],
@@ -1854,7 +1664,6 @@ impl SortedCompositeIndex {
     }
 }
 
-/// Manages sorted column indices per (collection, column).
 pub struct SortedIndexManager {
     indices: RwLock<HashMap<(String, String), SortedColumnIndex>>,
     composite: RwLock<HashMap<(String, Vec<String>), SortedCompositeIndex>>,
@@ -1873,8 +1682,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Approximate resident bytes across every sorted and composite index —
-    /// this manager's contribution to the `index_memory` pool (ADR 0073 §2).
     pub fn memory_bytes(&self) -> u64 {
         let single: usize = read_unpoisoned(&self.indices)
             .values()
@@ -1887,9 +1694,6 @@ impl SortedIndexManager {
         (single + composite) as u64
     }
 
-    /// Build a composite (multi-column) sorted index from existing entities.
-    /// Every entity must expose a value for every listed column; entities
-    /// missing any one column are skipped.
     pub fn build_composite(
         &self,
         collection: &str,
@@ -1925,7 +1729,6 @@ impl SortedIndexManager {
         count
     }
 
-    /// Install a pre-built single-column sorted index (used by streaming `CREATE INDEX`).
     pub(crate) fn install_single_index(
         &self,
         collection: &str,
@@ -1935,7 +1738,6 @@ impl SortedIndexManager {
         write_unpoisoned(&self.indices).insert((collection.to_string(), column.to_string()), index);
     }
 
-    /// Install a pre-built composite sorted index (used by streaming `CREATE INDEX`).
     pub(crate) fn install_composite_index(
         &self,
         collection: &str,
@@ -1945,8 +1747,6 @@ impl SortedIndexManager {
         write_unpoisoned(&self.composite).insert((collection.to_string(), columns.to_vec()), index);
     }
 
-    /// Mutably borrow a composite sorted index under a single write lock for
-    /// batch insert/delete paths.
     pub(crate) fn with_composite_index_mut(
         &self,
         collection: &str,
@@ -1967,19 +1767,14 @@ impl SortedIndexManager {
         read_unpoisoned(&self.composite).contains_key(&key)
     }
 
-    /// Remove a resident single-column sorted index when its last backing
-    /// registry entry is dropped or promoted to a disk-paged B-tree.
     pub(crate) fn drop_single(&self, collection: &str, column: &str) {
         write_unpoisoned(&self.indices).remove(&(collection.to_string(), column.to_string()));
     }
 
-    /// Remove a resident composite sorted index when its last backing
-    /// registry entry is dropped or promoted to a disk-paged B-tree.
     pub(crate) fn drop_composite(&self, collection: &str, columns: &[String]) {
         write_unpoisoned(&self.composite).remove(&(collection.to_string(), columns.to_vec()));
     }
 
-    /// List all composite sorted index column tuples registered on `collection`.
     pub fn list_composite_columns(&self, collection: &str) -> Vec<Vec<String>> {
         let mut out: Vec<Vec<String>> = read_unpoisoned(&self.composite)
             .keys()
@@ -1989,8 +1784,6 @@ impl SortedIndexManager {
         out.sort();
         out
     }
-
-    /// Execute a PG 18/19 B-Tree Skip Scan directly on a resident composite index.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_skip_scan_lookup(
         &self,
@@ -2021,8 +1814,6 @@ impl SortedIndexManager {
         )
     }
 
-    /// Check whether skip-scanning `columns` on `collection` stays within the
-    /// leading-prefix cardinality guardrail (`EXPLAIN` truth check).
     pub fn composite_skip_scan_is_viable(
         &self,
         collection: &str,
@@ -2048,8 +1839,6 @@ impl SortedIndexManager {
         )
     }
 
-    /// Composite prefix-eq + trailing range lookup.
-    /// `columns` must match a previously-built composite index exactly.
     pub fn composite_prefix_range_lookup(
         &self,
         collection: &str,
@@ -2063,9 +1852,6 @@ impl SortedIndexManager {
         let idx = guard.get(&(collection.to_string(), columns.to_vec()))?;
         Some(idx.prefix_range(prefix, low, high, limit))
     }
-
-    /// Bounded window composite prefix + range lookup supporting reverse
-    /// (`DESC`) scans without copying the full matching range.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_prefix_range_window(
         &self,
@@ -2083,7 +1869,6 @@ impl SortedIndexManager {
         Some(idx.prefix_range_window(prefix, low, high, descending, skip, dst))
     }
 
-    /// Composite exact prefix lookup.
     pub fn composite_prefix_eq_lookup(
         &self,
         collection: &str,
@@ -2096,9 +1881,6 @@ impl SortedIndexManager {
         Some(idx.prefix_eq(prefix, limit))
     }
 
-    /// Update a composite index when an entity's fields change. Drops the
-    /// old tuple and inserts the new one when any of the listed columns
-    /// differs between `old_fields` and `new_fields`.
     pub fn composite_entity_update(
         &self,
         collection: &str,
@@ -2158,9 +1940,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Insert a single entity into all composite indexes registered on
-    /// `collection`. Called from the entity-insert hot path alongside
-    /// the existing single-column index maintenance.
     pub fn composite_entity_insert(
         &self,
         collection: &str,
@@ -2176,8 +1955,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Maintain only the composite selected by the registry entry. Updating
-    /// every composite here once per entry duplicates postings and memory.
     fn composite_insert_one(
         &self,
         collection: &str,
@@ -2187,8 +1964,6 @@ impl SortedIndexManager {
         is_document: bool,
     ) {
         let mut guard = self.composite.write();
-        // Borrow the existing key; do not allocate collection/column copies
-        // just to address an index in the single-row path.
         if let Some((_, index)) = guard
             .iter_mut()
             .find(|((name, indexed_columns), _)| name == collection && indexed_columns == columns)
@@ -2197,9 +1972,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Batch insert rows into one composite index. Keeps the registry-level
-    /// batch path from falling through to the single-column BTree branch for
-    /// `(a, b, ...)` indexes.
     pub fn composite_insert_batch(
         &self,
         collection: &str,
@@ -2226,7 +1998,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Build a sorted index from existing entities.
     pub fn build_index(
         &self,
         collection: &str,
@@ -2267,7 +2038,6 @@ impl SortedIndexManager {
             .map(SortedColumnIndex::len)
     }
 
-    /// Range lookup.
     pub(crate) fn range_lookup(
         &self,
         collection: &str,
@@ -2283,7 +2053,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Greater-than lookup.
     pub(crate) fn gt_lookup(
         &self,
         collection: &str,
@@ -2340,10 +2109,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// IN-list multi-point lookup on a sorted index.
-    /// Performs one BTree point-lookup per value — O(k log n) for k values
-    /// instead of O(n) for a range scan covering all values.
-    /// Stops after `limit` total entity IDs.
     pub(crate) fn in_lookup_limited(
         &self,
         collection: &str,
@@ -2356,8 +2121,6 @@ impl SortedIndexManager {
         indices.get(&key)?.in_lookup_limited(values, limit)
     }
 
-    /// Covered-query range projection: return BTree keys (= column values) for a range.
-    /// No entity fetch required — the BTree key IS the column value.
     pub(crate) fn range_lookup_values(
         &self,
         collection: &str,
@@ -2375,8 +2138,6 @@ impl SortedIndexManager {
         Some(idx.range_lookup_values((Included(low), Included(high)), limit))
     }
 
-    /// The highest whole number in the index of `column`, or 0 if it has none.
-    /// `None` without such an index.
     pub(super) fn highest_whole_number(&self, collection: &str, column: &str) -> Option<i64> {
         let indices = read_unpoisoned(&self.indices);
         let index = indices.get(&(collection.to_string(), column.to_string()))?;
@@ -2391,7 +2152,6 @@ impl SortedIndexManager {
         Some(highest.max().unwrap_or(0))
     }
 
-    /// Covered-query gt/ge/lt/le projection.
     pub(crate) fn compare_lookup_values(
         &self,
         collection: &str,
@@ -2417,7 +2177,6 @@ impl SortedIndexManager {
         Some(values)
     }
 
-    /// Covered-query IN-list projection.
     pub(crate) fn in_lookup_values(
         &self,
         collection: &str,
@@ -2430,7 +2189,6 @@ impl SortedIndexManager {
         Some(indices.get(&key)?.in_lookup_values(values, limit))
     }
 
-    /// Check if a sorted index exists for a column.
     pub fn has_index(&self, collection: &str, column: &str) -> bool {
         let indices = read_unpoisoned(&self.indices);
         indices.contains_key(&(collection.to_string(), column.to_string()))
@@ -2443,10 +2201,6 @@ impl SortedIndexManager {
             .is_some_and(SortedColumnIndex::supports_mixed_integral_ranges)
     }
 
-    /// Insert one value into an existing sorted index.
-    /// No-op if the index hasn't been created yet — the next
-    /// `build_index` or `create_index` call will pick up the entity on
-    /// its full scan.
     pub(crate) fn insert_one(
         &self,
         collection: &str,
@@ -2464,9 +2218,6 @@ impl SortedIndexManager {
         }
     }
 
-    /// Remove a single `entity_id` from the index. Linear in the
-    /// number of entries at that key — fine for the benchmark's low
-    /// per-key cardinality (age has ~200 buckets, city ~50).
     pub(crate) fn delete_one(
         &self,
         collection: &str,
@@ -2479,9 +2230,6 @@ impl SortedIndexManager {
         });
     }
 
-    /// Borrow a single sorted index under one write-lock acquisition for
-    /// batched inserts or deletes (turning N write locks + 2N String allocs
-    /// into 1). Returns `false` if the sorted index does not exist.
     pub(crate) fn with_index_mut(
         &self,
         collection: &str,
@@ -2497,7 +2245,6 @@ impl SortedIndexManager {
             false
         }
     }
-
     #[inline]
     pub(crate) fn insert_into_index(
         index: &mut SortedColumnIndex,
@@ -2508,7 +2255,6 @@ impl SortedIndexManager {
             index.insert(key, entity_id);
         }
     }
-
     #[inline]
     pub(crate) fn delete_from_index(
         index: &mut SortedColumnIndex,
@@ -2544,12 +2290,6 @@ pub(crate) fn value_to_sorted_key(val: &Value) -> Option<CanonicalKey> {
     }
 }
 
-/// Convert a canonical sorted key back to a `Value` for covered-query projection.
-pub(crate) fn sorted_key_to_value(key: CanonicalKey) -> Value {
-    key.into_value()
-}
-
-/// Metadata about a registered index
 #[derive(Debug, Clone)]
 pub struct RegisteredIndex {
     pub name: String,
@@ -2571,11 +2311,6 @@ impl RegisteredIndex {
             && self.columns.first().is_some_and(|col| col == column)
     }
 
-    /// Name under which this index is registered in the hash store.
-    /// Pure Hash indexes use their own name; single-col BTree indexes
-    /// store an auxiliary hash side-pocket as `{name}_hash` (see
-    /// `create_index` for BTree at lines 1199–1216) — callers must use
-    /// that suffix or `hash_lookup` returns `MissingIndex`.
     pub fn hash_lookup_name(&self) -> std::borrow::Cow<'_, str> {
         match self.method {
             IndexMethodKind::Hash => std::borrow::Cow::Borrowed(self.name.as_str()),
@@ -2586,9 +2321,6 @@ impl RegisteredIndex {
         }
     }
 
-    /// Multi-column key pocket in the hash store: a composite HASH index, or a
-    /// composite UNIQUE BTREE index (whose `sorted` half cannot be probed by
-    /// the byte key admission uses). Plain composite BTREE indexes have none.
     fn composite_key_pocket(&self) -> Option<std::borrow::Cow<'_, str>> {
         let has_pocket = match self.method {
             IndexMethodKind::Hash => true,
@@ -2605,26 +2337,10 @@ pub enum IndexMethodKind {
     Hash,
     Bitmap,
     BTree,
-    /// H3 spatial index: the geo column's `(lat, lon)` is encoded to a
-    /// single H3 cell-id and stored in the sorted (disk-paged B-tree)
-    /// index, exactly like a single-column `BTree` index but with an
-    /// integer cell key in place of the raw column value. `resolution`
-    /// is the H3 grid level (0..=15). RAM stays O(working set), not
-    /// O(points) — no separate resident structure (PRD #1574, #1576).
-    H3 {
-        resolution: u8,
-    },
+    H3 { resolution: u8 },
 }
 
 impl IndexMethodKind {
-    /// Resolve a *generic* spatial index request (RQL `USING SPATIAL`, or a
-    /// bare spatial index) to the engine's default spatial backend.
-    ///
-    /// As of PRD #1574 slice 4 (#1578) the default is the disk-resident
-    /// [`IndexMethodKind::H3`] index: `(lat, lon)` is encoded to a single
-    /// H3 cell-id `u64` and stored in the existing paged B-tree, so RAM
-    /// stays O(working set) rather than O(total points). The old in-RAM
-    /// R-tree backend was retired; `USING RTREE` is now a didactic error.
     pub fn default_spatial() -> Self {
         IndexMethodKind::H3 {
             resolution: DEFAULT_H3_RESOLUTION,
@@ -2632,16 +2348,10 @@ impl IndexMethodKind {
     }
 }
 
-/// Default H3 resolution used when reconstructing an H3 index kind from
-/// the incremental-maintainer mirror, which does not carry the
-/// resolution. Mirrors `reddb_rql::ast::DEFAULT_H3_RESOLUTION`; the
-/// authoritative resolution is always persisted in the index registry,
-/// so this default is only a structural placeholder.
 pub(crate) const DEFAULT_H3_RESOLUTION: u8 = 9;
 
 #[cfg(test)]
 thread_local! {
-    /// How often this thread searched for the index of an equality.
     pub(crate) static HASH_INDEX_SEARCHES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -2663,7 +2373,6 @@ pub(crate) enum MutationTestPhase {
     StoragePublished,
     BeforeResultCacheInvalidation,
     TransactionWalCommitted,
-    /// The log record of a change is on disk, its xid is still open.
     LoggedBeforeCommit,
     ResultCacheFormatCheckpointed,
     BeforeEvents,
@@ -2679,15 +2388,9 @@ pub(crate) enum MutationTestPhase {
 type PagedBtreeProviders =
     HashMap<(String, String), std::sync::Arc<super::paged_btree_index::RuntimeBtreeIndex>>;
 
-/// Unified index store aggregating all secondary index managers.
 pub struct IndexStore {
     uuid_columns: RwLock<HashMap<String, std::sync::Arc<[String]>>>,
-    /// Collections declared as `CollectionModel::Document`. Indexed `"id"`
-    /// extracts `document_logical_id_value(entity_id)` when `"id"` is absent
-    /// from the document JSON body (`B-90c`).
     document_collections: RwLock<HashSet<String>>,
-    /// Lock-free count of `document_collections` so non-document tables skip
-    /// the `RwLock::read()` entirely on hot write/index paths.
     document_collections_count: AtomicUsize,
     pub hash: HashIndexManager,
     pub bitmap: BitmapIndexManager,
@@ -2695,37 +2398,21 @@ pub struct IndexStore {
     pub sorted: SortedIndexManager,
     pub(super) paged_btrees: RwLock<PagedBtreeProviders>,
     pub(super) has_paged_btrees: std::sync::atomic::AtomicBool,
-    /// Held for reading by a save that may copy index trees beside statements.
     pub(super) tree_copies: RwLock<()>,
-    /// Registry of all created indices: (collection, index_name) → metadata
     pub(super) registry: RwLock<HashMap<(String, String), RegisteredIndex>>,
-    /// Collections whose physical candidate artifacts are not authoritative.
-    /// Reconciled from the catalog lifecycle outside query hot paths.
     non_queryable_collections: RwLock<HashSet<String>>,
-    /// The collections among them whose indexes lack entries of stored rows.
-    /// They stay unusable until the next start builds them from the rows.
     incomplete_collections: Mutex<HashSet<String>>,
-    /// Lock-free count of `non_queryable_collections` so point lookups skip the
-    /// `RwLock::read()` entirely when all collections are queryable (`M-14`).
     non_queryable_count: AtomicUsize,
     lifecycle_transition: Mutex<()>,
-    // Keep identities stable across DROP/recreate, including queued writers.
-    // The memory sampler never takes a topology lock.
     topology: RwLock<HashMap<String, super::lock_order::CollectionTopology>>,
     indexed_mutations_active: AtomicUsize,
     indexed_mutation_generation: AtomicU64,
-    // Per-collection view of the same interval. A collection's secondary
-    // indexes are only published by mutations of that collection, so target
-    // selection on one table must not lose its indexes to writes on another.
     collection_mutations: RwLock<HashMap<String, std::sync::Arc<CollectionMutationState>>>,
+    collection_indexed_watermarks:
+        RwLock<HashMap<String, std::sync::Arc<CollectionIndexedWatermark>>>,
     checkpoint_gate: std::sync::Arc<CheckpointGate>,
-    /// Versions that an open UPDATE gave another unique key, with their fields.
-    /// Their old key stays in the unique indexes until the UPDATE has
-    /// committed: a ROLLBACK brings it back, so nobody else may take it.
     moved_keys: Mutex<HashMap<EntityId, (String, Vec<(String, Value)>)>>,
-    /// Lock-free count of `moved_keys`: most transactions move no unique key.
     moved_key_count: AtomicUsize,
-    /// Indexes with a wrong column name that the start could not repair.
     pub(super) unrepaired: parking_lot::RwLock<Vec<RegisteredIndex>>,
     #[cfg(test)]
     pub(super) before_build: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
@@ -2733,60 +2420,28 @@ pub struct IndexStore {
     pub(super) mutation_hook: parking_lot::Mutex<Option<MutationTestHook>>,
 }
 
-/// Covers the interval in which storage and secondary indexes are published.
-/// Scoped to one runtime so unrelated databases do not affect each other.
 pub(crate) struct IndexedMutationGuard<'a>(
     &'a IndexStore,
     std::sync::Arc<CollectionMutationState>,
     Interval,
-    /// Released after the interval has been closed.
     MutationAdmission,
 );
 
 enum Interval {
-    /// Entries can leave the indexes. `listed`: every row version whose
-    /// entries leave is in the list of
-    /// [`will_close`](crate::storage::transaction::snapshot::SnapshotManager::will_close).
     Mutation { listed: bool },
-    /// The rows inserted by this xid are stored and not all indexed.
     Insert(u64),
-    /// The same for the new versions of an autocommit UPDATE.
     Update(u64),
 }
 
-/// How long a checkpoint waits for the statements that are publishing rows
-/// before it goes ahead without the gate.
 const CHECKPOINT_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// How long a statement waits for a checkpoint that holds the gate before it
-/// goes ahead as it did without one.
 const MUTATION_ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 thread_local! {
-    /// How many admissions this thread holds. A statement nests them.
     static MUTATION_ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Whether this thread is the checkpoint that holds the gate.
     static HOLDS_CHECKPOINT_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Keeps statements that change rows from starting inside a checkpoint.
-///
-/// A statement marks its table for the interval in which storage and indexes
-/// are published, and a DELETE opens its transaction before that. Readers of
-/// the table scan it for as long as either lasts. A statement that arrived
-/// during a checkpoint held them for the whole checkpoint while it waited for
-/// the publication fence: every read by key of its table became a scan, and a
-/// scan that outlasted the checkpoint's wait for the table's base made the
-/// checkpoint publish the whole table again.
-///
-/// Here such a statement waits before it marks or opens anything, and the
-/// checkpoint first lets the statements already inside finish. Both waits are
-/// bounded, and when either runs out its side goes ahead as it did without the
-/// gate: the mark alone decides what a reader may trust.
-///
-/// The gate comes before the publication fence. Whoever holds the fence
-/// already does not wait here, on either side: the other side may need the
-/// fence to go on, and both would wait until their time runs out.
 #[derive(Default)]
 struct CheckpointGate {
     state: parking_lot::Mutex<CheckpointGateState>,
@@ -2801,9 +2456,6 @@ struct CheckpointGateState {
 
 impl CheckpointGate {
     fn admit_mutation(self: &std::sync::Arc<Self>, wait: std::time::Duration) -> MutationAdmission {
-        // A statement already inside and the checkpoint itself never wait: the
-        // checkpoint would be waiting for them. Writes of a table with a
-        // foreign key or with versions hold the fence when they come here.
         let waits = MUTATION_ADMISSIONS.with(|held| held.get() == 0)
             && !HOLDS_CHECKPOINT_GATE.with(std::cell::Cell::get)
             && !publication_fence::any_held_by_this_thread();
@@ -2832,7 +2484,6 @@ impl CheckpointGate {
         if MUTATION_ADMISSIONS.with(|held| held.get() != 0) {
             return None;
         }
-        // The checkpoint of a statement may hold the fence when it comes here.
         let wait = if publication_fence::any_held_by_this_thread() {
             std::time::Duration::ZERO
         } else {
@@ -2860,10 +2511,8 @@ impl CheckpointGate {
     }
 }
 
-/// A statement's place inside the checkpoint gate.
 pub(crate) struct MutationAdmission {
     gate: std::sync::Arc<CheckpointGate>,
-    // The count of admissions is kept per thread.
     _same_thread: std::marker::PhantomData<*const ()>,
 }
 
@@ -2878,7 +2527,6 @@ impl Drop for MutationAdmission {
     }
 }
 
-/// The checkpoint's hold on the gate: no statement starts publishing rows.
 pub(crate) struct CheckpointAdmission {
     gate: std::sync::Arc<CheckpointGate>,
     _same_thread: std::marker::PhantomData<*const ()>,
@@ -2892,37 +2540,38 @@ impl Drop for CheckpointAdmission {
     }
 }
 
-/// How long a reader waits for the inserts it can see to publish their index
-/// entries before it scans instead.
 const INSERT_PUBLICATION_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Not a valid collection name; see `begin_unscoped_indexed_mutation`.
 const UNSCOPED_MUTATION: &str = "\0unscoped";
+
+struct CollectionIndexedWatermark {
+    indexed_lsn: AtomicU64,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for CollectionIndexedWatermark {
+    fn default() -> Self {
+        Self {
+            indexed_lsn: AtomicU64::new(0),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct CollectionMutationState {
     active: AtomicUsize,
     generation: AtomicU64,
-    /// `active` and `generation` of the mutations that list nothing.
     unlisted_active: AtomicUsize,
     unlisted_generation: AtomicU64,
-    /// The inserts between publishing their row and publishing its index
-    /// entries.
     inserting: Publications,
-    /// The autocommit UPDATEs that commit their new versions before they
-    /// publish the index entries. Kept apart, because readers that do not use
-    /// the list of closed versions see an UPDATE as a mutation.
     updating: Publications,
 }
 
-/// Statements whose rows can be visible before their index entries are there.
 #[derive(Default)]
 struct Publications {
-    /// The length of `open`, to read without the lock.
     count: std::sync::atomic::AtomicU32,
-    /// Xids. `0` stands for one that is not known here.
     open: parking_lot::Mutex<Vec<u64>>,
-    /// Signaled when one ends, so that a reader wakes in microseconds.
     ended: parking_lot::Condvar,
 }
 
@@ -2942,8 +2591,6 @@ impl Publications {
         self.ended.notify_all();
     }
 
-    /// Waits, briefly, for those that `snapshot` can see. Returns whether none
-    /// of them is left.
     fn await_visible(
         &self,
         snapshot: Option<&crate::storage::transaction::snapshot::Snapshot>,
@@ -2975,12 +2622,10 @@ impl CollectionMutationState {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst) != 0
     }
-
     #[inline]
     pub(crate) fn has_pending_inserts(&self) -> bool {
         self.inserting.count.load(Ordering::Acquire) != 0
     }
-
     #[inline]
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
@@ -3031,6 +2676,7 @@ impl IndexStore {
             indexed_mutations_active: AtomicUsize::new(0),
             indexed_mutation_generation: AtomicU64::new(0),
             collection_mutations: RwLock::new(HashMap::new()),
+            collection_indexed_watermarks: RwLock::new(HashMap::new()),
             checkpoint_gate: std::sync::Arc::default(),
             moved_keys: Mutex::new(HashMap::new()),
             moved_key_count: AtomicUsize::new(0),
@@ -3059,6 +2705,87 @@ impl IndexStore {
         self.non_queryable_count.store(0, Ordering::Release);
         self.topology.write().clear();
         self.collection_mutations.write().clear();
+        let watermarks: Vec<std::sync::Arc<CollectionIndexedWatermark>> = {
+            let mut guard = self.collection_indexed_watermarks.write();
+            let drained: Vec<_> = guard.values().cloned().collect();
+            guard.clear();
+            drained
+        };
+        drop(_guard);
+        for watermark in watermarks {
+            watermark.indexed_lsn.store(0, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            watermark.notify.notify_waiters();
+        }
+    }
+
+    fn collection_indexed_watermark(
+        &self,
+        collection: &str,
+    ) -> std::sync::Arc<CollectionIndexedWatermark> {
+        if let Some(watermark) = self.collection_indexed_watermarks.read().get(collection) {
+            return std::sync::Arc::clone(watermark);
+        }
+        std::sync::Arc::clone(
+            self.collection_indexed_watermarks
+                .write()
+                .entry(collection.to_string())
+                .or_default(),
+        )
+    }
+
+    pub fn record_collection_indexed_lsn(&self, collection: &str, lsn: u64) {
+        let watermark = self.collection_indexed_watermark(collection);
+        let prev = watermark.indexed_lsn.fetch_max(lsn, Ordering::Release);
+        if lsn > prev {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            watermark.notify.notify_waiters();
+        }
+    }
+
+    pub fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        self.collection_indexed_watermarks
+            .read()
+            .get(collection)
+            .map_or(0, |watermark| watermark.indexed_lsn.load(Ordering::Acquire))
+    }
+
+    pub fn collection_indexed_notify(
+        &self,
+        collection: &str,
+    ) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.collection_indexed_watermark(collection).notify)
+    }
+
+    pub async fn wait_for_collection_indexed_lsn(
+        &self,
+        collection: &str,
+        min_lsn: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if self.collection_indexed_lsn(collection) >= min_lsn {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let watermark = self.collection_indexed_watermark(collection);
+        let wait_fut = async {
+            loop {
+                let notified = watermark.notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn {
+                    return true;
+                }
+                notified.await;
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(reached) => reached,
+            Err(_) => watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn,
+        }
     }
 
     pub(super) fn bind_uuid_columns(&self, collection: &str, db: &crate::storage::RedDB) {
@@ -3082,7 +2809,6 @@ impl IndexStore {
         self.document_collections_count
             .store(docs.len(), Ordering::Release);
     }
-
     #[inline]
     pub(crate) fn is_document_collection(&self, collection: &str) -> bool {
         if self.document_collections_count.load(Ordering::Acquire) == 0 {
@@ -3108,7 +2834,6 @@ impl IndexStore {
         result
     }
 
-    /// The value under which the index holds `value`, if it is another one.
     pub(crate) fn bind_column_value(
         &self,
         collection: &str,
@@ -3135,15 +2860,10 @@ impl IndexStore {
         )
     }
 
-    /// A statement's turn to change rows: it waits here, before it marks a
-    /// table or opens a transaction, while a checkpoint holds the gate.
     pub(crate) fn admit_mutation(&self) -> MutationAdmission {
         self.checkpoint_gate.admit_mutation(MUTATION_ADMISSION_WAIT)
     }
 
-    /// The checkpoint's turn: the statements publishing rows finish and no
-    /// other starts. `None` when they did not finish in time, or when this
-    /// thread is one of them; the checkpoint then runs as it did without it.
     pub(crate) fn admit_checkpoint(&self) -> Option<CheckpointAdmission> {
         self.checkpoint_gate
             .admit_checkpoint(CHECKPOINT_ADMISSION_WAIT)
@@ -3158,10 +2878,6 @@ impl IndexStore {
         self.begin_mutation(collection, false)
     }
 
-    /// [`begin_indexed_mutation`](Self::begin_indexed_mutation) for a change of
-    /// table rows that lists every version whose index entries leave, or
-    /// whose rollback they come back by. A reader that takes the list into
-    /// account does not have to give up the indexes because of it.
     pub(crate) fn begin_listed_mutation(&self, collection: &str) -> IndexedMutationGuard<'_> {
         self.begin_mutation(collection, true)
     }
@@ -3181,16 +2897,6 @@ impl IndexStore {
         IndexedMutationGuard(self, state, Interval::Mutation { listed }, admission)
     }
 
-    /// The window in which the rows inserted by `xid` are in storage and
-    /// their index entries are not yet. A reader whose snapshot sees `xid`
-    /// must not trust the indexes of `collection` inside it, or a row a scan
-    /// returns would be missing from an indexed read. Pass `0` when the xid
-    /// is not known: every reader then counts.
-    ///
-    /// Unlike [`begin_indexed_mutation`](Self::begin_indexed_mutation) it
-    /// moves no generation: an insert adds entries and removes none, so a
-    /// reader that cannot see `xid`, or arrives after the window, is never
-    /// behind because of it.
     pub(crate) fn begin_insert_publication(
         &self,
         collection: &str,
@@ -3202,10 +2908,6 @@ impl IndexStore {
         IndexedMutationGuard(self, state, Interval::Insert(xid), admission)
     }
 
-    /// The window in which the new versions of an autocommit UPDATE can be
-    /// committed and their index entries are not there yet. `xid` is the first
-    /// one the statement commits. Unlike the mutation it is a part of, it only
-    /// concerns readers whose snapshot sees `xid`.
     pub(crate) fn begin_update_publication(
         &self,
         collection: &str,
@@ -3217,10 +2919,6 @@ impl IndexStore {
         IndexedMutationGuard(self, state, Interval::Update(xid), admission)
     }
 
-    /// Waits, briefly, for the inserts `snapshot` can see to finish
-    /// publishing their index entries on `collection`. Returns whether the
-    /// indexes now hold every row the snapshot sees. Those windows last about
-    /// as long as a WAL commit; a scan of the collection costs far more.
     pub(crate) fn await_insert_publications(
         &self,
         collection: &str,
@@ -3232,8 +2930,6 @@ impl IndexStore {
         state.inserting.await_visible(snapshot)
     }
 
-    /// [`await_insert_publications`](Self::await_insert_publications) for the
-    /// new versions of autocommit UPDATEs.
     pub(crate) fn await_update_publications(
         &self,
         collection: &str,
@@ -3243,16 +2939,11 @@ impl IndexStore {
         state.is_none_or(|state| state.updating.await_visible(Some(snapshot)))
     }
 
-    /// The generation of the mutations of `collection` that list nothing, or
-    /// `None` while one is active. If two answers are the same, none was
-    /// active in between.
     pub(crate) fn unlisted_mutation_generation(&self, collection: &str) -> Option<u64> {
         let states = self.collection_mutations.read();
         let mut generation = 0u64;
         for key in [collection, UNSCOPED_MUTATION] {
             if let Some(state) = states.get(key) {
-                // The generation first: a mutation that begins in between is
-                // then active, or it has moved the generation once more.
                 generation =
                     generation.wrapping_add(state.unlisted_generation.load(Ordering::SeqCst));
                 if state.unlisted_active.load(Ordering::SeqCst) != 0 {
@@ -3263,13 +2954,10 @@ impl IndexStore {
         Some(generation)
     }
 
-    /// A mutation whose collections are not known up front (replicated
-    /// transactions). It counts as active for every collection.
     pub(crate) fn begin_unscoped_indexed_mutation(&self) -> IndexedMutationGuard<'_> {
         self.begin_indexed_mutation(UNSCOPED_MUTATION)
     }
 
-    /// Whether a mutation of `collection` is publishing its indexes now.
     pub(crate) fn indexed_mutation_active_for(&self, collection: &str) -> bool {
         let states = self.collection_mutations.read();
         [collection, UNSCOPED_MUTATION].iter().any(|key| {
@@ -3279,8 +2967,6 @@ impl IndexStore {
         })
     }
 
-    /// Whether any insert is currently in its index-publication window on
-    /// `collection` (lock-free atomic check on `CollectionMutationState`).
     pub(crate) fn has_pending_insert_publications(&self, collection: &str) -> bool {
         self.collection_mutations
             .read()
@@ -3288,7 +2974,6 @@ impl IndexStore {
             .is_some_and(|state| state.has_pending_inserts())
     }
 
-    /// Changes whenever a mutation of `collection` starts or finishes.
     pub(crate) fn indexed_mutation_generation_for(&self, collection: &str) -> u64 {
         let states = self.collection_mutations.read();
         [collection, UNSCOPED_MUTATION]
@@ -3309,8 +2994,6 @@ impl IndexStore {
         self.indexed_mutation_generation.load(Ordering::SeqCst)
     }
 
-    /// Pre-resolve `(collection_state, unscoped_state)` `Arc` handles once per
-    /// cached plan so hot point reads never touch `collection_mutations.read()` (`M-14`).
     pub(crate) fn collection_mutation_handles(
         &self,
         collection: &str,
@@ -3341,7 +3024,6 @@ impl IndexStore {
         self.non_queryable_count.store(set.len(), Ordering::Release);
     }
 
-    /// Stored rows of `collection` could not get their index entries.
     pub(crate) fn mark_collection_incomplete(&self, collection: &str) {
         self.incomplete_collections
             .lock()
@@ -3349,7 +3031,6 @@ impl IndexStore {
         self.mark_collection_non_queryable(collection);
     }
 
-    /// `collection` is dropped. A new one of that name begins with new indexes.
     pub(crate) fn forget_incomplete_collection(&self, collection: &str) {
         if self.non_queryable_count.load(Ordering::Acquire) == 0
             || !self.incomplete_collections.lock().remove(collection)
@@ -3367,7 +3048,6 @@ impl IndexStore {
     ) -> bool {
         let mut next: HashSet<String> = collections.into_iter().collect();
         let mut current = self.non_queryable_collections.write();
-        // With the write lock held, so that no new mark is overwritten.
         next.extend(self.incomplete_collections.lock().iter().cloned());
         if *current == next {
             return false;
@@ -3378,10 +3058,9 @@ impl IndexStore {
         true
     }
 
-    /// Install the one private BTREE and its optional equality backing under
-    /// the collection topology fence. Other names on the table stay intact.
     pub(super) fn publish_concurrent_btree(&self, table: &str, prepared: Self) {
         let _publication = self.begin_indexed_mutation(table);
+        let prepared_lsn = prepared.collection_indexed_lsn(table);
         let mut registry = self.registry.write();
         {
             let mut docs = self.document_collections.write();
@@ -3399,12 +3078,16 @@ impl IndexStore {
             .write()
             .extend(prepared.sorted.composite.into_inner());
         registry.extend(prepared.registry.into_inner());
+        drop(registry);
+        drop(_publication);
+        if prepared_lsn > 0 {
+            self.record_collection_indexed_lsn(table, prepared_lsn);
+        }
     }
 
-    /// The caller exclusively fences collection topology until publication.
-    /// No live backing is changed until the complete replacement is ready.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
+        let prepared_lsn = prepared.collection_indexed_lsn(collection);
         let mut registry = self.registry.write();
         {
             let mut columns = self.uuid_columns.write();
@@ -3441,6 +3124,14 @@ impl IndexStore {
             .store(!paged.is_empty(), Ordering::Release);
         registry.retain(|(table, _), _| table != collection);
         registry.extend(prepared.registry.into_inner());
+        drop(paged);
+        drop(composite);
+        drop(sorted);
+        drop(registry);
+        drop(_indexed_mutation);
+        if prepared_lsn > 0 {
+            self.record_collection_indexed_lsn(collection, prepared_lsn);
+        }
     }
 
     #[cfg(test)]
@@ -3459,9 +3150,6 @@ impl IndexStore {
         }
     }
 
-    /// Shared across row admission and maintenance; exclusive across topology
-    /// changes, including the snapshot used to backfill. Release before events.
-    /// See `lock_order` for what may be held when taking it.
     pub(crate) fn collection_topology_lock(
         &self,
         collection: &str,
@@ -3510,11 +3198,6 @@ impl IndexStore {
             })
     }
 
-    /// Approximate resident bytes across every in-RAM secondary index — the
-    /// `index_memory` pool's live usage (ADR 0073 §2).
-    ///
-    /// Includes the sorted backing of BTree/H3, composite BTree tuples and
-    /// the auxiliary equality hash of single-column BTree indexes.
     pub fn memory_bytes(&self) -> u64 {
         self.hash
             .memory_bytes()
@@ -3544,11 +3227,6 @@ impl IndexStore {
                 }))
     }
 
-    /// Estimate resident index growth before row mutation, without cloning
-    /// rows or the registry. Each potential new key receives entry overhead;
-    /// existing postings can therefore make this deliberately conservative.
-    /// The caller holds the collection topology guard through storage mutation;
-    /// no backend or registry guard survives into memory admission.
     pub(crate) fn estimate_insert_growth<'a>(
         &self,
         collection: &str,
@@ -3559,8 +3237,6 @@ impl IndexStore {
         let indexes = registry
             .values()
             .filter(|index| index.collection == collection);
-        // Match the existing first-row auto-index trigger and its single-column
-        // coverage rule. A composite containing id does not suppress idx_id.
         let needs_auto_id = auto_index_id
             && rows
                 .clone()
@@ -3590,10 +3266,6 @@ impl IndexStore {
         growth
     }
 
-    /// Zero-allocation growth estimator for private boot-time index restoration
-    /// (`B-72c`). Enforces the same per-row `read_bytes_max` workspace bound as
-    /// `for_each_index_row` while borrowing columnar values directly without
-    /// cloning `Vec<(String, Value)>` per row or re-acquiring `self.registry`.
     pub(crate) fn estimate_collection_restore_growth(
         &self,
         collection: &str,
@@ -3746,11 +3418,6 @@ impl IndexStore {
         Ok((growth, row_count))
     }
 
-    /// Zero-allocation single-lock bulk backfill for private boot-time index
-    /// restoration (`B-72c`). Returns `Ok(true)` when all resident indexes on
-    /// `collection` were populated directly; returns `Ok(false)` (leaving
-    /// indexes untouched) when an exotic index shape requires the generic
-    /// named-field fallback.
     pub(crate) fn try_backfill_collection_restore_direct(
         &self,
         collection: &str,
@@ -3781,8 +3448,6 @@ impl IndexStore {
         if !all_direct {
             return Ok(false);
         }
-        // Only table rows take the short way. A time series has only points,
-        // so its first one tells.
         let mut points = false;
         manager.try_for_each_entity(read_bytes_max, |entity| {
             points = matches!(entity.kind, crate::storage::EntityKind::TimeSeriesPoint(_));
@@ -3794,9 +3459,6 @@ impl IndexStore {
 
         let uuid_cols = self.uuid_columns.read().get(collection).cloned();
         let primary_schema = manager.column_schema();
-        // Single-source document collections store indexed fields inside a JSON
-        // `body` column rather than top-level slots; route them to the generic
-        // fallback so `index_field_value` handles body extraction identically.
         if self.is_document_collection(collection)
             || primary_schema
                 .as_ref()
@@ -4093,8 +3755,6 @@ impl IndexStore {
         Ok(true)
     }
 
-    /// Direct columnar mirror of `estimate_insert_growth` avoiding per-row
-    /// named-field scanning when inserting uniform table batches.
     pub(crate) fn estimate_columnar_insert_growth(
         &self,
         collection: &str,
@@ -4166,9 +3826,6 @@ impl IndexStore {
         growth
     }
 
-    /// Reserve a new physical version's entries, or changed in-place keys.
-    /// Replaced keys are not credited before publication: other writers must
-    /// not spend space whose removal has not completed yet.
     pub(crate) fn estimate_update_growth(
         &self,
         collection: &str,
@@ -4205,8 +3862,6 @@ impl IndexStore {
             .fold(0, u64::saturating_add)
     }
 
-    /// Build physical backing. Runtime callers hold exclusive collection topology
-    /// from before collecting entities until after registering metadata.
     pub fn create_index(
         &self,
         name: &str,
@@ -4246,13 +3901,9 @@ impl IndexStore {
                         name: name.to_string(),
                         collection: collection.to_string(),
                         columns: columns.to_vec(),
-                        // Admission enforces UNIQUE. The index can have one key
-                        // for two versions, of which only one can stay.
                         unique: false,
                     })
                     .map_err(|e| e.to_string())?;
-
-                // Index existing entities
                 let mut count = 0;
                 for (entity_id, fields) in entities {
                     let key = if unique {
@@ -4287,21 +3938,11 @@ impl IndexStore {
                 Ok(count)
             }
             IndexMethodKind::H3 { resolution } => {
-                // Encode each existing row's geo column to its H3 cell-id
-                // and build a sorted (disk-paged B-tree) index over those
-                // u64 keys — identical machinery to a single-column BTree,
-                // only the stored key is the cell-id rather than the raw
-                // GeoPoint. No resident HashMap / R-tree is allocated.
                 let cell_entities = derive_h3_cell_entities(entities, col, resolution);
                 let count = self.sorted.build_index(collection, col, &cell_entities);
                 Ok(count)
             }
             IndexMethodKind::BTree => {
-                // Multi-column BTree → composite sorted index.
-                // `CREATE INDEX idx_cc ON users (city, age) USING BTREE`
-                // registers a `Vec<CanonicalKey>` → ids BTreeMap so
-                // `WHERE city='NYC' AND age>30` can seek prefix + range
-                // instead of intersecting two single-col results.
                 if columns.len() > 1 {
                     let count = self.sorted.build_composite_with_model(
                         collection,
@@ -4310,8 +3951,6 @@ impl IndexStore {
                         is_document,
                     );
                     if unique {
-                        // Admission probes the byte key, not the sorted tuple
-                        // index; keep a multi-valued pocket beside it.
                         let pocket = format!("{name}_hash");
                         self.hash
                             .create_index(&HashIndexConfig {
@@ -4333,15 +3972,8 @@ impl IndexStore {
                     }
                     return Ok(count);
                 }
-                // Build sorted in-memory index for range scans (single col).
-                // Derive the indexed value for every row via `index_field_value_for_entity`,
-                // which resolves a bare promoted field (or a dotted path) from
-                // the document body when it is no longer a materialised column
-                // (single source of truth), and falls back to the document
-                // logical ID when `"id"` is absent from a Document body.
                 let derived_entities = derive_index_entities_for_column(entities, col, is_document);
                 let count = self.sorted.build_index(collection, col, &derived_entities);
-                // Also build hash index for equality lookups on same column
                 self.hash
                     .create_index(&HashIndexConfig {
                         name: format!("{name}_hash"),
@@ -4365,10 +3997,6 @@ impl IndexStore {
         }
     }
 
-    /// Streaming index builder for non-unique single-column `Hash` and
-    /// 1- or 2-column `BTree` indexes over ordinary (non-dotted) columns.
-    /// Avoids allocating `Vec<(EntityId, Vec<(String, Value)>)>` (tens of
-    /// thousands of temporary `String`s and `Vec`s) during `CREATE INDEX`.
     pub(crate) fn create_index_streaming<F>(
         &self,
         name: &str,
@@ -4482,7 +4110,6 @@ impl IndexStore {
         }
     }
 
-    /// Drop an index
     pub fn drop_index(&self, name: &str, collection: &str) -> bool {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
         let mut registry = write_unpoisoned(&self.registry);
@@ -4513,9 +4140,6 @@ impl IndexStore {
         }
     }
 
-    /// Remove the sorted keys of `columns` from memory unless an index in
-    /// memory still updates them. An index on disk does not, so a lookup would
-    /// miss the rows written since and find others by their old value.
     pub(super) fn drop_unused_sorted(
         &self,
         registry: &HashMap<(String, String), RegisteredIndex>,
@@ -4538,13 +4162,11 @@ impl IndexStore {
         }
     }
 
-    /// Register index metadata
     pub fn register(&self, info: RegisteredIndex) {
         let mut registry = write_unpoisoned(&self.registry);
         registry.insert((info.collection.clone(), info.name.clone()), info);
     }
 
-    /// Lookup entity IDs via hash index for a collection.column = value
     pub fn hash_lookup(
         &self,
         collection: &str,
@@ -4556,7 +4178,6 @@ impl IndexStore {
             .map_err(|err| err.to_string())
     }
 
-    /// Lookup entity IDs via bitmap index for a collection.column = value
     pub fn bitmap_lookup(
         &self,
         collection: &str,
@@ -4568,7 +4189,6 @@ impl IndexStore {
             .map_err(|err| err.to_string())
     }
 
-    /// Count via bitmap (O(1))
     pub fn bitmap_count(
         &self,
         collection: &str,
@@ -4593,7 +4213,6 @@ impl IndexStore {
             .any(|idx| idx.is_cron_on(table, column))
     }
 
-    /// Return physical candidate IDs only while both descriptor and postings are published.
     pub(super) fn cron_candidates(
         &self,
         collection: &str,
@@ -4623,7 +4242,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Find a single-column index for method-aware planning, including H3.
     pub fn find_index_for_column(&self, collection: &str, column: &str) -> Option<RegisteredIndex> {
         self.registry
             .read()
@@ -4639,8 +4257,6 @@ impl IndexStore {
             .cloned()
     }
 
-    /// Equality paths need a physical hash pocket. BITMAP and H3 remain
-    /// discoverable by their own planners but cannot serve these lookups.
     pub(crate) fn find_hash_index_for_column(
         &self,
         collection: &str,
@@ -4663,7 +4279,6 @@ impl IndexStore {
             .cloned()
     }
 
-    /// List all indices for a collection
     pub fn list_indices(&self, collection: &str) -> Vec<RegisteredIndex> {
         let registry = read_unpoisoned(&self.registry);
         registry
@@ -4673,8 +4288,6 @@ impl IndexStore {
             .collect()
     }
 
-    /// Fast O(1)-when-unindexed check for whether `collection` has any
-    /// secondary index (paged or in-memory) requiring row-field extraction.
     pub fn has_any_index_for_collection(&self, collection: &str) -> bool {
         if self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers() {
             return true;
@@ -4683,13 +4296,10 @@ impl IndexStore {
         registry.values().any(|idx| idx.collection == collection)
     }
 
-    /// List every operational index without consulting collection payloads.
     pub(crate) fn list_all_indices(&self) -> Vec<RegisteredIndex> {
         read_unpoisoned(&self.registry).values().cloned().collect()
     }
 
-    /// Standalone UNIQUE indexes enforced at admission. Both are backed by a
-    /// hash-store key (`hash_lookup_name`) that admission probes.
     pub(crate) fn unique_indexes(&self, collection: &str) -> Vec<RegisteredIndex> {
         read_unpoisoned(&self.registry)
             .values()
@@ -4704,7 +4314,6 @@ impl IndexStore {
             .any(|index| is_enforced_unique(collection, index))
     }
 
-    /// Does an update of `modified_columns` change a standalone UNIQUE key?
     pub(crate) fn touches_unique_index(
         &self,
         collection: &str,
@@ -4749,11 +4358,6 @@ impl IndexStore {
         })
     }
 
-    /// Collect the column-name set covered by any index on `collection`
-    /// without cloning the full `RegisteredIndex` values — the
-    /// `persist_applied_entity_mutations` HOT gate only needs to
-    /// intersect `modified_columns` against this set, so cloning the
-    /// index name / method / unique-flag every UPDATE is wasted work.
     pub fn indexed_columns_set(&self, collection: &str) -> std::collections::HashSet<String> {
         let registry = read_unpoisoned(&self.registry);
         let mut out = std::collections::HashSet::new();
@@ -4767,11 +4371,6 @@ impl IndexStore {
         out
     }
 
-    /// Like `indexed_columns_set` but also includes every parent path segment
-    /// of dot-path indexed columns so that entity-field change detection works
-    /// for document body indexes (e.g. a `"body.service.tier"` index also adds
-    /// `"body"` and `"body.service"` so that a changed `"body"` field triggers
-    /// the index refresh path for that nested column).
     pub fn indexed_columns_set_with_parents(
         &self,
         collection: &str,
@@ -4798,13 +4397,6 @@ impl IndexStore {
         out
     }
 
-    /// Batched counterpart of `index_entity_insert`: takes a full
-    /// slice of `(EntityId, Vec<(String, Value)>)` pairs and walks
-    /// the index registry ONCE, then loops inside each registered
-    /// index. For an N-row insert with K indexes, this turns the
-    /// previous `N × K` registry-lock acquisitions into exactly one.
-    /// Matches the PG `heap_multi_insert` +  `ExecInsertIndexTuples`
-    /// fusion so bulk ingest doesn't pay per-row overhead.
     pub fn index_entity_insert_batch(
         &self,
         collection: &str,
@@ -4838,9 +4430,6 @@ impl IndexStore {
             }
         }
         let registry = self.registry.read();
-
-        // Pre-collect the index list for this collection once so the
-        // hot loop isn't re-scanning the whole registry per row.
         let relevant: Vec<&RegisteredIndex> = registry
             .values()
             .filter(|idx| idx.collection == collection)
@@ -4864,8 +4453,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
-            // Composite HASH / UNIQUE BTREE keys span several columns.
             if let Some(pocket) = idx.composite_key_pocket() {
                 self.hash
                     .with_index_mut(collection, &pocket, |hash_index| {
@@ -4929,7 +4516,6 @@ impl IndexStore {
                         }
                     });
                     if !found {
-                        // Match previous behavior: only fail if at least one row carries the column.
                         if rows.iter().any(|(entity_id, fields)| {
                             index_field_value_for_entity(fields, col, is_document, *entity_id)
                                 .is_some()
@@ -5004,11 +4590,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Direct columnar batch index insertion for uniform-schema table batches
-    /// (PGWire `COPY ... FROM STDIN` and columnar bulk `INSERT`). Resolves each
-    /// indexed column's slot once in `O(ncols)`, acquires one write lock per
-    /// index, and avoids per-row `Vec<(String, Value)>` snapshots or heap key
-    /// allocations for numeric/UUID/short-text values.
     pub fn index_entity_insert_columnar_batch(
         &self,
         collection: &str,
@@ -5053,11 +4634,6 @@ impl IndexStore {
                 .collect();
             return self.index_entity_insert_batch(collection, &materialized);
         }
-
-        // Fall back to named-field helper only for rare >2-col, unique composite,
-        // or body-path non-paged indexes. Check before updating paged overlays so
-        // fallback never double-inserts into paged overlays, and drop `registry`
-        // before locking paged overlays to preserve lock ordering (`B-35a`).
         let needs_named_fallback = |idx: &RegisteredIndex| -> bool {
             if matches!(idx.method, IndexMethodKind::BTree)
                 && !idx.unique
@@ -5108,8 +4684,6 @@ impl IndexStore {
         }
 
         if has_paged {
-            // Update paged B-tree and paged HASH overlays directly from columnar
-            // values with zero `Vec<(String, Value)>` clones (`B-35a`).
             self.paged_btree_overlay_insert_columnar_batch(collection, ids, schema, rows)?;
             self.hash
                 .paged_overlay_insert_columnar_batch(collection, ids, schema, rows);
@@ -5242,9 +4816,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Batched secondary-index removal for bulk `DELETE` over preimage entities.
-    /// Acquires one write lock per index and borrows columnar values directly
-    /// from each `UnifiedEntity` without allocating `Vec<(String, Value)>` per row.
     pub fn index_entity_delete_batch(
         &self,
         collection: &str,
@@ -5284,8 +4855,6 @@ impl IndexStore {
             return Ok(());
         }
 
-        // Fast direct lookup of a single-column value on a `UnifiedEntity`
-        // without cloning `Vec<(String, Value)>`.
         fn entity_col_value<'e>(
             entity: &'e crate::storage::UnifiedEntity,
             col: &str,
@@ -5324,8 +4893,6 @@ impl IndexStore {
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             let has_composite_pocket = idx.composite_key_pocket().is_some();
             let single_col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
-            // Non-unique 2-column composite BTrees over ordinary columns are
-            // handled directly in the batched loop below (zero per-row clones!).
             let supported_composite_2col = composite_btree
                 && !has_composite_pocket
                 && idx.columns.len() == 2
@@ -5353,8 +4920,6 @@ impl IndexStore {
                 let col1 = idx.columns[1].as_str();
                 self.sorted
                     .with_composite_index_mut(collection, &idx.columns, |comp| {
-                        // Use O(total_postings) sweep when deleting a large batch
-                        // over low-cardinality keys to avoid O(N^2 / K) retains.
                         if entities.len() >= 256 && comp.distinct_keys() * 4 < entities.len() {
                             let set = removed_id_set
                                 .get_or_insert_with(|| entities.iter().map(|e| e.id).collect());
@@ -5455,11 +5020,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Zero-clone batched secondary-index removal for bulk `DELETE` when the
-    /// deleted entities still reside (tombstoned via `xmax`) in `manager`.
-    /// Borrows columnar values directly from `manager.with_growing_read`
-    /// without cloning `UnifiedEntity`s; falls back cleanly to
-    /// `index_entity_delete_batch` for any unsupported index or non-growing row.
     pub fn index_entity_delete_from_manager(
         &self,
         collection: &str,
@@ -5684,11 +5244,6 @@ impl IndexStore {
         self.index_entity_delete_batch(collection, &entities)
     }
 
-    /// Insert one entity's relevant column values into every index
-    /// registered on its collection. Called from the entity insert
-    /// pipeline so that CREATE INDEX can land before or after the
-    /// data without losing new rows. Missing backing structures are
-    /// surfaced as errors instead of being silently ignored.
     pub fn index_entity_insert(
         &self,
         collection: &str,
@@ -5701,8 +5256,6 @@ impl IndexStore {
         self.insert_column_entries(collection, entity_id, fields)
     }
 
-    /// Every index but the paged B-trees, whose entries need the whole row:
-    /// `fields` may be the one column that changed.
     fn insert_column_entries(
         &self,
         collection: &str,
@@ -5717,8 +5270,6 @@ impl IndexStore {
             if idx.collection != collection || self.index_is_paged(idx) {
                 continue;
             }
-
-            // Composite BTree (multi-column) — maintain the tuple index.
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
@@ -5730,8 +5281,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
-            // Composite HASH / UNIQUE BTREE keys span several columns.
             if let Some(pocket) = idx.composite_key_pocket() {
                 if let Some(key) =
                     hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
@@ -5754,7 +5303,6 @@ impl IndexStore {
                         self.update_cron_postings(idx, entity_id, value.as_ref(), true)?
                     }
                     IndexMethodKind::Hash => {
-                        // A NULL never equals another NULL: no unique key.
                         if idx.unique && matches!(value.as_ref(), Value::Null) {
                             continue;
                         }
@@ -5800,10 +5348,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Mirror of `index_entity_insert` for the delete path. Removes the
-    /// row from every secondary index registered on its collection. Index
-    /// misses are tolerated (index may have been dropped between fetch
-    /// and delete) — only structural errors propagate.
     pub fn index_entity_delete(
         &self,
         collection: &str,
@@ -5842,7 +5386,6 @@ impl IndexStore {
         self.delete_column_entries(collection, entity_id, fields)
     }
 
-    /// As [`Self::insert_column_entries`], for the entries to remove.
     fn delete_column_entries(
         &self,
         collection: &str,
@@ -5858,10 +5401,6 @@ impl IndexStore {
             if idx.collection != collection || self.index_is_paged(idx) {
                 continue;
             }
-
-            // Composite BTree — drop the entry under the old tuple, if
-            // present. Swap with None-fields on the update side flushes
-            // it out cleanly.
             let composite_btree =
                 matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
             if composite_btree {
@@ -5874,9 +5413,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
-            // Composite HASH / UNIQUE BTREE: drop the entry under the full
-            // tuple key. Missing index on delete is non-fatal.
             if let Some(pocket) = idx.composite_key_pocket() {
                 if let Some(key) =
                     hash_index_key_for_entity(&idx.columns, fields, is_document, entity_id)
@@ -5897,7 +5433,6 @@ impl IndexStore {
                         self.update_cron_postings(idx, entity_id, value.as_ref(), false)?
                     }
                     IndexMethodKind::Hash => {
-                        // Missing index on delete is non-fatal.
                         let key = value_to_bytes_cow(value.as_ref(), &mut stack);
                         let _ = self.hash.remove(collection, &idx.name, &key, entity_id);
                     }
@@ -5923,17 +5458,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Atomically transition an MVCC row version (`old_id` → `new_id`) across
-    /// every secondary index on `collection` in a single `registry.read()` pass.
-    ///
-    /// For resident hash indexes (and B-tree hash pockets) where the indexed key
-    /// is unchanged (the common case for `UPDATE ... SET non_indexed = ... WHERE pk = $1`),
-    /// swaps `old_id → new_id` in place under a single per-index write lock,
-    /// eliminating the missing-key gap between `delete` and `insert` and
-    /// preserving the compact `Fixed8Unique` layout.
-    ///
-    /// While the UPDATE is `open`, a unique key that it changes stays taken by
-    /// `old_id` too: see [`Self::forget_moved_keys`].
     pub fn index_entity_replace_version(
         &self,
         collection: &str,
@@ -5956,12 +5480,8 @@ impl IndexStore {
                 .or_insert_with(|| (collection.to_string(), old_fields.to_vec()));
             self.moved_key_count.store(held.len(), Ordering::Release);
         }
-
-        // A row without any indexed column has an entry in a B-tree too.
         self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
         self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
-        // The new version first: an INSERT that checks a primary key beside
-        // this update must never find the key without any version.
         if !new_fields.is_empty() {
             self.hash
                 .paged_overlay_insert(collection, new_id, new_fields);
@@ -6008,7 +5528,6 @@ impl IndexStore {
                     is_document,
                 );
             }
-
             if let Some(pocket) = idx.composite_key_pocket() {
                 let old_key =
                     hash_index_key_for_entity(&idx.columns, old_fields, is_document, old_id);
@@ -6167,8 +5686,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// The columns of the unique indexes in which the two versions of a row
-    /// have different keys, and the old one has a key.
     fn moved_unique_columns(
         &self,
         collection: &str,
@@ -6198,8 +5715,6 @@ impl IndexStore {
         moved
     }
 
-    /// The UPDATEs that replaced these versions have committed: their old
-    /// unique keys are free.
     pub(crate) fn forget_moved_keys(&self, old_ids: impl IntoIterator<Item = EntityId>) {
         for old_id in old_ids {
             let Some((collection, fields)) = self.take_moved_keys(old_id) else {
@@ -6208,7 +5723,6 @@ impl IndexStore {
             self.hash.paged_overlay_delete(&collection, old_id, &fields);
             for index in self.unique_indexes(&collection) {
                 if let Some(key) = unique_index_key(&index.columns, &fields) {
-                    // An index dropped meanwhile has no entry to remove.
                     let _ = self
                         .hash
                         .remove(&collection, &index.hash_lookup_name(), &key, old_id);
@@ -6227,10 +5741,6 @@ impl IndexStore {
         taken
     }
 
-    /// Insert `new_id` into all non-PK single-column `Hash`/`BTree` secondary
-    /// indexes whose columns were untouched by a fast-path versioned `UPDATE`
-    /// (`B-35c`), called BEFORE `snap_mgr.commit(xid)` so secondary index
-    /// readers never observe an empty candidate gap.
     pub fn insert_unmodified_secondary_version(
         &self,
         collection: &str,
@@ -6283,10 +5793,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Undoes [`Self::index_entity_replace_version`]: the entries of `old` are
-    /// put back and those of `new` removed. Without `old` another version has
-    /// replaced both. A unique key that both versions have passes from one to
-    /// the other in one step.
     pub(crate) fn index_entity_undo_version(
         &self,
         collection: &str,
@@ -6316,7 +5822,6 @@ impl IndexStore {
                     {
                         continue;
                     }
-                    // An undo of another writer may have put it back already.
                     let _ = self.hash.remove(collection, &pocket, &key, old_id);
                     let _ = self
                         .hash
@@ -6333,9 +5838,6 @@ impl IndexStore {
         removed.and(restored)
     }
 
-    /// Retire `old_id` from all non-PK single-column `Hash`/`BTree` secondary
-    /// indexes after `snap_mgr.commit(xid)` in a fast-path versioned `UPDATE`
-    /// (`B-35c`).
     pub fn remove_unmodified_secondary_version(
         &self,
         collection: &str,
@@ -6383,12 +5885,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Apply an update to every secondary index registered on the
-    /// collection. For each indexed column, if the value changed, deletes
-    /// the entry under the old key and inserts under the new key. Columns
-    /// that are absent from `new_fields` (typed as set-to-NULL) are
-    /// removed from the index. New indexed columns appearing only in
-    /// `new_fields` get inserted.
     pub fn index_entity_update(
         &self,
         collection: &str,
@@ -6403,11 +5899,6 @@ impl IndexStore {
         self.paged_btree_overlay_update(collection, entity_id, old_fields, new_fields)?;
         self.hash
             .paged_overlay_update(collection, entity_id, old_fields, new_fields);
-        // Snapshot the indexed columns once to avoid holding the registry
-        // lock across delete/insert sub-calls (those re-acquire it).
-        // Also include parent path segments (e.g. "body" for "body.service.tier")
-        // so that a changed top-level "body" field triggers re-indexing for
-        // nested path indexes.
         let indexed_cols: std::collections::HashSet<String> = {
             let registry = self.registry.read();
             let mut cols = std::collections::HashSet::new();
@@ -6431,10 +5922,6 @@ impl IndexStore {
         if indexed_cols.is_empty() {
             return Ok(());
         }
-
-        // Composite HASH / UNIQUE BTREE keys span several columns, which the
-        // per-column delete/insert below cannot rebuild (each call carries a
-        // single field), so re-key those indexes here from the full old/new rows.
         let composite_pockets: Vec<(RegisteredIndex, String)> = self
             .registry
             .read()
@@ -6463,10 +5950,6 @@ impl IndexStore {
                     .map_err(|err| err.to_string())?;
             }
         }
-
-        // Compute the full damage-vector once, then filter to the
-        // indexed columns (or their parent path segments). Drops the
-        // previous O(indexed × old.len) pairwise scan to a single pass.
         let damage = crate::application::entity::row_damage_vector(old_fields, new_fields);
 
         for (col, old_value, new_value) in &damage.changed {
@@ -6488,17 +5971,9 @@ impl IndexStore {
             }
             self.insert_column_entries(collection, entity_id, &[(col.clone(), new_value.clone())])?;
         }
-
-        // Single-source documents: an index on a promoted field (`score` or a
-        // dotted `body.score`) is backed by the body, not a stored column, so
-        // the field-name damage vector above never sees it change — it only
-        // sees `body` change. Re-evaluate every such index column directly from
-        // the old/new body. No-op for non-document collections, where these
-        // columns resolve to nothing in both snapshots.
         for col in &indexed_cols {
             if old_fields.iter().any(|(f, _)| f == col) || new_fields.iter().any(|(f, _)| f == col)
             {
-                // A real stored column — already handled by the damage loop.
                 continue;
             }
             let old_value = index_field_value_for_entity(old_fields, col, is_document, entity_id);
@@ -6545,13 +6020,17 @@ impl Default for IndexStore {
     }
 }
 
+impl crate::cluster::range_causal_wait::IndexedWatermarkProvider for IndexStore {
+    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        IndexStore::collection_indexed_lsn(self, collection)
+    }
+
+    fn collection_indexed_notify(&self, collection: &str) -> std::sync::Arc<tokio::sync::Notify> {
+        IndexStore::collection_indexed_notify(self, collection)
+    }
+}
+
 impl IndexStore {
-    /// Resolve the value an index on `column` would store for a row, including a
-    /// bare/dotted document field offset-read from the `body` container when the
-    /// column is no longer a materialised field (single source of truth).
-    ///
-    /// Used by the update path to rebuild old/new index keys for body-derived
-    /// columns, which the field-name damage vector cannot see change on its own.
     pub fn resolve_index_field_value(
         &self,
         fields: &[(String, Value)],
@@ -6560,14 +6039,6 @@ impl IndexStore {
         index_field_value(fields, column).map(Cow::into_owned)
     }
 
-    /// Fold body-derived index columns into a row's field snapshot.
-    ///
-    /// Single-source documents keep promoted index columns (e.g. `score`) in
-    /// the `body` container, not as stored fields, so secondary-index
-    /// maintenance must surface their values as ordinary columns — otherwise
-    /// the diff between the old and new snapshots never sees a body-only change.
-    /// For each indexed column absent from `fields`, resolve it from the body
-    /// and append it; ordinary stored columns are returned untouched.
     pub fn augment_body_derived_index_fields(
         &self,
         fields: &[(String, Value)],
@@ -6585,9 +6056,6 @@ impl IndexStore {
         out
     }
 
-    /// Entity-aware counterpart of [`Self::augment_body_derived_index_fields`]
-    /// that also surfaces the fallback logical `id` for `CollectionModel::Document`
-    /// rows whose JSON `body` omits `"id"` (`B-90c`).
     pub fn augment_body_derived_index_fields_for_entity(
         &self,
         collection: &str,
@@ -6609,12 +6077,6 @@ impl IndexStore {
     }
 }
 
-/// Canonical SQL value for a Document's fallback logical `id` when `"id"` is
-/// absent from the document JSON body (`B-90b` / `B-90c`).
-///
-/// Uses `Value::Integer` whenever the raw entity ID fits in `i64` so both
-/// `HASH` and `BTREE` canonical key families match SQL integer literals and
-/// JSON integer `"id"` values 1:1.
 #[inline]
 pub(crate) fn document_logical_id_value(entity_id: EntityId) -> Value {
     match i64::try_from(entity_id.raw()) {
@@ -6669,14 +6131,6 @@ pub(crate) fn index_field_value_from<'a>(
     mut field_value: impl FnMut(&str) -> Option<&'a Value>,
 ) -> Option<Cow<'a, Value>> {
     if let Some(Value::Json(bytes)) = field_value("body") {
-        // Single-source document: an index on a bare or dotted document field
-        // (`score`, `location.gps`) is backed by the body, not a stored column.
-        // The ROOT segment must be offset-read from the binary `body`
-        // container (`read_body_field` is the binary-container-aware,
-        // storage-typed read); the generic document-path resolver does not
-        // decode binary containers, so resolving the whole path against the
-        // raw `body` value silently yields nothing and builds an empty
-        // index. Descend into nested structure only AFTER the offset-read.
         let segments = super::join_filter::parse_runtime_document_path(column);
         if let Some((root, tail)) = segments.split_first() {
             let root_value = crate::document_body::read_body_field(bytes, root).or_else(|| {
@@ -6714,7 +6168,6 @@ pub(crate) fn index_field_value_from<'a>(
     super::join_filter::resolve_runtime_document_path_from_value(root_value, tail).map(Cow::Owned)
 }
 
-/// A point keeps its metric, time and value outside its other fields.
 pub(crate) fn index_field_value_of_point<'a>(
     point: &'a crate::storage::TimeSeriesData,
     column: &str,
@@ -6729,7 +6182,6 @@ pub(crate) fn index_field_value_of_point<'a>(
     }
 }
 
-/// Everything an index can read from `entity`.
 pub(crate) fn index_fields_snapshot(
     entity: &crate::storage::UnifiedEntity,
 ) -> Vec<(String, Value)> {
@@ -6760,16 +6212,6 @@ fn derive_index_entities_for_column(
         .collect()
 }
 
-/// Encode a geo column value to its H3 cell-id at `resolution`, wrapped
-/// as a `Value::UnsignedInteger` so it stores and range-scans through the
-/// ordinary sorted-index machinery. Mirrors the `H3_INDEX` RQL scalar
-/// (slice 1), which also yields an `UnsignedInteger`, so the index key
-/// family matches the query side.
-///
-/// Returns `None` when the value is not a recognized geo value, or when the
-/// coordinate fails to encode (`lat_lng_to_cell` returns the `0`
-/// sentinel) — those rows are simply absent from the index, exactly as
-/// an `Unsupported` value is absent from a BTree index.
 fn h3_cell_value(value: &Value, resolution: u8) -> Option<Value> {
     let (lat, lon) = crate::geo::recognize_geo_value(value)?;
     let cell = crate::geo::h3::lat_lng_to_cell(lat, lon, resolution);
@@ -6779,11 +6221,6 @@ fn h3_cell_value(value: &Value, resolution: u8) -> Option<Value> {
     Some(Value::UnsignedInteger(cell))
 }
 
-/// Build the `(entity, [(column, cell-id)])` rows for an H3 index from a
-/// collection's existing entities: resolve each row's geo column, encode
-/// it to its cell-id, and skip rows whose column is absent or not a geo
-/// point. The resulting rows feed `SortedIndexManager::build_index`
-/// unchanged.
 fn derive_h3_cell_entities(
     entities: &[(EntityId, Vec<(String, Value)>)],
     column: &str,
@@ -6820,8 +6257,6 @@ fn resolve_direct_row_field<'a>(
     row.get_field(col_name)
 }
 
-// Conservative per-key allowance for hash/bitmap map slots, postings and
-// bitmap forward/reverse IDs. Canonical sorted keys are added separately.
 const INDEX_GROWTH_ENTRY_BYTES: u64 = 96;
 
 fn estimate_index_entry_bytes(value: &Value) -> u64 {
@@ -6845,7 +6280,6 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
                 )
             })
             .unwrap_or(0);
-        // A UNIQUE composite BTREE owns both sorted tuples and a hash pocket.
         return if matches!(index.method, IndexMethodKind::BTree) && index.unique {
             growth.saturating_mul(2)
         } else {
@@ -6860,7 +6294,6 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
     };
     match index.method {
         IndexMethodKind::Cron => CronIndex::growth(value.as_ref()),
-        // H3 stores a fixed-width canonical cell, not the source geometry.
         IndexMethodKind::H3 { .. } => INDEX_GROWTH_ENTRY_BYTES
             .saturating_add(canonical_bytes)
             .saturating_add(16),
@@ -6868,7 +6301,6 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
             estimate_index_entry_bytes(value.as_ref())
         }
         IndexMethodKind::BTree => {
-            // Single-column BTree maintains both a sorted key and equality hash.
             let key_bytes = value_to_bytes_len(value.as_ref());
             INDEX_GROWTH_ENTRY_BYTES
                 .saturating_add(key_bytes)
@@ -6879,8 +6311,6 @@ fn estimate_registered_index_growth(index: &RegisteredIndex, fields: &[(String, 
     }
 }
 
-/// Size the existing hash-key encoding without materializing a second buffer.
-/// Debug-encoded values can be much larger than their underlying payload.
 fn value_to_bytes_len(value: &Value) -> u64 {
     match value {
         Value::Text(text) => text.len() as u64,
@@ -6903,18 +6333,10 @@ fn value_to_bytes_len(value: &Value) -> u64 {
     }
 }
 
-/// Physical HASH key of `fields` for an index over `columns`, or `None` when
-/// the row has no entry in that index.
-///
-/// A single-column index uses the value bytes directly, including explicit NULL. A composite index keys on **every** column: each
-/// column's bytes are length-prefixed, so distinct tuples cannot collide
-/// (`('ab','c')` vs `('a','bc')`), and a row with an absent or NULL column has
-/// no key, because a NULL never equals anything and so cannot conflict.
 pub(crate) fn hash_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
     hash_index_key_for_entity(columns, fields, false, EntityId::new(0))
 }
 
-/// An index on several columns cannot reach into documents.
 pub(super) fn check_path_columns(columns: &[String]) -> Result<(), String> {
     if columns.len() > 1 && columns.iter().any(|column| column.contains('.')) {
         return Err("document path indexes currently support a single indexed column".to_string());
@@ -6948,8 +6370,6 @@ pub(crate) fn hash_index_key_for_entity(
     }
 }
 
-/// Bound composite/debug key expansion before materializing the canonical key.
-/// A small source row may name the same large value in many indexed columns.
 pub(crate) fn bounded_hash_index_key(
     columns: &[String],
     fields: &[(String, Value)],
@@ -7002,10 +6422,6 @@ pub(crate) fn bounded_hash_index_key_from<'a>(
     Ok(Some(key))
 }
 
-/// Key a standalone UNIQUE index reserves for `fields`, or `None` when the row
-/// reserves nothing. Same bytes as [`hash_index_key`], except that a NULL
-/// single column reserves no key either: a NULL never equals another NULL, as
-/// in a composite key and in a declared UNIQUE constraint.
 pub(crate) fn unique_index_key(columns: &[String], fields: &[(String, Value)]) -> Option<Vec<u8>> {
     unique_index_key_for_entity(columns, fields, false, EntityId::new(0))
 }
@@ -7027,9 +6443,6 @@ pub(crate) fn unique_index_key_for_entity(
     hash_index_key_for_entity(columns, fields, is_document, entity_id)
 }
 
-/// The first row among `rows` that reserves the same unique key as an earlier
-/// one, as `(earlier, later)`. Used to refuse `CREATE UNIQUE INDEX` over
-/// existing duplicates.
 pub(crate) fn first_duplicate_unique_key(
     columns: &[String],
     rows: &[(EntityId, Vec<(String, Value)>)],
@@ -7068,7 +6481,6 @@ pub(super) fn declared_uuid_columns(
         .collect()
 }
 
-/// Older engines could store SQL UUIDs as text. Project them without changing the source row.
 pub(super) fn legacy_index_uuid(names: &[String], column: &str, value: &Value) -> Option<Value> {
     let Value::Text(text) = value else {
         return None;
@@ -7088,7 +6500,6 @@ pub(crate) fn hash_pocket_name_cow<'a>(
     if total <= stack.len() {
         stack[..name.len()].copy_from_slice(name.as_bytes());
         stack[name.len()..total].copy_from_slice(SUFFIX);
-        // Safe: both `name` (valid UTF-8) and `"_hash"` (ASCII) are valid UTF-8.
         let s = std::str::from_utf8(&stack[..total]).expect("valid utf8");
         std::borrow::Cow::Borrowed(s)
     } else {
@@ -7157,7 +6568,6 @@ mod tests {
             hash_index_key(&columns, &row(&[("name", Value::text("x"))])),
             None
         );
-        // An explicit NULL has always keyed a single-column index.
         assert!(hash_index_key(&columns, &row(&[("id", Value::Null)])).is_some());
     }
 
@@ -7248,9 +6658,6 @@ mod tests {
 
     #[test]
     fn rebuilding_a_unique_btree_index_over_existing_duplicates_never_refuses() {
-        // Reopening a database rebuilds its indexes through `create_index`.
-        // Data an older release let duplicate must not stop it from opening;
-        // only `CREATE UNIQUE INDEX` (DDL) refuses duplicates.
         for columns in [
             vec!["id".to_string()],
             vec!["id".to_string(), "grp".to_string()],
@@ -7344,9 +6751,6 @@ mod tests {
             store.hash_lookup("rows", "ab", &key(&old)).expect("lookup"),
             vec![id]
         );
-
-        // The per-column delete/insert inside an update cannot rebuild a tuple;
-        // the index must follow the change through the full old/new rows.
         store
             .index_entity_update("rows", id, &old, &new)
             .expect("update");
@@ -7721,7 +7125,6 @@ mod tests {
 
     #[test]
     fn h3_cell_value_encodes_geopoint_to_unsigned_cell() {
-        // Paris (Notre-Dame). i32 micro-degrees.
         let paris = Value::GeoPoint(48_856_600, 2_352_200);
         let cell = h3_cell_value(&paris, 9).expect("geopoint must encode to a cell");
         match cell {
@@ -7735,8 +7138,6 @@ mod tests {
             }
             other => panic!("expected UnsignedInteger cell, got {other:?}"),
         }
-
-        // Finer resolution yields a different (child) cell id.
         let fine = h3_cell_value(&paris, 12).unwrap();
         assert_ne!(
             fine, cell,
@@ -7789,12 +7190,10 @@ mod tests {
                 EntityId::new(1),
                 vec![("loc".to_string(), Value::GeoPoint(48_856_600, 2_352_200))],
             ),
-            // No `loc` column — skipped.
             (
                 EntityId::new(2),
                 vec![("id".to_string(), Value::Integer(2))],
             ),
-            // `loc` present but not a geo point — skipped.
             (
                 EntityId::new(3),
                 vec![("loc".to_string(), Value::Integer(0))],
@@ -7987,9 +7386,6 @@ mod tests {
         assert_eq!(ids(&found), vec![1, 3]);
     }
 
-    /// Helper that fully provisions a hash index on `users.email` with
-    /// the matching registry entry — the realistic state after a
-    /// `CREATE INDEX` call.
     fn provision_hash_index(store: &IndexStore) {
         store
             .create_index(
@@ -8024,7 +7420,6 @@ mod tests {
             ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
             vec![7]
         );
-
         store
             .index_entity_delete("users", id, &[key.clone()])
             .unwrap();
@@ -8036,8 +7431,6 @@ mod tests {
 
     #[test]
     fn test_index_entity_delete_tolerates_missing_index() {
-        // No backing hash index exists — delete must still return Ok
-        // (deleting from a dropped index is a non-fatal no-op).
         let store = IndexStore::new();
         store.register(RegisteredIndex {
             name: "idx_email".to_string(),
@@ -8070,8 +7463,6 @@ mod tests {
         store
             .index_entity_update("users", id, &[old.clone()], &[new.clone()])
             .unwrap();
-
-        // Lookup under old key returns nothing, new key returns the id.
         assert!(store
             .hash_lookup("users", "idx_email", b"old@x.com")
             .unwrap()
@@ -8086,8 +7477,6 @@ mod tests {
 
     #[test]
     fn test_index_entity_update_skips_unchanged_columns() {
-        // Update where the indexed column value didn't change must
-        // leave the index untouched (no spurious delete + reinsert).
         let store = IndexStore::new();
         provision_hash_index(&store);
         let id = EntityId::new(13);
@@ -8107,17 +7496,13 @@ mod tests {
 
     #[test]
     fn test_index_entity_update_indexes_newly_added_column() {
-        // Column present only in `new_fields` (was absent in `old`)
-        // must be inserted into the index via the damage_vector.added
-        // bucket.
         let store = IndexStore::new();
         provision_hash_index(&store);
         let id = EntityId::new(17);
-        let old: Vec<(String, Value)> = vec![]; // email wasn't set before
+        let old: Vec<(String, Value)> = vec![];
         let new = vec![("email".to_string(), Value::text("fresh@x.com".to_string()))];
 
         store.index_entity_update("users", id, &old, &new).unwrap();
-
         assert_eq!(
             ids(&store
                 .hash_lookup("users", "idx_email", b"fresh@x.com")
@@ -8128,14 +7513,11 @@ mod tests {
 
     #[test]
     fn test_index_entity_update_removes_dropped_column() {
-        // Column present in `old_fields` but absent from `new_fields`
-        // (SET email = NULL / DROP column) must be removed via the
-        // damage_vector.removed bucket.
         let store = IndexStore::new();
         provision_hash_index(&store);
         let id = EntityId::new(19);
         let old = vec![("email".to_string(), Value::text("bye@x.com".to_string()))];
-        let new: Vec<(String, Value)> = vec![]; // email dropped
+        let new: Vec<(String, Value)> = vec![];
 
         store.index_entity_insert("users", id, &old).unwrap();
         assert_eq!(
@@ -8155,16 +7537,12 @@ mod tests {
 
     #[test]
     fn test_index_entity_update_ignores_non_indexed_column_changes() {
-        // Changing a column that isn't registered in the index
-        // registry must be a no-op — touch the index zero times.
         let store = IndexStore::new();
-        provision_hash_index(&store); // only idx_email is registered
+        provision_hash_index(&store);
         let id = EntityId::new(23);
 
         let insert = vec![("email".to_string(), Value::text("a@b.com".to_string()))];
         store.index_entity_insert("users", id, &insert).unwrap();
-
-        // Update only changes `age` (not registered). email unchanged.
         let old = vec![
             ("email".to_string(), Value::text("a@b.com".to_string())),
             ("age".to_string(), Value::Integer(30)),
@@ -8174,8 +7552,6 @@ mod tests {
             ("age".to_string(), Value::Integer(31)),
         ];
         store.index_entity_update("users", id, &old, &new).unwrap();
-
-        // Index is still intact under the unchanged email key.
         assert_eq!(
             ids(&store.hash_lookup("users", "idx_email", b"a@b.com").unwrap()),
             vec![23]
@@ -8234,7 +7610,6 @@ mod checkpoint_gate_tests {
             })
         };
         assert!(opened_rx.recv_timeout(Duration::from_millis(150)).is_err());
-        // No window is open: a reader does not have to wait for one or scan.
         assert!(index.await_insert_publications("t", None));
         drop(checkpoint);
         opened_rx.recv_timeout(LONG).expect("the insert runs");
@@ -8255,8 +7630,6 @@ mod checkpoint_gate_tests {
         .unwrap();
         assert!(!admitted, "a statement was still inside");
         assert!(waited >= SHORT);
-
-        // It gave the gate up: the next statement does not wait for it.
         let other = Arc::clone(&gate);
         let waited = thread::spawn(move || {
             let began = Instant::now();
@@ -8274,7 +7647,6 @@ mod checkpoint_gate_tests {
         assert!(checkpoint.join().unwrap(), "the statement finished in time");
     }
 
-    /// A statement inside may need the fence to leave.
     #[test]
     fn a_checkpoint_that_holds_the_fence_does_not_wait_for_the_statements_inside() {
         let gate = Arc::new(CheckpointGate::default());
@@ -8303,20 +7675,15 @@ mod checkpoint_gate_tests {
             asked_tx.send(()).unwrap();
             let admission = other.admit_checkpoint(LONG);
             let holds = admission.is_some();
-            // The checkpoint runs index maintenance of its own.
             let began = Instant::now();
             drop(other.admit_mutation(LONG));
             (holds, began.elapsed())
         });
         asked_rx.recv().unwrap();
         thread::sleep(Duration::from_millis(30));
-
-        // The checkpoint is waiting for `outer`. A nested interval of the
-        // same statement must not wait for the checkpoint in turn.
         let began = Instant::now();
         let nested = gate.admit_mutation(LONG);
         assert!(began.elapsed() < Duration::from_secs(1));
-        // Nor does a checkpoint this statement runs wait for the statement.
         let began = Instant::now();
         assert!(gate.admit_checkpoint(LONG).is_none());
         assert!(began.elapsed() < Duration::from_secs(1));
@@ -8362,7 +7729,6 @@ mod skip_scan_tests {
     fn composite_skip_scan_pair_scalar_eq_and_range_visits_o_d_log_n() {
         let mut idx = SortedCompositeIndex::new();
         let cols = vec!["region_id".to_string(), "score".to_string()];
-        // 8 distinct leading prefixes x 2,500 rows each = 20,000 total rows.
         let mut next_id = 1u64;
         let mut expected_1337 = Vec::new();
         let mut expected_range = Vec::new();
@@ -8391,8 +7757,6 @@ mod skip_scan_tests {
             }
         }
         assert_eq!(idx.len(), 20_000);
-
-        // 1. Trailing equality: WHERE score = 1337
         let k1337 = value_to_sorted_key(&Value::Integer(1337)).unwrap();
         let (ids, stats) = idx
             .skip_scan(
@@ -8412,8 +7776,6 @@ mod skip_scan_tests {
             "expected O(D * log N) keys visited, got {}",
             stats.keys_visited
         );
-
-        // 2. Trailing range: WHERE score BETWEEN 100 AND 102
         let k100 = value_to_sorted_key(&Value::Integer(100)).unwrap();
         let k102 = value_to_sorted_key(&Value::Integer(102)).unwrap();
         let (ids, stats) = idx
@@ -8430,8 +7792,6 @@ mod skip_scan_tests {
         assert_eq!(stats.prefix_jumps, 8);
         assert_eq!(stats.matched_ids, 24);
         assert!(stats.keys_visited < 64);
-
-        // 3. Constrained leading range + trailing eq: WHERE region_id BETWEEN 2 AND 4 AND score = 1337
         let r2 = value_to_sorted_key(&Value::Integer(2)).unwrap();
         let r4 = value_to_sorted_key(&Value::Integer(4)).unwrap();
         let (ids, stats) = idx
@@ -8466,7 +7826,6 @@ mod skip_scan_tests {
 
         for tenant in &tenants {
             for status in &statuses {
-                // Include a NULL created_at row under each (tenant, status) prefix.
                 let null_id = EntityId::new(next_id);
                 next_id += 1;
                 idx.insert_fields(
@@ -8502,8 +7861,6 @@ mod skip_scan_tests {
                 }
             }
         }
-
-        // 1. Skip 2 leading columns (tenant, status) including NULL leading values.
         let k50 = value_to_sorted_key(&Value::Integer(50)).unwrap();
         let (mut ids, stats) = idx
             .skip_scan(
@@ -8519,8 +7876,6 @@ mod skip_scan_tests {
         expected_ts50.sort_unstable();
         assert_eq!(ids, expected_ts50);
         assert_eq!(stats.prefix_jumps, 9);
-
-        // 2. Fixed tenant = 'acme', skip intermediate column `status`, seek `created_at BETWEEN 10 AND 11`.
         let k_acme = value_to_sorted_key(&Value::text("acme")).unwrap();
         let k10 = value_to_sorted_key(&Value::Integer(10)).unwrap();
         let k11 = value_to_sorted_key(&Value::Integer(11)).unwrap();
@@ -8538,8 +7893,6 @@ mod skip_scan_tests {
         expected_acme_range.sort_unstable();
         assert_eq!(ids, expected_acme_range);
         assert_eq!(stats.prefix_jumps, 3);
-
-        // 3. Unbounded lower bound (`created_at < 3`) must NEVER return NULL `created_at` rows!
         let k3 = value_to_sorted_key(&Value::Integer(3)).unwrap();
         let (mut ids, stats) = idx
             .skip_scan(
@@ -8629,5 +7982,62 @@ mod skip_scan_tests {
             .is_none(),
             "mixed non-NULL families on seek column must fail closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod indexed_lsn_tests {
+    use super::*;
+    use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn collection_indexed_lsn_is_monotonic_per_collection_and_propagates_on_replace() {
+        let store = IndexStore::new();
+        assert_eq!(store.collection_indexed_lsn("orders"), 0);
+        assert_eq!(store.collection_indexed_lsn("users"), 0);
+
+        store.record_collection_indexed_lsn("orders", 7);
+        assert_eq!(store.collection_indexed_lsn("orders"), 7);
+        assert_eq!(store.collection_indexed_lsn("users"), 0);
+        store.record_collection_indexed_lsn("orders", 5);
+        assert_eq!(store.collection_indexed_lsn("orders"), 7);
+        let prepared = IndexStore::new();
+        prepared.record_collection_indexed_lsn("orders", 14);
+        store.replace_collection_from("orders", prepared);
+        assert_eq!(store.collection_indexed_lsn("orders"), 14);
+        let provider: &dyn IndexedWatermarkProvider = &store;
+        assert_eq!(provider.collection_indexed_lsn("orders"), 14);
+        assert_eq!(provider.collection_indexed_lsn("users"), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_collection_indexed_lsn_wakes_immediately_without_polling() {
+        let store = Arc::new(IndexStore::new());
+        store.record_collection_indexed_lsn("orders", 7);
+
+        assert!(
+            store
+                .wait_for_collection_indexed_lsn("orders", 7, Duration::ZERO)
+                .await
+        );
+        assert!(
+            !store
+                .wait_for_collection_indexed_lsn("orders", 10, Duration::from_millis(20))
+                .await
+        );
+
+        let writer = Arc::clone(&store);
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            writer.record_collection_indexed_lsn("orders", 10);
+        });
+        assert!(
+            store
+                .wait_for_collection_indexed_lsn("orders", 10, Duration::from_secs(2))
+                .await
+        );
+        updater.await.expect("invariant: updater task completed");
     }
 }

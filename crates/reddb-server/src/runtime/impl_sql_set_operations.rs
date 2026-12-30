@@ -14,8 +14,6 @@ impl RedDBRuntime {
         operator: SqlSetOperator,
         order_by: &mut [OrderByClause],
     ) -> RedDBResult<(Vec<String>, Vec<Vec<Expr>>)> {
-        // Nested execution keeps the statement snapshot and runs the ordinary
-        // authorization, column projection, and RLS gates for each operand.
         let left = self.execute_query_expr(left)?.result;
         let right = self.execute_query_expr(right)?.result;
         let columns = left.columns.clone();
@@ -42,7 +40,6 @@ impl RedDBRuntime {
             })
             .map(crate::storage::unified::memory_size::value_heap_bytes)
             .fold(0usize, usize::saturating_add);
-        // Linear row work and at most one additional equality key per row.
         let workspace_bytes = materialized
             .saturating_mul(
                 std::mem::size_of::<Vec<Expr>>().saturating_add(columns.len().saturating_mul(

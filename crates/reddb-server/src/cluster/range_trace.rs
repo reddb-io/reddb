@@ -1,17 +1,9 @@
-//! Deterministic ranges-touched instrumentation for partitioned queries (ADR 0089 Step 3).
-//!
-//! Records every physical range touched by a point operation, pruned scan,
-//! scatter query, or batch insert in a deduplicated, canonically ordered trace
-//! so tests and additive HTTP metadata can verify pruning and catch unexpected
-//! scatter or leakage into unrelated ranges.
-
 use std::collections::BTreeSet;
 use std::fmt;
 
 use ::serde_json::{json, Value};
 use serde::{Deserialize, Serialize};
 
-/// Operation classification for one physical range touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RangeTouchKind {
@@ -46,7 +38,6 @@ impl fmt::Display for RangeTouchKind {
     }
 }
 
-/// One physical range touched while planning or executing a query.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RangeTouch {
     pub collection: String,
@@ -57,7 +48,6 @@ pub struct RangeTouch {
     pub kind: RangeTouchKind,
 }
 
-/// Deduplicated, deterministic trace of physical ranges touched by an operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryRangeTrace {
     touches: BTreeSet<RangeTouch>,
@@ -69,14 +59,11 @@ impl QueryRangeTrace {
         Self::default()
     }
 
-    /// Record a single range touch, deduplicating identical entries while
-    /// preserving the raw recorded-event counter.
     pub fn record(&mut self, touch: RangeTouch) {
         self.recorded_events = self.recorded_events.saturating_add(1);
         self.touches.insert(touch);
     }
 
-    /// Merge another trace into this trace.
     pub fn merge(&mut self, other: &Self) {
         self.recorded_events = self.recorded_events.saturating_add(other.recorded_events);
         for touch in &other.touches {
@@ -84,7 +71,6 @@ impl QueryRangeTrace {
         }
     }
 
-    /// Deterministic snapshot of deduplicated touches in canonical order.
     pub fn touches(&self) -> Vec<RangeTouch> {
         self.touches.iter().cloned().collect()
     }
@@ -97,24 +83,19 @@ impl QueryRangeTrace {
         self.touches.is_empty()
     }
 
-    /// Number of unique [`RangeTouch`] entries recorded.
     pub fn len(&self) -> usize {
         self.touches.len()
     }
 
-    /// Total number of [`record`](Self::record) calls before deduplication.
     pub fn recorded_event_count(&self) -> usize {
         self.recorded_events
     }
 
-    /// Sorted, deduplicated physical range IDs touched.
     pub fn touched_range_ids(&self) -> Vec<u64> {
         let ids: BTreeSet<u64> = self.touches.iter().map(|touch| touch.range_id).collect();
         ids.into_iter().collect()
     }
 
-    /// Sorted, deduplicated logical partition IDs touched (ignoring touches
-    /// without a logical partition identity).
     pub fn touched_partition_ids(&self) -> Vec<String> {
         let ids: BTreeSet<&str> = self
             .touches
@@ -124,7 +105,6 @@ impl QueryRangeTrace {
         ids.into_iter().map(ToOwned::to_owned).collect()
     }
 
-    /// Sorted, deduplicated owner node IDs touched.
     pub fn touched_owner_ids(&self) -> Vec<String> {
         let ids: BTreeSet<&str> = self
             .touches
@@ -134,7 +114,6 @@ impl QueryRangeTrace {
         ids.into_iter().map(ToOwned::to_owned).collect()
     }
 
-    /// Returns `true` iff every touched range ID belongs to `allowed_range_ids`.
     pub fn touches_only_ranges(&self, allowed_range_ids: &[u64]) -> bool {
         let allowed: BTreeSet<u64> = allowed_range_ids.iter().copied().collect();
         self.touches
@@ -142,15 +121,12 @@ impl QueryRangeTrace {
             .all(|touch| allowed.contains(&touch.range_id))
     }
 
-    /// Returns `true` iff the deduplicated set of touched range IDs matches
-    /// `expected_range_ids` exactly.
     pub fn touches_exact_ranges(&self, expected_range_ids: &[u64]) -> bool {
         let expected: BTreeSet<u64> = expected_range_ids.iter().copied().collect();
         let actual: BTreeSet<u64> = self.touches.iter().map(|touch| touch.range_id).collect();
         actual == expected
     }
 
-    /// Sorted, deduplicated range IDs touched outside `allowed_range_ids`.
     pub fn unexpected_range_ids(&self, allowed_range_ids: &[u64]) -> Vec<u64> {
         let allowed: BTreeSet<u64> = allowed_range_ids.iter().copied().collect();
         let unexpected: BTreeSet<u64> = self
@@ -162,12 +138,10 @@ impl QueryRangeTrace {
         unexpected.into_iter().collect()
     }
 
-    /// Returns `true` if any recorded touch represents a scatter operation.
     pub fn has_scatter(&self) -> bool {
         self.touches.iter().any(|touch| touch.kind.is_scatter())
     }
 
-    /// Serialize the trace into the additive HTTP/test JSON metadata contract.
     pub fn to_json_value(&self) -> Value {
         let touches: Vec<Value> = self
             .touches
@@ -227,8 +201,6 @@ mod tests {
     fn records_deduplicates_and_orders_deterministically() {
         let mut trace = QueryRangeTrace::new();
         assert!(trace.is_empty());
-
-        // Insert out of order and with duplicates.
         trace.record(touch(
             Some("us:3600"),
             20,
@@ -285,8 +257,6 @@ mod tests {
         assert!(pruned.touches_exact_ranges(&[12, 11]));
         assert!(pruned.unexpected_range_ids(&[11, 12]).is_empty());
         assert!(!pruned.has_scatter());
-
-        // Simulate accidental leakage into an unrelated US range via scatter read.
         let mut leaked = QueryRangeTrace::new();
         leaked.record(touch(
             Some("us:0"),

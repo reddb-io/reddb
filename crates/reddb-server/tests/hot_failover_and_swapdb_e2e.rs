@@ -1,7 +1,6 @@
-//! End-to-end tests over real gRPC TCP sockets for zero-restart hot failover
-//! (`Replica -> Primary` / `Primary -> Replica`) and zero-restart online
-//! `SwapDb` rebootstrap.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,8 +73,6 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
     .expect("primary");
     let (port, task) = spawn_grpc(primary);
     wait_for_port(port).await;
-
-    // Drop live sockets after startup, keeping the same idle primary and slot.
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", proxy.local_addr().unwrap());
     let cut = Arc::new(tokio::sync::Notify::new());
@@ -117,8 +114,6 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
         .expect("idle replica must confirm the link before the 30s WAL wait");
     };
     wait_healthy(0).await;
-    // A cut between two requests goes unnoticed: the next one just opens a new
-    // connection. Cut again until one hits the request that waits for data.
     let cut_until_noticed = async {
         loop {
             if replica.replication_reconnects_count() == 0
@@ -137,8 +132,6 @@ async fn idle_replica_restores_health_without_waiting_for_a_new_write() {
     task.abort();
 }
 
-/// The newest change of a primary is in the log of its current timeline, and
-/// in no other timeline's log.
 async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
     let plan = node.primary_replica_file_plan().expect("file plan");
     assert_eq!(plan.timeline, reddb_file::TimelineId(timeline));
@@ -161,7 +154,6 @@ async fn assert_logged_in_current_timeline(node: &RedDBRuntime, timeline: u64) {
     }
 }
 
-/// `SERIAL` on a server that was a replica goes on where the old primary was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_former_replica_goes_on_with_the_numbers() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -187,14 +179,12 @@ async fn a_former_replica_goes_on_with_the_numbers() {
         "CREATE TABLE indexed (id SERIAL PRIMARY KEY, x TEXT)",
         "CREATE INDEX indexed_id ON indexed (id) USING BTREE",
     ] {
-        primary.execute_query(sql).expect("definition");
+        primary.exec(sql);
     }
     let tables = ["numbers", "indexed"];
     for table in tables {
         for _ in 0..5 {
-            primary
-                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('before')"))
-                .expect("insert");
+            primary.exec(&format!("INSERT INTO {table} (x) VALUES ('before')"));
         }
         let sql = format!("SELECT id FROM {table}");
         wait_until_count(&replica, &sql, 5, Duration::from_secs(10)).await;
@@ -212,13 +202,9 @@ async fn a_former_replica_goes_on_with_the_numbers() {
     let expected: Vec<_> = (1..=7).map(Value::Integer).collect();
     for table in tables {
         for _ in 0..2 {
-            replica
-                .execute_query(&format!("INSERT INTO {table} (x) VALUES ('after')"))
-                .expect("the number is new");
+            replica.exec(&format!("INSERT INTO {table} (x) VALUES ('after')"));
         }
-        let rows = replica
-            .execute_query(&format!("SELECT id FROM {table} ORDER BY id"))
-            .expect("rows");
+        let rows = replica.exec(&format!("SELECT id FROM {table} ORDER BY id"));
         let ids = rows.result.records.iter().map(|row| row.get("id"));
         let ids: Vec<_> = ids.collect();
         assert_eq!(ids, expected.iter().map(Some).collect::<Vec<_>>());
@@ -255,24 +241,16 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     })
     .await
     .expect("join replica B boot");
-    // Mount gRPC on Node B BEFORE promotion — proving the exact same live gRPC
-    // listener serves StreamWalRecords/AckReplicaLsn immediately after hot-promote!
     let (port_b, task_b) = spawn_grpc(node_b.clone());
     wait_for_port(port_b).await;
 
-    node_a
-        .execute_query("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)")
-        .expect("create table on A");
+    node_a.exec("CREATE TABLE failover_items (id INT PRIMARY KEY, phase TEXT)");
     for i in 1..=10 {
-        node_a
-            .execute_query(&format!(
-                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'before')"
-            ))
-            .expect("insert before failover");
+        node_a.exec(&format!(
+            "INSERT INTO failover_items (id, phase) VALUES ({i}, 'before')"
+        ));
     }
     assert_logged_in_current_timeline(&node_a, 1).await;
-
-    // Wait for B to catch up to A via live gRPC WAL stream.
     wait_until_count(
         &node_b,
         "SELECT id FROM failover_items",
@@ -295,16 +273,12 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         node_b.execute_query("CHECKPOINT 'on the replica'").is_err(),
         "a replica must not write its own checkpoints"
     );
-
-    // 1) Hot-promote Replica B to Primary at term=2 WITHOUT restarting B or its gRPC server!
     let promoted = node_b
         .promote_to_primary_in_process("node-b", 2, b_applied)
         .expect("hot promote B");
     assert_eq!(promoted.term, 2);
     assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
     assert!(!node_b.is_replica());
-
-    // 2) Hot-demote old Primary A to Replica following B at term=2 WITHOUT restarting A!
     let demoted = node_a
         .demote_to_replica_in_process(format!("http://127.0.0.1:{port_b}"), 2)
         .expect("hot demote A");
@@ -317,27 +291,19 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         "demoted ex-primary must reject writes immediately"
     );
 
-    node_b
-        .execute_query("CHECKPOINT 'after the takeover'")
-        .expect("checkpoint on promoted primary B");
+    node_b.exec("CHECKPOINT 'after the takeover'");
     assert!(
         node_a
             .execute_query("CHECKPOINT 'on the old primary'")
             .is_err(),
         "a demoted ex-primary must not write its own checkpoints"
     );
-
-    // 3) Write 10 new rows on promoted Primary B (term=2, timeline=2).
     for i in 11..=20 {
-        node_b
-            .execute_query(&format!(
-                "INSERT INTO failover_items (id, phase) VALUES ({i}, 'after')"
-            ))
-            .expect("insert on promoted primary B");
+        node_b.exec(&format!(
+            "INSERT INTO failover_items (id, phase) VALUES ({i}, 'after')"
+        ));
     }
     assert_logged_in_current_timeline(&node_b, 2).await;
-
-    // 4) Old Primary A (now Replica following B) automatically receives all 10 new rows!
     wait_until_count(
         &node_a,
         "SELECT id FROM failover_items",
@@ -345,28 +311,19 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
         Duration::from_secs(10),
     )
     .await;
-    let after_rows = node_a
-        .execute_query("SELECT id FROM failover_items WHERE phase = 'after'")
-        .expect("query phase=after on demoted A");
+    let after_rows = node_a.exec("SELECT id FROM failover_items WHERE phase = 'after'");
     assert_eq!(after_rows.result.records.len(), 10);
     assert_eq!(node_a.current_replication_term(), 2);
-
-    // 5) The old primary takes over again: a new timeline, also in the log.
     let applied = node_a.current_durable_logical_lsn();
     let again = node_a
         .promote_to_primary_in_process("node-a", 3, applied)
         .expect("promote A again");
-    node_a
-        .execute_query("INSERT INTO failover_items (id, phase) VALUES (21, 'again')")
-        .expect("insert on A after its second promotion");
+    node_a.exec("INSERT INTO failover_items (id, phase) VALUES (21, 'again')");
     assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
     task_a.abort();
     task_b.abort();
     drop((node_a, node_b));
-
-    // 6) After a restart it stays on that timeline.
     let node_a = tokio::task::spawn_blocking(move || {
-        // Background work of the dropped runtime may hold the file a little longer.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let opened = RedDBRuntime::with_options(
@@ -388,16 +345,12 @@ async fn live_grpc_hot_promotion_switches_roles_and_replicates_without_restart()
     })
     .await
     .expect("join restart of A");
-    node_a
-        .execute_query("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')")
-        .expect("insert after the restart");
+    node_a.exec("INSERT INTO failover_items (id, phase) VALUES (22, 'restart')");
     assert_logged_in_current_timeline(&node_a, again.timeline.0).await;
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> reddb_server::RuntimeQueryResult {
-    runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    runtime.exec(sql)
 }
 
 fn texts(result: &reddb_server::RuntimeQueryResult, column: &str) -> Vec<String> {
@@ -428,7 +381,6 @@ fn in_transaction(runtime: &RedDBRuntime, end: &str, statements: impl FnOnce()) 
 
 type QueueStep = fn(&RedDBRuntime, &str);
 
-/// Each starts with six messages in the queue and an empty queue `<queue>_to`.
 const QUEUE_STEPS: &[(&str, QueueStep)] = &[
     ("read", |rt, queue| {
         take(rt, queue, 2);
@@ -438,7 +390,6 @@ const QUEUE_STEPS: &[(&str, QueueStep)] = &[
             run(rt, &format!("QUEUE ACK {queue} GROUP g '{id}'"));
         }
     }),
-    // One wrong id: nothing changes, so nothing may be sent either.
     ("refused_ack", |rt, queue| {
         let ids = take(rt, queue, 2);
         let sql = format!(
@@ -478,11 +429,10 @@ const QUEUE_STEPS: &[(&str, QueueStep)] = &[
             );
         });
     }),
-    // The messages stay in work on both sides, not only on the replica.
     ("ack_rolled_back", |rt, queue| {
         let ids = take(rt, queue, 3);
         if queue.ends_with("fanout") {
-            return; // Refused in a transaction.
+            return;
         }
         in_transaction(rt, "ROLLBACK", || {
             for id in &ids[..2] {
@@ -508,8 +458,6 @@ const QUEUE_STEPS: &[(&str, QueueStep)] = &[
     }),
 ];
 
-/// Every queue command that stores or removes something must reach the replica.
-/// After a takeover no message may be missing, and none may come back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_follows_every_queue_command_and_delivers_the_same_after_a_takeover() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -670,12 +618,8 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     .await
     .expect("join replica boot");
 
-    primary
-        .execute_query("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)")
-        .expect("create table");
-    primary
-        .execute_query("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')")
-        .expect("insert 1");
+    primary.exec("CREATE TABLE swap_items (id INT PRIMARY KEY, batch TEXT)");
+    primary.exec("INSERT INTO swap_items (id, batch) VALUES (1, 'initial')");
     wait_until_count(
         &replica,
         "SELECT id FROM swap_items",
@@ -683,33 +627,22 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
         Duration::from_secs(10),
     )
     .await;
-
-    // Pause replica briefly by demoting/re-pointing to an unreachable port so
-    // it falls behind the primary's 5-LSN retention horizon, then advance primary.
     replica
         .demote_to_replica_in_process("http://127.0.0.1:1".into(), 1)
         .expect("park replica briefly");
 
     for i in 2..=20 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
-            ))
-            .expect("insert gap row");
+        primary.exec(&format!(
+            "INSERT INTO swap_items (id, batch) VALUES ({i}, 'missed-gap')"
+        ));
     }
-    // Force retention enforcement & WAL prune past the replica's old LSN.
     let repl = primary.primary_replication().expect("primary repl");
     let head = repl.current_logical_lsn();
     repl.prune_retained_wal_through(head)
         .expect("prune primary wal past lagging slot");
-
-    // Re-point the EXACT SAME live replica runtime back to primary (ZERO restart!).
     replica
         .demote_to_replica_in_process(format!("http://127.0.0.1:{primary_port}"), 1)
         .expect("reconnect replica to primary");
-
-    // Replica must automatically detect slot invalidation / WAL gap, download
-    // chunked basebackup, execute online SwapDb cutover, and converge to all 20 rows!
     wait_until_count(
         &replica,
         "SELECT id FROM swap_items",
@@ -717,14 +650,10 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
         Duration::from_secs(20),
     )
     .await;
-
-    // Now write 5 MORE rows after the online swap to prove WAL streaming resumed seamlessly!
     for i in 21..=25 {
-        primary
-            .execute_query(&format!(
-                "INSERT INTO swap_items (id, batch) VALUES ({i}, 'post-swap')"
-            ))
-            .expect("insert post-swap row");
+        primary.exec(&format!(
+            "INSERT INTO swap_items (id, batch) VALUES ({i}, 'post-swap')"
+        ));
     }
     wait_until_count(
         &replica,
@@ -734,9 +663,7 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
     )
     .await;
     assert!(!replica.is_rebootstrapping());
-    let post = replica
-        .execute_query("SELECT id FROM swap_items WHERE batch = 'post-swap'")
-        .expect("post-swap rows visible");
+    let post = replica.exec("SELECT id FROM swap_items WHERE batch = 'post-swap'");
     assert_eq!(post.result.records.len(), 5);
 
     primary_task.abort();
@@ -765,8 +692,6 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
     })
     .await
     .expect("join replica boot");
-
-    // Mutate all 5 auxiliary models on Primary: Config, Queue, HLL, Sketch, Filter.
     for q in [
         "PUT CONFIG preferencias moeda = 'BRL'",
         "PUT CONFIG preferencias idioma = 'pt-BR'",
@@ -784,17 +709,10 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "FILTER ADD processados 'pedido-42'",
         "FILTER ADD processados 'pedido-99'",
     ] {
-        primary
-            .execute_query(q)
-            .unwrap_or_else(|err| panic!("primary query `{q}` failed: {err}"));
+        primary.exec(q);
     }
-    // Also exercise Queue POP (delete) and Filter DELETE so removals replicate too.
-    primary
-        .execute_query("QUEUE POP expedicao")
-        .expect("primary queue pop");
-    primary
-        .execute_query("FILTER DELETE processados 'pedido-99'")
-        .expect("primary filter delete");
+    primary.exec("QUEUE POP expedicao");
+    primary.exec("FILTER DELETE processados 'pedido-99'");
 
     let target_lsn = primary.primary_logical_head_lsn();
     assert!(
@@ -816,9 +734,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let cfg = replica
-        .execute_query("GET CONFIG preferencias moeda")
-        .expect("replica config get");
+    let cfg = replica.exec("GET CONFIG preferencias moeda");
     assert_eq!(
         cfg.result.records[0]
             .get("value")
@@ -827,9 +743,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .trim_matches('\''),
         "USD"
     );
-    let cfg_lang = replica
-        .execute_query("GET CONFIG preferencias idioma")
-        .expect("replica config idioma");
+    let cfg_lang = replica.exec("GET CONFIG preferencias idioma");
     assert_eq!(
         cfg_lang.result.records[0]
             .get("value")
@@ -839,9 +753,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "pt-BR"
     );
 
-    let qlen = replica
-        .execute_query("QUEUE LEN expedicao")
-        .expect("replica queue len");
+    let qlen = replica.exec("QUEUE LEN expedicao");
     assert_eq!(
         qlen.result.records[0]
             .get("len")
@@ -850,9 +762,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "2"
     );
 
-    let hll = replica
-        .execute_query("HLL COUNT clientes_unicos")
-        .expect("replica hll count");
+    let hll = replica.exec("HLL COUNT clientes_unicos");
     assert_eq!(
         hll.result.records[0]
             .get("count")
@@ -861,9 +771,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "5"
     );
 
-    let sketch = replica
-        .execute_query("SKETCH COUNT popularidade 'racao'")
-        .expect("replica sketch count");
+    let sketch = replica.exec("SKETCH COUNT popularidade 'racao'");
     assert_eq!(
         sketch.result.records[0]
             .get("estimate")
@@ -872,9 +780,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
         "7"
     );
 
-    let filter_present = replica
-        .execute_query("FILTER CHECK processados 'pedido-42'")
-        .expect("replica filter check present");
+    let filter_present = replica.exec("FILTER CHECK processados 'pedido-42'");
     assert_eq!(
         filter_present.result.records[0]
             .get("exists")
@@ -882,9 +788,7 @@ async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
             .display_string(),
         "true"
     );
-    let filter_deleted = replica
-        .execute_query("FILTER CHECK processados 'pedido-99'")
-        .expect("replica filter check deleted");
+    let filter_deleted = replica.exec("FILTER CHECK processados 'pedido-99'");
     assert_eq!(
         filter_deleted.result.records[0]
             .get("exists")

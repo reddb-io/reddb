@@ -8,7 +8,6 @@ fn process_read_bytes() -> Option<u64> {
         GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
     };
     let mut counters = IO_COUNTERS::default();
-    // The pseudo-handle refers to this process and the output points to a live struct.
     assert_ne!(
         unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut counters) },
         0

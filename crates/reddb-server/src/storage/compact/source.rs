@@ -2,17 +2,13 @@ use super::*;
 use reddb_engine::storage::{page_store::PageStore, pager::PagerError};
 use std::io::{Read, Seek, SeekFrom};
 
-/// The source handle owns a shared read lock, which excludes the writer's
-/// exclusive lock while preserving an OS-enforced read-only descriptor.
 pub(super) struct Source {
     file: parking_lot::Mutex<File>,
     pub header: f::DatabaseHeader,
     pub manifest_reference: f::page_proof::PageReference,
     pub bytes: u64,
     pub pending_double_write: bool,
-    // One byte per addressable page, capped at 64 MiB. No page payload cache.
     ownership: parking_lot::Mutex<Vec<u8>>,
-    // Installed only after the independent catalog digest and trailer validate.
     tree_proofs: std::sync::OnceLock<Option<Arc<f::page_proof::CatalogProofs>>>,
 }
 impl Source {
@@ -20,8 +16,6 @@ impl Source {
         Self::open_inner(path, false)
     }
 
-    /// Do not follow allocator or catalog pages until the copied image has
-    /// passed the pager's double-write and checkpoint recovery.
     pub fn open_for_wal_recovery(path: &Path) -> Result<Self> {
         Self::open_inner(path, true)
     }
@@ -51,10 +45,6 @@ impl Source {
             }
         }
         let mut file = File::open(path)?;
-        // Some network filesystems (including OCI FSS/NFS) reject an exclusive
-        // lock on an O_RDONLY descriptor with EBADF. A shared lock is the exact
-        // contract needed here: any number of immutable readers are harmless,
-        // while the server's lifetime exclusive lock remains excluded.
         file.try_lock_shared().map_err(std::io::Error::from)?;
         let bytes = file.metadata()?.len();
         let mut zero = [0; PAGE_SIZE];
@@ -92,7 +82,6 @@ impl Source {
             },
             "source allocation boundary differs from file length",
         )?;
-        // Ownership intents and undo images live in this WAL; none may be pending.
         for (wal, pending_supported) in [
             (f::unified_wal_path(path), allow_unified_wal),
             (f::engine_wal_path(path), allow_unified_wal),
@@ -139,8 +128,6 @@ impl Source {
                 "source has pending double-write recovery",
             )?;
             let entries = if guarded_dwb {
-                // Preparing/Consumed can safely discard an interrupted stage or
-                // clear. Ready requires the exact independently sealed image.
                 reddb_engine::storage::pager_io::read_dwb_pages(&mut f::BorrowedStdFile(&mut file))?
             } else {
                 let entries = f::decode_paged_dwb_frame(&double_write)?;
@@ -210,8 +197,6 @@ impl Source {
         }
     }
 
-    /// Account for a discarded tree without trusting its damaged data pages.
-    /// Legacy trees still require the caller's structural recovery checks.
     pub fn claim_published_tree(self: &Arc<Self>, root: u32) -> Result<bool> {
         let Some(pages) = self.tree(root)?.published_owned_pages()? else {
             return Ok(false);
@@ -279,10 +264,6 @@ impl Source {
             .filter(|owner| **owner == 0)
             .count() as u64
     }
-    /// Count the pages without an owner. Older versions lost pages in a kill
-    /// (B-1000): column blocks, and pages that were taken from the free list
-    /// and still have the content of their last owner. `left_out` says which
-    /// kinds the output may do without; any other one is an error.
     pub fn lost_pages(&self, left_out: impl Fn(PageType) -> bool) -> Result<u64> {
         let mut lost = 0;
         for id in FIRST_ALLOCATABLE_PAGE..self.header.page_count {
@@ -291,7 +272,6 @@ impl Source {
             }
             let kind = match self.raw_page(id, true) {
                 Ok(page) => page.page_type().ok(),
-                // Taken at the end of the file and never written.
                 Err(_) if self.is_empty(id)? => Some(PageType::Free),
                 Err(_) => None,
             };
@@ -313,8 +293,6 @@ impl Source {
         file.read_exact(&mut bytes)?;
         Ok(bytes.iter().all(|byte| *byte == 0))
     }
-    /// A deferred page. After a kill, a row can name a block that the catalog
-    /// still lists.
     pub fn claim_deferred(&self, id: u32) -> Result<()> {
         if self.ownership.lock().get(id as usize) == Some(&4)
             && self.raw_page(id, true)?.page_type()? == PageType::ColumnBlock
@@ -379,7 +357,6 @@ impl Drop for Source {
 }
 impl PageStore for Source {
     fn enable_deferred_reclamation(&self) -> std::result::Result<(), PagerError> {
-        // Verification needs the host contract; all mutation methods stay read-only.
         Ok(())
     }
     fn read_page(&self, id: u32) -> std::result::Result<Page, PagerError> {

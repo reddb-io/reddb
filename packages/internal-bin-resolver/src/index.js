@@ -1,27 +1,6 @@
-/**
- * @reddb-io/internal-bin-resolver — runtime lookup for a pinned binary.
- *
- * Precedence:
- *   1. `process.env[envVar]` if set and non-empty → returned verbatim.
- *      No existence probe: the env var is the user's "I know what I'm
- *      doing" override.
- *   2. `<packageRoot>/bin/<name>` if it exists.
- *   3. Otherwise throw an actionable error naming the env var, the
- *      expected local path, and a one-line `pnpm install` hint.
- *
- * `PATH` is deliberately never consulted. SDK/client wire formats are
- * version-coupled to the binary; silent fallback to a stale `PATH`
- * binary fails as misframed RPC, not "command not found". See ADR 0006.
- */
-
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-/**
- * @param {{ name: string, packageRoot: string, envVar: string }} opts
- * @returns {string} absolute path to the binary
- * @throws {Error} when neither env override nor local binary is usable
- */
 export function resolveBin(opts) {
   if (!opts || typeof opts !== 'object') {
     throw new TypeError('resolveBin: options object required')

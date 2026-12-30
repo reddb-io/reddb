@@ -1,26 +1,3 @@
-//! End-to-end Durable Streams Conformance Suite (ADR 0090 / Issue #2344).
-//!
-//! Verifies Kafka-competitive durable stream semantics across:
-//! 1. DDL lifecycle (`CREATE/ALTER/DROP/TRUNCATE STREAM`, `SHOW STREAMS`,
-//!    `CREATE COLLECTION ... KIND stream` equivalence, immutability guards).
-//! 2. Universal typed payloads: vectors (`VECTOR(...)`), raw binary blobs
-//!    (`X'...'`, `BLOB(...)`), structured SQL table rows (`INSERT INTO <stream>`),
-//!    JSON objects, strings, and primitives.
-//! 3. Crash-safe WAL persistence across checkpoint + reopen (config, records,
-//!    monotonic offsets, consumer group offsets, and producer `DEDUP` keys).
-//! 4. Pinned Issue #2344 `read_committed` LSO visibility-order guarantee under
-//!    explicit `BEGIN ... COMMIT/ROLLBACK` and concurrent multi-thread appends.
-//! 5. Multi-partition key hashing, cooperative consumer groups, monotonic offset
-//!    commits, `AUTO_COMMIT`, and `SEEK` (`EARLIEST`, `LATEST`, `OFFSET`, `TIMESTAMP`).
-//! 6. Live tailing (`STREAM READ ... WAIT`) wakeup, timeout, tx guard, and cap guard.
-//! 7. Retention caps (`MAX_EVENTS`, `STREAM TRIM`), Kafka log compaction
-//!    (`CLEANUP COMPACT` / `STREAM TRIM ... COMPACT`), virtual introspection views
-//!    (`red.streams`, `red.stream_partitions`, `red.stream_groups`), and `expired_gap`.
-//! 8. Atomic transactional CDC (`WITH EVENTS ... TARGET STREAM <name>`).
-//! 9. RedWire Express Binary opcodes (`StreamAppend`, `StreamFetch`,
-//!    `StreamCommitOffset`, credit-paced continuous push `StreamSubscribe`,
-//!    `StreamEventPush`, `StreamCancel`).
-
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::thread;
@@ -95,8 +72,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
     );
     exec(&rt, "CREATE STREAM IF NOT EXISTS orders_s PARTITIONS 2");
     exec(&rt, "CREATE COLLECTION poly_s KIND stream");
-
-    // SHOW STREAMS exposes both typed CREATE STREAM and polymorphic KIND stream.
     let shown = exec(&rt, "SHOW STREAMS");
     let names: BTreeSet<String> = shown
         .result
@@ -106,8 +81,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
         .collect();
     assert!(names.contains("orders_s"), "missing orders_s: {names:?}");
     assert!(names.contains("poly_s"), "missing poly_s: {names:?}");
-
-    // Partition scaling up succeeds; shrinking is strictly rejected.
     exec(
         &rt,
         "ALTER STREAM orders_s SET PARTITIONS 8 MAX_EVENTS 10000",
@@ -117,8 +90,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
         shrink_err.is_err(),
         "decreasing partition count must be rejected"
     );
-
-    // Streams are unconditionally append-only: UPDATE, DELETE, and SET APPEND_ONLY = false fail.
     exec(&rt, "STREAM APPEND orders_s KEY 'k1' 'v1'");
     assert!(
         rt.execute_query("UPDATE orders_s SET payload = 'mutated'")
@@ -134,8 +105,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
             .is_err(),
         "disabling append_only on stream must fail"
     );
-
-    // TRUNCATE wipes data while preserving stream contract; DROP removes it cleanly.
     exec(&rt, "TRUNCATE STREAM orders_s");
     let after_trunc = exec(&rt, "STREAM READ orders_s FROM 1 LIMIT 10");
     assert!(after_trunc.result.records.is_empty());
@@ -148,8 +117,6 @@ fn ddl_lifecycle_and_polymorphic_stream_equivalence() {
 #[test]
 fn universal_payloads_vectors_blobs_rows_and_strings() {
     let rt = rt();
-
-    // 1. Vector stream
     exec(&rt, "CREATE STREAM vec_stream PARTITIONS 2");
     exec(
         &rt,
@@ -166,8 +133,6 @@ fn universal_payloads_vectors_blobs_rows_and_strings() {
         vec_rows.result.records[1].get("payload"),
         Some(&Value::Vector(vec![2.0, 3.0]))
     );
-
-    // 2. Raw binary / blob stream
     exec(&rt, "CREATE STREAM bin_stream");
     exec(&rt, "STREAM APPEND bin_stream X'DEADBEEF'");
     exec(&rt, "STREAM APPEND bin_stream BLOB('01020304')");
@@ -181,8 +146,6 @@ fn universal_payloads_vectors_blobs_rows_and_strings() {
         bin_rows.result.records[1].get("payload"),
         Some(&Value::Blob(vec![1, 2, 3, 4]))
     );
-
-    // 3. Structured table-row stream via ordinary SQL INSERT + STREAM READ + SQL SELECT
     exec(&rt, "CREATE STREAM row_stream PARTITIONS 2");
     exec(
         &rt,
@@ -213,8 +176,6 @@ fn universal_payloads_vectors_blobs_rows_and_strings() {
     assert_eq!(sql_rows.result.records.len(), 2);
     assert_eq!(u64_col(&sql_rows.result.records[0], "order_id"), 1001);
     assert_eq!(u64_col(&sql_rows.result.records[1], "order_id"), 1002);
-
-    // 4. Strings, JSON objects, and batch append
     exec(&rt, "CREATE STREAM mixed_stream");
     exec(
         &rt,
@@ -271,12 +232,8 @@ fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
         );
         rt.checkpoint().expect("checkpoint");
     }
-
-    // Reopen fresh runtime from disk!
     {
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open 2");
-
-        // Stream config survived.
         let streams = exec(
             &rt,
             "SELECT name, partitions, cleanup_policy FROM red.streams",
@@ -288,8 +245,6 @@ fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
             text_col(&streams.result.records[0], "cleanup_policy"),
             "compact_delete"
         );
-
-        // Consumer group offset survived and resumes at offset 2!
         let resumed = exec(
             &rt,
             "STREAM READ persist_s GROUP billing PARTITION 0 LIMIT 10",
@@ -297,16 +252,12 @@ fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
         assert_eq!(resumed.result.records.len(), 1);
         assert_eq!(u64_col(&resumed.result.records[0], "offset"), 2);
         assert_eq!(text_col(&resumed.result.records[0], "payload"), "beta");
-
-        // Producer DEDUP survived reopen and returns original offset 1 without appending!
         let dup = exec(
             &rt,
             "STREAM APPEND persist_s PARTITION 0 DEDUP 'msg-1' 'alpha'",
         );
         assert_eq!(u64_col(&dup.result.records[0], "offset"), 1);
         assert!(bool_col(&dup.result.records[0], "deduplicated"));
-
-        // New append MUST allocate monotonic offset 3 (never reset to 1).
         let r3 = exec(&rt, "STREAM APPEND persist_s PARTITION 0 'gamma'");
         assert_eq!(u64_col(&r3.result.records[0], "offset"), 3);
         assert!(!bool_col(&r3.result.records[0], "deduplicated"));
@@ -317,20 +268,13 @@ fn durability_persists_events_offsets_groups_and_dedup_across_reopen() {
 fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
     let rt = Arc::new(rt());
     exec(&rt, "CREATE STREAM vis_s PARTITIONS 1");
-
-    // Part A: Explicit BEGIN ... COMMIT and ROLLBACK LSO fencing across connections.
-    // Connection 1 begins a tx and appends offset 1 (uncommitted).
     exec_on_conn(&rt, 101, "BEGIN").expect("begin tx 1");
     let tx1_append = exec_on_conn(&rt, 101, "STREAM APPEND vis_s PARTITION 0 'tx1-committed'")
         .expect("tx1 append");
     assert_eq!(u64_col(&tx1_append.result.records[0], "offset"), 1);
-
-    // Connection 2 (autocommit) appends offset 2 while offset 1 is still uncommitted!
     let c2_append =
         exec_on_conn(&rt, 102, "STREAM APPEND vis_s PARTITION 0 'auto-2'").expect("c2 append");
     assert_eq!(u64_col(&c2_append.result.records[0], "offset"), 2);
-
-    // Reader on Connection 3 MUST NOT observe offset 2 before offset 1 commits (LSO == 0)!
     let before_commit = exec_on_conn(&rt, 103, "STREAM READ vis_s PARTITION 0 FROM 1 LIMIT 10")
         .expect("read before commit");
     assert!(
@@ -338,8 +282,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
         "issue #2344 violation: reader observed offset 2 while offset 1 was uncommitted: {:?}",
         before_commit.result.records
     );
-
-    // Commit tx 1 -> LSO advances to 2 -> reader sees [1, 2] in strict order!
     exec_on_conn(&rt, 101, "COMMIT").expect("commit tx 1");
     let after_commit = exec_on_conn(&rt, 103, "STREAM READ vis_s PARTITION 0 FROM 1 LIMIT 10")
         .expect("read after commit");
@@ -350,9 +292,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
         .map(|r| u64_col(r, "offset"))
         .collect();
     assert_eq!(offsets, vec![1, 2]);
-
-    // Now test ROLLBACK: tx2 reserves offset 3, autocommit reserves offset 4,
-    // reader must NOT see 4 until tx2 rolls back, then sees 4 (never 3) without wedging!
     exec_on_conn(&rt, 101, "BEGIN").expect("begin tx 2");
     let tx2_append = exec_on_conn(&rt, 101, "STREAM APPEND vis_s PARTITION 0 'tx2-aborted'")
         .expect("tx2 append");
@@ -368,7 +307,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
         during_tx2.result.records.is_empty(),
         "reader observed offset 4 while offset 3 was still in-flight"
     );
-
     exec_on_conn(&rt, 101, "ROLLBACK").expect("rollback tx 2");
     let after_rollback = exec_on_conn(&rt, 103, "STREAM READ vis_s PARTITION 0 FROM 3 LIMIT 10")
         .expect("read after rollback");
@@ -378,8 +316,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
         text_col(&after_rollback.result.records[0], "payload"),
         "auto-4"
     );
-
-    // Part B: Concurrent multi-thread writers + live monotonic reader asserting zero gaps!
     exec(&rt, "CREATE STREAM conc_s PARTITIONS 1");
     let writers = 4usize;
     let per_writer = 25usize;
@@ -428,8 +364,6 @@ fn pinned_issue_2344_visibility_order_under_tx_and_concurrency() {
 fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     let rt = rt();
     exec(&rt, "CREATE STREAM pstream PARTITIONS 4");
-
-    // Same key hashes deterministically to a single partition in FIFO order.
     let mut key_partitions = HashSet::new();
     for i in 1..=10 {
         let res = exec(
@@ -446,8 +380,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
         1,
         "all events with the same key must land on one partition"
     );
-
-    // Seed all 4 partitions explicitly so every partition has events.
     for p in 0..4 {
         exec(
             &rt,
@@ -466,9 +398,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     }
 
     exec(&rt, "STREAM GROUP CREATE pstream workers FROM EARLIEST");
-
-    // Solo consumer `w1` initially owns all 4 partitions; once `w2` joins,
-    // cooperative rebalancing splits partitions cleanly into disjoint subsets!
     let w1_solo = exec(
         &rt,
         "STREAM READ pstream GROUP workers CONSUMER w1 LIMIT 100",
@@ -480,8 +409,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
         .map(|r| u64_col(r, "partition"))
         .collect();
     assert_eq!(p1_solo, BTreeSet::from([0, 1, 2, 3]));
-
-    // Second consumer `w2` joins -> cooperative assignment splits partitions across w1 and w2.
     let w2 = exec(
         &rt,
         "STREAM READ pstream GROUP workers CONSUMER w2 LIMIT 100",
@@ -509,8 +436,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     );
     let union: BTreeSet<u64> = p1.union(&p2).copied().collect();
     assert_eq!(union, BTreeSet::from([0, 1, 2, 3]));
-
-    // Monotonic commit: advancing to 2 succeeds; stale retry of 1 does NOT rewind!
     let c1 = exec(
         &rt,
         "STREAM COMMIT OFFSET pstream GROUP workers PARTITION 0 OFFSET 2",
@@ -521,8 +446,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     let stale = exec(&rt, "STREAM SAVE OFFSET pstream workers PARTITION 0 1");
     assert_eq!(u64_col(&stale.result.records[0], "committed_offset"), 2);
     assert!(!bool_col(&stale.result.records[0], "advanced"));
-
-    // SEEK replays from Earliest, explicit Offset, Latest, and Timestamp.
     exec(
         &rt,
         "STREAM SEEK pstream GROUP workers PARTITION 1 TO OFFSET 2",
@@ -540,8 +463,6 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
     );
     assert_eq!(after_ts.result.records.len(), 1);
     assert_eq!(text_col(&after_ts.result.records[0], "payload"), "p2-b");
-
-    // AUTO_COMMIT advanced partition 2 to the end so next read is empty!
     let after_auto = exec(
         &rt,
         "STREAM READ pstream GROUP workers PARTITION 2 LIMIT 10",
@@ -555,14 +476,10 @@ fn partitioning_cooperative_consumer_groups_monotonic_commit_and_seek() {
 fn live_tailing_wait_wakes_on_commit_and_enforces_guards() {
     let rt = Arc::new(rt());
     exec(&rt, "CREATE STREAM live_s PARTITIONS 1");
-
-    // 1. Timeout on empty stream returns 0 rows cleanly.
     let start = Instant::now();
     let empty = exec(&rt, "STREAM READ live_s PARTITION 0 FROM 1 WAIT 60 ms");
     assert!(empty.result.records.is_empty());
     assert!(start.elapsed() >= Duration::from_millis(40));
-
-    // 2. Live wake from concurrent STREAM APPEND.
     let rt_writer = Arc::clone(&rt);
     let writer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
@@ -578,8 +495,6 @@ fn live_tailing_wait_wakes_on_commit_and_enforces_guards() {
         "WAIT should wake immediately upon commit, took {:?}",
         wake_start.elapsed()
     );
-
-    // 3. Live wake from plain SQL INSERT INTO <stream> (continuous table-row stream)!
     let rt_sql_writer = Arc::clone(&rt);
     let sql_writer = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
@@ -592,8 +507,6 @@ fn live_tailing_wait_wakes_on_commit_and_enforces_guards() {
     sql_writer.join().expect("sql writer joined");
     assert_eq!(woken_sql.result.records.len(), 1);
     assert_eq!(u64_col(&woken_sql.result.records[0], "offset"), 2);
-
-    // 4. WAIT inside explicit transaction is rejected.
     exec_on_conn(&rt, 201, "BEGIN").expect("begin");
     let tx_wait_err = exec_on_conn(&rt, 201, "STREAM READ live_s PARTITION 0 FROM 3 WAIT 1 s");
     assert!(
@@ -601,8 +514,6 @@ fn live_tailing_wait_wakes_on_commit_and_enforces_guards() {
         "STREAM READ WAIT must be refused inside an explicit transaction"
     );
     exec_on_conn(&rt, 201, "ROLLBACK").expect("rollback");
-
-    // 5. WAIT exceeding stream.max_wait_ms cap is rejected.
     let cap_err = rt.execute_query("STREAM READ live_s PARTITION 0 FROM 3 WAIT 120 s");
     assert!(
         cap_err.is_err(),
@@ -615,16 +526,11 @@ fn retention_compaction_introspection_views_and_expired_gap() {
     let rt = rt();
     exec(&rt, "CREATE STREAM comp_s PARTITIONS 1 CLEANUP COMPACT");
     exec(&rt, "STREAM GROUP CREATE comp_s slow_group FROM EARLIEST");
-
-    // Append duplicate keys + one keyless record.
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u1' 'v1'"); // offset 1
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u2' 'v1'"); // offset 2
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u1' 'v2'"); // offset 3
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 'keyless'"); // offset 4
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u2' 'v2'"); // offset 5
-
-    // Log compaction keeps only latest offset per non-null key (3, 5) + keyless (4),
-    // WITHOUT renumbering surviving offsets!
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u1' 'v1'");
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u2' 'v1'");
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u1' 'v2'");
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 'keyless'");
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 KEY 'u2' 'v2'");
     let compacted = exec(&rt, "STREAM TRIM comp_s PARTITION 0 COMPACT");
     assert_eq!(u64_col(&compacted.result.records[0], "trimmed_events"), 2);
 
@@ -643,9 +549,6 @@ fn retention_compaction_introspection_views_and_expired_gap() {
             (5, "v2".to_string()),
         ]
     );
-
-    // Slow group is still at committed_offset=0, while head_offset is now 3 ->
-    // red.stream_groups MUST surface expired_gap == 2 (offsets 1 and 2 skipped)!
     let groups_view = exec(
         &rt,
         "SELECT stream, group_name, partition, committed_offset, head_offset, tail_offset, lag, expired_gap FROM red.stream_groups WHERE stream = 'comp_s'",
@@ -658,8 +561,6 @@ fn retention_compaction_introspection_views_and_expired_gap() {
     assert_eq!(u64_col(g, "tail_offset"), 5);
     assert_eq!(u64_col(g, "lag"), 5);
     assert_eq!(u64_col(g, "expired_gap"), 2);
-
-    // red.stream_partitions & red.streams reflect accurate live counts.
     let part_view = exec(
         &rt,
         "SELECT stream, partition, head_offset, tail_offset, last_stable_offset, event_count FROM red.stream_partitions WHERE stream = 'comp_s'",
@@ -670,10 +571,8 @@ fn retention_compaction_introspection_views_and_expired_gap() {
         u64_col(&part_view.result.records[0], "last_stable_offset"),
         5
     );
-
-    // MAX_EVENTS inline retention trim.
     exec(&rt, "ALTER STREAM comp_s SET MAX_EVENTS 2");
-    exec(&rt, "STREAM APPEND comp_s PARTITION 0 'newest'"); // offset 6 -> trims to [5, 6]
+    exec(&rt, "STREAM APPEND comp_s PARTITION 0 'newest'");
     let len_res = exec(&rt, "STREAM LEN comp_s PARTITION 0");
     assert_eq!(u64_col(&len_res.result.records[0], "event_count"), 2);
     assert_eq!(u64_col(&len_res.result.records[0], "head_offset"), 5);
@@ -687,8 +586,6 @@ fn atomic_transactional_cdc_target_stream() {
         &rt,
         "CREATE TABLE cdc_orders (id INT PRIMARY KEY, status TEXT) WITH EVENTS (INSERT, UPDATE, DELETE) TARGET STREAM cdc_orders_stream",
     );
-
-    // Rolled-back table write must NOT leak a CDC record into the target stream!
     exec_on_conn(&rt, 301, "BEGIN").expect("begin");
     exec_on_conn(
         &rt,
@@ -703,8 +600,6 @@ fn atomic_transactional_cdc_target_stream() {
         empty_cdc.result.records.is_empty(),
         "rolled-back mutation must not emit visible CDC stream record"
     );
-
-    // Committed INSERT -> UPDATE -> DELETE emits 3 ordered CDC stream records atomically.
     exec_on_conn(&rt, 301, "BEGIN").expect("begin");
     exec_on_conn(
         &rt,
@@ -785,8 +680,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     });
 
     let mut client = connect_redwire_anonymous(addr).await;
-
-    // Create stream + consumer group over RedWire Query.
     for (cid, sql) in [
         (10, "CREATE STREAM rw_stream PARTITIONS 1"),
         (
@@ -799,8 +692,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         let r = read_frame_async(&mut client).await.expect("reply");
         assert_eq!(r.kind, MessageKind::Result, "sql failed: {sql}");
     }
-
-    // 1. Express Binary StreamAppend with Vector + Raw Bytes + JSON + Text!
     let append_req = StreamAppendRequest {
         stream: "rw_stream".to_string(),
         entries: vec![
@@ -855,8 +746,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         receipts.iter().map(|r| r.offset).collect::<Vec<_>>(),
         vec![1, 2, 3, 4]
     );
-
-    // 2. Express Binary StreamFetch verifies bit-exact round-trip of every type.
     let fetch_frame = build_request_frame(
         13,
         MessageKind::StreamFetch,
@@ -898,8 +787,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         BinaryStreamPayload::Text("hello-stream".to_string())
     );
     assert_eq!(fetched.high_watermarks, vec![(0, 4)]);
-
-    // 3. Continuous Credit-Paced Push StreamSubscribe (stream_id = 9, prefetch = 2, max_batch = 2).
     let sub_frame = build_stream_frame(
         14,
         9,
@@ -925,8 +812,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     let open_ack = read_frame_async(&mut client).await.expect("open ack");
     assert_eq!(open_ack.kind, MessageKind::OpenAck);
     assert_eq!(open_ack.stream_id, 9);
-
-    // Server immediately pushes batch 1 (offsets 1, 2) consuming both credits.
     let push1 = read_frame_async(&mut client).await.expect("push 1");
     assert_eq!(push1.kind, MessageKind::StreamEventPush);
     assert_eq!(push1.stream_id, 9);
@@ -935,16 +820,12 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         b1.events.iter().map(|e| e.offset).collect::<Vec<_>>(),
         vec![1, 2]
     );
-
-    // At 0 credits, server must NOT push offsets 3 & 4 yet!
     assert!(
         tokio::time::timeout(Duration::from_millis(80), read_frame_async(&mut client))
             .await
             .is_err(),
         "StreamSubscribe must honor zero prefetch credits"
     );
-
-    // Commit offset 2 with refill_credits = 4 on stream_id = 9 -> immediately pushes offsets 3 & 4!
     let commit_frame = build_stream_frame(
         15,
         9,
@@ -986,8 +867,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
     }
     assert!(saw_commit_ok);
     assert_eq!(b2_offsets, vec![3, 4]);
-
-    // Append offset 5 live -> subscription wakes immediately and pushes offset 5!
     exec(&rt, "STREAM APPEND rw_stream PARTITION 0 'live-5'");
     let push3 = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut client))
         .await
@@ -1001,8 +880,6 @@ async fn redwire_express_binary_append_fetch_commit_and_push_subscribe() {
         b3.events[0].payload,
         BinaryStreamPayload::Text("live-5".to_string())
     );
-
-    // Cancel subscription cleanly -> receives StreamEnd.
     let cancel_frame =
         build_stream_frame(16, 9, MessageKind::StreamCancel, b"{}".to_vec()).expect("cancel");
     write_frame_async(&mut client, &cancel_frame)
@@ -1044,15 +921,11 @@ fn ordinary_table_insert_outside_streams_is_unaffected() {
     assert_eq!(text_col(&rows.result.records[1], "order_key"), "ord-2");
     assert_eq!(u64_col(&rows.result.records[2], "id"), 3);
     assert_eq!(text_col(&rows.result.records[2], "order_key"), "ord-3");
-    // Ordinary tables must not receive stream metadata columns or be readable via STREAM READ.
     assert!(rows.result.records[0].get("offset").is_none());
     assert!(rows.result.records[0].get("partition").is_none());
     assert!(rt
         .execute_query("STREAM READ regular_orders FROM 1 LIMIT 10")
         .is_err());
-
-    // Cross-collection LEFT JOIN between a regular Table and a Durable Stream
-    // in the same MVCC snapshot (find customers without an emitted email event).
     exec(
         &rt,
         "CREATE TABLE join_customers (id INT PRIMARY KEY, email TEXT)",

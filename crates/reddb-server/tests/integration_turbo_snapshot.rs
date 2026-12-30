@@ -1,15 +1,12 @@
-//! Turbo vectors recover from the database without automatic `.tv` sidecars.
-//! Old derived snapshots are ignored and never replace authoritative rows.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::path::{Path, PathBuf};
 
 use reddb_server::storage::engine::turboquant::storage::BLOCK_LANES;
 use reddb_server::storage::layout::{LayoutOverrides, StorageLayout, TieredLayoutPaths};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Auto-cleaning DB directory: the returned [`tempfile::TempDir`] guard removes
-/// the directory and all `.rdb`/`.tv` artifacts on drop (incl. panic). Callers
-/// keep the binding alive for the whole test and read paths via `dir.path()`.
 fn db_dir(tag: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-turbo-snapshot-{tag}-"))
@@ -31,10 +28,9 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, idx: usize, vector: &[f32]
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    rt.execute_query(&format!(
+    rt.exec(&format!(
         "INSERT INTO {collection} VECTOR (embedding, content) VALUES ([{lit}], 'v{idx}')"
-    ))
-    .unwrap_or_else(|err| panic!("insert v{idx}: {err:?}"));
+    ));
 }
 
 fn snapshot_path_for(dir: &Path, layout: StorageLayout, collection: &str) -> Option<PathBuf> {
@@ -55,15 +51,11 @@ fn standard_layout_keeps_turbo_snapshot_inside_database() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_snap KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_snap KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..(BLOCK_LANES + 3) {
             insert_vector(&rt, "turbo_snap", i, &synth_vector(i));
         }
-        // Touch the collection so the runtime allocates its turbo state
-        // before we trigger the checkpoint that dumps the .tv.
-        rt.execute_query("VECTOR SEARCH turbo_snap SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1")
-            .expect("warm up turbo state");
+        rt.exec("VECTOR SEARCH turbo_snap SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("checkpoint succeeds");
     }
 
@@ -92,13 +84,11 @@ fn minimal_layout_writes_no_tv_snapshot() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Minimal),
         )
         .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_min KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_min KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..(BLOCK_LANES + 1) {
             insert_vector(&rt, "turbo_min", i, &synth_vector(i));
         }
-        rt.execute_query("VECTOR SEARCH turbo_min SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1")
-            .expect("warm up turbo state");
+        rt.exec("VECTOR SEARCH turbo_min SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("checkpoint succeeds");
     }
 
@@ -121,13 +111,11 @@ fn turbo_vectors_recover_without_external_snapshot() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_del KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_del KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_del", i, v);
         }
-        rt.execute_query("VECTOR SEARCH turbo_del SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1")
-            .expect("warm up turbo state");
+        rt.exec("VECTOR SEARCH turbo_del SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("checkpoint succeeds");
     }
 
@@ -143,11 +131,9 @@ fn turbo_vectors_recover_without_external_snapshot() {
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let hits = rt
-        .execute_query(&format!(
-            "VECTOR SEARCH turbo_del SIMILAR TO [{query_lit}] LIMIT 3"
-        ))
-        .expect("search after rebuild fallback");
+    let hits = rt.exec(&format!(
+        "VECTOR SEARCH turbo_del SIMILAR TO [{query_lit}] LIMIT 3"
+    ));
     assert!(
         !hits.result.records.is_empty(),
         "rebuild fallback path must surface the inserted vectors"
@@ -166,13 +152,11 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .expect("runtime boots persistent");
-        rt.execute_query("CREATE COLLECTION turbo_corrupt KIND vector.turbo DIM 8 METRIC cosine")
-            .expect("create vector.turbo collection");
+        rt.exec("CREATE COLLECTION turbo_corrupt KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_corrupt", i, v);
         }
-        rt.execute_query("VECTOR SEARCH turbo_corrupt SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1")
-            .expect("warm up turbo state");
+        rt.exec("VECTOR SEARCH turbo_corrupt SIMILAR TO [1,0,0,0,0,0,0,0] LIMIT 1");
         rt.checkpoint().expect("checkpoint succeeds");
     }
 
@@ -190,11 +174,9 @@ fn corrupt_tv_snapshot_is_ignored_on_boot() {
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let hits = rt
-        .execute_query(&format!(
-            "VECTOR SEARCH turbo_corrupt SIMILAR TO [{query_lit}] LIMIT 3"
-        ))
-        .expect("search after corrupt-snapshot fallback");
+    let hits = rt.exec(&format!(
+        "VECTOR SEARCH turbo_corrupt SIMILAR TO [{query_lit}] LIMIT 3"
+    ));
     assert!(
         !hits.result.records.is_empty(),
         "boot must succeed and rebuild from extent when .tv is corrupt"
@@ -211,12 +193,10 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .unwrap();
-        rt.execute_query("CREATE COLLECTION turbo_stale KIND vector.turbo DIM 8 METRIC cosine")
-            .unwrap();
-        rt.execute_query(
+        rt.exec("CREATE COLLECTION turbo_stale KIND vector.turbo DIM 8 METRIC cosine");
+        rt.exec(
             "INSERT INTO turbo_stale VECTOR (embedding, content) VALUES ([1,0,0,0,0,0,0,0], 'old')",
-        )
-        .unwrap();
+        );
         rt.checkpoint().unwrap();
         assert!(!snapshot.exists());
         let manager = rt.db().store().get_collection("turbo_stale").unwrap();
@@ -245,7 +225,6 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
             RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
         )
         .unwrap();
-        // Persist a vector without updating the existing derived snapshot.
         rt.db()
             .vector("turbo_stale")
             .dense(vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -265,11 +244,8 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
         RedDBOptions::persistent(&path).with_layout(StorageLayout::Standard),
     )
     .unwrap();
-    let result = rt
-        .execute_query(
-            "VECTOR SEARCH turbo_stale SIMILAR TO [0,1,0,0,0,0,0,0] MODE APPROXIMATE LIMIT 1",
-        )
-        .unwrap();
+    let result =
+        rt.exec("VECTOR SEARCH turbo_stale SIMILAR TO [0,1,0,0,0,0,0,0] MODE APPROXIMATE LIMIT 1");
     assert!(
         matches!(result.result.records[0].get("content"), Some(reddb_types::Value::Text(content)) if content.as_ref() == "new")
     );

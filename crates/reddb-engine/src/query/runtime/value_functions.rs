@@ -1,4 +1,3 @@
-//! Native value-argument scalar dispatch shared by server and WASM hosts.
 use super::json_functions::*;
 use super::temporal::{
     bucket_start_ns, time_bucket_duration, time_ms_since_midnight, value_to_bucket_timestamp_ns,
@@ -10,8 +9,6 @@ use super::text::{
 use super::values::value_as_i64;
 use reddb_types::Value;
 
-/// Arguments are already resolved/admitted by the caller. The host supplies
-/// time and retains identity, advisory locks, H3/password and unknown functions.
 pub trait ValueFunctionHost {
     fn current_unix_ms(&self) -> i64;
     fn fallback_function(&self, name: &str, arguments: &[Value]) -> Option<Value>;
@@ -79,6 +76,9 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             }
             _ => Some(Value::Null),
         },
+        "HISTOGRAM_QUANTILE" | "HISTOGRAM_MEAN" | "HISTOGRAM_COUNT" => {
+            evaluate_histogram_function(name, args).ok()
+        }
         "BIT_LENGTH" => match args.first()? {
             Value::Text(s) => i64::try_from(s.len())
                 .ok()?
@@ -277,10 +277,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             let (lat1, lon1, lat2, lon2) = geo_args(args)?;
             Some(Value::Float(crate::geo::bearing(lat1, lon1, lat2, lon2)))
         }
-        // `POLYGON((lat lon), …)` — a flat `[lat0, lon0, lat1, lon1, …]`
-        // array. The parser guarantees an even argument count of at least
-        // three pairs; a coordinate that does not evaluate to a number
-        // collapses the whole polygon to NULL.
         "POLYGON" => {
             let coords = args
                 .iter()
@@ -288,10 +284,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
                 .collect::<Option<Vec<_>>>()?;
             Some(Value::Array(coords))
         }
-        // `GEO_WITHIN(col, POLYGON(...))` — the composable form of the
-        // `SEARCH SPATIAL WITHIN POLYGON` verb, sharing its exact even-odd
-        // inside-test. A row whose column holds no recognizable geo value
-        // is outside every polygon, exactly as the verb skips it.
         "GEO_WITHIN" => {
             let vertices = polygon_vertices(args.get(1)?)?;
             let Some((lat, lon)) = geo_point(args.first()?) else {
@@ -323,16 +315,8 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Value::Money(money) => Some(Value::Integer(i64::from(money.scale))),
             _ => Some(Value::Null),
         },
-        // ─────────────────────────────────────────────────────────────
-        // JSON functions (Phase 1.4 PG parity).
-        //
-        // Accepts Value::Json, Value::Text (parsed as JSON), or returns
-        // Value::Null when the input is not valid JSON.
-        // ─────────────────────────────────────────────────────────────
-        "JSON_EXTRACT" => json_extract_impl(args.first()?, args.get(1)?, /*as_text=*/ false),
-        "JSON_EXTRACT_TEXT" => {
-            json_extract_impl(args.first()?, args.get(1)?, /*as_text=*/ true)
-        }
+        "JSON_EXTRACT" => json_extract_impl(args.first()?, args.get(1)?, false),
+        "JSON_EXTRACT_TEXT" => json_extract_impl(args.first()?, args.get(1)?, true),
         "JSON_PARSE" => json_parse_impl(args.first()?),
         "JSON_SET" => json_set_impl(args.first()?, args.get(1)?, args.get(2)?),
         "JSON_ARRAY_LENGTH" => json_array_length_impl(args.first()?, args.get(1)),
@@ -345,7 +329,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Some(Value::Json(json.to_string_compact().into_bytes()))
         }
         "JSON_OBJECT" => {
-            // Args come as interleaved (key, value, key, value, ...).
             if !args.len().is_multiple_of(2) {
                 return Some(Value::Null);
             }
@@ -364,8 +347,6 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
     }
 }
 
-/// `None` also for an invalid call. A caller that can report an error asks
-/// `reddb_types::rounding` first.
 pub(super) fn round_value(name: &str, args: &[Value]) -> Option<Value> {
     if let Some(result) = reddb_types::rounding::evaluate(name, args) {
         return result.ok();
@@ -453,6 +434,86 @@ pub fn value_as_f64(value: &Value) -> Option<f64> {
         Value::UnsignedInteger(value) => Some(*value as f64),
         Value::BigInt(value) => Some(*value as f64),
         _ => None,
+    }
+}
+
+fn histogram_numeric_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(value) => Some(*value),
+        Value::Integer(value) | Value::BigInt(value) => Some(*value as f64),
+        Value::UnsignedInteger(value) => Some(*value as f64),
+        Value::Decimal(value) => Some(reddb_types::types::decimal_to_f64(*value)),
+        _ => None,
+    }
+}
+
+pub fn evaluate_histogram_function(name: &str, args: &[Value]) -> Result<Value, String> {
+    use super::histogram::ExplicitBucketHistogram;
+    match (name, args) {
+        ("HISTOGRAM_QUANTILE", [state, q_val]) => {
+            let q = match q_val {
+                Value::Null => None,
+                other => {
+                    let q = histogram_numeric_f64(other).ok_or_else(|| {
+                        "HISTOGRAM_QUANTILE requires a finite numeric quantile in 0.0..=1.0"
+                            .to_string()
+                    })?;
+                    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+                        return Err(format!(
+                            "HISTOGRAM_QUANTILE: histogram quantile {q} must be finite \
+                             and within 0.0..=1.0"
+                        ));
+                    }
+                    Some(q)
+                }
+            };
+            let hist = match state {
+                Value::Null => return Ok(Value::Null),
+                Value::Blob(bytes) => ExplicitBucketHistogram::decode_binary(bytes)
+                    .map_err(|err| format!("HISTOGRAM_QUANTILE: {err}"))?,
+                _ => {
+                    return Err(
+                        "HISTOGRAM_QUANTILE requires a BLOB RHB1 histogram state".to_string()
+                    )
+                }
+            };
+            let Some(q) = q else {
+                return Ok(Value::Null);
+            };
+            hist.quantile(q)
+                .map(|opt| opt.map_or(Value::Null, Value::Float))
+                .map_err(|err| format!("HISTOGRAM_QUANTILE: {err}"))
+        }
+        ("HISTOGRAM_QUANTILE", _) => {
+            Err("HISTOGRAM_QUANTILE requires 2 arguments (histogram_blob, quantile)".to_string())
+        }
+        ("HISTOGRAM_MEAN", [Value::Null]) => Ok(Value::Null),
+        ("HISTOGRAM_MEAN", [Value::Blob(bytes)]) => {
+            let hist = ExplicitBucketHistogram::decode_binary(bytes)
+                .map_err(|err| format!("HISTOGRAM_MEAN: {err}"))?;
+            Ok(hist.mean().map_or(Value::Null, Value::Float))
+        }
+        ("HISTOGRAM_MEAN", [_]) => {
+            Err("HISTOGRAM_MEAN requires a BLOB RHB1 histogram state".to_string())
+        }
+        ("HISTOGRAM_MEAN", _) => {
+            Err("HISTOGRAM_MEAN requires 1 argument (histogram_blob)".to_string())
+        }
+        ("HISTOGRAM_COUNT", [Value::Null]) => Ok(Value::Null),
+        ("HISTOGRAM_COUNT", [Value::Blob(bytes)]) => {
+            let hist = ExplicitBucketHistogram::decode_binary(bytes)
+                .map_err(|err| format!("HISTOGRAM_COUNT: {err}"))?;
+            let count = i64::try_from(hist.total_count())
+                .map_err(|_| "HISTOGRAM_COUNT: observation count exceeds i64::MAX".to_string())?;
+            Ok(Value::Integer(count))
+        }
+        ("HISTOGRAM_COUNT", [_]) => {
+            Err("HISTOGRAM_COUNT requires a BLOB RHB1 histogram state".to_string())
+        }
+        ("HISTOGRAM_COUNT", _) => {
+            Err("HISTOGRAM_COUNT requires 1 argument (histogram_blob)".to_string())
+        }
+        _ => Err(format!("invalid arguments to {name}")),
     }
 }
 

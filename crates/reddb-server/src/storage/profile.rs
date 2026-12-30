@@ -1,9 +1,3 @@
-//! Storage/deploy profile selection contract.
-//!
-//! This module is intentionally pure: it declares the operator-facing
-//! profile/package/preset vocabulary and validates combinations before later
-//! storage layout work chooses concrete directories.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

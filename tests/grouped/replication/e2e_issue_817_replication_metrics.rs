@@ -1,5 +1,5 @@
-//! Issue #817 — primary /metrics exports per-replica replication progress.
-
+use crate::runtime_ext::bind_port;
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -17,12 +17,6 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Endpoint;
 
 use support::prometheus::get;
-
-fn bind_port() -> (std::net::TcpListener, u16) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
-    (listener, port)
-}
 
 async fn wait_for_port(port: u16) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -147,7 +141,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
         .expect("replica_a registers");
-    // The log already holds the access rules of this server.
     let first = client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await
@@ -156,15 +149,11 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
     let first: serde_json::Value = serde_json::from_str(&first.payload).expect("pull JSON");
     let received = first["current_lsn"].as_u64().expect("current_lsn");
 
-    runtime
-        .execute_query("CREATE TABLE issue_817_replication_metrics (id INTEGER, name TEXT)")
-        .expect("create table");
+    runtime.exec("CREATE TABLE issue_817_replication_metrics (id INTEGER, name TEXT)");
     for id in 1..=3 {
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO issue_817_replication_metrics (id, name) VALUES ({id}, 'r{id}')"
-            ))
-            .expect("insert row");
+        runtime.exec(&format!(
+            "INSERT INTO issue_817_replication_metrics (id, name) VALUES ({id}, 'r{id}')"
+        ));
     }
 
     let pull = client

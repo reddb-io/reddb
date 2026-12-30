@@ -1,6 +1,4 @@
-//! Apply native state for every collection model. Dedicated model tests cover
-//! divergent branches, model-specific behavior and recovery.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[path = "../../support/prometheus.rs"]
 #[allow(dead_code)]
 mod prometheus;
@@ -41,7 +39,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
         RedDBRuntime::in_memory().expect("runtime")
     };
     set_current_connection_id(8201);
-    runtime.execute_query(create).expect("create model");
+    runtime.exec(create);
     assert_eq!(
         runtime
             .db()
@@ -57,9 +55,8 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 connection_id: 8201,
                 message: message.into(),
                 author: author(),
-                committer: None,
-                amend: false,
                 allow_empty: true,
+                ..Default::default()
             })
             .expect("commit")
     };
@@ -82,7 +79,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
     };
     checkout("agent");
     if let Some(mutation) = mutation {
-        runtime.execute_query(mutation).expect("model mutation");
+        runtime.exec(mutation);
     }
     if model == CollectionModel::METRICS {
         runtime
@@ -107,9 +104,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 force: false,
             })
             .expect("restore HTTP branch");
-        let samples = runtime
-            .execute_query("SELECT value FROM items WHERE metric = 'requests_total'")
-            .expect("stored metric sample");
+        let samples = runtime.exec("SELECT value FROM items WHERE metric = 'requests_total'");
         assert_eq!(samples.result.records.len(), 1);
     }
     let source = commit("source");
@@ -171,14 +166,12 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
         .expect("revert applies inverse delta");
     assert_eq!(read_state(), 0);
     assert!(runtime
-        .execute_query("DROP COLLECTION items")
-        .expect_err("history must survive DDL")
+        .exec_err("DROP COLLECTION items")
         .to_string()
         .contains("versioned"));
     if model != CollectionModel::Queue {
         assert!(runtime
-            .execute_query("TRUNCATE COLLECTION items")
-            .expect_err("history must survive truncate")
+            .exec_err("TRUNCATE COLLECTION items")
             .to_string()
             .contains("versioned"));
     }

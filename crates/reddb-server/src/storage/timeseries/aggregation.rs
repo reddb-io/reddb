@@ -1,8 +1,5 @@
-//! Time-bucket aggregation functions for time-series queries
-
 use super::chunk::TimeSeriesPoint;
 
-/// Aggregation type for downsampling and GROUP BY time_bucket
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AggregationType {
     Avg,
@@ -15,7 +12,6 @@ pub enum AggregationType {
 }
 
 impl AggregationType {
-    /// Parse from string
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "avg" | "average" | "mean" => Some(Self::Avg),
@@ -30,9 +26,6 @@ impl AggregationType {
     }
 }
 
-/// Bucket points by time intervals and aggregate
-///
-/// Returns (bucket_timestamp, aggregated_value) pairs
 pub fn time_bucket(
     points: &[TimeSeriesPoint],
     bucket_ns: u64,
@@ -41,8 +34,6 @@ pub fn time_bucket(
     if points.is_empty() || bucket_ns == 0 {
         return Vec::new();
     }
-
-    // Group by bucket
     let mut buckets: Vec<(u64, Vec<f64>)> = Vec::new();
     let mut current_bucket_start = (points[0].timestamp_ns / bucket_ns) * bucket_ns;
     let mut current_values = Vec::new();
@@ -60,15 +51,12 @@ pub fn time_bucket(
     if !current_values.is_empty() {
         buckets.push((current_bucket_start, current_values));
     }
-
-    // Aggregate each bucket
     buckets
         .into_iter()
         .map(|(ts, values)| (ts, aggregate(&values, agg)))
         .collect()
 }
 
-/// Apply an aggregation function to a slice of values
 pub fn aggregate(values: &[f64], agg: AggregationType) -> f64 {
     match agg {
         AggregationType::Avg => {
@@ -87,7 +75,6 @@ pub fn aggregate(values: &[f64], agg: AggregationType) -> f64 {
     }
 }
 
-/// Streaming window aggregator for incremental computation
 pub struct WindowAggregator {
     agg_type: AggregationType,
     sum: f64,
@@ -174,17 +161,17 @@ mod tests {
         ]);
         let result = time_bucket(&points, 1000, AggregationType::Avg);
         assert_eq!(result.len(), 3);
-        assert_eq!(result[0], (0, 15.0)); // avg(10, 20)
-        assert_eq!(result[1], (1000, 35.0)); // avg(30, 40)
-        assert_eq!(result[2], (2000, 50.0)); // avg(50)
+        assert_eq!(result[0], (0, 15.0));
+        assert_eq!(result[1], (1000, 35.0));
+        assert_eq!(result[2], (2000, 50.0));
     }
 
     #[test]
     fn test_time_bucket_sum() {
         let points = make_points(&[(0, 1.0), (500, 2.0), (1000, 3.0)]);
         let result = time_bucket(&points, 1000, AggregationType::Sum);
-        assert_eq!(result[0], (0, 3.0)); // sum(1, 2)
-        assert_eq!(result[1], (1000, 3.0)); // sum(3)
+        assert_eq!(result[0], (0, 3.0));
+        assert_eq!(result[1], (1000, 3.0));
     }
 
     #[test]

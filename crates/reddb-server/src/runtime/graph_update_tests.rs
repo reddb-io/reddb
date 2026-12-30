@@ -1,5 +1,3 @@
-//! `UPDATE`s of nodes and edges beside each other (B-1062). A graph without old
-//! versions writes a node over as a whole.
 use super::mvcc::set_current_connection_id;
 use super::RedDBRuntime;
 use reddb_types::Value;
@@ -29,7 +27,6 @@ fn field(runtime: &RedDBRuntime, label: &str, name: &str) -> i64 {
     }
 }
 
-/// Two nodes and an edge, each with the fields `a`, `b` and `base`.
 fn graph(directory: &tempfile::TempDir, keeps_versions: bool) -> Arc<RedDBRuntime> {
     let options =
         crate::RedDBOptions::persistent(directory.path().join("graph.rdb")).with_auto_checkpoint(0);
@@ -85,7 +82,6 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
                 let (mut lost, mut refused, mut reason) = (0, 0, String::new());
                 for round in 1..=ROUNDS {
                     start.wait();
-                    // Both have ended when both answers are here.
                     let both = [(); 2].map(|()| answers.recv().expect("answer"));
                     for (name, changed) in both {
                         match changed {
@@ -116,7 +112,6 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
     assert!(wrong.is_empty(), "lost changes: {wrong:#?}");
 }
 
-/// One client after the other: each statement works on what the last one left.
 #[test]
 fn a_node_or_edge_counts_on_from_its_last_value() {
     let mut wrong = Vec::new();
@@ -138,8 +133,6 @@ fn a_node_or_edge_counts_on_from_its_last_value() {
     assert!(wrong.is_empty(), "wrong counts: {wrong:#?}");
 }
 
-/// Clients that change many nodes, found in different orders, beside clients
-/// that change one: nobody waits for ever, and every last change is there.
 #[test]
 fn updates_of_many_nodes_do_not_wait_for_each_other_for_ever() {
     let directory = tempfile::tempdir().expect("directory");
@@ -193,7 +186,6 @@ fn updates_of_many_nodes_do_not_wait_for_each_other_for_ever() {
     }
 }
 
-/// Prints one number, to compare two builds. It proves nothing by itself.
 #[test]
 #[ignore = "a measurement, started by hand"]
 fn speed_of_updates_of_one_node_by_one_client() {

@@ -1,11 +1,7 @@
-//! Ask the server a question. A listening socket can accept connections
-//! even when the server is no longer processing requests.
-
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-// Docker gives its check three seconds, including process startup.
 const LIMIT: Duration = Duration::from_secs(2);
 const LIVE: &str = "/health/live";
 
@@ -14,12 +10,9 @@ pub enum HealthCheck {
     Http,
     HttpReady,
     Grpc,
-    /// No protocol specified. RedWire and PostgreSQL can reject an HTTP request
-    /// by closing the connection without sending any bytes back.
     AnyPort,
 }
 
-/// Bound name lookup, connection, handshake and response by one deadline.
 pub fn check_health(target: &str, check: HealthCheck) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -27,7 +20,6 @@ pub fn check_health(target: &str, check: HealthCheck) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let answer =
         runtime.block_on(async { tokio::time::timeout(LIMIT, probe(target, check)).await });
-    // Name resolution may still be using a worker.
     runtime.shutdown_background();
     answer.unwrap_or_else(|_| Err(format!("no answer within {} s", LIMIT.as_secs())))
 }
@@ -36,9 +28,6 @@ async fn probe(target: &str, check: HealthCheck) -> Result<(), String> {
     if check != HealthCheck::Grpc {
         return probe_port(target, check).await;
     }
-    // During recovery only the temporary listener answers liveness. It may
-    // hand the port to gRPC between these requests. Keep the original RPC
-    // alive until either check succeeds or the shared deadline expires.
     let rpc = ask_grpc(target, false);
     tokio::pin!(rpc);
     match tokio::time::timeout(LIMIT / 4, &mut rpc).await {
@@ -82,13 +71,12 @@ async fn probe_port(target: &str, check: HealthCheck) -> Result<(), String> {
         };
     }
     if first == [0x15] && check != HealthCheck::AnyPort {
-        // A TLS alert is not a health response. Retry the actual request over TLS.
         if check == HealthCheck::Grpc {
             return ask_grpc(target, true).await;
         }
         return ask_https(target, question).await;
     }
-    if check == HealthCheck::AnyPort && first != [b'H'] {
+    if check == HealthCheck::AnyPort && first != *b"H" {
         return Ok(());
     }
     let mut response = first.as_slice().chain(stream);
@@ -188,8 +176,6 @@ async fn ask_grpc(target: &str, tls: bool) -> Result<(), String> {
         endpoint = endpoint.tls_config(config).map_err(|e| e.to_string())?;
     }
     let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
-    // Older servers ignore the metadata and return their full report.
-    // Completion proves liveness even when that report says degraded.
     RedDbClient::new(channel)
         .health(grpc_liveness_request())
         .await
@@ -211,7 +197,6 @@ mod tests {
         HealthCheck::AnyPort,
     ];
 
-    /// A port that reacts to every connection with `reply` and closes it.
     fn port_that_says(reply: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
@@ -278,20 +263,18 @@ mod tests {
 
     #[test]
     fn grpc_can_take_over_while_the_liveness_check_is_in_flight() {
-        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().unwrap().to_string();
         listener.set_nonblocking(true).unwrap();
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let runtime = RedDBRuntime::in_memory().unwrap();
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
         let tasks = tokio::runtime::Runtime::new().unwrap();
         tasks.spawn(async move {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let (rpc, _) = listener.accept().await.unwrap();
-            // The temporary listener has stopped. Reject the second connection
-            // before letting gRPC answer the first one.
             drop(listener.accept().await.unwrap());
             grpc.serve_on_with(listener.into_std().unwrap(), vec![rpc.into_std().unwrap()])
                 .await
@@ -303,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_server_is_healthy_while_it_starts_and_when_it_runs() {
-        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions, RedDBRuntime};
+        use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBRuntime};
 
         let listeners: Vec<TcpListener> = (0..2)
             .map(|_| TcpListener::bind("127.0.0.1:0").expect("bind"))
@@ -328,16 +311,13 @@ mod tests {
         };
         healthy("starting");
         assert!(check_health(&addresses[0], HealthCheck::HttpReady).is_err());
-
-        // A client that connected in the meantime is served afterwards.
         let mut early = TcpStream::connect(&addresses[0]).expect("connect");
         early
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .expect("write");
-        // Wait for the listener to accept the earlier connection.
         assert_eq!(check_health(&addresses[0], HealthCheck::Http), Ok(()));
 
-        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
         let http = crate::server::RedDBServer::new(runtime.clone());
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(Default::default()));
         let grpc = RedDBGrpcServer::with_options(runtime, GrpcServerOptions::default(), auth);
@@ -346,7 +326,6 @@ mod tests {
         let mut listeners = listeners.into_iter();
         let (http_listener, grpc_listener) = (listeners.next().unwrap(), listeners.next().unwrap());
         let (http_kept, grpc_kept) = (kept.next().unwrap(), kept.next().unwrap());
-        // The timed-out readiness request may still be queued as well.
         let early_address = early.local_addr().expect("early client address");
         assert!(http_kept
             .iter()

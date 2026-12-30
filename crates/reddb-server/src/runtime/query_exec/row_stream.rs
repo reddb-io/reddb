@@ -1,92 +1,22 @@
-//! Bounded-memory streaming output channel for the query executor (#806).
-//!
-//! Second slice of #750. The executor historically materialised the
-//! entire result set into a `Vec<UnifiedRecord>` before the caller saw
-//! a single row. This module introduces a chunked streaming channel —
-//! [`RowStream`] — that pulls rows one at a time from a fallible source
-//! iterator and groups them into [`RowChunk`]s no larger than a
-//! high-water mark, so the resident working set is **one chunk, not the
-//! whole result**.
-//!
-//! Two construction modes share the same downstream surface:
-//!
-//! * [`RowStream::from_lazy`] wraps a pull iterator that produces rows
-//!   on demand (e.g. an unfiltered table scan that converts cheap entity
-//!   handles to records lazily). Peak resident records is `O(chunk)` —
-//!   see [`RowStream::peak_buffered`] and the bounded-memory unit test.
-//! * [`RowStream::from_unified`] wraps an already-materialised
-//!   [`UnifiedResult`]. Ordering-/grouping-dependent shapes (ORDER BY,
-//!   GROUP BY / aggregate, join) are inherently `O(N)` to compute, so
-//!   they materialise as before and are then re-chunked for output —
-//!   preserving their ordering and snapshot guarantees while still
-//!   exposing the streaming surface. [`RowStream::collect_unified`]
-//!   round-trips such a stream back to a byte-identical `UnifiedResult`,
-//!   which is how the existing `/query` route consumes the new path
-//!   (collecting chunks internally) without any observable change.
-//!
-//! A stream always closes with a [`StreamTerminal`] frame: a clean end
-//! carries the row count; a source error surfaces as a documented
-//! [`StreamTerminal::Error`] frame rather than truncating the stream
-//! silently. This mirrors the #805 `/query/stream` transport's terminal
-//! `{"end": …}` / `{"error": …}` frames at the executor level.
-
 use super::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Default chunk high-water mark (rows). Bounds the resident record set
-/// of a [`RowStream`] regardless of how many rows the source yields.
 pub(crate) const DEFAULT_HIGH_WATER_MARK: usize = 1024;
 
-/// Per-owner buffer arena for query-result row chunks (#885).
-///
-/// A [`RowStream`] historically allocated a fresh `Vec<UnifiedRecord>`
-/// for every chunk it assembled in [`RowStream::next_chunk`]. For a
-/// result that spans many chunks that is one heap allocation per
-/// chunk-fetch on the row-streaming path. This arena keeps a small
-/// free-list of emptied buffers so the chunk Vec is reused across the
-/// chunk-fetches of a single statement instead of reallocated.
-///
-/// Ownership model (the safety argument from the issue): the arena is
-/// owned by the `StatementFrame` that already owns the query lifecycle
-/// and lent to the stream it spawns via an `Rc`. It is **not** a
-/// `thread_local!` scratch — under tokio's multi-threaded work-stealing
-/// runtime a task may resume on a different worker after `.await`, which
-/// would make thread-local scratch unsound; tying the buffer lifetime to
-/// the frame sidesteps that entirely. The arena is single-owner and
-/// never shared across threads.
-///
-/// Reuse is leak-free by construction: a buffer is cleared the moment it
-/// is recycled (and again when leased), so no record from a prior chunk
-/// can bleed into a reused buffer — only the backing allocation is
-/// retained. Caps bound how much memory the free-list can pin so a single
-/// oversized chunk does not hoard capacity for the rest of the frame.
 #[derive(Debug, Default)]
 pub(crate) struct RowBufferArena {
-    /// Emptied buffers available for reuse. Each is `len == 0`; only the
-    /// backing capacity is retained.
     free: Vec<Vec<UnifiedRecord>>,
 }
 
 impl RowBufferArena {
-    /// Maximum number of buffers the free-list retains. Only one chunk
-    /// buffer is ever in flight per stream (lease → consume → recycle),
-    /// so a small cap is plenty; the extra slots absorb the rare case of
-    /// nested streams sharing one frame arena.
     const MAX_BUFFERS: usize = 4;
-    /// Drop (rather than retain) any recycled buffer whose capacity grew
-    /// past this many records, so a one-off huge chunk cannot pin a large
-    /// allocation for the remainder of the frame.
     const MAX_BUFFER_CAPACITY: usize = DEFAULT_HIGH_WATER_MARK * 4;
 
     pub(crate) fn new() -> Self {
         Self { free: Vec::new() }
     }
 
-    /// Hand out a cleared buffer for the next chunk. Reuses a recycled
-    /// allocation when one is available, otherwise allocates fresh. The
-    /// returned buffer is always empty, so a reused buffer never carries
-    /// rows from a prior chunk.
     pub(crate) fn lease(&mut self) -> Vec<UnifiedRecord> {
         match self.free.pop() {
             Some(mut buf) => {
@@ -97,9 +27,6 @@ impl RowBufferArena {
         }
     }
 
-    /// Return a drained buffer to the free-list for reuse. Clears it first
-    /// so no record can bleed across reuses, and refuses to retain it when
-    /// the free-list is full or the buffer's capacity is oversized.
     pub(crate) fn recycle(&mut self, mut buf: Vec<UnifiedRecord>) {
         if self.free.len() >= Self::MAX_BUFFERS || buf.capacity() > Self::MAX_BUFFER_CAPACITY {
             return;
@@ -108,42 +35,27 @@ impl RowBufferArena {
         self.free.push(buf);
     }
 
-    /// Reclaim the arena to a clean state at frame end — drops every
-    /// retained buffer so nothing is pinned past the frame that owns it.
     pub(crate) fn reset(&mut self) {
         self.free.clear();
     }
 
-    /// Number of buffers currently held for reuse. Observability surface
-    /// for the reuse / no-bleed unit tests.
     #[cfg(test)]
     pub(crate) fn pooled(&self) -> usize {
         self.free.len()
     }
 }
 
-/// One bounded batch of rows emitted by a [`RowStream`]. Its length never
-/// exceeds the stream's high-water mark.
 #[derive(Debug, Default)]
 pub(crate) struct RowChunk {
     pub(crate) records: Vec<UnifiedRecord>,
 }
 
-/// Terminal frame closing a [`RowStream`].
-///
-/// `End` is emitted once the source drains cleanly. `Error` is emitted
-/// when the source yields an `Err` mid-stream: the rows already produced
-/// are delivered, then the stream closes with the documented error frame
-/// — it is never silently truncated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StreamTerminal {
     End { row_count: u64 },
     Error { code: String, message: String },
 }
 
-/// Map a [`RedDBError`] to the same stable machine token the #805
-/// `/query/stream` transport uses for its terminal error frame, so the
-/// executor-level terminal and the wire-level terminal agree.
 fn terminal_error_code(err: &RedDBError) -> &'static str {
     match err {
         RedDBError::NotFound(_) => "not_found",
@@ -153,45 +65,20 @@ fn terminal_error_code(err: &RedDBError) -> &'static str {
     }
 }
 
-/// Bounded-memory chunked row stream.
-///
-/// Pulls rows from `source` and groups them into [`RowChunk`]s of at most
-/// `high_water_mark` rows. The only records resident at once are the
-/// chunk currently being assembled, so peak memory is `O(high_water_mark)`
-/// rather than `O(N)`.
 pub(crate) struct RowStream {
-    /// Projected column names, fixed for the lifetime of the stream.
     columns: Vec<String>,
-    /// Carried-through query statistics (from the materialised source, if any).
     stats: crate::storage::query::unified::QueryStats,
-    /// Fast-path pre-serialized JSON carried through from a materialised
-    /// source so `collect_unified` round-trips it verbatim.
     pre_serialized_json: Option<String>,
-    /// Maximum rows per emitted chunk.
     high_water_mark: usize,
-    /// Fallible row source. `next()` returning `Some(Err(_))` closes the
-    /// stream with a terminal error frame.
     source: Box<dyn Iterator<Item = RedDBResult<UnifiedRecord>>>,
-    /// Total rows emitted so far.
     row_count: u64,
-    /// Largest number of records ever resident in a single in-flight chunk.
-    /// Observability surface for the bounded-memory tests; the value is
-    /// written on the hot path but only read under `cfg(test)`.
     #[cfg_attr(not(test), allow(dead_code))]
     peak_buffered: usize,
-    /// Set once the source drains or errors.
     terminal: Option<StreamTerminal>,
-    /// Optional per-owner buffer arena (#885). When present, chunk
-    /// buffers are leased from / recycled to this arena instead of
-    /// allocated fresh per chunk. `None` preserves the original
-    /// allocate-per-chunk behaviour exactly (used by every consumer that
-    /// is not driven by a `StatementFrame`-owned arena).
     arena: Option<Rc<RefCell<RowBufferArena>>>,
 }
 
 impl RowStream {
-    /// Wrap a lazy, fallible row source. Column names and stats are
-    /// supplied by the caller (the source produces only rows).
     pub(crate) fn from_lazy(
         columns: Vec<String>,
         stats: crate::storage::query::unified::QueryStats,
@@ -211,12 +98,6 @@ impl RowStream {
         }
     }
 
-    /// Wrap an already-materialised [`UnifiedResult`]. The records are
-    /// re-chunked for output; `collect_unified` reverses this exactly.
-    ///
-    /// Used for ordering-/grouping-dependent shapes (ORDER BY, aggregate,
-    /// join) whose computation is inherently `O(N)` — they keep their
-    /// existing semantics and simply gain the streaming surface.
     pub(crate) fn from_unified(result: UnifiedResult, high_water_mark: usize) -> Self {
         let UnifiedResult {
             columns,
@@ -237,38 +118,25 @@ impl RowStream {
         }
     }
 
-    /// Bind a per-owner buffer arena (#885) to this stream. Chunk buffers
-    /// will be leased from / recycled to it instead of allocated fresh per
-    /// chunk. Builder-style so existing constructors keep their original
-    /// signatures and the arena stays opt-in.
     pub(crate) fn with_arena(mut self, arena: Rc<RefCell<RowBufferArena>>) -> Self {
         self.arena = Some(arena);
         self
     }
 
-    /// Largest record count ever resident in one in-flight chunk. Bounded
-    /// by the high-water mark by construction — the bounded-memory proof.
     #[cfg(test)]
     pub(crate) fn peak_buffered(&self) -> usize {
         self.peak_buffered
     }
 
-    /// Terminal frame, available only after the stream is fully drained.
     #[cfg(test)]
     pub(crate) fn terminal(&self) -> Option<&StreamTerminal> {
         self.terminal.as_ref()
     }
 
-    /// Pull the next bounded chunk. Returns `None` once the stream has
-    /// closed (drained or errored); inspect [`RowStream::terminal`] for
-    /// the reason. A returned chunk is always non-empty.
     pub(crate) fn next_chunk(&mut self) -> Option<RowChunk> {
         if self.terminal.is_some() {
             return None;
         }
-        // Lease a chunk buffer from the per-owner arena when one is wired
-        // (#885); otherwise allocate fresh, preserving the original
-        // per-chunk allocation behaviour byte-for-byte.
         let mut records: Vec<UnifiedRecord> = match &self.arena {
             Some(arena) => arena.borrow_mut().lease(),
             None => Vec::new(),
@@ -277,9 +145,6 @@ impl RowStream {
             match self.source.next() {
                 Some(Ok(record)) => records.push(record),
                 Some(Err(err)) => {
-                    // Deliver rows gathered before the failure, then close
-                    // with the documented error frame — never truncate
-                    // silently.
                     self.terminal = Some(StreamTerminal::Error {
                         code: terminal_error_code(&err).to_string(),
                         message: err.to_string(),
@@ -297,11 +162,6 @@ impl RowStream {
         self.peak_buffered = self.peak_buffered.max(records.len());
         self.row_count += records.len() as u64;
         if records.is_empty() {
-            // Either we errored with nothing buffered, or the source was
-            // empty; ensure a terminal is set and stop. Recycle the
-            // (empty) leased buffer rather than dropping it, so a stream
-            // whose row count is an exact multiple of the high-water mark
-            // does not silently discard the chunk allocation (#885).
             if let Some(arena) = &self.arena {
                 arena.borrow_mut().recycle(records);
             }
@@ -315,19 +175,9 @@ impl RowStream {
         Some(RowChunk { records })
     }
 
-    /// Drain the stream into a [`UnifiedResult`], collecting chunks
-    /// internally. Columns / stats / pre-serialized JSON are carried
-    /// through verbatim, so a `from_unified(r).collect_unified()`
-    /// round-trip reproduces `r` exactly. A source error surfaces as the
-    /// corresponding `Err`, never as a short read.
     pub(crate) fn collect_unified(mut self) -> RedDBResult<UnifiedResult> {
         let mut records: Vec<UnifiedRecord> = Vec::new();
         while let Some(chunk) = self.next_chunk() {
-            // `append` moves the chunk's rows into the accumulator in
-            // order (identical to the old `extend`) and leaves the chunk
-            // buffer empty-but-allocated, so it can be recycled to the
-            // arena for the next chunk-fetch (#885). Without an arena the
-            // buffer simply drops here, exactly as before.
             let mut buf = chunk.records;
             records.append(&mut buf);
             if let Some(arena) = &self.arena {
@@ -345,14 +195,9 @@ impl RowStream {
         })
     }
 
-    /// Drain the stream into a flat `Vec<UnifiedRecord>`, collecting chunks
-    /// internally. A source error surfaces as the corresponding `Err`
-    /// rather than a short read.
     pub(crate) fn collect_records(mut self) -> RedDBResult<Vec<UnifiedRecord>> {
         let mut records: Vec<UnifiedRecord> = Vec::new();
         while let Some(chunk) = self.next_chunk() {
-            // See `collect_unified`: append-then-recycle reuses the chunk
-            // buffer via the arena (#885) while preserving row order.
             let mut buf = chunk.records;
             records.append(&mut buf);
             if let Some(arena) = &self.arena {
@@ -379,9 +224,6 @@ mod tests {
 
     #[test]
     fn bounded_memory_peak_never_exceeds_high_water_mark() {
-        // A large source (N = 10_000) drained through a small chunk cap
-        // must never hold more than `hwm` records at once: the bounded-
-        // memory guarantee (criterion: memory ∝ chunk size, not N).
         const N: u64 = 10_000;
         const HWM: usize = 128;
         let source = (0..N).map(|i| Ok(row(i)));
@@ -417,9 +259,6 @@ mod tests {
 
     #[test]
     fn mid_stream_error_surfaces_as_terminal_frame_after_delivering_rows() {
-        // Three good rows, then a failure. The good rows are delivered,
-        // and the stream closes with the documented error terminal — it
-        // is not silently truncated.
         let mut yielded = 0;
         let source = std::iter::from_fn(move || {
             yielded += 1;
@@ -493,10 +332,6 @@ mod tests {
         );
     }
 
-    /// A leased buffer is always empty even when reused — recycling a
-    /// buffer that held rows must not let those rows bleed into the next
-    /// lease (#885 acceptance: "no data bleeds across requests when a
-    /// buffer is reused").
     #[test]
     fn arena_lease_never_bleeds_prior_rows() {
         let mut arena = RowBufferArena::new();
@@ -515,9 +350,6 @@ mod tests {
         assert_eq!(arena.pooled(), 0, "leasing drains the free-list slot");
     }
 
-    /// `reset()` reclaims the arena to a clean state — every retained
-    /// buffer is dropped (#885 acceptance: "reset to a clean state at
-    /// frame end").
     #[test]
     fn arena_reset_drops_retained_buffers() {
         let mut arena = RowBufferArena::new();
@@ -530,11 +362,6 @@ mod tests {
         assert_eq!(arena.pooled(), 0, "reset clears the free-list");
     }
 
-    /// Driving a multi-chunk stream through an arena recycles the single
-    /// in-flight chunk buffer across chunk-fetches instead of allocating a
-    /// fresh one each time, and the collected result is byte-identical to
-    /// the arena-free baseline (#885 acceptance: byte-identical results,
-    /// buffer reuse).
     #[test]
     fn arena_backed_stream_reuses_buffer_and_matches_baseline() {
         const N: u64 = 5_000;
@@ -572,9 +399,6 @@ mod tests {
                 "each row is byte-identical to the baseline"
             );
         }
-        // After draining a many-chunk stream the arena holds exactly the
-        // one recycled chunk buffer — proof the buffer was reused rather
-        // than reallocated per chunk.
         assert_eq!(
             arena.borrow().pooled(),
             1,
@@ -582,9 +406,6 @@ mod tests {
         );
     }
 
-    /// `from_unified` round-trips byte-identically whether or not an arena
-    /// is bound — the arena is a pure allocation optimisation (#885
-    /// acceptance: byte-identical observable results).
     #[test]
     fn arena_backed_from_unified_round_trips_verbatim() {
         let original = UnifiedResult {
@@ -603,9 +424,6 @@ mod tests {
         assert_eq!(collected.pre_serialized_json, original.pre_serialized_json);
     }
 
-    /// Bounded-memory over a *real* table scan: a query producing N rows
-    /// streamed through the executor's lazy scan source keeps at most one
-    /// chunk resident — memory ∝ chunk size, not N (acceptance criterion).
     #[test]
     fn real_table_scan_streams_with_bounded_resident_set() {
         const N: usize = 500;
@@ -613,14 +431,12 @@ mod tests {
 
         let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("runtime boots");
-        rt.execute_query("CREATE TABLE t (id INT, name TEXT)")
-            .expect("create table");
+        rt.exec("CREATE TABLE t (id INT, name TEXT)");
         let values = (0..N)
             .map(|i| format!("({i}, 'row{i}')"))
             .collect::<Vec<_>>()
             .join(", ");
-        rt.execute_query(&format!("INSERT INTO t (id, name) VALUES {values}"))
-            .expect("insert rows");
+        rt.exec(&format!("INSERT INTO t (id, name) VALUES {values}"));
 
         let db = rt.db();
         let mut stream =

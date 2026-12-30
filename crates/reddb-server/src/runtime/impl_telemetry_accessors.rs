@@ -1,15 +1,5 @@
-//! Runtime telemetry / gates / limits / shutdown accessors.
-//!
-//! Extracted verbatim from `impl_core.rs` (impl_core slice 8/10, issue #1629).
-//! Houses the mutation-engine handle, the write-gate + resource-limit checks,
-//! the queue / claim / query-latency / occupancy / node-load /
-//! vector-introspection telemetry readers, the slow-query store, lease-lifecycle
-//! accessors, the batch / db size guards, graceful shutdown, quota bucket,
-//! encryption-at-rest status, replica-apply health, and the `record_metrics_*`
-//! family.
 use super::*;
 
-/// Bytes of the files in a folder and in the folders below it.
 fn folder_bytes(folder: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
@@ -25,8 +15,6 @@ fn folder_bytes(folder: &std::path::Path) -> u64 {
 }
 
 impl RedDBRuntime {
-    /// Bytes on disk per kind of file, for a database in a local file. Reads
-    /// the file sizes, so call it for an operator, not for a statement.
     pub(crate) fn disk_used_bytes(&self) -> Vec<(&'static str, u64)> {
         use reddb_file::layout;
 
@@ -35,8 +23,6 @@ impl RedDBRuntime {
             return Vec::new();
         };
         let file_bytes = |path: &std::path::Path| std::fs::metadata(path).map_or(0, |f| f.len());
-        // Listed from the folder: an export that the database no longer knows
-        // takes space too.
         let export = layout::physical_export_data_path(path, "x");
         let exports = export
             .file_name()
@@ -67,7 +53,6 @@ impl RedDBRuntime {
         ]
     }
 
-    /// The filesystem holding a local database, excluding caches of remote backends.
     pub(crate) fn local_volume_bytes(&self) -> Option<(u64, u64)> {
         #[cfg(not(target_family = "wasm"))]
         {
@@ -85,32 +70,12 @@ impl RedDBRuntime {
     pub(crate) fn query_budget_scope(&self) -> crate::RedDBResult<super::query_budget::Scope<'_>> {
         super::query_budget::Scope::enter(self.resource_limits(), &self.inner.query_budget_slots)
     }
-    /// Emit a CDC change event and replicate to WAL buffer.
-    /// Create a `MutationEngine` bound to this runtime.
-    ///
-    /// The engine is cheap to construct (no allocation) and should be
-    /// dropped after `apply` returns. Use this from application-layer
-    /// `create_row` / `create_rows_batch` instead of calling
-    /// `bulk_insert` + `index_entity_insert` + `cdc_emit` separately.
     pub(crate) fn mutation_engine(&self) -> crate::runtime::mutation::MutationEngine<'_> {
         crate::runtime::mutation::MutationEngine::new(self)
     }
 
-    /// Public-mutation gate snapshot (PLAN.md W1).
-    ///
-    /// Surfaces that accept untrusted client requests (SQL DML/DDL,
-    /// gRPC mutating RPCs, HTTP/native wire mutations, admin
-    /// maintenance, serverless lifecycle) call `check_write` before
-    /// dispatching to storage. Returns `RedDBError::ReadOnly` on any
-    /// instance running as a replica or with `options.read_only =
-    /// true`. The replica internal logical-WAL apply path reaches into
-    /// the store directly and never calls this method, so legitimate
-    /// replica catch-up still works.
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
         self.check_transaction_write()?;
-        // Refresh lag-based flow control before admission (single atomic load
-        // fast-path when disabled) so a stalled sync replica that stops ACKing
-        // still engages back-pressure without waiting for a /metrics scrape.
         self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
@@ -123,46 +88,32 @@ impl RedDBRuntime {
         self.validated_request_commit_policy(None).map(|_| ())
     }
 
-    /// Read-only handle to the gate, useful for transports that want
-    /// to surface the policy in health/status output without taking on
-    /// a dependency on the concrete enum.
     pub fn write_gate(&self) -> &crate::runtime::write_gate::WriteGate {
         &self.inner.write_gate
     }
 
-    /// Process lifecycle handle (PLAN.md Phase 1). Health probes,
-    /// admin/shutdown, and signal handlers consult this single
-    /// state machine.
     pub fn lifecycle(&self) -> &crate::runtime::lifecycle::Lifecycle {
         &self.inner.lifecycle
     }
 
-    /// Operator-imposed resource limits (PLAN.md Phase 4.1).
     pub fn resource_limits(&self) -> &crate::runtime::resource_limits::ResourceLimits {
         &self.inner.resource_limits
     }
 
-    /// Append-only audit log for admin mutations (PLAN.md Phase 6.5).
     pub fn audit_log(&self) -> &crate::runtime::audit_log::AuditLogger {
         &self.inner.audit_log
     }
 
-    /// Shared `Arc` to the audit logger — used by collaborators (the
-    /// lease lifecycle, future request-context plumbing) that need to
-    /// keep the logger alive past the runtime's stack frame.
     pub fn audit_log_arc(&self) -> Arc<crate::runtime::audit_log::AuditLogger> {
         Arc::clone(&self.inner.audit_log)
     }
 
-    /// Shared queue telemetry counters (delivered/acked/nacked).
     pub(crate) fn queue_telemetry(
         &self,
     ) -> &crate::runtime::queue_telemetry::QueueTelemetryCounters {
         &self.inner.queue_telemetry
     }
 
-    /// Snapshots of the queue telemetry counters in label-deterministic
-    /// order for `/metrics` rendering and the integration test.
     pub fn queue_telemetry_snapshot(
         &self,
     ) -> crate::runtime::queue_telemetry::QueueTelemetrySnapshot {
@@ -178,38 +129,26 @@ impl RedDBRuntime {
         }
     }
 
-    /// Snapshots of Concurrent claim counters in label-deterministic order.
     pub fn claim_telemetry_snapshot(&self) -> crate::runtime::ClaimTelemetrySnapshot {
         self.inner.claim_telemetry.snapshot()
     }
 
-    /// Per-`kind` query latency histograms for `/metrics` (only kinds with
-    /// a real sample are present — empty kinds are absent, not zero-filled).
     pub fn query_latency_snapshot(
         &self,
     ) -> Vec<crate::runtime::query_latency_telemetry::QueryLatencyHistogram> {
         self.inner.query_latency_telemetry.snapshot()
     }
 
-    /// Cross-kind query latency rollup for `/cluster/status` and the
-    /// red-ui percentile panels. `count == 0` until a real sample exists.
     pub fn query_latency_rollup(
         &self,
     ) -> crate::runtime::query_latency_telemetry::QueryLatencyHistogram {
         self.inner.query_latency_telemetry.rollup()
     }
 
-    /// Issue #1244 — take a fresh node CPU/RAM occupancy reading for
-    /// `/cluster/status`. CPU utilisation is measured over the interval
-    /// since the previous call (the first call only establishes a baseline
-    /// and reports `NotSampled`). See `occupancy_sampler` for overhead.
     pub fn sample_occupancy(&self) -> crate::runtime::occupancy_sampler::OccupancySample {
         self.inner.occupancy_sampler.sample()
     }
 
-    /// Issue #1245 — point-in-time node load snapshot (active queries +
-    /// connect/disconnect churn). Feeds `/metrics`, `/cluster/status`, and
-    /// the red-ui load panels.
     pub fn node_load_snapshot(&self) -> crate::runtime::node_load_telemetry::NodeLoadSnapshot {
         self.inner.node_load_telemetry.snapshot()
     }
@@ -220,20 +159,12 @@ impl RedDBRuntime {
         &self.inner.node_load_telemetry
     }
 
-    /// Issue #742 — consumer presence registry. Heartbeats land here
-    /// from `QUEUE READ` (and, in a follow-up slice, an explicit
-    /// `QUEUE HEARTBEAT` command); Red UI and `red.queue_consumers`
-    /// read snapshots through `queue_consumer_presence_snapshot`.
     pub(crate) fn queue_presence(
         &self,
     ) -> &std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry> {
         &self.inner.queue_presence
     }
 
-    /// Issue #742 — point-in-time presence snapshot, classifying each
-    /// `(queue, group, consumer)` as active/stale/expired against the
-    /// supplied TTL. Wall-clock is read once here so the lifecycle
-    /// flags inside the snapshot are internally consistent.
     pub fn queue_consumer_presence_snapshot(
         &self,
         ttl_ms: u64,
@@ -245,9 +176,6 @@ impl RedDBRuntime {
         self.inner.queue_presence.snapshot(now_ns, ttl_ms)
     }
 
-    /// Issue #742 — active-consumer count per `(queue, group)` for the
-    /// queue-metadata surface. Stale/expired entries are excluded by
-    /// definition; they are still visible in the per-row snapshot.
     pub fn queue_active_consumer_counts(
         &self,
         ttl_ms: u64,
@@ -261,30 +189,12 @@ impl RedDBRuntime {
             .count_active_by_group(now_ns, ttl_ms)
     }
 
-    /// Issue #743 — vector + TurboQuant introspection registry. Engine
-    /// publish points (collection create, artifact build start /
-    /// finish, fallback toggle, drop) update this; Red UI and
-    /// `red.*` vector virtual tables read snapshots through
-    /// `vector_introspection_snapshot` / `vector_introspection_get`.
-    pub(crate) fn vector_introspection_registry(
-        &self,
-    ) -> &std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry> {
-        &self.inner.vector_introspection
-    }
-
-    /// Issue #743 — full snapshot of every tracked vector collection's
-    /// `(VectorMetadata, ArtifactMetadata)`. Deterministically ordered
-    /// by collection name so Red UI tables and tests both see a
-    /// stable shape.
     pub fn vector_introspection_snapshot(
         &self,
     ) -> Vec<crate::storage::vector::introspection::VectorIntrospection> {
         self.inner.vector_introspection.snapshot()
     }
 
-    /// Issue #743 — single-collection lookup, for the per-collection
-    /// metadata endpoint Red UI hits when an operator opens one
-    /// vector's toolbar.
     pub fn vector_introspection_get(
         &self,
         collection: &str,
@@ -292,19 +202,10 @@ impl RedDBRuntime {
         self.inner.vector_introspection.get(collection)
     }
 
-    /// Issue #1238 — ADR 0060 read-model accessor for slow-query telemetry.
-    ///
-    /// Returns a reference to the bounded ring store so HTTP handlers and
-    /// the red-ui read model can call `store.read(filter)` without
-    /// touching `red-slow.log` directly.
     pub fn slow_query_store(&self) -> &Arc<crate::telemetry::slow_query_store::SlowQueryStore> {
         &self.inner.slow_query_store
     }
 
-    /// Slice 10 of issue #527 — render-time scan of pending entries
-    /// per (queue, group) for the `queue_pending_gauge` exposition.
-    /// Walks `red.queue.meta` live so the gauge cannot drift from
-    /// the source of truth.
     pub fn queue_pending_counts(&self) -> Vec<((String, String), u64)> {
         let store = self.inner.db.snapshot().store();
         crate::runtime::impl_queue::pending_counts_by_group(store.as_ref())
@@ -312,22 +213,14 @@ impl RedDBRuntime {
             .collect()
     }
 
-    /// Shared `Arc` to the write gate. Same rationale as
-    /// `audit_log_arc`: collaborators (lease lifecycle, refresh
-    /// thread) need a clone-cheap handle they can move into a
-    /// background thread.
     pub fn write_gate_arc(&self) -> Arc<crate::runtime::write_gate::WriteGate> {
         Arc::clone(&self.inner.write_gate)
     }
 
-    /// Serverless writer-lease state machine. `None` when the operator
-    /// did not opt into lease fencing (`RED_LEASE_REQUIRED` unset).
     pub fn lease_lifecycle(&self) -> Option<&Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>> {
         self.inner.lease_lifecycle.get()
     }
 
-    /// Install the lease lifecycle. Idempotent; subsequent calls
-    /// return the previously stored value untouched.
     pub fn set_lease_lifecycle(
         &self,
         lifecycle: Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>,
@@ -335,10 +228,6 @@ impl RedDBRuntime {
         self.inner.lease_lifecycle.set(lifecycle)
     }
 
-    /// Reject the call when the requested batch size exceeds
-    /// `RED_MAX_BATCH_SIZE`. Returns `RedDBError::QuotaExceeded`
-    /// shaped so the HTTP layer can map it to 413 Payload Too
-    /// Large (PLAN.md Phase 4.1).
     pub fn check_batch_size(&self, requested: usize) -> RedDBResult<()> {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
@@ -349,11 +238,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Reject the call when the local DB file exceeds
-    /// `RED_MAX_DB_SIZE_BYTES`. Reads file metadata once per call —
-    /// the cost is a single `stat()` syscall, negligible against the
-    /// I/O the caller is about to do. Returns `QuotaExceeded` shaped
-    /// for HTTP 507 Insufficient Storage.
     pub fn check_db_size(&self) -> RedDBResult<()> {
         let Some(limit) = self.inner.resource_limits.max_db_size_bytes else {
             return Ok(());
@@ -374,32 +258,11 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    /// Graceful shutdown coordinator (PLAN.md Phase 1.1).
-    ///
-    /// Steps, in order, all idempotent across re-entrant calls:
-    ///   1. Move lifecycle into `ShuttingDown` (concurrent callers
-    ///      observe `Stopped` after first finishes) and cancel every
-    ///      parked queue wait so it resolves as `cancelled` promptly.
-    ///   2. Flush WAL + run final checkpoint via `db.flush()` so
-    ///      every acked write is durable on disk.
-    ///   3. If `backup_on_shutdown == true` and a remote backend is
-    ///      configured, run a synchronous `trigger_backup()` so the
-    ///      remote head reflects the final state.
-    ///   4. Stamp the report and move to `Stopped`. Subsequent calls
-    ///      return the cached report without re-running anything.
-    ///
-    /// On any error, the runtime is still marked `Stopped` so the
-    /// process can exit; the caller logs the error context but does
-    /// not retry the same shutdown — the operator can inspect the
-    /// report fields to see which step failed.
     pub fn graceful_shutdown(
         &self,
         backup_on_shutdown: bool,
     ) -> RedDBResult<crate::runtime::lifecycle::ShutdownReport> {
         if !self.inner.lifecycle.begin_shutdown() {
-            // Someone else already shut down (or is in flight). Return
-            // the cached report so the HTTP caller and SIGTERM handler
-            // get the same idempotent answer.
             return Ok(self.inner.lifecycle.shutdown_report().unwrap_or_default());
         }
 
@@ -411,17 +274,8 @@ impl RedDBRuntime {
             started_at_ms: started_ms,
             ..Default::default()
         };
-
-        // Release every parked `QUEUE READ … WAIT` / live queue wait first:
-        // they resolve as `cancelled` now instead of sitting out their WAIT
-        // budget (or the process exit) while the flush below runs. New waits
-        // opened after this point are refused as cancelled too.
         self.inner.queue_wait_registry.cancel_all();
         self.inner.stream_coordinator.wait_registry.cancel_all();
-
-        // Periodic maintenance can checkpoint too. Drain it before the final
-        // flush so no worker can append a fresh ownership epoch after this
-        // method has reported a closed, checkpointed source to its caller.
         let stop_started = std::time::Instant::now();
         tracing::info!(target: "reddb::lifecycle", phase = "stop_workers", "shutdown phase started");
         self.stop_replica_loop();
@@ -436,12 +290,6 @@ impl RedDBRuntime {
             "shutdown phase ended"
         );
         self.inner.write_gate.begin_stop();
-
-        // Flush WAL + run any pending checkpoint. Local fsync is
-        // unconditional — even a lease-lost replica needs its WAL on
-        // disk before exit so a future restore has the latest tail.
-        // The remote upload is gated separately so a lost-lease writer
-        // doesn't clobber the new holder's state on its way out.
         let flush_started = std::time::Instant::now();
         tracing::info!(target: "reddb::lifecycle", phase = "local_flush", "shutdown phase started");
         if let Some(repl) = self.primary_replication() {
@@ -455,7 +303,6 @@ impl RedDBRuntime {
             success = flush_res.is_ok(),
             "shutdown phase ended"
         );
-        // Position in the change log that the last snapshot covers.
         let mut published_at = None;
         report.flushed_wal = flush_res.is_ok();
         report.final_checkpoint = flush_res.is_ok();
@@ -474,9 +321,6 @@ impl RedDBRuntime {
                 "graceful_shutdown: remote upload skipped — lease not held"
             );
         } else {
-            // Generation mode: archive every committed frame and verify it
-            // landed before anything else, so sleep/move loses nothing even
-            // if the final generation upload below fails.
             let mut publish = true;
             let before = self.inner.cdc.current_lsn();
             if let Some(archive) = self.serverless_wal_archive() {
@@ -493,8 +337,6 @@ impl RedDBRuntime {
                         "graceful_shutdown: WAL archive flush failed"
                     ),
                 }
-                // The verified WAL already makes the sleep lossless; skip
-                // the full-store upload unless the head needs a generation.
                 publish = flush.generation_needed;
             }
             if !publish {
@@ -512,17 +354,7 @@ impl RedDBRuntime {
                 published_at = Some(before);
             }
         }
-
-        // Optional final backup. Skipped silently when no remote
-        // backend is configured — `trigger_backup()` returns Err
-        // anyway in that case, but logging it as a shutdown failure
-        // would be misleading on a standalone (no-backend) runtime.
         if backup_on_shutdown && self.inner.db.snapshot().remote_backend.is_some() {
-            // The trigger_backup gate now reads `WriteKind::Backup`,
-            // which a replica/read_only instance refuses. That's
-            // intentional — replicas don't drive backups; only the
-            // primary does. We still want shutdown to flush its WAL
-            // even if the backup branch is gated off.
             match self.trigger_backup() {
                 Ok(result) => {
                     report.backup_uploaded = result.uploaded;
@@ -538,8 +370,6 @@ impl RedDBRuntime {
         }
 
         if let Some(lease) = self.lease_lifecycle() {
-            // Once the lease has ended, a successor can have started before the
-            // last segments arrived.
             let still_held = lease.is_held();
             if let Some(archive) = self.serverless_wal_archive().filter(|_| still_held) {
                 archive.archive_last_writes(self);
@@ -565,27 +395,10 @@ impl RedDBRuntime {
         Ok(report)
     }
 
-    /// PLAN.md Phase 4.4 — per-caller quota bucket. Always
-    /// returned; `is_configured()` lets callers short-circuit.
     pub fn quota_bucket(&self) -> &crate::runtime::quota_bucket::QuotaBucket {
         &self.inner.quota_bucket
     }
 
-    /// PLAN.md Phase 6.3 — whether at-rest encryption is configured.
-    ///
-    /// Reads `RED_ENCRYPTION_KEY` / `RED_ENCRYPTION_KEY_FILE` lazily and
-    /// reports what is actually true:
-    ///
-    ///   * `configured_not_active` — a key is loadable, but the pager still
-    ///     opens with `encryption: None` (see `storage::engine::database`),
-    ///     so pages are written in plaintext. This used to report `enabled`,
-    ///     which told an operator on `/admin/status` that their data was
-    ///     encrypted at rest when it was not — the single worst thing a
-    ///     security status field can do.
-    ///   * `error` — the operator set the env but it does not parse.
-    ///   * `disabled` — no key configured.
-    ///
-    /// When the pager hookup lands this collapses back to `enabled`.
     pub fn encryption_at_rest_status(&self) -> (&'static str, Option<String>) {
         match crate::crypto::page_encryption::key_from_env() {
             Ok(Some(_)) => (
@@ -601,11 +414,6 @@ impl RedDBRuntime {
         }
     }
 
-    /// PLAN.md Phase 11.5 — current replica apply health label
-    /// (`ok`, `gap`, `divergence`, `apply_error`, `connecting`,
-    /// `stalled_gap`). Read from the persisted `replication.state`
-    /// config key updated by the replica loop. Returns `None` on
-    /// non-replica instances or when no apply has run yet.
     pub fn replica_apply_health(&self) -> Option<String> {
         let state = self.config_string("replication.state", "");
         if state.is_empty() {
@@ -713,13 +521,10 @@ mod tests {
             },
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         runtime.checkpoint().expect("checkpoint");
         let answer = crate::server::RedDBServer::new(runtime)
             .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
-        // 429 would tell the client to send the same request again later.
         let text = String::from_utf8_lossy(&answer.body);
         assert_eq!(answer.status, 507, "{text}");
         assert!(text.contains("max_db_size_bytes"), "{text}");
@@ -736,16 +541,13 @@ mod tests {
             },
         )
         .expect("runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INTEGER)")
-            .expect("table");
+        runtime.exec("CREATE TABLE t (id INTEGER)");
         let server = crate::server::RedDBServer::new(runtime);
         let insert = |rows: &str| {
             let query = format!(r#"{{"query":"INSERT INTO t (id) VALUES {rows}"}}"#);
             server.handle_query(query.into_bytes())
         };
         assert_eq!(insert("(1), (2)").status, 200);
-        // 429 would tell the client to send the same request again later.
         let answer = insert("(3), (4), (5)");
         let text = String::from_utf8_lossy(&answer.body);
         assert_eq!(answer.status, 413, "{text}");

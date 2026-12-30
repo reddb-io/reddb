@@ -19,7 +19,6 @@ fn backups_stay_in_the_configured_folder_of_a_file_store() {
         for folder in [
             "/mnt/backups/clusters/dev",
             "red/clusters/dev",
-            // Windows: always worked, and must not change.
             "D:/backups/clusters/dev",
             r"D:\backups/clusters/dev",
         ] {

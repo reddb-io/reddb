@@ -39,7 +39,6 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
   const hubAirports = new Map(Object.entries(hubs).map(([code, city]) =>
     [code, directory.cities[city][2].find(airport => airport[0] === code)!]))
   for (const [city, [country, capital, fields]] of Object.entries(directory.cities)) {
-    // The previous importer already installed these cities. Keep local deletions as well as edits.
     const installed = loaded.has(city)
     if (!installed) cities.push([city, country, capital])
     for (const [code, name, id, lat, lon, continent] of fields) {
@@ -66,7 +65,6 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
     }
   }
 
-  // Each committed stage is below the local engine's 100,000-action transaction limit.
   if (!done.has('places-v1')) {
     await db.query('BEGIN')
     try {
@@ -83,7 +81,6 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
       await db.query('COMMIT')
     } catch (error) { await db.query('ROLLBACK'); throw error }
   }
-  // Store the points before the larger route graph so the extra snapshot stays small.
   if (!done.has('native-flight-values-v1')) {
     await db.query('BEGIN')
     try {
@@ -142,7 +139,6 @@ async function writeNativeValues(db: SeedDatabase, hasLocations: boolean, hasQuo
   await db.query("INSERT INTO flight_sample_import (step) VALUES ('native-flight-values-v1')")
 }
 
-// Fictional passenger guides share airport codes with the directory and the route graph.
 async function writeAirportGuides(db: SeedDatabase, hasOriginalGuides: boolean) {
   const originalGuides = [
     { airport_code: 'LIS', arrival: { meeting_point: 'Blue desk', languages: ['pt', 'en'] }, services: ['rail', 'information'] },
@@ -175,7 +171,6 @@ async function insertMissing(db: SeedDatabase, table: string, columns: string, r
   const key = columns.split(',')[0]
   const present = new Set((await db.query('SELECT ' + key + ' FROM ' + table)).rows.map(row => row[0]))
   const missing = rows.filter(row => !present.has(row[0]))
-  // Bound parser tokens and parameter counts as well as the per-message payload.
   for (let offset = 0; offset < missing.length; offset += 400) {
     const batch = missing.slice(offset, offset + 400)
     let i = 0

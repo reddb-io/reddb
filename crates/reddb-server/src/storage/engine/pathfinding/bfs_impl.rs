@@ -1,7 +1,6 @@
 use super::*;
 
 impl BFS {
-    /// Find shortest path (by hop count) from source to target
     pub fn shortest_path(graph: &GraphStore, source: &str, target: &str) -> ShortestPathResult {
         if source == target {
             return ShortestPathResult {
@@ -55,7 +54,6 @@ impl BFS {
         }
     }
 
-    /// Find all nodes reachable from source within max_depth hops
     pub fn reachable(graph: &GraphStore, source: &str, max_depth: usize) -> Vec<(String, usize)> {
         let mut visited: HashMap<String, usize> = HashMap::new();
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();
@@ -69,7 +67,6 @@ impl BFS {
             }
 
             for (_, neighbor, _) in graph.outgoing_edges(&current) {
-                // Single hash lookup: enqueue only on first visit.
                 if let std::collections::hash_map::Entry::Vacant(slot) = visited.entry(neighbor) {
                     let next_depth = depth + 1;
                     queue.push_back((slot.key().clone(), next_depth));
@@ -83,7 +80,6 @@ impl BFS {
         result
     }
 
-    /// BFS traversal returning all nodes in BFS order
     pub fn traverse(graph: &GraphStore, source: &str) -> Vec<String> {
         let mut visited: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();

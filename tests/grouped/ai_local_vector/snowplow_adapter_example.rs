@@ -1,8 +1,3 @@
-//! Runs `docs/legacy/examples/snowplow-adapter.mjs` against a real
-//! RedDB HTTP server and asserts the resulting `events`
-//! collection contains the expected rows. Keeps the example
-//! from going stale — referenced by `docs/legacy/migrating-from-snowplow.md`.
-
 #[path = "../../support/mod.rs"]
 mod support;
 

@@ -1,28 +1,15 @@
-//! Savepoints end-to-end tests (T5 / PG gap item #8a).
-//!
-//! Exercises SAVEPOINT / RELEASE / ROLLBACK TO across one embedded
-//! connection. Savepoint state lives on `tx_contexts[conn_id]`, so
-//! each test pins a deterministic connection id for the duration.
-
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec_ok as exec, rt};
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn rt() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-}
 
 fn try_exec(rt: &RedDBRuntime, sql: &str) -> Result<(), String> {
     rt.execute_query(sql).map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
-    let result = rt.execute_query(sql).expect("select ids");
+    let result = rt.exec(sql);
     let mut ids: Vec<i64> = result
         .result
         .records
@@ -56,9 +43,7 @@ fn savepoint_release_keeps_inner_writes() {
     exec(&rt, "RELEASE SAVEPOINT sp1");
     exec(&rt, "COMMIT");
 
-    let result = rt
-        .execute_query("SELECT id FROM sp_release")
-        .expect("select after commit");
+    let result = rt.exec("SELECT id FROM sp_release");
     assert_eq!(
         result.result.records.len(),
         2,
@@ -87,9 +72,7 @@ fn rollback_to_savepoint_discards_inner_writes() {
     exec(&rt, "ROLLBACK TO SAVEPOINT sp1");
     exec(&rt, "COMMIT");
 
-    let result = rt
-        .execute_query("SELECT id FROM sp_rollback")
-        .expect("select after commit");
+    let result = rt.exec("SELECT id FROM sp_rollback");
     assert_eq!(
         result.result.records.len(),
         1,
@@ -144,9 +127,7 @@ fn nested_savepoints_release_pops_inner() {
     exec(&rt, "INSERT INTO sp_nested (id) VALUES (1)");
     exec(&rt, "SAVEPOINT b");
     exec(&rt, "INSERT INTO sp_nested (id) VALUES (2)");
-    // RELEASE a also pops b (PG semantics — nested released together).
     exec(&rt, "RELEASE SAVEPOINT a");
-    // b must no longer be addressable.
     let err =
         try_exec(&rt, "ROLLBACK TO SAVEPOINT b").expect_err("b should be gone after release a");
     assert!(
@@ -155,7 +136,7 @@ fn nested_savepoints_release_pops_inner() {
     );
     exec(&rt, "COMMIT");
 
-    let result = rt.execute_query("SELECT id FROM sp_nested").unwrap();
+    let result = rt.exec("SELECT id FROM sp_nested");
     assert_eq!(
         result.result.records.len(),
         2,
@@ -180,7 +161,7 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
     exec(&rt, "ROLLBACK TO SAVEPOINT outer_sp");
     exec(&rt, "COMMIT");
 
-    let result = rt.execute_query("SELECT id FROM sp_cascade").unwrap();
+    let result = rt.exec("SELECT id FROM sp_cascade");
     assert_eq!(
         result.result.records.len(),
         1,
@@ -194,7 +175,6 @@ fn rollback_to_outer_savepoint_drops_inner_nested() {
 fn savepoint_outside_transaction_is_noop() {
     let rt = rt();
     set_current_connection_id(1005);
-    // Should not error; runtime treats it as a no-op.
     exec(&rt, "SAVEPOINT orphan");
     exec(&rt, "RELEASE SAVEPOINT orphan");
     clear_current_connection_id();

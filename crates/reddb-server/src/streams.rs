@@ -1,107 +1,15 @@
-//! Durable stream primitive (issue #721, PRD #718).
-//!
-//! Tenant-scoped, append-only event log with monotonic per-consumer
-//! offsets. Streams are the third leg of ADR 0028's split — queues
-//! own per-message delivery state (ACK/NACK/DLQ), ephemeral
-//! notifications own no state at all, and streams own an immutable
-//! ordered log plus a small per-consumer offset bookkeeping table.
-//! Reading a stream never creates pending delivery state and never
-//! requires ACK or NACK; advancing the saved offset is the only
-//! "I'm done with this prefix" signal.
-//!
-//! ## Contract surface
-//!
-//! - [`StreamRegistry::create_stream`] — declare a new stream with a
-//!   retention contract. The stream becomes discoverable via
-//!   [`StreamRegistry::list_streams`].
-//! - [`StreamRegistry::append`] / [`StreamRegistry::append_authorized`]
-//!   — append an event payload with an optional stream-identity key.
-//!   Returns the assigned offset (`u64`, sequence within the stream).
-//! - [`StreamRegistry::read_since`] /
-//!   [`StreamRegistry::read_since_authorized`] — read up to `limit`
-//!   events with offset `>= from`. Read does NOT consume, lease, or
-//!   leave pending state behind, and does NOT advance the consumer's
-//!   saved offset — that is the caller's explicit responsibility via
-//!   `save_offset`.
-//! - [`StreamRegistry::save_offset`] /
-//!   [`StreamRegistry::get_offset`] — persist a consumer's progress.
-//!   Saving is **monotonic**: a smaller or equal offset is dropped
-//!   silently and the previously-saved value is returned. This makes
-//!   the operation safe to retry on duplicate or stale acks without
-//!   rewinding a consumer past events it already finished.
-//!
-//! ## Retention contract (first cut)
-//!
-//! Each stream carries a [`StreamRetention`] describing how the
-//! engine prunes old events. The first cut supports two independent
-//! caps that compose by AND (the stricter wins):
-//!
-//! * `max_events: Option<usize>` — drop the oldest events so the log
-//!   never exceeds N entries.
-//! * `max_age_ms: Option<u64>` — drop events older than `now -
-//!   max_age_ms`.
-//!
-//! Retention is applied at append time. A retention pass never
-//! rewrites the offset of surviving events — offsets remain sparse
-//! once the head moves forward. Consumers whose saved offset has
-//! fallen below the current head simply skip the truncated prefix
-//! the next time they call `read_since`; the engine does not raise
-//! an error for "consumer lagged past retention". Operators who care
-//! about that condition can compare `get_offset(consumer)` against
-//! the descriptor's `head_offset` themselves.
-//!
-//! ## Authorization model
-//!
-//! Mirrors the [`crate::notifications`] pattern: the registry never
-//! consults policies directly. Transports evaluate the `stream`
-//! action (and `stream:cross-tenant` for cross-tenant addressing)
-//! against the principal's effective policies and pass the resulting
-//! `has_cross_tenant_cap: bool` into the `_authorized` entry points.
-//! Same-scope operations succeed without the extra capability;
-//! everything else returns [`StreamError::CrossTenantDenied`] with
-//! the principal / target / stream triple preserved for audit.
-//!
-//! ## CDC compatibility
-//!
-//! [`StreamEvent`] carries `key` and `payload` as opaque UTF-8
-//! strings, plus the engine-assigned `offset` and `appended_at_ms`.
-//! That shape is intentionally the standard change-data-capture log
-//! shape: a later materialized-CDC slice can populate the same event
-//! type from a table's mutation tail, with `key` becoming the row
-//! primary key and `payload` the row JSON. Nothing in this module
-//! commits the engine to a specific CDC strategy — the contract is
-//! deliberately open on that axis.
-//!
-//! ## Durability
-//!
-//! The first slice of the primitive is an in-process append-only
-//! log. The registry is `Send + Sync` and intended to live behind
-//! an `Arc` on the runtime; persistence to disk-backed storage is a
-//! follow-up slice tracked under the same PRD (#718) — it does not
-//! change the public contract above, only where the bytes live.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-/// Scope of a stream — tenant-isolated by default. Mirrors
-/// [`crate::notifications::NotificationScope`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StreamScope {
-    /// Tenant-scoped stream — invisible to other tenants.
     Tenant(String),
-    /// Cross-tenant / platform-global namespace.
     Global,
 }
 
 impl StreamScope {
-    /// Construct a scope from a principal's tenant binding.
-    ///
-    /// `Some("acme")` → `Tenant("acme")`; `None` → `Global`
-    /// (platform tenant). Same mapping as
-    /// [`crate::notifications::NotificationScope::from_principal_tenant`]
-    /// so a future transport can reuse the resolver.
     pub fn from_principal_tenant(tenant: Option<&str>) -> Self {
         match tenant {
             Some(t) => StreamScope::Tenant(t.to_string()),
@@ -109,7 +17,6 @@ impl StreamScope {
         }
     }
 
-    /// Stable string identifier used in audit events.
     pub fn label(&self) -> String {
         match self {
             StreamScope::Tenant(t) => format!("tenant:{t}"),
@@ -118,71 +25,42 @@ impl StreamScope {
     }
 }
 
-/// Retention contract for a single stream. Both fields are
-/// independently optional; pass `StreamRetention::default()` for an
-/// unbounded stream (no retention pruning).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamRetention {
-    /// Maximum number of events retained. Oldest events past the cap
-    /// are dropped on append. `None` means unbounded.
     pub max_events: Option<usize>,
-    /// Maximum age in milliseconds. Events older than `now -
-    /// max_age_ms` are dropped on append. `None` means unbounded.
     pub max_age_ms: Option<u64>,
 }
 
-/// A single event in the stream log. `offset` is engine-assigned
-/// and monotonically increasing within `(scope, stream)`; retention
-/// pruning may advance the head past low offsets but never reuses
-/// or rewrites them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamEvent {
     pub scope: StreamScope,
     pub stream: String,
-    /// Optional stream-identity key. Carries the caller's
-    /// partition / row-key hint; the engine does not interpret it
-    /// in this slice. CDC-materialization slices may use it as the
-    /// source row's primary key.
     pub key: Option<String>,
-    /// Opaque UTF-8 payload — typically a JSON document. The engine
-    /// does not parse or validate it.
     pub payload: String,
-    /// Engine-assigned monotonic sequence number within
-    /// `(scope, stream)`. The first event has offset `1`; offset
-    /// `0` is reserved as the "no progress yet" sentinel returned
-    /// by [`StreamRegistry::get_offset`] when a consumer has never
-    /// saved.
     pub offset: u64,
     pub appended_at_ms: u128,
 }
 
-/// Public-facing descriptor for stream discovery — what an
-/// introspection surface (e.g. a future `red.streams` virtual
-/// table) would emit per stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamDescriptor {
     pub scope: StreamScope,
     pub name: String,
     pub retention: StreamRetention,
-    /// Offset of the oldest event still retained, or `0` if the
-    /// stream is empty.
     pub head_offset: u64,
-    /// Offset of the most recent event, or `0` if the stream is
-    /// empty. The next append will receive `tail_offset + 1`.
     pub tail_offset: u64,
     pub event_count: usize,
 }
 
-/// Errors surfaced by the stream registry.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// `create_stream` was called for a `(scope, name)` pair that
-    /// already has a stream.
-    AlreadyExists { scope: StreamScope, name: String },
-    /// An op targeted a stream that has not been created.
-    NotFound { scope: StreamScope, name: String },
-    /// The principal tried to address a stream outside their own
-    /// tenant without the `stream:cross-tenant` capability.
+    AlreadyExists {
+        scope: StreamScope,
+        name: String,
+    },
+    NotFound {
+        scope: StreamScope,
+        name: String,
+    },
     CrossTenantDenied {
         principal_tenant: Option<String>,
         target: StreamScope,
@@ -228,14 +106,8 @@ struct StreamKey {
 #[derive(Debug)]
 struct DurableStream {
     retention: StreamRetention,
-    /// Append-only event log. Sorted by offset ascending.
-    /// Retention drops from the front so `events[0].offset` is the
-    /// current head.
     events: Vec<StreamEvent>,
-    /// Next offset to assign. Starts at `1`; never decreases.
     next_offset: u64,
-    /// Per-consumer saved offset. Always monotonic — see
-    /// [`StreamRegistry::save_offset`].
     consumer_offsets: HashMap<String, u64>,
 }
 
@@ -263,8 +135,6 @@ impl DurableStream {
     }
 
     fn apply_retention(&mut self, now_ms: u128) {
-        // Drop expired events from the front in a single O(n) shift rather than
-        // repeated O(n) remove(0) calls. Chronological order is preserved.
         if let Some(max_events) = self.retention.max_events {
             let overflow = self.events.len().saturating_sub(max_events);
             if overflow > 0 {
@@ -273,8 +143,6 @@ impl DurableStream {
         }
         if let Some(max_age_ms) = self.retention.max_age_ms {
             let cutoff = now_ms.saturating_sub(max_age_ms as u128);
-            // Count the contiguous leading run older than the cutoff — exactly
-            // the events the original break-on-first-fresh loop would remove.
             let expired = self
                 .events
                 .iter()
@@ -287,7 +155,6 @@ impl DurableStream {
     }
 }
 
-/// In-memory registry of durable streams.
 #[derive(Default, Clone)]
 pub struct StreamRegistry {
     inner: Arc<Mutex<HashMap<StreamKey, DurableStream>>>,
@@ -298,10 +165,6 @@ impl StreamRegistry {
         Self::default()
     }
 
-    /// Declare a new stream. Returns
-    /// [`StreamError::AlreadyExists`] if `(scope, name)` is already
-    /// registered. The new stream is immediately discoverable via
-    /// [`Self::list_streams`].
     pub fn create_stream(
         &self,
         scope: StreamScope,
@@ -321,7 +184,6 @@ impl StreamRegistry {
         Ok(())
     }
 
-    /// Whether `(scope, name)` is registered.
     pub fn exists(&self, scope: &StreamScope, name: &str) -> bool {
         let key = StreamKey {
             scope: scope.clone(),
@@ -330,10 +192,6 @@ impl StreamRegistry {
         self.inner.lock().contains_key(&key)
     }
 
-    /// Snapshot every stream in `scope`. Used by introspection
-    /// surfaces (e.g. a future `red.streams` virtual table). Order
-    /// is unspecified; callers that need stable order should sort
-    /// on `name`.
     pub fn list_streams(&self, scope: &StreamScope) -> Vec<StreamDescriptor> {
         let guard = self.inner.lock();
         guard
@@ -343,7 +201,6 @@ impl StreamRegistry {
             .collect()
     }
 
-    /// Describe a single stream, or `None` if not registered.
     pub fn describe(&self, scope: &StreamScope, name: &str) -> Option<StreamDescriptor> {
         let key = StreamKey {
             scope: scope.clone(),
@@ -353,10 +210,6 @@ impl StreamRegistry {
         guard.get(&key).map(|s| s.descriptor(key.scope, key.name))
     }
 
-    /// Append an event. Returns the engine-assigned offset.
-    /// Retention pruning runs after the append, so the new event
-    /// is always retained even if it pushes the head past the cap
-    /// — only older events are dropped.
     pub fn append(
         &self,
         scope: StreamScope,
@@ -391,7 +244,6 @@ impl StreamRegistry {
         Ok(offset)
     }
 
-    /// Authorization-gated [`Self::append`].
     pub fn append_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -407,12 +259,6 @@ impl StreamRegistry {
         self.append(target, name, key, payload, now_ms)
     }
 
-    /// Read up to `limit` events with offset `>= from`. Pure read —
-    /// does not create pending delivery state, does not advance
-    /// any consumer's saved offset, and does not require ACK/NACK.
-    /// If `from` is below the current head (because retention has
-    /// pruned older events), the returned slice simply starts at
-    /// the head with no error.
     pub fn read_since(
         &self,
         scope: &StreamScope,
@@ -438,7 +284,6 @@ impl StreamRegistry {
             .collect())
     }
 
-    /// Authorization-gated [`Self::read_since`].
     pub fn read_since_authorized(
         &self,
         principal_tenant: Option<&str>,
@@ -453,13 +298,6 @@ impl StreamRegistry {
         self.read_since(&target, &name, from, limit)
     }
 
-    /// Persist a consumer's offset on `(scope, name)`. Monotonic:
-    /// if `offset` is less than or equal to the currently saved
-    /// value, the save is a no-op and the existing value is
-    /// returned. Otherwise the new value is stored and returned.
-    /// This makes the operation safe to retry on duplicate or
-    /// stale "I'm done with offset N" notifications — a consumer
-    /// can never rewind past events it already finished.
     pub fn save_offset(
         &self,
         scope: &StreamScope,
@@ -486,10 +324,6 @@ impl StreamRegistry {
         Ok(*entry)
     }
 
-    /// Retrieve a consumer's saved offset for `(scope, name)`.
-    /// Returns `0` for consumers that have never saved — `0` is
-    /// the reserved "no progress yet" sentinel since the first
-    /// real event is at offset `1`.
     pub fn get_offset(
         &self,
         scope: &StreamScope,
@@ -516,9 +350,6 @@ impl StreamRegistry {
     ) -> Result<(), StreamError> {
         let same_scope = match (principal_tenant, target) {
             (Some(pt), StreamScope::Tenant(tt)) => pt == tt,
-            // Platform principal (tenant=None) addressing Global is
-            // same-scope and needs no extra cap, matching the
-            // notifications precedent.
             (None, StreamScope::Global) => true,
             _ => false,
         };
@@ -625,9 +456,6 @@ mod tests {
         for i in 0..3 {
             reg.append(t("acme"), "orders", None, "x", i).unwrap();
         }
-        // Read everything multiple times. No ACK/NACK in the API,
-        // and get_offset stays at 0 — proves read leaves no pending
-        // delivery state behind.
         for _ in 0..3 {
             let events = reg.read_since(&t("acme"), "orders", 0, 100).unwrap();
             assert_eq!(events.len(), 3);
@@ -644,15 +472,12 @@ mod tests {
             reg.append(t("acme"), "orders", None, "x", i).unwrap();
         }
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 3).unwrap(), 3);
-        // Stale save (smaller) is a no-op.
         assert_eq!(
             reg.save_offset(&t("acme"), "orders", "c1", 1).unwrap(),
             3,
             "stale save must not rewind",
         );
-        // Equal save is a no-op (idempotent retry).
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 3).unwrap(), 3,);
-        // Advance forward.
         assert_eq!(reg.save_offset(&t("acme"), "orders", "c1", 5).unwrap(), 5,);
         assert_eq!(reg.get_offset(&t("acme"), "orders", "c1").unwrap(), 5);
     }
@@ -690,8 +515,6 @@ mod tests {
             globex_events.is_empty(),
             "globex must not see acme's events"
         );
-        // Same name in different scopes resolves to different
-        // streams — list filters by scope.
         assert_eq!(reg.list_streams(&t("acme")).len(), 1);
         assert_eq!(reg.list_streams(&t("globex")).len(), 1);
     }
@@ -713,7 +536,6 @@ mod tests {
                 .unwrap();
         }
         let desc = reg.describe(&t("acme"), "orders").unwrap();
-        // Newest 3 retained: offsets 3, 4, 5. Head moved to 3.
         assert_eq!(desc.event_count, 3);
         assert_eq!(desc.head_offset, 3);
         assert_eq!(desc.tail_offset, 5);
@@ -738,8 +560,6 @@ mod tests {
         .unwrap();
         reg.append(t("acme"), "orders", None, "old", 0).unwrap();
         reg.append(t("acme"), "orders", None, "old2", 500).unwrap();
-        // This append's `now_ms` triggers a retention pass — events
-        // with appended_at_ms < (10_000 - 1_000) = 9_000 are dropped.
         reg.append(t("acme"), "orders", None, "fresh", 10_000)
             .unwrap();
         let events = reg.read_since(&t("acme"), "orders", 0, 100).unwrap();
@@ -763,10 +583,6 @@ mod tests {
         for i in 0..5 {
             reg.append(t("acme"), "orders", None, "x", i).unwrap();
         }
-        // Consumer had saved offset 1, but retention has advanced
-        // the head to 4. read_since must just return the current
-        // window rather than erroring — operators detect lag by
-        // comparing get_offset against descriptor.head_offset.
         let events = reg.read_since(&t("acme"), "orders", 2, 100).unwrap();
         assert_eq!(
             events.iter().map(|e| e.offset).collect::<Vec<_>>(),
@@ -857,9 +673,6 @@ mod tests {
             )
             .expect_err("tenant principal targeting Global must require cap");
         assert!(matches!(err, StreamError::CrossTenantDenied { .. }));
-
-        // Platform principal (tenant=None) targeting Global is
-        // same-scope and needs no extra cap.
         let offset = reg
             .append_authorized(None, StreamScope::Global, "platform", None, "ok", false, 0)
             .expect("platform principal targeting global is same-scope");

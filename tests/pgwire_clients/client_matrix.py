@@ -22,12 +22,10 @@ DSN = "postgres://reddb@127.0.0.1:15432/reddb?sslmode=disable&connect_timeout=3"
 HERE = Path(__file__).resolve().parent
 SQLSTATE = re.compile(r"^ERROR:\s+([0-9A-Z]{5}):", re.MULTILINE)
 
-
 def docker(*args, **options):
     return subprocess.run(
         ["docker", *args], capture_output=True, encoding="utf-8", **options
     )
-
 
 @contextmanager
 def database(image, red=None):
@@ -54,7 +52,6 @@ def database(image, red=None):
         raise RuntimeError(result.stderr.strip())
     container = result.stdout.strip()
     try:
-        # The official image's temporary initialization server uses a Unix socket.
         for _ in range(60):
             ready = docker("exec", container, "pg_isready", "-d", DSN, timeout=5)
             if ready.returncode == 0:
@@ -66,7 +63,6 @@ def database(image, red=None):
         yield container
     finally:
         docker("rm", "-fv", container, timeout=20)
-
 
 def sql_observation(container, sql):
     try:
@@ -93,7 +89,6 @@ def sql_observation(container, sql):
         observation["error"] = reply.stderr.strip()
     return observation
 
-
 def observations(image, red=None):
     with database(image, red) as container:
         sql = {name: sql_observation(container, statement) for name, statement, *_ in CASES}
@@ -108,7 +103,6 @@ def observations(image, red=None):
             return sql, {"connection": trace.stderr.strip() or "trace client exited with an error"}
         except subprocess.TimeoutExpired:
             return sql, {"connection": "trace timed out"}
-
 
 def compare(version, image, red):
     control_sql, control_trace = observations(image)
@@ -139,7 +133,6 @@ def compare(version, image, red):
             "reddb": candidate,
         })
     return results
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -173,7 +166,6 @@ def main():
     if args.json:
         args.json.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return 0 if passed == len(results) else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

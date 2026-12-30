@@ -1,29 +1,20 @@
-//! Per-range causal wait and lagging secondary/vector index watermark gate
-//! (ADR 0089 Step 6).
-//!
-//! Tracks row-store applied watermarks per `(collection, range_id)` independently
-//! from derived index watermarks (`SecondarySql`, `VectorAnn`, `ContextText`) so
-//! causal read-your-writes sessions carrying an `rbm2` [`RangeCausalBookmark`]
-//! never silently observe stale index results when a secondary or vector index
-//! lags behind WAL replay or restarts below the required bookmark.
-//!
-//! Reuses [`LsnWaitRegistry`] directly for lock-free fast paths and targeted
-//! wakeup without polling loops.
-
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
+use reddb_wire::replication::range_bookmark::{
+    decode_bookmark_compat, DecodedBookmark, RangeBookmarkError,
+};
 use reddb_wire::replication::RangeCausalBookmark;
 use serde::{Deserialize, Serialize};
 
 use crate::replication::lsn_wait::{LsnWaitRegistry, LsnWatermark, WaitParkOutcome};
+use crate::runtime::vector_turbo_kind::TurboCollectionState;
 
-/// Classification of a derived per-range index whose progress can lag behind
-/// the authoritative row store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IndexKind {
@@ -48,8 +39,6 @@ impl fmt::Display for IndexKind {
     }
 }
 
-/// Action taken when a causal wait expires and the local index still lags behind
-/// the required bookmark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CausalLagFallback {
@@ -57,28 +46,20 @@ pub enum CausalLagFallback {
     FailClosedUnavailable,
 }
 
-/// Explicit read freshness posture evaluated by [`RangeCausalWaitCoordinator`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadFreshnessPolicy {
-    /// Must serve from the current authoritative owner covering the required
-    /// ownership epoch and LSN.
     StrongOwner,
-    /// Wait up to `wait_timeout_ms` for local index progress to cover the
-    /// bookmark; apply `fallback` if still lagging when the wait expires.
     Causal {
         bookmark: RangeCausalBookmark,
         wait_timeout_ms: u64,
         fallback: CausalLagFallback,
     },
-    /// Serve locally only while observed lag stays within `max_lag_ms` and the
-    /// local index covers any required watermark.
-    BoundedStaleness { max_lag_ms: u64 },
-    /// Opt-in stale snapshot read; stale responses are explicitly labeled in
-    /// [`IndexReadGateDecision::ServeExplicitStale`].
+    BoundedStaleness {
+        max_lag_ms: u64,
+    },
     ExplicitStaleSnapshot,
 }
 
-/// Unique identity for one derived index watermark within a physical range.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RangeIndexWatermarkKey {
     pub collection: String,
@@ -103,27 +84,24 @@ impl RangeIndexWatermarkKey {
     }
 }
 
-/// Decision returned by [`RangeCausalWaitCoordinator::evaluate_index_read`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndexReadGateDecision {
-    /// Local index covers both the required ownership epoch and LSN.
-    ServeLocalFresh { served_lsn: u64 },
-    /// Caller explicitly opted into an older snapshot; metadata records the lag.
-    ServeExplicitStale { served_lsn: u64, behind_by_lsn: u64 },
-    /// Secondary SQL index lags, but the local row store already covers the
-    /// required bookmark so an exact local row scan preserves causality.
+    ServeLocalFresh {
+        served_lsn: u64,
+    },
+    ServeExplicitStale {
+        served_lsn: u64,
+        behind_by_lsn: u64,
+    },
     FallbackToExactRowScan {
         applied_lsn: u64,
         indexed_lsn: u64,
         reason: &'static str,
     },
-    /// Local replica/index cannot satisfy freshness; forward to current owner.
     ForwardToCurrent {
         target_addr: String,
         reason: &'static str,
     },
-    /// Fail-closed unavailability when freshness cannot be satisfied locally and
-    /// no valid fallback path applies.
     UnavailableIndexLagging {
         index_name: String,
         required_lsn: u64,
@@ -132,13 +110,11 @@ pub enum IndexReadGateDecision {
 }
 
 impl IndexReadGateDecision {
-    /// Returns `true` iff this decision explicitly serves a stale snapshot.
     pub fn is_stale(&self) -> bool {
         matches!(self, Self::ServeExplicitStale { .. })
     }
 }
 
-/// Outcome of awaiting row-store replay progress for one `(collection, range_id)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeAppliedWaitOutcome {
     Covered { epoch: u64, applied_lsn: u64 },
@@ -197,8 +173,6 @@ impl RangeIndexSlot {
     }
 }
 
-/// Coordinates per-range row-store and derived index watermarks for causal and
-/// freshness-gated reads.
 pub struct RangeCausalWaitCoordinator {
     ranges: RwLock<BTreeMap<(String, u64), Arc<RangeAppliedSlot>>>,
     indexes: RwLock<BTreeMap<RangeIndexWatermarkKey, Arc<RangeIndexSlot>>>,
@@ -218,10 +192,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Advance the durable/applied row-store watermark for `(collection, range_id)`.
-    ///
-    /// Stale ownership epochs are ignored. When the ownership epoch advances,
-    /// derived index waiters on the same range are woken to re-check freshness.
     pub fn advance_range_applied(
         &self,
         collection: &str,
@@ -259,9 +229,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Advance the derived index watermark for `key`, respecting any active
-    /// deterministic lag ceiling injected via
-    /// [`set_index_lag_ceiling`](Self::set_index_lag_ceiling).
     pub fn advance_index_lsn(&self, key: &RangeIndexWatermarkKey, indexed_lsn: u64) {
         let slot = self.get_or_create_index_slot(key);
         let _guard = slot.update_lock.lock();
@@ -282,8 +249,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Deterministically cap visible index progress at `ceiling_lsn` (`Some`) or
-    /// release the cap (`None`), immediately publishing buffered progress.
     pub fn set_index_lag_ceiling(&self, key: &RangeIndexWatermarkKey, ceiling_lsn: Option<u64>) {
         let slot = self.get_or_create_index_slot(key);
         let _guard = slot.update_lock.lock();
@@ -307,19 +272,16 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Record whether this node currently holds write ownership for `(collection, range_id)`.
     pub fn set_local_owner(&self, collection: &str, range_id: u64, is_owner: bool) {
         let slot = self.get_or_create_range_slot(collection, range_id);
         slot.is_local_owner.store(is_owner, Ordering::Release);
     }
 
-    /// Record observed replication lag in milliseconds for `BoundedStaleness` checks.
     pub fn set_range_lag_ms(&self, collection: &str, range_id: u64, lag_ms: u64) {
         let slot = self.get_or_create_range_slot(collection, range_id);
         slot.lag_ms.store(lag_ms, Ordering::Release);
     }
 
-    /// Snapshot `(ownership_epoch, applied_lsn)` for `(collection, range_id)`.
     pub fn range_applied_watermark(&self, collection: &str, range_id: u64) -> (u64, u64) {
         self.ranges
             .read()
@@ -327,7 +289,6 @@ impl RangeCausalWaitCoordinator {
             .map_or((0, 0), |slot| slot.snapshot())
     }
 
-    /// Snapshot the visible `indexed_lsn` for `key`.
     pub fn index_watermark_lsn(&self, key: &RangeIndexWatermarkKey) -> u64 {
         self.indexes
             .read()
@@ -335,8 +296,6 @@ impl RangeCausalWaitCoordinator {
             .map_or(0, |slot| slot.indexed_lsn.load(Ordering::Acquire))
     }
 
-    /// Reset all in-memory watermarks after a node crash/restart, waking parked
-    /// waiters so reads re-evaluate against cold post-restart state.
     pub fn reset_on_restart(&self) {
         let range_slots: Vec<Arc<RangeAppliedSlot>> =
             self.ranges.read().values().cloned().collect();
@@ -356,8 +315,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Reset one index's in-memory progress back to `persisted_indexed_lsn`
-    /// (e.g. after a replica kill where WAL survived ahead of an async index).
     pub fn reset_index_on_restart(&self, key: &RangeIndexWatermarkKey, persisted_indexed_lsn: u64) {
         let slot = self.get_or_create_index_slot(key);
         let _guard = slot.update_lock.lock();
@@ -376,8 +333,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Wait up to `timeout` for the row-store applied watermark of
-    /// `(collection, range_id)` to cover `(required_epoch, required_lsn)`.
     pub fn wait_range_applied(
         &self,
         collection: &str,
@@ -416,9 +371,6 @@ impl RangeCausalWaitCoordinator {
         }
     }
 
-    /// Evaluate whether a derived index read on `key` may be served locally,
-    /// must wait for causal catch-up, may fall back to an exact row scan, must
-    /// forward to the current owner, or must fail closed.
     pub fn evaluate_index_read(
         &self,
         key: &RangeIndexWatermarkKey,
@@ -723,6 +675,555 @@ fn wait_for_index_catchup(
     }
 }
 
+pub trait IndexedWatermarkProvider: Send + Sync {
+    fn collection_indexed_lsn(&self, collection: &str) -> u64;
+
+    fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify>;
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RangeWatermarkSnapshot {
+    pub ownership_epoch: u64,
+    pub applied_lsn: u64,
+    pub indexed_lsn: u64,
+}
+
+impl RangeWatermarkSnapshot {
+    #[inline]
+    pub fn satisfies(self, required_epoch: u64, required_lsn: u64, requires_index: bool) -> bool {
+        if self.ownership_epoch < required_epoch || self.applied_lsn < required_lsn {
+            return false;
+        }
+        if requires_index && self.indexed_lsn < required_lsn {
+            return false;
+        }
+        true
+    }
+}
+
+pub trait RangeReadinessProbe: Send + Sync {
+    fn watermark_snapshot(&self, collection: &str, range_id: u64) -> RangeWatermarkSnapshot;
+
+    fn readiness_notifiers(
+        &self,
+        collection: &str,
+        range_id: u64,
+        requires_index: bool,
+    ) -> Vec<Arc<tokio::sync::Notify>>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CausalReadTimeoutPolicy {
+    WaitThenForward,
+    FailClosed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CausalReadWaitRequest {
+    pub collection: String,
+    pub range_id: u64,
+    pub min_bookmark: RangeCausalBookmark,
+    pub requires_index: bool,
+    pub bookmark_wait_timeout_ms: u64,
+    pub timeout_policy: CausalReadTimeoutPolicy,
+    pub owner_addr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CausalReadWaitOutcome {
+    Ready {
+        snapshot: RangeWatermarkSnapshot,
+    },
+    ForwardToOwner {
+        collection: String,
+        range_id: u64,
+        owner_addr: Option<String>,
+        required_epoch: u64,
+        required_lsn: u64,
+        observed: RangeWatermarkSnapshot,
+        requires_index: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CausalReadWaitError {
+    Timeout {
+        collection: String,
+        range_id: u64,
+        required_epoch: u64,
+        required_lsn: u64,
+        observed: RangeWatermarkSnapshot,
+        requires_index: bool,
+        timeout_ms: u64,
+    },
+    InvalidBookmark(RangeBookmarkError),
+}
+
+impl fmt::Display for CausalReadWaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout {
+                collection,
+                range_id,
+                required_epoch,
+                required_lsn,
+                observed,
+                requires_index,
+                timeout_ms,
+            } => write!(
+                f,
+                "causal read wait timed out after {timeout_ms}ms for \
+                 {collection}[range {range_id}] (required epoch={required_epoch} \
+                 lsn={required_lsn} requires_index={requires_index}; \
+                 observed epoch={} applied_lsn={} indexed_lsn={})",
+                observed.ownership_epoch, observed.applied_lsn, observed.indexed_lsn
+            ),
+            Self::InvalidBookmark(err) => write!(f, "invalid causal bookmark: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CausalReadWaitError {}
+
+struct LocalRangeSlot {
+    update_lock: Mutex<()>,
+    ownership_epoch: AtomicU64,
+    applied_lsn: AtomicU64,
+    indexed_lsn: AtomicU64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl LocalRangeSlot {
+    fn new() -> Self {
+        Self {
+            update_lock: Mutex::new(()),
+            ownership_epoch: AtomicU64::new(0),
+            applied_lsn: AtomicU64::new(0),
+            indexed_lsn: AtomicU64::new(0),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+pub struct LocalRangeWatermarkTracker {
+    slots: RwLock<BTreeMap<(String, u64), Arc<LocalRangeSlot>>>,
+    index_provider: RwLock<Option<Arc<dyn IndexedWatermarkProvider>>>,
+    turbo_states: RwLock<BTreeMap<String, Arc<TurboCollectionState>>>,
+}
+
+impl Default for LocalRangeWatermarkTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalRangeWatermarkTracker {
+    pub fn new() -> Self {
+        Self {
+            slots: RwLock::new(BTreeMap::new()),
+            index_provider: RwLock::new(None),
+            turbo_states: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_index_provider(provider: Arc<dyn IndexedWatermarkProvider>) -> Self {
+        Self {
+            slots: RwLock::new(BTreeMap::new()),
+            index_provider: RwLock::new(Some(provider)),
+            turbo_states: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn set_index_provider(&self, provider: Option<Arc<dyn IndexedWatermarkProvider>>) {
+        *self.index_provider.write() = provider;
+        self.wake_all_slots();
+    }
+
+    pub fn attach_turbo_state(
+        &self,
+        collection: impl Into<String>,
+        state: Arc<TurboCollectionState>,
+    ) {
+        let collection = collection.into();
+        self.turbo_states.write().insert(collection.clone(), state);
+        self.wake_collection_slots(&collection);
+    }
+
+    pub fn detach_turbo_state(&self, collection: &str) -> Option<Arc<TurboCollectionState>> {
+        let removed = self.turbo_states.write().remove(collection);
+        if removed.is_some() {
+            self.wake_collection_slots(collection);
+        }
+        removed
+    }
+
+    pub fn record_applied_lsn(&self, collection: &str, range_id: u64, applied_lsn: u64) {
+        let slot = self.get_or_create_slot(collection, range_id);
+        let changed = {
+            let _guard = slot.update_lock.lock();
+            let cur_epoch = slot.ownership_epoch.load(Ordering::Acquire);
+            let cur_lsn = slot.applied_lsn.load(Ordering::Acquire);
+            let next_epoch = if applied_lsn > 0 && cur_epoch == 0 {
+                1
+            } else {
+                cur_epoch
+            };
+            let next_lsn = cur_lsn.max(applied_lsn);
+            if next_epoch == cur_epoch && next_lsn == cur_lsn {
+                false
+            } else {
+                slot.ownership_epoch.store(next_epoch, Ordering::Release);
+                slot.applied_lsn.store(next_lsn, Ordering::Release);
+                true
+            }
+        };
+        if changed {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            slot.notify.notify_waiters();
+        }
+    }
+
+    pub fn record_applied_watermark(
+        &self,
+        collection: &str,
+        range_id: u64,
+        ownership_epoch: u64,
+        applied_lsn: u64,
+    ) {
+        let slot = self.get_or_create_slot(collection, range_id);
+        let changed = {
+            let _guard = slot.update_lock.lock();
+            let cur_epoch = slot.ownership_epoch.load(Ordering::Acquire);
+            let cur_lsn = slot.applied_lsn.load(Ordering::Acquire);
+            if ownership_epoch < cur_epoch {
+                return;
+            }
+            let next_lsn = if ownership_epoch == cur_epoch {
+                cur_lsn.max(applied_lsn)
+            } else {
+                applied_lsn
+            };
+            if ownership_epoch == cur_epoch && next_lsn == cur_lsn {
+                false
+            } else {
+                slot.ownership_epoch
+                    .store(ownership_epoch, Ordering::Release);
+                slot.applied_lsn.store(next_lsn, Ordering::Release);
+                true
+            }
+        };
+        if changed {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            slot.notify.notify_waiters();
+        }
+    }
+
+    pub fn record_indexed_lsn(&self, collection: &str, range_id: u64, indexed_lsn: u64) {
+        let slot = self.get_or_create_slot(collection, range_id);
+        let prev = slot.indexed_lsn.fetch_max(indexed_lsn, Ordering::Release);
+        if indexed_lsn > prev {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            slot.notify.notify_waiters();
+        }
+    }
+
+    pub fn applied_lsn(&self, collection: &str, range_id: u64) -> u64 {
+        self.slots
+            .read()
+            .get(&(collection.to_owned(), range_id))
+            .map_or(0, |slot| slot.applied_lsn.load(Ordering::Acquire))
+    }
+
+    pub fn indexed_lsn(&self, collection: &str, range_id: u64) -> u64 {
+        let local = self
+            .slots
+            .read()
+            .get(&(collection.to_owned(), range_id))
+            .map_or(0, |slot| slot.indexed_lsn.load(Ordering::Acquire));
+        let provider = self.index_provider.read().clone();
+        let turbo = self.turbo_states.read().get(collection).cloned();
+        let delegated = match (provider, turbo) {
+            (None, None) => 0,
+            (Some(p), None) => p.collection_indexed_lsn(collection),
+            (None, Some(t)) => t.indexed_lsn(),
+            (Some(p), Some(t)) => p.collection_indexed_lsn(collection).min(t.indexed_lsn()),
+        };
+        local.max(delegated)
+    }
+
+    pub fn snapshot(&self, collection: &str, range_id: u64) -> RangeWatermarkSnapshot {
+        let (ownership_epoch, applied_lsn) = self
+            .slots
+            .read()
+            .get(&(collection.to_owned(), range_id))
+            .map_or((0, 0), |slot| {
+                (
+                    slot.ownership_epoch.load(Ordering::Acquire),
+                    slot.applied_lsn.load(Ordering::Acquire),
+                )
+            });
+        RangeWatermarkSnapshot {
+            ownership_epoch,
+            applied_lsn,
+            indexed_lsn: self.indexed_lsn(collection, range_id),
+        }
+    }
+
+    pub async fn wait_for_causal_read(
+        &self,
+        request: &CausalReadWaitRequest,
+    ) -> Result<CausalReadWaitOutcome, CausalReadWaitError> {
+        wait_for_causal_read_with_probe(self, request).await
+    }
+
+    fn get_or_create_slot(&self, collection: &str, range_id: u64) -> Arc<LocalRangeSlot> {
+        let map_key = (collection.to_owned(), range_id);
+        if let Some(slot) = self.slots.read().get(&map_key) {
+            return Arc::clone(slot);
+        }
+        let mut guard = self.slots.write();
+        Arc::clone(
+            guard
+                .entry(map_key)
+                .or_insert_with(|| Arc::new(LocalRangeSlot::new())),
+        )
+    }
+
+    fn wake_all_slots(&self) {
+        let slots: Vec<Arc<LocalRangeSlot>> = self.slots.read().values().cloned().collect();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for slot in slots {
+            slot.notify.notify_waiters();
+        }
+    }
+
+    fn wake_collection_slots(&self, collection: &str) {
+        let slots: Vec<Arc<LocalRangeSlot>> = self
+            .slots
+            .read()
+            .iter()
+            .filter(|((name, _), _)| name == collection)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        for slot in slots {
+            slot.notify.notify_waiters();
+        }
+    }
+}
+
+impl RangeReadinessProbe for LocalRangeWatermarkTracker {
+    fn watermark_snapshot(&self, collection: &str, range_id: u64) -> RangeWatermarkSnapshot {
+        self.snapshot(collection, range_id)
+    }
+
+    fn readiness_notifiers(
+        &self,
+        collection: &str,
+        range_id: u64,
+        requires_index: bool,
+    ) -> Vec<Arc<tokio::sync::Notify>> {
+        let slot = self.get_or_create_slot(collection, range_id);
+        let mut notifiers = Vec::with_capacity(if requires_index { 3 } else { 1 });
+        notifiers.push(Arc::clone(&slot.notify));
+        if requires_index {
+            if let Some(provider) = self.index_provider.read().clone() {
+                notifiers.push(provider.collection_indexed_notify(collection));
+            }
+            if let Some(turbo) = self.turbo_states.read().get(collection).cloned() {
+                notifiers.push(turbo.indexed_notify());
+            }
+        }
+        notifiers
+    }
+}
+
+#[derive(Clone)]
+pub struct RangeCausalWaiter {
+    probe: Arc<dyn RangeReadinessProbe>,
+}
+
+impl RangeCausalWaiter {
+    pub fn new(probe: Arc<dyn RangeReadinessProbe>) -> Self {
+        Self { probe }
+    }
+
+    pub fn probe(&self) -> &Arc<dyn RangeReadinessProbe> {
+        &self.probe
+    }
+
+    pub async fn wait_for_bookmark(
+        &self,
+        request: &CausalReadWaitRequest,
+    ) -> Result<CausalReadWaitOutcome, CausalReadWaitError> {
+        wait_for_causal_read_with_probe(self.probe.as_ref(), request).await
+    }
+
+    pub async fn wait_for_raw_bookmark(
+        &self,
+        collection: &str,
+        range_id: u64,
+        raw_bookmark: &str,
+        requires_index: bool,
+        bookmark_wait_timeout_ms: u64,
+        timeout_policy: CausalReadTimeoutPolicy,
+        owner_addr: Option<&str>,
+    ) -> Result<CausalReadWaitOutcome, CausalReadWaitError> {
+        let decoded =
+            decode_bookmark_compat(raw_bookmark).map_err(CausalReadWaitError::InvalidBookmark)?;
+        let (required_epoch, required_lsn) = match decoded {
+            DecodedBookmark::Sharded(bookmark) => match bookmark.entry_for(collection, range_id) {
+                Some(entry) => (entry.ownership_epoch, entry.range_lsn),
+                None => {
+                    return Ok(CausalReadWaitOutcome::Ready {
+                        snapshot: self.probe.watermark_snapshot(collection, range_id),
+                    });
+                }
+            },
+            DecodedBookmark::LegacyLsn(min_lsn) => (0, min_lsn),
+        };
+        wait_for_target_with_probe(
+            self.probe.as_ref(),
+            collection,
+            range_id,
+            required_epoch,
+            required_lsn,
+            requires_index,
+            bookmark_wait_timeout_ms,
+            timeout_policy,
+            non_empty_addr(owner_addr).map(str::to_owned),
+        )
+        .await
+    }
+}
+
+pub async fn wait_for_causal_read_with_probe(
+    probe: &(impl RangeReadinessProbe + ?Sized),
+    request: &CausalReadWaitRequest,
+) -> Result<CausalReadWaitOutcome, CausalReadWaitError> {
+    let Some(entry) = request
+        .min_bookmark
+        .entry_for(&request.collection, request.range_id)
+    else {
+        return Ok(CausalReadWaitOutcome::Ready {
+            snapshot: probe.watermark_snapshot(&request.collection, request.range_id),
+        });
+    };
+    let owner_addr = non_empty_addr(request.owner_addr.as_deref()).map(str::to_owned);
+    wait_for_target_with_probe(
+        probe,
+        &request.collection,
+        request.range_id,
+        entry.ownership_epoch,
+        entry.range_lsn,
+        request.requires_index,
+        request.bookmark_wait_timeout_ms,
+        request.timeout_policy,
+        owner_addr,
+    )
+    .await
+}
+
+async fn wait_for_target_with_probe(
+    probe: &(impl RangeReadinessProbe + ?Sized),
+    collection: &str,
+    range_id: u64,
+    required_epoch: u64,
+    required_lsn: u64,
+    requires_index: bool,
+    bookmark_wait_timeout_ms: u64,
+    timeout_policy: CausalReadTimeoutPolicy,
+    owner_addr: Option<String>,
+) -> Result<CausalReadWaitOutcome, CausalReadWaitError> {
+    let snapshot = probe.watermark_snapshot(collection, range_id);
+    if snapshot.satisfies(required_epoch, required_lsn, requires_index) {
+        return Ok(CausalReadWaitOutcome::Ready { snapshot });
+    }
+
+    if bookmark_wait_timeout_ms > 0 {
+        let wait_fut = wait_for_watermark_target(
+            probe,
+            collection,
+            range_id,
+            required_epoch,
+            required_lsn,
+            requires_index,
+        );
+        if let Ok(ready_snapshot) =
+            tokio::time::timeout(Duration::from_millis(bookmark_wait_timeout_ms), wait_fut).await
+        {
+            return Ok(CausalReadWaitOutcome::Ready {
+                snapshot: ready_snapshot,
+            });
+        }
+    }
+
+    let observed = probe.watermark_snapshot(collection, range_id);
+    if observed.satisfies(required_epoch, required_lsn, requires_index) {
+        return Ok(CausalReadWaitOutcome::Ready { snapshot: observed });
+    }
+
+    match timeout_policy {
+        CausalReadTimeoutPolicy::WaitThenForward => Ok(CausalReadWaitOutcome::ForwardToOwner {
+            collection: collection.to_owned(),
+            range_id,
+            owner_addr,
+            required_epoch,
+            required_lsn,
+            observed,
+            requires_index,
+        }),
+        CausalReadTimeoutPolicy::FailClosed => Err(CausalReadWaitError::Timeout {
+            collection: collection.to_owned(),
+            range_id,
+            required_epoch,
+            required_lsn,
+            observed,
+            requires_index,
+            timeout_ms: bookmark_wait_timeout_ms,
+        }),
+    }
+}
+
+async fn wait_for_watermark_target(
+    probe: &(impl RangeReadinessProbe + ?Sized),
+    collection: &str,
+    range_id: u64,
+    required_epoch: u64,
+    required_lsn: u64,
+    requires_index: bool,
+) -> RangeWatermarkSnapshot {
+    loop {
+        let snapshot = probe.watermark_snapshot(collection, range_id);
+        if snapshot.satisfies(required_epoch, required_lsn, requires_index) {
+            return snapshot;
+        }
+        let notifiers = probe.readiness_notifiers(collection, range_id, requires_index);
+        let mut futures: Vec<_> = notifiers
+            .iter()
+            .map(|notify| Box::pin(notify.notified()))
+            .collect();
+        for fut in &mut futures {
+            let _ = fut.as_mut().enable();
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let snapshot = probe.watermark_snapshot(collection, range_id);
+        if snapshot.satisfies(required_epoch, required_lsn, requires_index) {
+            return snapshot;
+        }
+        std::future::poll_fn(|cx| {
+            for fut in &mut futures {
+                if fut.as_mut().poll(cx).is_ready() {
+                    return std::task::Poll::Ready(());
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,12 +1244,8 @@ mod tests {
 
     #[test]
     fn agent_memory_cross_region_write_waits_for_lagging_vector_index() {
-        // Region A write produces an rbm2 wire token.
         let region_a_bookmark = make_bookmark(12, "agent_memories", 7, 3, 150);
         let wire_token = region_a_bookmark.encode_token();
-
-        // Region B decodes the token; its row store already applied LSN 150,
-        // while the HNSW vector index is still catching up from LSN 90.
         let decoded = RangeCausalBookmark::decode_token(&wire_token)
             .expect("invariant: region B decodes rbm2 bookmark");
         let coordinator = Arc::new(RangeCausalWaitCoordinator::new());
@@ -795,14 +1292,11 @@ mod tests {
         let key =
             RangeIndexWatermarkKey::new("agent_memories", 11, "vec_idx", IndexKind::VectorAnn);
         coordinator.advance_range_applied("agent_memories", 11, 2, 120);
-        // Inject deterministic lag ceiling at LSN 40 while background reports 120.
         coordinator.set_index_lag_ceiling(&key, Some(40));
         coordinator.advance_index_lsn(&key, 120);
         assert_eq!(coordinator.index_watermark_lsn(&key), 40);
 
         let bookmark = make_bookmark(8, "agent_memories", 11, 2, 100);
-
-        // 1. ForwardToCurrentPath forwards to owner (never exact row scan for VectorAnn).
         let forward_policy = ReadFreshnessPolicy::Causal {
             bookmark: bookmark.clone(),
             wait_timeout_ms: 15,
@@ -822,8 +1316,6 @@ mod tests {
                 reason: "local index behind causal bookmark",
             }
         );
-
-        // 2. FailClosedUnavailable fails closed with UnavailableIndexLagging.
         let fail_closed_policy = ReadFreshnessPolicy::Causal {
             bookmark,
             wait_timeout_ms: 15,
@@ -844,8 +1336,6 @@ mod tests {
                 indexed_lsn: 40,
             }
         );
-
-        // 3. ExplicitStaleSnapshot serves explicitly labeled stale metadata.
         let decision = coordinator.evaluate_index_read(
             &key,
             2,
@@ -861,8 +1351,6 @@ mod tests {
             }
         );
         assert!(decision.is_stale());
-
-        // 4. Releasing the lag ceiling immediately exposes buffered LSN 120.
         coordinator.set_index_lag_ceiling(&key, None);
         assert_eq!(coordinator.index_watermark_lsn(&key), 120);
         let decision = coordinator.evaluate_index_read(
@@ -889,8 +1377,6 @@ mod tests {
             wait_timeout_ms: 10,
             fallback: CausalLagFallback::ForwardToCurrentPath,
         };
-
-        // Row store lags (80 < 100) AND secondary index lags (50 < 100): must forward.
         coordinator.advance_range_applied("orders", 3, 2, 80);
         coordinator.advance_index_lsn(&sql_key, 50);
         let decision = coordinator.evaluate_index_read(
@@ -907,9 +1393,6 @@ mod tests {
                 reason: "local index behind causal bookmark",
             }
         );
-
-        // Once row store reaches 120 while secondary index stays at 50, exact
-        // local row scan is safe and preserves causality.
         coordinator.advance_range_applied("orders", 3, 2, 120);
         let decision = coordinator.evaluate_index_read(
             &sql_key,
@@ -948,8 +1431,6 @@ mod tests {
             wait_timeout_ms: 15,
             fallback: CausalLagFallback::ForwardToCurrentPath,
         };
-
-        // Healthy region B replica initially covers the bookmark.
         coordinator.advance_range_applied("agent_memories", 5, 4, 200);
         coordinator.advance_index_lsn(&key, 200);
         assert_eq!(
@@ -962,13 +1443,8 @@ mod tests {
             ),
             IndexReadGateDecision::ServeLocalFresh { served_lsn: 200 }
         );
-
-        // Region B process kill wipes in-memory index progress back to persisted
-        // checkpoint LSN 110 (below required LSN 200).
         coordinator.reset_index_on_restart(&key, 110);
         assert_eq!(coordinator.index_watermark_lsn(&key), 110);
-
-        // Neither FailClosedUnavailable nor ForwardToCurrentPath silently serves stale.
         assert_eq!(
             coordinator.evaluate_index_read(
                 &key,
@@ -990,9 +1466,6 @@ mod tests {
                 reason: "local index behind causal bookmark",
             }
         );
-
-        // Cold kill wiping all in-memory state rejects causal reads too; only
-        // explicit opt-in receives labeled stale results.
         coordinator.reset_on_restart();
         assert_eq!(
             coordinator.range_applied_watermark("agent_memories", 5),
@@ -1011,8 +1484,6 @@ mod tests {
                 behind_by_lsn: 200,
             }
         );
-
-        // After replay + re-indexing catches up, local fresh reads resume.
         coordinator.advance_range_applied("agent_memories", 5, 4, 200);
         coordinator.advance_index_lsn(&key, 200);
         assert_eq!(
@@ -1034,8 +1505,6 @@ mod tests {
         coordinator.advance_range_applied("events", 2, 1, 50);
         coordinator.advance_index_lsn(&key, 50);
         coordinator.set_range_lag_ms("events", 2, 250);
-
-        // Non-owner rejects StrongOwner locally and forwards to owner.
         assert_eq!(
             coordinator.evaluate_index_read(
                 &key,
@@ -1049,8 +1518,6 @@ mod tests {
                 reason: "strong owner read requires authoritative owner",
             }
         );
-
-        // BoundedStaleness rejects lag 250ms > 100ms, admits lag 250ms <= 500ms.
         assert_eq!(
             coordinator.evaluate_index_read(
                 &key,
@@ -1074,8 +1541,6 @@ mod tests {
             ),
             IndexReadGateDecision::ServeLocalFresh { served_lsn: 50 }
         );
-
-        // Marking local node as owner admits StrongOwner.
         coordinator.set_local_owner("events", 2, true);
         assert_eq!(
             coordinator.evaluate_index_read(
@@ -1087,8 +1552,6 @@ mod tests {
             ),
             IndexReadGateDecision::ServeLocalFresh { served_lsn: 50 }
         );
-
-        // Range-applied waiter wakes on background WAL apply.
         let bg = Arc::clone(&coordinator);
         let applier = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
@@ -1102,6 +1565,283 @@ mod tests {
                 epoch: 2,
                 applied_lsn: 95,
             }
+        );
+    }
+
+    struct StubIndexedProvider {
+        lsns: RwLock<BTreeMap<String, (AtomicU64, Arc<tokio::sync::Notify>)>>,
+    }
+
+    impl StubIndexedProvider {
+        fn new() -> Self {
+            Self {
+                lsns: RwLock::new(BTreeMap::new()),
+            }
+        }
+
+        fn advance(&self, collection: &str, lsn: u64) {
+            let mut guard = self.lsns.write();
+            let (counter, notify) = guard
+                .entry(collection.to_owned())
+                .or_insert_with(|| (AtomicU64::new(0), Arc::new(tokio::sync::Notify::new())));
+            let prev = counter.fetch_max(lsn, Ordering::Release);
+            let notify = Arc::clone(notify);
+            drop(guard);
+            if lsn > prev {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                notify.notify_waiters();
+            }
+        }
+    }
+
+    impl IndexedWatermarkProvider for StubIndexedProvider {
+        fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+            self.lsns
+                .read()
+                .get(collection)
+                .map_or(0, |(counter, _)| counter.load(Ordering::Acquire))
+        }
+
+        fn collection_indexed_notify(&self, collection: &str) -> Arc<tokio::sync::Notify> {
+            let mut guard = self.lsns.write();
+            let (_, notify) = guard
+                .entry(collection.to_owned())
+                .or_insert_with(|| (AtomicU64::new(0), Arc::new(tokio::sync::Notify::new())));
+            Arc::clone(notify)
+        }
+    }
+
+    #[tokio::test]
+    async fn lagging_index_waits_despite_applied_lsn_and_wakes_on_indexed_lsn() {
+        let tracker = Arc::new(LocalRangeWatermarkTracker::new());
+        tracker.record_applied_lsn("orders", 7, 10);
+        tracker.record_indexed_lsn("orders", 7, 7);
+
+        let min_bookmark = make_bookmark(3, "orders", 7, 1, 10);
+        let direct_request = CausalReadWaitRequest {
+            collection: "orders".to_owned(),
+            range_id: 7,
+            min_bookmark: min_bookmark.clone(),
+            requires_index: false,
+            bookmark_wait_timeout_ms: 0,
+            timeout_policy: CausalReadTimeoutPolicy::FailClosed,
+            owner_addr: Some("http://owner-a:55055".to_owned()),
+        };
+        let direct_outcome = tracker
+            .wait_for_causal_read(&direct_request)
+            .await
+            .expect("direct lookup must proceed once applied_lsn covers bookmark");
+        assert_eq!(
+            direct_outcome,
+            CausalReadWaitOutcome::Ready {
+                snapshot: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 7,
+                },
+            }
+        );
+        let waiter = RangeCausalWaiter::new(tracker.clone());
+        let indexed_request = CausalReadWaitRequest {
+            collection: "orders".to_owned(),
+            range_id: 7,
+            min_bookmark,
+            requires_index: true,
+            bookmark_wait_timeout_ms: 2_000,
+            timeout_policy: CausalReadTimeoutPolicy::FailClosed,
+            owner_addr: Some("http://owner-a:55055".to_owned()),
+        };
+        let wait_task =
+            tokio::spawn(async move { waiter.wait_for_bookmark(&indexed_request).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !wait_task.is_finished(),
+            "causal read with requires_index=true must wait while indexed_lsn=7 < 10"
+        );
+        let wake_start = Instant::now();
+        tracker.record_indexed_lsn("orders", 7, 10);
+        let indexed_outcome = wait_task
+            .await
+            .expect("invariant: waiter task joined")
+            .expect("waiter must return Ready once indexed_lsn catches up");
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(500),
+            "event-driven wakeup should complete promptly"
+        );
+        assert_eq!(
+            indexed_outcome,
+            CausalReadWaitOutcome::Ready {
+                snapshot: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 10,
+                },
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn lagging_index_timeout_returns_forward_to_owner_or_fail_closed_error() {
+        let tracker = Arc::new(LocalRangeWatermarkTracker::new());
+        tracker.record_applied_lsn("orders", 9, 10);
+        tracker.record_indexed_lsn("orders", 9, 7);
+
+        let min_bookmark = make_bookmark(4, "orders", 9, 1, 10);
+        let waiter = RangeCausalWaiter::new(tracker);
+        let forward_request = CausalReadWaitRequest {
+            collection: "orders".to_owned(),
+            range_id: 9,
+            min_bookmark: min_bookmark.clone(),
+            requires_index: true,
+            bookmark_wait_timeout_ms: 25,
+            timeout_policy: CausalReadTimeoutPolicy::WaitThenForward,
+            owner_addr: Some("http://owner-region-a:55055".to_owned()),
+        };
+        let forward_outcome = waiter
+            .wait_for_bookmark(&forward_request)
+            .await
+            .expect("WaitThenForward returns Ok(ForwardToOwner)");
+        assert_eq!(
+            forward_outcome,
+            CausalReadWaitOutcome::ForwardToOwner {
+                collection: "orders".to_owned(),
+                range_id: 9,
+                owner_addr: Some("http://owner-region-a:55055".to_owned()),
+                required_epoch: 1,
+                required_lsn: 10,
+                observed: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 7,
+                },
+                requires_index: true,
+            }
+        );
+        let fail_closed_request = CausalReadWaitRequest {
+            collection: "orders".to_owned(),
+            range_id: 9,
+            min_bookmark,
+            requires_index: true,
+            bookmark_wait_timeout_ms: 25,
+            timeout_policy: CausalReadTimeoutPolicy::FailClosed,
+            owner_addr: Some("http://owner-region-a:55055".to_owned()),
+        };
+        let err = waiter
+            .wait_for_bookmark(&fail_closed_request)
+            .await
+            .expect_err("FailClosed must return typed timeout error");
+        assert_eq!(
+            err,
+            CausalReadWaitError::Timeout {
+                collection: "orders".to_owned(),
+                range_id: 9,
+                required_epoch: 1,
+                required_lsn: 10,
+                observed: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 7,
+                },
+                requires_index: true,
+                timeout_ms: 25,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn delegated_index_provider_and_turbo_state_wake_causal_raw_bookmark_waiter() {
+        let provider = Arc::new(StubIndexedProvider::new());
+        let turbo = Arc::new(TurboCollectionState::new(
+            4,
+            crate::storage::engine::distance::DistanceMetric::Cosine,
+        ));
+        let tracker = Arc::new(LocalRangeWatermarkTracker::with_index_provider(
+            provider.clone(),
+        ));
+        tracker.attach_turbo_state("agent_memories", Arc::clone(&turbo));
+        tracker.record_applied_lsn("agent_memories", 4, 10);
+        provider.advance("agent_memories", 10);
+        assert_eq!(turbo.advance_indexed_lsn(7), 7);
+        assert_eq!(tracker.indexed_lsn("agent_memories", 4), 7);
+
+        let wire_token = make_bookmark(6, "agent_memories", 4, 1, 10).encode_token();
+        let waiter = RangeCausalWaiter::new(tracker);
+        let waiter_task = {
+            let waiter = waiter.clone();
+            tokio::spawn(async move {
+                waiter
+                    .wait_for_raw_bookmark(
+                        "agent_memories",
+                        4,
+                        &wire_token,
+                        true,
+                        2_000,
+                        CausalReadTimeoutPolicy::FailClosed,
+                        None,
+                    )
+                    .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !waiter_task.is_finished(),
+            "hybrid causal read must wait while turbo vector index lags at 7"
+        );
+
+        assert_eq!(turbo.advance_indexed_lsn(10), 10);
+        let outcome = waiter_task
+            .await
+            .expect("invariant: waiter task joined")
+            .expect("waiter must return Ready once turbo catches up");
+        assert_eq!(
+            outcome,
+            CausalReadWaitOutcome::Ready {
+                snapshot: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 10,
+                },
+            }
+        );
+        let legacy_ready = waiter
+            .wait_for_raw_bookmark(
+                "agent_memories",
+                4,
+                "10",
+                true,
+                0,
+                CausalReadTimeoutPolicy::FailClosed,
+                None,
+            )
+            .await
+            .expect("legacy numeric bookmark covered at lsn 10");
+        assert_eq!(
+            legacy_ready,
+            CausalReadWaitOutcome::Ready {
+                snapshot: RangeWatermarkSnapshot {
+                    ownership_epoch: 1,
+                    applied_lsn: 10,
+                    indexed_lsn: 10,
+                },
+            }
+        );
+
+        let bad_err = waiter
+            .wait_for_raw_bookmark(
+                "agent_memories",
+                4,
+                "not-a-bookmark",
+                true,
+                0,
+                CausalReadTimeoutPolicy::FailClosed,
+                None,
+            )
+            .await
+            .expect_err("corrupt wire token must fail closed");
+        assert_eq!(
+            bad_err,
+            CausalReadWaitError::InvalidBookmark(RangeBookmarkError::InvalidPrefix)
         );
     }
 }

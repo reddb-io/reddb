@@ -1,13 +1,3 @@
-//! `ALTER USER` attribute enforcement.
-//!
-//! Confirms:
-//!   * `ALTER USER ... VALID UNTIL '...'` rejects logins after the
-//!     deadline (HTTP path: `authenticate_with_attrs`).
-//!   * `ALTER USER ... CONNECTION LIMIT n` rejects logins past the
-//!     live-session quota.
-//!   * `ALTER USER ... DISABLE` flips `User.enabled` so even a valid
-//!     password fails authentication.
-
 use reddb::auth::privileges::UserAttributes;
 use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 use reddb_rql::ast::{AlterUserAttribute, QueryExpr};
@@ -108,8 +98,6 @@ fn valid_until_blocks_login_after_deadline() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
-    // Set an already-expired deadline.
     let attrs = UserAttributes {
         valid_until: Some(1),
         ..Default::default()
@@ -134,8 +122,6 @@ fn valid_until_in_future_allows_login() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
-    // 100 years in the future.
     let far_future: u128 = 1_000_000_000_000_000;
     let attrs = UserAttributes {
         valid_until: Some(far_future),
@@ -157,18 +143,14 @@ fn connection_limit_blocks_login_past_quota() {
     }));
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
     let attrs = UserAttributes {
         connection_limit: Some(1),
         ..Default::default()
     };
     store.set_user_attributes(&id, attrs).unwrap();
-
-    // First login fits within the quota.
     let first = store
         .authenticate_with_attrs(None, "alice", "secret")
         .expect("first login should succeed");
-    // Second login exceeds the limit.
     let err = store
         .authenticate_with_attrs(None, "alice", "secret")
         .unwrap_err();
@@ -177,8 +159,6 @@ fn connection_limit_blocks_login_past_quota() {
         s.contains("CONNECTION LIMIT"),
         "expected CONNECTION LIMIT error, got {s}"
     );
-
-    // Revoking the owning session releases the slot.
     store.revoke_session(&first.token).unwrap();
     let _second = store
         .authenticate_with_attrs(None, "alice", "secret")
@@ -280,8 +260,6 @@ fn set_user_enabled_disables_login() {
     });
     store.create_user("alice", "secret", Role::Read).unwrap();
     let id = UserId::platform("alice");
-
-    // Disable the account.
     store.set_user_enabled(&id, false).unwrap();
     let err = store
         .authenticate_with_attrs(None, "alice", "secret")
@@ -292,8 +270,6 @@ fn set_user_enabled_disables_login() {
             || s.to_ascii_lowercase().contains("credentials"),
         "expected invalid-credentials error, got {s}"
     );
-
-    // Re-enable.
     store.set_user_enabled(&id, true).unwrap();
     let session = store
         .authenticate_with_attrs(None, "alice", "secret")

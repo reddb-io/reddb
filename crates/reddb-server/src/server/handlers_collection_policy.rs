@@ -1,42 +1,8 @@
-//! Policy-aware gate for direct HTTP collection endpoints (issue #754).
-//!
-//! Bridges Red UI's policy-aware action vocabulary (`/auth/can`,
-//! `/catalog/collections/{name}`) into the raw collection HTTP surface
-//! (scan, get-entity, insert/update/delete, KV operations, metadata).
-//! The gate keeps the legacy role-based middleware intact and only
-//! adds an additional fine-grained policy check when IAM is active —
-//! defined as: an `AuthStore` is configured *and*
-//! `iam_authorization_enabled()` is true (i.e. at least one policy
-//! has been installed). When IAM is not active, the gate is a no-op
-//! and existing clients keep their current behavior, per the
-//! decision recorded on issue #741's thread.
-//!
-//! Returning `Some(HttpResponse)` indicates a deny; the caller must
-//! short-circuit with that response. `None` means "policy allows;
-//! proceed".
-
 use super::*;
 use crate::auth::policies::{EvalContext, ResourceRef};
 use crate::auth::{Role, UserId};
 
 impl RedDBServer {
-    /// Policy gate for direct HTTP collection endpoints.
-    ///
-    /// Behavior:
-    /// * No `AuthStore` configured → returns `None` (legacy mode).
-    /// * IAM not active (`iam_authorization_enabled() == false`) →
-    ///   returns `None` (legacy role-based middleware already gated).
-    /// * Caller cannot be resolved (no bearer / unknown token) →
-    ///   returns a UI-safe 401 deny.
-    /// * Policy evaluation denies → returns a UI-safe 403 deny.
-    /// * Otherwise → returns `None` (proceed).
-    ///
-    /// `action` is one of the action-catalog verbs (`select`, `insert`,
-    /// `update`, `delete`) and `collection` is the resource name. The
-    /// resource kind is `"collection"`, as in the probes of Red UI via
-    /// `/auth/can` and in `check_ddl_collection_privilege`. For reading and
-    /// changing data a right on `table:<name>` counts too, because `GRANT`
-    /// writes it under that name. A denial under either name wins.
     pub(crate) fn check_collection_http_policy(
         &self,
         headers: &BTreeMap<String, String>,
@@ -80,11 +46,10 @@ impl RedDBServer {
         let ctx = EvalContext {
             principal_tenant: tenant.clone(),
             current_tenant: tenant,
-            peer_ip: None,
-            mfa_present: false,
             now_ms,
             principal_is_admin_role: role == Role::Admin,
             principal_is_platform_scoped: principal.tenant.is_none(),
+            ..Default::default()
         };
 
         let allowed = |resource: &ResourceRef| {
@@ -149,11 +114,6 @@ fn resolve_caller(
     }
 }
 
-/// Structured, UI-safe deny payload. The body shape mirrors the
-/// `/auth/can` result envelope (action + resource + reason) so the
-/// Red UI can render policy-deny banners uniformly across the
-/// probe-then-act flow. The `reason` field is run through the
-/// tainted-string JSON guard since it can be surfaced verbatim.
 fn collection_policy_deny(
     status: u16,
     action: &str,
@@ -256,7 +216,6 @@ mod b155_tests {
             assert_eq!(check("insert", "b290").is_none(), user == "granted");
             assert!(check("insert", "b290_other").is_some(), "{user}");
             assert!(check("delete", "b290").is_some(), "{user}");
-            // Dropping a collection still needs the right on the collection.
             assert!(check("drop", "b290").is_some(), "{user}");
         }
     }

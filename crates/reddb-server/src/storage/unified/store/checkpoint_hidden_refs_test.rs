@@ -1,5 +1,3 @@
-//! A graph record whose transaction has not committed stays out of a
-//! checkpoint, and so does every reference to it.
 use super::{EntityId, RefType, UnifiedStore};
 use crate::runtime::mvcc::set_current_connection_id;
 use crate::{api::DurabilityMode, RedDBOptions, RedDBRuntime};
@@ -20,8 +18,7 @@ fn open(path: &Path) -> RedDBRuntime {
 
 fn run(db: &RedDBRuntime, connection: u64, sql: &str) {
     set_current_connection_id(connection);
-    db.execute_query(sql)
-        .unwrap_or_else(|error| panic!("{error}: {sql}"));
+    db.exec(sql);
     set_current_connection_id(WRITER);
 }
 
@@ -38,7 +35,6 @@ fn ids(store: &UnifiedStore, collection: &str) -> Vec<EntityId> {
     ids
 }
 
-/// The targets the last checkpoint published for `row` of `links`.
 fn published_targets(store: &UnifiedStore, row: EntityId) -> Vec<EntityId> {
     let bytes = store.btree_indices.read()["links"]
         .get(&row.raw().to_be_bytes())
@@ -53,7 +49,6 @@ fn published_targets(store: &UnifiedStore, row: EntityId) -> Vec<EntityId> {
         .collect()
 }
 
-/// Checkpoint, and return the collections it copied whole.
 fn checkpoint(db: &RedDBRuntime) -> Vec<String> {
     super::take_republished_collections();
     db.checkpoint().expect("checkpoint");
@@ -78,7 +73,6 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         checkpoint(&db);
 
         let store = db.db().store();
-        // Only a row in memory takes a reference, and the first one has left it.
         run(&db, WRITER, "INSERT INTO links (v) VALUES (8)");
         let row = *ids(&store, "links").iter().max().expect("new row");
         run(&db, OTHER, "BEGIN");

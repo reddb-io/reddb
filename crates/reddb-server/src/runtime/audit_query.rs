@@ -1,33 +1,15 @@
-//! Audit log query / replay helpers.
-//!
-//! Backs the `GET /admin/audit` endpoint. Reads the active
-//! `.audit.log` plus rotated siblings (`.audit.log.<ms>.zst`),
-//! parses each line into [`AuditEvent`], and applies the request
-//! filters in memory. The audit volume on a typical RedDB deploy is
-//! orders of magnitude smaller than the data plane (admin actions,
-//! auth events, lease transitions) so a linear scan over the rotated
-//! tail is acceptable. If the volume ever justifies it, a real index
-//! lives one refactor away — slot a sled / parquet sidecar in here
-//! without touching the public surface.
-
 use std::path::Path;
 
 use crate::runtime::audit_log::{AuditEvent, Outcome};
 
-/// Query filters. All fields are optional; an empty `Query` returns
-/// the entire window up to `limit`.
 #[derive(Debug, Clone, Default)]
 pub struct AuditQuery {
     pub since_ms: Option<u128>,
     pub until_ms: Option<u128>,
     pub principal: Option<String>,
     pub tenant: Option<String>,
-    /// Prefix match on `action` (e.g. `auth/`, `admin/`,
-    /// `lease/acquire`). Empty string matches everything.
     pub action_prefix: Option<String>,
     pub outcome: Option<Outcome>,
-    /// Hard cap on the number of returned events. Server should clamp
-    /// this to a sensible maximum (e.g. 1000) before passing through.
     pub limit: usize,
 }
 
@@ -76,11 +58,6 @@ impl AuditQuery {
     }
 }
 
-/// Run `query` against the audit log rooted at `active_path` (the
-/// current `.audit.log`). Walks the active file plus every sibling
-/// rotated archive (`.audit.log.<ms>.zst`), oldest-first by filename.
-/// Returns the matching events in chronological order, capped at
-/// `query.limit`.
 pub fn run_query(active_path: &Path, query: &AuditQuery) -> Vec<AuditEvent> {
     if active_path.as_os_str().is_empty() {
         return Vec::new();
@@ -154,8 +131,6 @@ fn ingest_buffer(bytes: &[u8], query: &AuditQuery, out: &mut Vec<AuditEvent>) {
     }
 }
 
-/// Render a list of events as a JSON array (returned by the HTTP
-/// query handler). Stable field set so dashboards stay locked.
 pub fn events_to_json_array(events: &[AuditEvent]) -> crate::json::Value {
     use crate::json::{Map, Value};
     let mut arr: Vec<Value> = Vec::with_capacity(events.len());
@@ -171,13 +146,6 @@ pub fn events_to_json_array(events: &[AuditEvent]) -> crate::json::Value {
     Value::Object(obj)
 }
 
-// ---------------------------------------------------------------------------
-// Param parsing
-// ---------------------------------------------------------------------------
-
-/// Parse RFC-3339 with second precision OR an integer ms epoch. The
-/// query endpoint accepts either form per the spec; we keep the
-/// parser tiny so we don't pull `chrono`.
 pub fn parse_time_arg(raw: &str) -> Option<u128> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -189,9 +157,6 @@ pub fn parse_time_arg(raw: &str) -> Option<u128> {
     parse_rfc3339_ms(trimmed)
 }
 
-/// Tiny RFC 3339 -> ms parser. Accepts `YYYY-MM-DDTHH:MM:SSZ` and
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ`. Rejects anything with a non-Z offset
-/// — the audit log writes UTC and we want callers to pass UTC too.
 pub fn parse_rfc3339_ms(s: &str) -> Option<u128> {
     let bytes = s.as_bytes();
     if bytes.len() < 20 {
@@ -214,15 +179,12 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<u128> {
     }
     let mut ms_extra: u64 = 0;
     if bytes.len() > 20 {
-        // Either `.mmm` then `Z`, or some other suffix.
         if &bytes[19..20] == b"." {
-            // Up to the `Z`.
-            let dot_end = s.len() - 1; // skip Z
+            let dot_end = s.len() - 1;
             let frac = s.get(20..dot_end)?;
             if frac.len() > 9 || frac.is_empty() {
                 return None;
             }
-            // pad / truncate to 3 digits for ms.
             let mut digits = String::with_capacity(3);
             for c in frac.chars().take(3) {
                 if !c.is_ascii_digit() {
@@ -248,8 +210,6 @@ pub fn parse_rfc3339_ms(s: &str) -> Option<u128> {
     Some(ms as u128)
 }
 
-/// Howard Hinnant's days_from_civil algorithm. Mirrors the inverse
-/// `civil_from_days` already in `audit_log.rs`.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -338,7 +298,6 @@ mod tests {
         };
         let hits = run_query(logger.path(), &q);
         assert_eq!(hits.len(), 3);
-        // Newest 3 are kept.
         assert_eq!(hits[0].action, "test/n/7");
         assert_eq!(hits[2].action, "test/n/9");
     }

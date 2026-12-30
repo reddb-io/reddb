@@ -1,7 +1,3 @@
-//! Hybrid query builder
-//!
-//! Builder for complex hybrid queries combining vector, graph, and filter operations.
-
 use std::sync::Arc;
 
 use crate::storage::query::unified::ExecutionError;
@@ -12,7 +8,6 @@ use super::super::execution::execute_hybrid_query;
 use super::super::filters::{Filter, FilterAcceptor, WhereClause};
 use super::super::types::QueryResult;
 
-/// Builder for complex hybrid queries
 #[derive(Debug, Clone)]
 pub struct HybridQueryBuilder {
     pub(crate) vector_query: Option<(Vec<f32>, usize)>,
@@ -63,13 +58,11 @@ impl HybridQueryBuilder {
         }
     }
 
-    /// Add vector similarity component
     pub fn similar_to(mut self, vector: &[f32], k: usize) -> Self {
         self.vector_query = Some((vector.to_vec(), k));
         self
     }
 
-    /// Add graph pattern component
     pub fn matching_nodes(mut self, label: impl Into<String>) -> Self {
         self.graph_pattern = Some(GraphPatternDsl {
             node_label: Some(label.into()),
@@ -79,7 +72,6 @@ impl HybridQueryBuilder {
         self
     }
 
-    /// Limit to collections
     pub fn in_collection(mut self, name: impl Into<String>) -> Self {
         self.collections
             .get_or_insert_with(Vec::new)
@@ -87,12 +79,10 @@ impl HybridQueryBuilder {
         self
     }
 
-    /// Add filter
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
 
-    /// Set scoring weights
     pub fn with_weights(mut self, vector: f32, graph: f32, filter: f32) -> Self {
         self.weights = QueryWeights {
             vector,
@@ -102,25 +92,21 @@ impl HybridQueryBuilder {
         self
     }
 
-    /// Set minimum score threshold
     pub fn min_score(mut self, score: f32) -> Self {
         self.min_score = score;
         self
     }
 
-    /// Limit results
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
 
-    /// Expand via cross-references
     pub fn expand_via(mut self, ref_type: RefType) -> Self {
         self.expand_refs = Some(ref_type);
         self
     }
 
-    /// Execute the query
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_hybrid_query(self, store)
     }

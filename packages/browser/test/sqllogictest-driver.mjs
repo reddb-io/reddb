@@ -1,4 +1,3 @@
-// Line-delimited SQLLogicTest connection. EOF closes the database and its ephemeral browser profile.
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'

@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import unittest
 
-
 SCRIPT = Path(__file__).with_name("changesets-tag-release.sh")
 SHIM = r'''#!/usr/bin/env python3
 import json,os,sys
@@ -50,7 +49,6 @@ if tool=='gh':
   state['publisher']=True;finish(output='https://github.com/owner/repo/actions/runs/127')
 finish(2,'Unexpected mock command: '+repr([tool,*args]))
 '''
-
 
 class TagRelease(unittest.TestCase):
     def setUp(self):
@@ -108,7 +106,6 @@ class TagRelease(unittest.TestCase):
         self.assertEqual(kind,"AUTHORIZATION: ")
         self.assertEqual(base64.b64decode(token).decode(),"x-access-token:"+self.env["GH_TOKEN"])
         self.assertNotIn(token,result.stdout+result.stderr)
-        # Otherwise the action pushes the version PR with the workflow token.
         workflow = (SCRIPT.parents[1]/".github/workflows/changesets.yml").read_text(encoding="utf-8")
         self.assertIn("persist-credentials: false",workflow)
 
@@ -152,7 +149,6 @@ class TagRelease(unittest.TestCase):
         result = self.run_script()
         self.assertNotEqual(result.returncode,0)
         self.assertEqual(len(self.dispatches()),0)
-
 
 if __name__ == "__main__":
     unittest.main()

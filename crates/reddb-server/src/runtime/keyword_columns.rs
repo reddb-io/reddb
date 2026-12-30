@@ -1,22 +1,9 @@
-//! Column names that are keywords.
-//!
-//! The parser gives a keyword without quotes in its own spelling: `level`
-//! arrives as `LEVEL`. When the table declares that column in another spelling,
-//! the statement means the declared column. Without this, the value is stored
-//! beside it, where no rule of the column sees it.
 use super::index_columns::{is_keyword_in_capitals, split_root};
 use super::RedDBRuntime;
 use crate::physical::CollectionContract;
 use reddb_rql::ast::{QueryExpr, ReturningItem};
 
 impl RedDBRuntime {
-    /// Give the keyword names of a write the spelling that its table declares.
-    /// Must run before the rights and masks of the columns are checked.
-    ///
-    /// A name in quotes, a name that the table declares as it stands and a name
-    /// that it doesn't declare at all stay as they are.
-    ///
-    /// Also gives the fields of documents their names without `body.`.
     pub(crate) fn resolve_keyword_columns(&self, mut expr: QueryExpr) -> QueryExpr {
         self.resolve_body_fields(&mut expr);
         let (table, names) = match &expr {
@@ -60,7 +47,6 @@ impl RedDBRuntime {
         expr
     }
 
-    /// The column of `TENANT BY (key)` under the name that `table` declares.
     pub(super) fn tenant_column_name(&self, table: &str, column: &str) -> String {
         match self.db().collection_contract_arc(table) {
             Some(contract) => declared_tenant_column(column_names(&contract), column),
@@ -74,11 +60,6 @@ pub(crate) fn column_names(contract: &CollectionContract) -> impl Iterator<Item 
     columns.map(|column| column.name.as_str())
 }
 
-/// `column` of a tenancy, with the name that the table declares for it.
-///
-/// Under another name, a row without a tenant gets it in a second field, and
-/// the policy hides the row from its own tenant. Up to v1.62.26 the name was
-/// saved as `KEY`. Only the first name of a path is looked up.
 pub(crate) fn declared_tenant_column<'a>(
     declared: impl Iterator<Item = &'a str> + Clone,
     column: &str,
@@ -90,8 +71,6 @@ pub(crate) fn declared_tenant_column<'a>(
     }
 }
 
-/// The one declared column that differs from `name` only in case. Nothing if
-/// `name` itself is declared.
 fn declared_name<'a>(
     declared: impl Iterator<Item = &'a str> + Clone,
     name: &str,
@@ -104,8 +83,6 @@ fn declared_name<'a>(
     found.next().is_none().then_some(column)
 }
 
-/// A list that also has the name in quotes, or the declared spelling, means two
-/// different fields. It stays as it is.
 fn rename_column(columns: &mut [String], name: &str, declared: &str) {
     if columns.iter().any(|column| column == declared) {
         return;

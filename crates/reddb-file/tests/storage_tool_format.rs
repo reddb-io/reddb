@@ -1,4 +1,3 @@
-//! Embedded recovery tools must reject paged stores before scanning payloads.
 use reddb_file::{
     append_native_store_crc32_footer, encode_native_store_header, init_database_header_page,
     salvage_embedded_store, scrub_embedded_store, seal_paged_superblock_slot,
@@ -11,7 +10,6 @@ fn paged_with_embedded_looking_payload(copy: usize) -> Vec<u8> {
     let slot = &mut bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
     init_database_header_page(slot, 4).expect("paged header");
     seal_paged_superblock_slot(slot, copy, 1).expect("sealed header");
-    // Carving must not mistake a checksum-valid value for the whole store.
     let mut snapshot = encode_native_store_header(reddb_file::STORE_VERSION_CURRENT);
     snapshot.extend_from_slice(&[0; 16]);
     append_native_store_crc32_footer(&mut snapshot);
@@ -60,7 +58,7 @@ fn damaged_paged_superblocks_do_not_turn_catalog_values_into_embedded_salvage() 
         let destination = dir.path().join("recovered.rdb");
         let mut bytes = vec![0; reddb_file::PAGED_PAGE_SIZE * 2];
         let catalog = &mut bytes[reddb_file::PAGED_PAGE_SIZE..];
-        catalog[0] = 6; // paged catalog header page
+        catalog[0] = 6;
         catalog[8..12].copy_from_slice(&1u32.to_le_bytes());
         catalog[reddb_file::PAGED_PAGE_HEADER_SIZE..][..4].copy_from_slice(magic);
         let mut snapshot = encode_native_store_header(reddb_file::STORE_VERSION_CURRENT);

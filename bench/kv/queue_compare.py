@@ -13,7 +13,6 @@ import json
 import math
 import time
 
-
 def payload(index, size):
     prefix = f"{index:012d}:"
     if size < len(prefix):
@@ -21,12 +20,10 @@ def payload(index, size):
     digest = hashlib.sha256(prefix.encode()).hexdigest()
     return (prefix + digest * math.ceil(size / len(digest)))[:size]
 
-
 def validate(values, indices, size):
     expected = sorted(payload(index, size) for index in indices)
     if sorted(values) != expected:
         raise ValueError("missing, duplicate, or incorrect queue payload")
-
 
 class RedQueue:
     async def open(self, args, create):
@@ -75,7 +72,6 @@ class RedQueue:
     async def close(self):
         await self.session.close()
 
-
 class RabbitQueue:
     async def open(self, args, create):
         import aio_pika
@@ -105,13 +101,11 @@ class RabbitQueue:
                 break
             values.append(message.body.decode())
             await message.ack()
-        # An RPC after ACK establishes protocol ordering, not an fsync ACK.
         await self.channel.declare_queue(self.queue.name, passive=True)
         return values
 
     async def close(self):
         await self.connection.close()
-
 
 class KafkaQueue:
     async def open(self, args, create):
@@ -159,7 +153,6 @@ class KafkaQueue:
     async def close(self):
         await asyncio.to_thread(self.consumer.close)
 
-
 def summary(samples, operations, elapsed):
     ordered = sorted(samples)
     return {"operations": operations, "elapsed_seconds": elapsed,
@@ -168,21 +161,17 @@ def summary(samples, operations, elapsed):
                                  for label, fraction in [("p50", .5), ("p95", .95), ("p99", .99)]},
             "batch_samples_ms": samples}
 
-
 async def run(args):
     adapter = {"reddb": RedQueue, "rabbitmq": RabbitQueue, "kafka": KafkaQueue}[args.engine]()
     await adapter.open(args, create=args.mode in ("run", "seed"))
     try:
         if args.mode in ("run", "seed") and args.settle_ms:
-            # Explicit established-topology profile, outside timing. Keep the
-            # zero-delay crash profile separately; never overwrite its failures.
             await asyncio.sleep(args.settle_ms / 1000)
         if args.mode == "empty":
             values = await adapter.consume(1, empty=True)
             if values:
                 raise ValueError("acknowledged messages reappeared after restart")
             return {"verified_empty": True}
-        # Warmup is untimed, including Kafka group assignment.
         if args.mode == "run":
             await adapter.produce([payload(args.operations, args.bytes)])
             validate(await adapter.consume(1), [args.operations], args.bytes)
@@ -200,7 +189,6 @@ async def run(args):
             published = time.perf_counter()
             if args.mode != "seed":
                 values = await adapter.consume(len(indices))
-                # Concurrent producers may reorder a batch, never its membership.
                 validate(values, indices, args.bytes)
                 if args.engine == "reddb":
                     read_samples.append(adapter.last_read_ms)
@@ -215,7 +203,6 @@ async def run(args):
                    if args.engine == "reddb" else {})}
     finally:
         await adapter.close()
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -241,7 +228,6 @@ def main():
         result.update(asyncio.run(run(args)), status="valid-diagnostic")
     finally:
         print(json.dumps(result))
-
 
 if __name__ == "__main__":
     main()

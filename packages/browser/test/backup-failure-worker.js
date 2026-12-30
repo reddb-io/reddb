@@ -1,4 +1,3 @@
-// Test-only OPFS flush failure, injected before the native SQL publication.
 import '../src/worker.js'
 
 let fail = false

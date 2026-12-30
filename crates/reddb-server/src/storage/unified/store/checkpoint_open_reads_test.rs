@@ -1,5 +1,3 @@
-//! Reads that look a tree up while a save holds the writers (B-1083). They
-//! must not wait for the save, and must not see a tree that is being changed.
 use super::set_checkpoint_hook;
 use crate::{RedDBOptions, RedDBRuntime};
 use std::path::Path;
@@ -7,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-/// Long enough for a slow machine, short enough to fail a run that hangs.
 const LIMIT: Duration = Duration::from_secs(60);
 
 fn open(path: &Path) -> RedDBRuntime {
@@ -29,8 +26,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(i64, i64)> {
         other => panic!("{sql}: {other:?}"),
     };
     let mut rows: Vec<_> = runtime
-        .execute_query(sql)
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+        .exec(sql)
         .result
         .records
         .iter()
@@ -40,28 +36,24 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<(i64, i64)> {
     rows
 }
 
-/// `count` rows, 100 in every group, with the score 0.
 fn load(runtime: &RedDBRuntime, table: &str, count: i64) {
     for sql in [
         format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, team INTEGER, score INTEGER)"),
         format!("CREATE INDEX {table}_team ON {table} (team) USING BTREE"),
     ] {
-        runtime.execute_query(&sql).expect("define the table");
+        runtime.exec(&sql);
     }
     for start in (0..count).step_by(500) {
         let values = (start..(start + 500).min(count))
             .map(|id| format!("({id}, {}, 0)", id / 100))
             .collect::<Vec<_>>()
             .join(",");
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {table} (id, team, score) VALUES {values}"
-            ))
-            .expect("load rows");
+        runtime.exec(&format!(
+            "INSERT INTO {table} (id, team, score) VALUES {values}"
+        ));
     }
 }
 
-/// The published tree of the index on `team`.
 fn team_index(runtime: &RedDBRuntime, table: &str) -> Arc<super::BTree> {
     let store = runtime.db().store();
     let indexes = store.key_indices.read();
@@ -78,7 +70,6 @@ fn a_point_read_does_not_wait_for_a_save() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let runtime = open(&directory.path().join("open.rdb"));
     load(&runtime, "scores", 6_000);
-    // The first `SELECT` of a store marks its file, under the lock a save has.
     assert_eq!(
         rows(&runtime, "SELECT id, score FROM scores WHERE id = 1").len(),
         1
@@ -88,11 +79,8 @@ fn a_point_read_does_not_wait_for_a_save() {
         "UPDATE scores SET score = 7 WHERE id < 100",
         "DELETE FROM scores WHERE id >= 200 AND id < 300",
     ] {
-        runtime.execute_query(sql).expect("change rows");
+        runtime.exec(sql);
     }
-
-    // The tables are written, the catalog is not: every reader of the map of
-    // the trees used to wait here.
     let found = Arc::new(Mutex::new(None));
     let hook = {
         let found = Arc::clone(&found);
@@ -100,8 +88,6 @@ fn a_point_read_does_not_wait_for_a_save() {
         move || {
             let (send, receive) = mpsc::channel();
             std::thread::spawn(move || {
-                // One row left alone, one changed and one removed since the
-                // last save.
                 let _ = send.send([5_000, 50, 250].map(|id| {
                     rows(
                         &reader,
@@ -121,8 +107,6 @@ fn a_point_read_does_not_wait_for_a_save() {
     );
 }
 
-/// Sealing replaces and frees nodes of the proof a lookup checks its pages
-/// against. A lookup stands between two pages of an index then.
 #[test]
 fn an_index_stays_readable_while_its_proof_is_sealed() {
     let directory = tempfile::tempdir().expect("temporary directory");
@@ -130,9 +114,7 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
     load(&runtime, "scores", 6_000);
     runtime.checkpoint().expect("first save");
     for turn in 1..=3 {
-        runtime
-            .execute_query(&format!("UPDATE scores SET score = {turn} WHERE id < 2000"))
-            .expect("change rows");
+        runtime.exec(&format!("UPDATE scores SET score = {turn} WHERE id < 2000"));
         let before = {
             let tree = team_index(&runtime, "scores");
             (
@@ -146,8 +128,6 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
             let (done, reader, saved) = (Arc::clone(&done), Arc::clone(&reader), runtime.clone());
             move || {
                 let tree = team_index(&saved, "scores");
-                // Otherwise the walk proves nothing: the save has changed this
-                // very tree, and seals it after this.
                 assert_eq!(Arc::as_ptr(&tree) as usize, before.0, "a copy");
                 assert!(tree.sealed_primary_image().is_none(), "already sealed");
                 let (entered, waiting) = mpsc::channel();
@@ -206,8 +186,6 @@ fn an_index_stays_readable_while_its_proof_is_sealed() {
     }
 }
 
-/// Reads of several kinds beside writers and many saves. Every read has one
-/// right answer, whatever the save is doing.
 #[test]
 fn reads_beside_many_saves_find_the_right_rows() {
     const TABLES: usize = 8;
@@ -229,7 +207,6 @@ fn reads_beside_many_saves_find_the_right_rows() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let reads = Arc::new(AtomicU64::new(0));
-    // Rows below this one are removed for good, in every table.
     let removed: Arc<Vec<AtomicI64>> = Arc::new((0..TABLES).map(|_| AtomicI64::new(0)).collect());
     let mut threads = Vec::new();
     for writer in 0..2 {
@@ -241,17 +218,13 @@ fn reads_beside_many_saves_find_the_right_rows() {
                         return;
                     }
                     let from = 1_000 + (turn * 37) % 1_900;
-                    runtime
-                        .execute_query(&format!(
-                            "UPDATE t{table} SET score = score + 1 WHERE id >= {from} AND id < {}",
-                            from + 100
-                        ))
-                        .expect("change rows");
+                    runtime.exec(&format!(
+                        "UPDATE t{table} SET score = score + 1 WHERE id >= {from} AND id < {}",
+                        from + 100
+                    ));
                     let id = removed[table].load(Ordering::Acquire);
                     if id < 900 {
-                        runtime
-                            .execute_query(&format!("DELETE FROM t{table} WHERE id = {id}"))
-                            .expect("remove a row");
+                        runtime.exec(&format!("DELETE FROM t{table} WHERE id = {id}"));
                         removed[table].store(id + 1, Ordering::Release);
                     }
                 }

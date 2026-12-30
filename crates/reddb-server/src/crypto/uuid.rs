@@ -18,11 +18,6 @@ impl Uuid {
         Self(bytes)
     }
 
-    /// UUID v7: time-sortable. Bytes 0-5 = 48-bit Unix ms timestamp,
-    /// byte 6 = version 7 nibble + 4 rand bits, byte 8 = variant 10xx,
-    /// rest random. Monotonic within the same millisecond is not
-    /// guaranteed — callers that need strict monotonicity should add
-    /// a sequence counter.
     pub fn new_v7() -> Self {
         let ms = crate::utils::now_unix_millis();
         let mut rand = [0u8; 10];
@@ -43,7 +38,6 @@ impl Uuid {
         Self(bytes)
     }
 
-    /// Parse a hyphenated UUID string (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
     pub fn parse_str(s: &str) -> Result<Self, UuidParseError> {
         let normalized: String = s.chars().filter(|&c| c != '-').collect();
         if normalized.len() != 32 {

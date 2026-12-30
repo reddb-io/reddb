@@ -1,5 +1,3 @@
-//! Allocation preflight for the canonical value grammar. The explicit stack
-//! admits arrays before the existing typed decoder can recurse or allocate.
 use super::{read_varint, type_for_tag, DataType, Value, ValueError};
 use crate::utils::json::JSON_MAX_NESTING_DEPTH;
 
@@ -34,8 +32,6 @@ pub(super) fn preflight(data: &[u8], limit_bytes: usize) -> Result<(usize, usize
                     });
                 }
                 let count = cursor.length()?;
-                // Every child has at least one tag byte. Reject impossible
-                // counts before the typed decoder reserves a Vec capacity.
                 if count > data.len() - cursor.position {
                     return Err(ValueError::TruncatedData);
                 }
@@ -101,8 +97,6 @@ pub(super) fn preflight(data: &[u8], limit_bytes: usize) -> Result<(usize, usize
                 if content.is_some_and(|size| usize::try_from(size).ok() != Some(original)) {
                     return Err(ValueError::TruncatedData);
                 }
-                // Text expands into a Vec/String and then an Arc<str>; the
-                // old allocation remains alive while the Arc copy is made.
                 cursor.charge_product(original, if kind == DataType::TextZstd { 2 } else { 1 })?;
                 cursor.charge(64)?;
             }
@@ -150,8 +144,6 @@ impl<'a> Cursor<'a> {
     fn string(&mut self, copies: usize) -> Result<(), ValueError> {
         let length = self.length()?;
         self.take(length)?;
-        // Covers Arc headers and temporary UTF-8/lossy copies as well as the
-        // retained payload. The typed decoder owns validation of UTF-8 bytes.
         self.charge_product(length, copies)?;
         self.charge(64)
     }

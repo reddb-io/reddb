@@ -1,7 +1,3 @@
-// Diagnostic before/after SDK timings, not a cross-database benchmark.
-// memory:// uses an ephemeral persistent file, including the embedded WAL.
-// Build both binaries with the same profile. Run with no concurrent builds:
-// REDDB_MEMORY_BUDGET=67108864 node scripts/mutation-memory-bench.mjs BEFORE AFTER
 import { connect } from '../drivers/js/src/index.js';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
@@ -60,8 +56,6 @@ const result = {
   workload: { runs: 7, single: { rows: 1, warmups: 30, iterations: 300 }, bulk: { rows: 2500, warmups: 1, iterations: 8 } },
   budget: process.env.REDDB_MEMORY_BUDGET ?? 'host-detected',
   binary_sha256: Object.fromEntries(Object.entries(binaries).map(([label, path]) => [label, createHash('sha256').update(readFileSync(path)).digest('hex')])),
-  // Independent process runs remain the unit of comparison; statements within
-  // one run are correlated and must not be treated as independent repetitions.
   samples_ms: samples,
   statement_samples_ms: statementSamples,
   statement_percentiles_ms: Object.fromEntries(Object.entries(statementSamples).map(([mode, labels]) =>

@@ -20,23 +20,18 @@ import psutil
 
 from read_paths import RedClient, query
 
-
 CASES = ("join", "projected", "prefiltered")
-
 
 class ResultMismatch(RuntimeError):
     pass
-
 
 def literal(value):
     if isinstance(value, str):
         return "'" + value.replace("'", "''") + "'"
     return str(value)
 
-
 def owner_key(index, key_type):
     return f"chave-{index:05d}-café" if key_type == "text" else index
-
 
 def queries(keys):
     select = "SELECT o.id AS owner, p.seq AS seq FROM "
@@ -53,17 +48,14 @@ def queries(keys):
         "prefiltered": select + f"({probe})" + join,
     }, probe, rid_probe
 
-
 def values(client, sql):
     return [row["values"] for row in query(client, sql)["result"]["records"]]
-
 
 def check_rows(rows, expected, case):
     if rows != expected or any(type(row[field]) is not type(want[field])
                                for row, want in zip(rows, expected)
                                for field in ("owner", "seq")):
         raise ResultMismatch(f"incorrect results for {case}: {rows[:20]}")
-
 
 @contextlib.contextmanager
 def server(binary, directory, name, log_filter="warn"):
@@ -111,7 +103,6 @@ def server(binary, directory, name, log_filter="warn"):
                 process.kill()
             process.wait(timeout=30)
 
-
 def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
     sql_type = "TEXT" if key_type == "text" else "INTEGER"
     query(client, f"CREATE TABLE join_owners (id {sql_type} PRIMARY KEY)")
@@ -124,13 +115,11 @@ def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
         batch = []
         for seq in range(start, min(start + 64, documents)):
             owner = owner_key(seq // 2, key_type)
-            # Keep seq=2 unmatched for the post-checkpoint update scenario.
             key_index, offset = divmod(seq, match_stride)
             if key_index < len(keys) - 1 and 3 <= offset <= matches_per_key:
                 owner = keys[key_index]
             body = base64.b64encode(rng.randbytes((body_bytes * 3 + 3) // 4))
             doc = {"seq": seq, "body": body[:body_bytes].decode("ascii")}
-            # Nonmatches include both NULL and missing keys.
             if seq % 2 == 0 or owner in keys:
                 doc["owner"] = owner
             elif seq % 4 == 1:
@@ -145,7 +134,6 @@ def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
     query(client, "CREATE INDEX join_document_owner ON join_documents (owner) USING HASH")
     client.request("POST", "/checkpoint")
     return expected
-
 
 def measure(client, process, statements, expected, case):
     start_rss = process.memory_info().rss
@@ -176,7 +164,6 @@ def measure(client, process, statements, expected, case):
         "rss_bytes_peak": max(peak_rss, process.memory_info().rss),
         "verified_rows": len(rows),
     }
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -231,8 +218,6 @@ def main():
             report["complete"] = True
             return
         for round_index in range(args.rounds):
-            # Rotate the first case in each round. Each first request uses a
-            # fresh server process and the same checkpointed data file.
             for position in range(len(CASES)):
                 case = CASES[(round_index + position) % len(CASES)]
                 with server(binary, directory, f"{round_index}-{case}") as (client, process):
@@ -252,8 +237,6 @@ def main():
                        expected, "known RID setup")
             if any(type(row["rid"]) is not int for row in candidates):
                 raise RuntimeError("expected native document RIDs")
-        # Measure just document fetches after candidate selection. Keep this
-        # diagnostic separate from the three end-to-end joins.
         rid_sql = [f"SELECT owner, seq FROM join_documents WHERE rid = {row['rid']}"
                    for row in candidates]
         report["known_rids"] = {"queries": rid_sql, "samples": []}
@@ -276,7 +259,6 @@ def main():
         report["complete"] = True
     finally:
         (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
 
 if __name__ == "__main__":
     main()

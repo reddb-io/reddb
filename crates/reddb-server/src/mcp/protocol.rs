@@ -1,12 +1,3 @@
-//! JSON-RPC protocol handling for MCP server.
-//!
-//! The Content-Length framed JSON-RPC 2.0 transport used by the Model Context
-//! Protocol over stdio is a message-framing wire codec and lives in the
-//! protocol-authority crate (`reddb_wire::jsonrpc`), per ADR 0046. This module
-//! binds the server's JSON value type to that codec via [`ServerJson`] and
-//! re-exports the framing functions, so call sites keep using
-//! `protocol::read_payload`, `protocol::build_result_message`, etc. unchanged.
-
 use crate::json::{Map, Value as JsonValue};
 use reddb_wire::jsonrpc::{self, JsonRpcSerializer};
 
@@ -14,11 +5,6 @@ pub use reddb_wire::jsonrpc::{
     read_payload, read_payload_auto, write_message, write_message_with_framing, JsonRpcFraming,
 };
 
-/// Binds `reddb-server`'s JSON value type to the wire crate's framed JSON-RPC
-/// envelope builders.
-///
-/// Objects are backed by [`Map`] (a `BTreeMap`), which sorts keys on compact
-/// serialization — that sort order is what pins the emitted field order.
 pub struct ServerJson;
 
 impl JsonRpcSerializer for ServerJson {
@@ -49,17 +35,14 @@ impl JsonRpcSerializer for ServerJson {
     }
 }
 
-/// Build a JSON-RPC 2.0 result message.
 pub fn build_result_message(id: Option<&JsonValue>, result: JsonValue) -> String {
     jsonrpc::build_result_message::<ServerJson>(id, result)
 }
 
-/// Build a JSON-RPC 2.0 error message.
 pub fn build_error_message(id: Option<&JsonValue>, code: i64, message: &str) -> String {
     jsonrpc::build_error_message::<ServerJson>(id, code, message)
 }
 
-/// Build a JSON-RPC 2.0 notification (no id, no response expected).
 pub fn build_notification(method: &str, params: JsonValue) -> String {
     jsonrpc::build_notification::<ServerJson>(method, params)
 }
@@ -77,7 +60,6 @@ mod tests {
         let parsed: JsonValue = from_str(&msg).unwrap();
         assert_eq!(parsed.get("jsonrpc").and_then(|v| v.as_str()), Some("2.0"));
         assert_eq!(parsed.get("id").and_then(|v| v.as_f64()), Some(1.0));
-        // Field order is pinned by the BTreeMap-backed serializer.
         assert_eq!(msg, r#"{"id":1,"jsonrpc":"2.0","result":true}"#);
     }
 

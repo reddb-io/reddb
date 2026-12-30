@@ -1,21 +1,3 @@
-/**
- * RedWire client for Node / Bun / Deno.
- *
- * Speaks the binary TCP protocol from
- * `docs/adr/0001-redwire-tcp-protocol.md` directly — no spawn, no
- * HTTP. Mirrors `crates/reddb-client/src/redwire/` so the wire shape
- * stays in lockstep across drivers.
- *
- * Public surface:
- *   - `connectRedwire(opts)` → returns a `RedWireClient`
- *   - `RedWireClient.query(sql)` → JSON envelope
- *   - `RedWireClient.ping()`
- *   - `RedWireClient.close()`
- *
- * Auth methods this cut supports: `anonymous`, `bearer`. SCRAM /
- * mTLS / OAuth land in subsequent PRs.
- */
-
 import { RedDBError } from './protocol.js'
 
 const MAGIC = 0xfe
@@ -58,10 +40,6 @@ export const ValueTag = Object.freeze({
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 
-/**
- * Typed value tags for the binary fast path. Identical to the
- * engine-side `wire::protocol::VAL_*` table.
- */
 export const BinaryTag = Object.freeze({
   Null: 0,
   I64: 1,
@@ -79,20 +57,12 @@ export const Flags = Object.freeze({
   MORE_FRAMES: 0b00000010,
 })
 
-/** zstd level for outbound compressed frames. Override via env. */
 const ZSTD_LEVEL = (() => {
   const env = typeof process !== 'undefined' ? process.env?.RED_REDWIRE_ZSTD_LEVEL : null
   const n = env ? Number(env) : NaN
   return Number.isFinite(n) && n >= 1 && n <= 22 ? n : 1
 })()
 
-/**
- * Compress / decompress shim. Tries Node 22+'s native zstd
- * bindings first; if unavailable returns null and the codec
- * falls back to plaintext (operators still see the
- * COMPRESSED flag bit when peers offer it, but encode is a
- * no-op until the runtime ships native zstd).
- */
 let _zstdMod = undefined
 async function zstdMod() {
   if (_zstdMod !== undefined) return _zstdMod
@@ -103,28 +73,11 @@ async function zstdMod() {
       return _zstdMod
     }
   } catch {
-    // node:zlib missing — Deno (no-zstd) or restricted runtime.
   }
   _zstdMod = null
   return null
 }
 
-/**
- * Open a RedWire connection.
- *
- * @param {object} opts
- * @param {string} opts.host
- * @param {number} opts.port
- * @param {{ kind: 'anonymous' } | { kind: 'bearer', token: string }} [opts.auth]
- * @param {string} [opts.clientName]
- * @param {object} [opts.tls] When set, wraps the socket in TLS.
- * @param {string|Buffer} [opts.tls.ca] Trusted CA bundle (PEM).
- * @param {string|Buffer} [opts.tls.cert] Client cert for mTLS (PEM).
- * @param {string|Buffer} [opts.tls.key] Client key for mTLS (PEM).
- * @param {boolean} [opts.tls.rejectUnauthorized=true] Verify server cert.
- * @param {string} [opts.tls.servername] SNI override.
- * @returns {Promise<RedWireClient>}
- */
 export async function connectRedwire(opts) {
   const { host, port } = opts
   if (typeof host !== 'string' || host.length === 0) {
@@ -134,8 +87,6 @@ export async function connectRedwire(opts) {
     throw new TypeError('connectRedwire: port required (1-65535)')
   }
   const auth = opts.auth ?? { kind: 'anonymous' }
-  // Resolve the zstd shim once per process — this populates the
-  // shared `_zstdMod` cache so encode/decode hot paths are sync.
   await zstdMod()
 
   const socket = opts.tls
@@ -143,10 +94,8 @@ export async function connectRedwire(opts) {
     : await openSocket(host, port)
   const reader = new FrameReader(socket)
 
-  // Discriminator + minor-version byte.
   await writeAll(socket, Uint8Array.from([MAGIC, SUPPORTED_VERSION]))
 
-  // Hello.
   const methods = auth.kind === 'bearer' ? ['bearer'] : ['anonymous', 'bearer']
   const helloPayload = jsonBytes({
     versions: [SUPPORTED_VERSION],
@@ -176,7 +125,6 @@ export async function connectRedwire(opts) {
     throw new RedDBError('PROTOCOL', 'HelloAck missing `auth` field')
   }
 
-  // AuthResponse.
   let respPayload
   if (chosenAuth === 'anonymous') {
     respPayload = new Uint8Array()
@@ -221,11 +169,6 @@ function numberOr(v, fallback) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback
 }
 
-/**
- * Returned by `connectRedwire`. Methods map 1:1 to RedWire frame
- * kinds. Reuses the same `RedDB`-shaped envelope as the other
- * transports so the surface above this is uniform.
- */
 export class RedWireClient {
   constructor(socket, reader, session, serverFeatures = 0) {
     this.socket = socket
@@ -236,12 +179,10 @@ export class RedWireClient {
     this.closed = false
   }
 
-  /** Raw advertised server feature bitmask. */
   features() {
     return this.serverFeatures
   }
 
-  /** True when server advertised `FEATURE_PARAMS` (#357). */
   supportsParams() {
     return (this.serverFeatures & Features.PARAMS) === Features.PARAMS
   }
@@ -262,18 +203,6 @@ export class RedWireClient {
     )
   }
 
-  /**
-   * Bulk-insert via the binary fast path (frame kind 0x06).
-   * Same hot-loop perf as the engine's `MSG_BULK_INSERT_BINARY`
-   * stress tests. Each row is an array of `[tag, value]` pairs
-   * matching the column order; tag values come from `BinaryTag`.
-   *
-   * Example:
-   *   client.bulkInsertBinary('users', ['name', 'age'], [
-   *     [[BinaryTag.Text, 'alice'], [BinaryTag.I64, 30n]],
-   *     [[BinaryTag.Text, 'bob'],   [BinaryTag.I64, 25n]],
-   *   ])
-   */
   async bulkInsertBinary(collection, columns, rows) {
     if (!Array.isArray(columns) || !Array.isArray(rows)) {
       throw new TypeError('bulkInsertBinary: columns and rows must be arrays')
@@ -283,7 +212,6 @@ export class RedWireClient {
     await writeFrame(this.socket, MessageKind.BulkInsertBinary, corr, buf)
     const resp = await this.reader.next()
     if (resp.kind === MessageKind.BulkOk) {
-      // v1 BulkOk body is an 8-byte little-endian count.
       if (resp.payload.length < 8) {
         throw new RedDBError('PROTOCOL', 'BulkOk truncated: expected 8-byte count')
       }
@@ -391,7 +319,6 @@ export class RedWireClient {
       const corr = this.#corr()
       await writeFrame(this.socket, MessageKind.Bye, corr, new Uint8Array())
     } catch {
-      // best-effort
     }
     this.socket.end()
   }
@@ -403,20 +330,12 @@ export class RedWireClient {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Framing helpers
-// ---------------------------------------------------------------------------
-
 function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
   if (!(payload instanceof Uint8Array)) {
     payload = new Uint8Array(payload)
   }
   let onWire = payload
   let outFlags = flags & KNOWN_FLAGS
-  // We compress synchronously when the flag is set AND the
-  // runtime ships native zstd. Async flag-flip happens at
-  // session level (see RedWireClient construction); per-frame
-  // call here is a fast Buffer roundtrip.
   if (outFlags & Flags.COMPRESSED && _zstdMod && typeof _zstdMod.zstdCompressSync === 'function') {
     try {
       const compressed = _zstdMod.zstdCompressSync(payload, {
@@ -424,8 +343,6 @@ function encodeFrame(kind, correlationId, payload, flags = 0, streamId = 0) {
       })
       onWire = compressed instanceof Uint8Array ? compressed : new Uint8Array(compressed)
     } catch {
-      // Fallback: ship plaintext, drop the flag so the peer
-      // doesn't try to decompress.
       outFlags &= ~Flags.COMPRESSED
     }
   }
@@ -482,11 +399,6 @@ function decodeFrame(buf) {
   return { kind, flags, streamId, correlationId, payload, consumed: length }
 }
 
-/**
- * Buffered frame reader — TCP delivers byte streams, frames may
- * cross or share `data` events. Maintains a rolling accumulator
- * and yields one frame per `next()` call.
- */
 export class FrameReader {
   constructor(socket) {
     this.chunks = []
@@ -497,7 +409,6 @@ export class FrameReader {
     this.eof = false
     socket.on('data', (chunk) => {
       if (this.error || this.eof) return
-      // chunk is Buffer (Node) or Uint8Array (Bun/Deno)
       const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)
       if (!u8.length) return
       this.chunks.push(u8)
@@ -534,8 +445,6 @@ export class FrameReader {
         return
       }
       if (frame == null) {
-        // decodeFrame validated the length. Leave the fragments queued
-        // until the entire body arrives instead of rejoining each prefix.
         this.required = new DataView(flat.buffer, flat.byteOffset, 4).getUint32(0, true)
         break
       }
@@ -571,10 +480,6 @@ export class FrameReader {
     return out
   }
 }
-
-// ---------------------------------------------------------------------------
-// Socket helpers — node:net works on Node, Bun, and Deno via shim
-// ---------------------------------------------------------------------------
 
 async function openSocket(host, port) {
   const { Socket } = await import('node:net')
@@ -638,10 +543,6 @@ function writeAll(socket, bytes) {
   })
 }
 
-// ---------------------------------------------------------------------------
-// JSON helpers — handshake payloads use JSON for now (CBOR follow-up)
-// ---------------------------------------------------------------------------
-
 function jsonBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj))
 }
@@ -655,24 +556,13 @@ function jsonOf(bytes) {
   }
 }
 
-/**
- * Encode the binary bulk-insert payload body (raw, no RedWire frame
- * header — the body is wrapped by the caller as a `BulkInsertBinary`
- * frame).
- * Layout: `[coll_len u16][coll_bytes][ncols u16]
- *          [(name_len u16)(name_bytes)]*ncols
- *          [nrows u32]
- *          [(tag u8)(value)]*ncols * nrows`
- */
 function encodeBinaryBulk(collection, columns, rows) {
   const enc = new TextEncoder()
   const collBytes = enc.encode(collection)
-  // Pre-encode column names + their length prefixes.
   const colChunks = columns.map((c) => enc.encode(c))
   let total = 2 + collBytes.length + 2
   for (const cb of colChunks) total += 2 + cb.length
   total += 4
-  // Estimate row size — we'll resize if needed.
   for (const row of rows) {
     if (!Array.isArray(row) || row.length !== columns.length) {
       throw new TypeError(
@@ -751,17 +641,9 @@ function writeBinaryCell(buf, view, pos, cell, enc) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// QueryWithParams payload codec — mirrors `reddb_wire::query_with_params`
-// ---------------------------------------------------------------------------
-
 const MAX_VALUE_PAYLOAD_LEN = MAX_FRAME_SIZE
 const MAX_PARAM_COUNT = 65_536
 
-/**
- * Encode the `QueryWithParams` payload body.
- * Layout: `[u32 sql_len LE][utf-8 sql][u32 param_count LE][N encoded values]`
- */
 export function encodeQueryWithParams(sql, params) {
   if (typeof sql !== 'string') throw new TypeError('encodeQueryWithParams: sql must be a string')
   if (!Array.isArray(params)) throw new TypeError('encodeQueryWithParams: params must be an array')
@@ -785,23 +667,6 @@ export function encodeQueryWithParams(sql, params) {
   return buf
 }
 
-/**
- * Encode a single wire `Value`. Mirrors `reddb_wire::value::encode`.
- *
- * Accepts native JS values + the JSON envelopes produced by
- * `serializeParam` so the SDK can pass through a single shape:
- *   - `null` / `undefined`               → Null
- *   - `boolean`                          → Bool
- *   - `bigint`                           → Int (i64)
- *   - `number` integer (safe range)      → Int; otherwise → Float
- *   - `string`                           → Text
- *   - `Uint8Array` / `Buffer`            → Bytes
- *   - `Float32Array` / `Array<number>`   → Vector (f32)
- *   - `{ $bytes: <base64> }`             → Bytes
- *   - `{ $ts: <unix-seconds> }`          → Timestamp
- *   - `{ $uuid: <hyphenated> }`          → Uuid
- *   - other plain object/array           → Json (canonical bytes)
- */
 export function encodeValue(v) {
   if (v === null || v === undefined) return Uint8Array.of(ValueTag.Null)
   if (typeof v === 'boolean') return Uint8Array.of(ValueTag.Bool, v ? 1 : 0)
@@ -923,9 +788,6 @@ function parseUuidHyphenated(s) {
   return out
 }
 
-/** Stable JSON serialization with sorted keys — matches the server's
- * canonical `crate::json` output so round-tripped Json values compare
- * byte-equal. */
 function canonicalJson(v) {
   if (v === null) return 'null'
   if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'null'

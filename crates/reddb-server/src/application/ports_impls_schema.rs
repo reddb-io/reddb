@@ -16,22 +16,17 @@ fn to_create_column_def(
     let sql_type = SqlTypeName::parse_declared(&column.data_type);
     CreateColumnDef {
         name: column.name,
-        description: None,
         data_type: column.data_type,
         sql_type,
         not_null: column.not_null,
         default: column.default,
-        default_current_timestamp: false,
-        identity: None,
-        generated: None,
-        check: None,
-        masking: None,
         compress: column.compress,
         unique: column.unique,
         primary_key: column.primary_key,
         enum_variants: column.enum_variants,
         array_element: column.array_element,
         decimal_precision: column.decimal_precision,
+        ..Default::default()
     }
 }
 
@@ -65,29 +60,18 @@ impl RuntimeSchemaPort for RedDBRuntime {
         } = input;
         let raw_query = api_query("create_table", &name);
         let query = CreateTableQuery {
-            temporary: false,
-            as_select: None,
             collection_model: crate::catalog::CollectionModel::TABLE,
             name,
-            description: None,
             columns: columns.into_iter().map(to_create_column_def).collect(),
-            unique_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
             if_not_exists,
             default_ttl_ms,
-            metrics_rollup_policies: Vec::new(),
             context_index_fields: context_index_fields.clone(),
             context_index_enabled: !context_index_fields.is_empty(),
             timestamps,
             partition_by: partition_by.map(to_partition_spec),
             tenant_by,
             append_only,
-            subscriptions: Vec::new(),
-            analytics_config: Vec::new(),
-            vault_own_master_key: false,
-            ai_policy: None,
-            durability: None,
-            schema_mode: None,
+            ..Default::default()
         };
         RedDBRuntime::execute_create_table(self, &raw_query, &query)
     }
@@ -119,8 +103,6 @@ impl RuntimeSchemaPort for RedDBRuntime {
             hypertable: None,
             session_key: None,
             session_gap_ms: None,
-            // Programmatic create_timeseries follows the automatic
-            // projection policy; SQL callers can opt out with NO COLUMNAR.
             columnar: true,
         };
         RedDBRuntime::execute_create_timeseries(self, &raw_query, &query)

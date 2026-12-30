@@ -1,14 +1,3 @@
-//! Measures a statement before its views and `WITH` parts are filled in.
-//!
-//! Each of them is replaced by its body wherever it is named, and every level
-//! of nesting takes stack while the statement runs. A few short definitions can
-//! therefore grow into a statement that overflows the stack, or, when every
-//! part names the previous one twice, into one that fills the memory. Measuring
-//! needs neither: the size of a name is worked out once.
-//!
-//! The same walk finds an `AS OF` below the statement. A statement reads one
-//! version of the tables, that of its own `AS OF`, so any other is refused.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -19,37 +8,24 @@ use reddb_rql::ast::{
 };
 use reddb_rql::limits::MAX_CHAINED_JOINS;
 
-/// Views, `WITH` parts and subqueries that may be nested in each other.
-///
-/// A level takes up to 21 KiB of stack in a release build.
 pub(crate) const MAX_NESTED_LEVELS: usize = 32;
 
-/// Tables and subqueries a statement may read once every name is replaced.
 pub(crate) const MAX_EXPANDED_SOURCES: usize = 4096;
 
-/// Stack of every thread that parses or runs statements.
-///
-/// The largest statement within [`MAX_NESTED_LEVELS`] and [`MAX_CHAINED_JOINS`]
-/// takes a little over half of it.
 pub(crate) const STATEMENT_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) type Views = HashMap<String, Arc<CreateViewQuery>>;
 
-/// The size of a view or `WITH` part, or `None` for any other name.
 type Named<'n> = dyn FnMut(&str) -> Result<Option<Extent>, String> + 'n;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Extent {
-    /// Levels below this statement.
     levels: usize,
-    /// Tables and subqueries it reads, those of the levels below included.
     sources: usize,
-    /// Joins on the longest way down, a set operation counting as two.
     chained: usize,
 }
 
 impl Extent {
-    /// Add a statement that is read below `above` joins of this one.
     fn add_nested(&mut self, nested: Extent, above: usize) {
         self.levels = self.levels.max(nested.levels.saturating_add(1));
         self.sources = self.sources.saturating_add(nested.sources);
@@ -80,7 +56,6 @@ fn too_deep() -> String {
     )
 }
 
-/// The version of the tables that the statement reads, if it names one.
 fn version(statement: &QueryExpr) -> Option<&AsOfClause> {
     match statement {
         QueryExpr::Table(table) => table.as_of.as_ref(),
@@ -89,20 +64,16 @@ fn version(statement: &QueryExpr) -> Option<&AsOfClause> {
     }
 }
 
-/// Refuse a statement with an `AS OF` that would have no effect.
 pub(crate) fn check_versions(query: &QueryWithCte) -> Result<(), String> {
     check_with_parts(query)?;
     measure(&query.query, &mut |_| Ok(None), version(&query.query)).map(drop)
 }
 
-/// Check a statement that is about to have its `WITH` parts filled in.
 pub(crate) fn check_with_parts(query: &QueryWithCte) -> Result<(), String> {
     let Some(with_clause) = &query.with_clause else {
         return Ok(());
     };
     let read = version(&query.query);
-    // A part sees the parts before it. Its own name still means the table,
-    // except in the recursive term, where it means the rows found so far.
     let mut parts: HashMap<&str, Extent> = HashMap::new();
     for part in &with_clause.ctes {
         let mut extent = measure(&part.query, &mut |name| Ok(parts.get(name).copied()), read)?;
@@ -121,17 +92,14 @@ pub(crate) fn check_with_parts(query: &QueryWithCte) -> Result<(), String> {
     measure(&query.query, &mut |name| Ok(parts.get(name).copied()), read).map(drop)
 }
 
-/// Check a statement that is about to have its views filled in.
 pub(crate) fn check_views(statement: &QueryExpr, views: &Views) -> Result<(), String> {
     let read = version(statement);
     let mut sizes = ViewSizes::new(views, read);
     measure(statement, &mut |name| sizes.of(name), read).map(drop)
 }
 
-/// Check that a statement may still read `view` once it is defined.
 pub(crate) fn check_new_view(view: &CreateViewQuery, views: &Views) -> Result<(), String> {
     let mut sizes = ViewSizes::new(views, None);
-    // A materialized view is read from its stored rows, so it may read itself.
     if !view.materialized {
         sizes.open.push(&view.name);
     }
@@ -143,9 +111,7 @@ pub(crate) fn check_new_view(view: &CreateViewQuery, views: &Views) -> Result<()
 
 struct ViewSizes<'v> {
     views: &'v Views,
-    /// The version of the tables that the statement reads.
     read: Option<&'v AsOfClause>,
-    /// The views being measured, each named by the one before it.
     open: Vec<&'v str>,
     known: HashMap<&'v str, Extent>,
 }
@@ -176,8 +142,6 @@ impl<'v> ViewSizes<'v> {
         if let Some(extent) = self.known.get(name.as_str()) {
             return Ok(Some(*extent));
         }
-        // Replacing a view can make the ones above it deeper than they were
-        // when they were created, so this must not rely on earlier checks.
         if self.open.len() >= MAX_NESTED_LEVELS {
             return Err(too_deep());
         }
@@ -201,8 +165,6 @@ fn measure(
         extent: Extent::default(),
         above: 0,
     };
-    // The operands of joins and set operations are on the level of the
-    // statement that combines them.
     let mut pending = vec![(statement, 0)];
     while let Some((part, above)) = pending.pop() {
         walk.above = above;
@@ -280,10 +242,8 @@ fn selected(item: &SelectItem) -> Option<&Expr> {
 
 struct Walk<'w, 'n> {
     named: &'w mut Named<'n>,
-    /// The version of the tables that the statement reads.
     read: Option<&'w AsOfClause>,
     extent: Extent,
-    /// Joins of this statement above the part being measured.
     above: usize,
 }
 
@@ -301,7 +261,6 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    /// The subqueries inside expressions.
     fn expressions<'e>(
         &mut self,
         expressions: impl IntoIterator<Item = &'e Expr>,
@@ -434,7 +393,6 @@ mod tests {
         for sql in [
             "SELECT id FROM t AS OF TAG 'v1'",
             "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM t)",
-            // The statement reads this version everywhere.
             "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM t AS OF TAG 'v1')",
             "SELECT id FROM t AS OF TAG 'v1' WHERE id IN (SELECT id FROM old)",
             "EXPLAIN SELECT id FROM t AS OF TAG 'v1'",
@@ -445,7 +403,6 @@ mod tests {
         assert!(check_new_view(&view("w", "SELECT id FROM t AS OF TAG 'v1'"), &views).is_err());
     }
 
-    /// `v1` reads `t`, and every later view reads the one before it.
     fn chain(length: usize, body: &str) -> Views {
         (1..=length)
             .map(|n| {
@@ -566,7 +523,6 @@ mod tests {
         ] {
             assert!(check(sql, &cycle).is_err(), "{sql}");
         }
-        // Writing to the name does not read the view.
         assert!(check("INSERT INTO a (id) VALUES (1)", &cycle).is_ok());
     }
 
@@ -601,7 +557,6 @@ mod tests {
 
     #[test]
     fn joins_next_to_each_other_do_not_add_up() {
-        // 192 joins below the last view, and only one of them is open at a time.
         let joins = (0..16)
             .map(|n| format!(" CROSS JOIN u u{n}"))
             .collect::<String>();

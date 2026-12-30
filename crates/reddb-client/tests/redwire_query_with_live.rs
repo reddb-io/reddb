@@ -41,8 +41,6 @@ async fn redwire_query_with_params_against_live_server() -> Result<(), Box<dyn s
     };
 
     let port = free_port();
-    // Held for the whole test: the TempDir guard removes the scratch DB
-    // directory on drop (incl. panic), after the server is stopped below.
     let data_dir = tempfile::Builder::new()
         .prefix("reddb-test-rust-redwire-")
         .tempdir()?;

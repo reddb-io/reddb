@@ -1,5 +1,3 @@
-//! Canonical query record/scalar JSON shared by execution budgets and transports.
-//! Request selection, descriptors and response envelopes stay in presentation.
 use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::storage::query::unified::{
     GraphPath, MatchedEdge, MatchedNode, UnifiedRecord, VectorSearchResult,
@@ -14,9 +12,6 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::Integer(value) => exact_i64_to_json(*value),
         Value::UnsignedInteger(value) => exact_u64_to_json(*value),
         Value::Float(value) if value.is_finite() => JsonValue::Number(*value),
-        // Canonical query envelopes use the same lossless non-finite tags
-        // understood by RedDB drivers. Bare NaN/Infinity are not RFC 8259
-        // JSON and cannot be read back by `crate::json::from_slice`.
         Value::Float(value) => {
             let token = if value.is_nan() {
                 "NaN"
@@ -154,10 +149,6 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         }
         Value::TableRef(name) => JsonValue::String(name.clone()),
         Value::PageRef(page_id) => exact_u64_to_json(u64::from(*page_id)),
-        // Secrets and passwords are always masked in JSON output.
-        // SELECT decryption (if the vault is unsealed) happens earlier
-        // in the query pipeline and replaces Value::Secret with
-        // Value::Text before serialization.
         Value::Secret(_) => JsonValue::String("***".to_string()),
         Value::Password(_) => JsonValue::String("***".to_string()),
     }
@@ -188,8 +179,6 @@ pub(crate) fn single_key_object(key: &str, value: JsonValue) -> JsonValue {
 }
 
 pub(crate) fn storage_json_bytes_to_json(bytes: &[u8]) -> JsonValue {
-    // A document body may be stored as the native binary container (PRD-1398);
-    // decode it back to JSON for the wire. Plain-JSON bytes fall through.
     if let Some(body) = crate::document_body::decode_container_to_json(bytes) {
         return body;
     }
@@ -446,9 +435,6 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
     JsonValue::Object(object)
 }
 
-/// Write a storage [`Value`] directly as canonical compact JSON, matching
-/// [`storage_value_to_json`] + `write_compact_to` byte-for-byte while avoiding
-/// intermediate `JsonValue` / `BTreeMap` / `String` allocations on hot types.
 pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
     value: &Value,
@@ -579,9 +565,6 @@ fn write_slots<W: std::fmt::Write + ?Sized>(
     Ok(())
 }
 
-/// Write a [`UnifiedRecord`] directly as canonical compact JSON matching
-/// [`unified_record_json`] byte-for-byte, using pre-sorted column names to
-/// avoid building a `BTreeMap` per row.
 pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
     record: &UnifiedRecord,
@@ -590,8 +573,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     layout: Option<&RecordLayout>,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
-    // Alphabetical key order: edges, [meta], nodes, paths, values, vector_results
     out.write_str("{\"edges\":{")?;
     if !record.edges.is_empty() {
         let mut keys: Vec<(&String, &MatchedEdge)> = record.edges.iter().collect();
@@ -606,8 +587,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
     }
     out.write_str("}")?;
-
-    // Optional `meta` (only non-column metadata fields, sorted alphabetically)
     let mut meta_fields: Vec<(&str, &Value)> = Vec::new();
     if let Some(layout) = layout {
         if !layout.metadata.is_empty() {

@@ -1,5 +1,3 @@
-// The deployment supplies public OAuth metadata at runtime. No environment
-// addresses or service credentials belong in the static site.
 declare const __DOCS_CLOUD__: boolean
 export const cloudEnabled = __DOCS_CLOUD__
 const pending = 'reddb-docs-oauth'

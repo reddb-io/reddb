@@ -1,10 +1,3 @@
-//! Embedded backend — wraps the in-process RedDB engine.
-//!
-//! Compiled only when the `embedded` Cargo feature is enabled (default).
-//! When `embedded` is off, this module does not exist and the
-//! [`crate::Reddb`] facade will refuse to construct an embedded adapter
-//! at runtime with a clear `FEATURE_DISABLED` error.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,7 +9,6 @@ use crate::error::{ClientError, ErrorCode, Result};
 use crate::params::IntoParams;
 use crate::types::{BulkInsertResult, InsertResult, JsonValue, QueryResult, ValueOut};
 
-/// In-process handle to a RedDB engine.
 pub struct EmbeddedClient {
     runtime: Arc<RedDBRuntime>,
 }
@@ -28,17 +20,12 @@ impl std::fmt::Debug for EmbeddedClient {
 }
 
 impl EmbeddedClient {
-    /// Open a persistent database at `path`.
     pub fn open(path: PathBuf) -> Result<Self> {
         let options = RedDBOptions::embedded_single_file(path)
             .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
         Self::open_with_options(options)
     }
 
-    /// Open with explicit engine options (storage profile, packaging,
-    /// durability). Callers that resolve deployment profiles — like the
-    /// `red` CLI — build the options themselves; `open` keeps the
-    /// plain-default path.
     pub fn open_with_options(options: RedDBOptions) -> Result<Self> {
         let runtime = RedDBRuntime::with_options(options)
             .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
@@ -47,12 +34,10 @@ impl EmbeddedClient {
         })
     }
 
-    /// Open a RAM-backed database. Equivalent to `connect("memory://")`.
     pub fn in_memory() -> Result<Self> {
         Self::open_with_options(RedDBOptions::memory_only())
     }
 
-    /// Open an ephemeral file-backed database. Equivalent to `connect("tmp://")`.
     pub fn temporary() -> Result<Self> {
         Self::open_with_options(RedDBOptions::temporary())
     }
@@ -65,9 +50,6 @@ impl EmbeddedClient {
         Ok(query_result_from_runtime(&qr))
     }
 
-    /// Parameterized embedded query — see [`crate::Reddb::query_with`].
-    /// Empty `params` short-circuits to the legacy `execute_query` fast
-    /// path so the parameter-less hot path pays zero overhead.
     pub fn query_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         let params = params.into_params();
         if params.is_empty() {
@@ -77,9 +59,6 @@ impl EmbeddedClient {
             .into_iter()
             .map(crate::params::Value::into_schema_value)
             .collect();
-        // Bind inside the runtime's statement frame (#2183) so the
-        // parameterized statement keeps the same snapshot isolation,
-        // `AS OF` resolution, and intent locks as textual SQL.
         let qr = self
             .runtime
             .execute_query_with_params(sql, &binds)
@@ -87,19 +66,10 @@ impl EmbeddedClient {
         Ok(query_result_from_runtime(&qr))
     }
 
-    /// Parameterized execution for INSERT / UPDATE / DELETE. RedDB uses the
-    /// same result envelope for DML as for SELECT, so this forwards to
-    /// [`Self::query_with`].
     pub fn execute_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         self.query_with(sql, params)
     }
 
-    /// Single-row insert. Routes through the same
-    /// `runtime.create_rows_batch_columnar` port that
-    /// [`Self::bulk_insert`] uses (#110), passing a one-row batch.
-    /// Skips `build_insert_sql` + `execute_query`, so this hot
-    /// autocommit path pays zero SQL build / lex / parse / plan cost
-    /// when the collection carries no contract.
     pub fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let object = payload.as_object().ok_or_else(|| {
             ClientError::new(
@@ -127,16 +97,6 @@ impl EmbeddedClient {
         })
     }
 
-    /// Routes through `runtime.create_rows_batch_columnar`, which fast-paths
-    /// to the prevalidated columnar kernel when the collection carries no
-    /// contract — same shape `MSG_BULK_INSERT_BINARY` already uses on the
-    /// wire path. Result: one WAL append per batch instead of one per row,
-    /// no per-row SQL build / lex / parse / plan, and no per-row `(String,
-    /// Value)` tuple materialisation when the collection is contract-free.
-    ///
-    /// Heterogeneous payloads (rows with differing key sets) fall back to
-    /// the per-row `execute_query` path so existing semantics are preserved
-    /// for callers that mix shapes.
     pub fn bulk_insert(
         &self,
         collection: &str,
@@ -149,9 +109,6 @@ impl EmbeddedClient {
                 ids: Vec::new(),
             });
         }
-
-        // Validate every payload is a JSON object up-front. Mirrors the
-        // old loop's error contract.
         let objects: Vec<&[(String, JsonValue)]> = payloads
             .iter()
             .map(|p| {
@@ -163,11 +120,6 @@ impl EmbeddedClient {
                 })
             })
             .collect::<Result<_>>()?;
-
-        // Columnar fast path requires a uniform schema (same column names in
-        // the same order across every row). When that holds we pay zero
-        // per-row SQL build / lex / parse cost. When it doesn't we fall back
-        // to the per-row loop so heterogeneous workloads stay correct.
         if uniform_schema(&objects) {
             let column_names: Vec<String> = objects[0].iter().map(|(k, _)| k.clone()).collect();
             let ncols = column_names.len();
@@ -196,9 +148,6 @@ impl EmbeddedClient {
                 ids: rids,
             });
         }
-
-        // Fallback: heterogeneous shapes. Per-row inserts retain existing
-        // semantics for mixed-key payloads while still surfacing generated ids.
         let mut affected = 0u64;
         let mut ids = Vec::with_capacity(objects.len());
         for object in &objects {
@@ -237,10 +186,6 @@ impl EmbeddedClient {
     }
 }
 
-/// True when every row carries the same column names in the same order.
-/// The columnar `create_rows_batch_columnar` port requires one shared
-/// `Arc<Vec<String>>` schema, so heterogeneous payloads have to fall
-/// back to the per-row path.
 fn uniform_schema(objects: &[&[(String, JsonValue)]]) -> bool {
     let Some((first, rest)) = objects.split_first() else {
         return true;
@@ -259,14 +204,6 @@ fn uniform_schema(objects: &[&[(String, JsonValue)]]) -> bool {
     true
 }
 
-/// Best-effort `JsonValue` → `SchemaValue` coercion for the columnar
-/// fast path. The contract-free branch in `create_rows_batch_columnar`
-/// stores values without column-type normalisation, so the choice here
-/// only affects what the row reads back as. The mapping mirrors what
-/// `value_to_sql_literal` would have produced through the SQL parser:
-/// integers stay integers, fractional numbers stay floats, arrays /
-/// objects are JSON-encoded into a `Text` value (the parser would have
-/// quoted them too, so the on-disk shape matches).
 fn json_value_to_schema_value(v: &JsonValue) -> SchemaValue {
     match v {
         JsonValue::Null => SchemaValue::Null,
@@ -285,9 +222,6 @@ fn json_value_to_schema_value(v: &JsonValue) -> SchemaValue {
     }
 }
 
-/// Convert an engine query result through the same value mapping used by the
-/// embedded driver. Kept public for in-process tools that already own a
-/// runtime, such as the CLI's ephemeral data-file query path.
 pub fn query_result_from_runtime(qr: &reddb_server::runtime::RuntimeQueryResult) -> QueryResult {
     let columns = if qr.result.columns.is_empty() {
         qr.result
@@ -372,8 +306,6 @@ mod value_out_tests {
 
     #[test]
     fn conversion_preserves_the_arms_the_cli_relied_on() {
-        // The divergent CLI duplicate was retired in favor of this
-        // conversion (issue #2124); these arms are the ones that diverged.
         assert_eq!(
             schema_value_to_value_out(&SchemaValue::DecimalText("1.250".to_string())),
             ValueOut::String("1.250".to_string()),

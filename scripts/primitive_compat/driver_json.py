@@ -9,8 +9,6 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "drivers/python-asyncio/src"))
 from reddb_asyncio.redwire import encode_query_with_params
 
-# The expected bytes are independent of the encoders and the database.
-# JS gets only representable numbers. The last case uses the Python integer path.
 CASES = [
     ({"😀": 1, "Ａ": 2, "中": "𠮷", "a": "👩‍💻"}, '{"a":"👩‍💻","中":"𠮷","Ａ":2,"😀":1}'),
     ({"é": [3, {"z": 1, "a": 2}, 1], "e\u0301": "\b\f\x1f"},
@@ -21,7 +19,6 @@ CASES = [
      '{"n":[9007199254740991,{"$int":"9007199254740993"},false,null]}'),
 ]
 WIDE = ({"z": 2**64 - 1, "a": 2**53 + 1}, '{"a":9007199254740993,"z":18446744073709551615}')
-
 
 def check(driver, frames, cases):
     if len(frames) != len(cases):
@@ -35,7 +32,6 @@ def check(driver, frames, cases):
     if result.stdout != expected:
         raise AssertionError(f"{driver}: {result.stdout!r} != {expected!r}")
     print(f"{driver}: {len(frames)} JSON v1 payloads matched")
-
 
 if __name__ == "__main__":
     for driver in ["drivers/js/src/redwire.js", "drivers/js-client/src/redwire-core.js"]:

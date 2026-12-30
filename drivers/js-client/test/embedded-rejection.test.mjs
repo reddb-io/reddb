@@ -1,11 +1,3 @@
-/**
- * Unit tests for the embedded-URI rejection helper.
- *
- * Mirrors the Rust `red_client` binary's `is_embedded_uri` so the
- * thin JS client and the thin Rust binary reject the same URIs with
- * the same wording.
- */
-
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -16,10 +8,6 @@ import {
   rejectEmbeddedUri,
 } from '../src/embedded-rejection.js'
 import { connect, RedDBError } from '../src/index.js'
-
-// -----------------------------------------------------------------
-// Embedded URIs that MUST be rejected.
-// -----------------------------------------------------------------
 
 const EMBEDDED_URIS = [
   'memory://',
@@ -68,11 +56,6 @@ for (const uri of EMBEDDED_URIS) {
   })
 }
 
-// -----------------------------------------------------------------
-// Remote URIs that MUST NOT be rejected by the parser layer.
-// (`connect()` may still fail to dial, but the URI itself parses.)
-// -----------------------------------------------------------------
-
 const REMOTE_URIS = [
   'red://localhost:5050',
   'reds://reddb.example.com:5050',
@@ -94,10 +77,6 @@ for (const uri of REMOTE_URIS) {
   })
 }
 
-// -----------------------------------------------------------------
-// Wording invariant: must include the exact hint from red_client.rs.
-// -----------------------------------------------------------------
-
 test('EMBEDDED_REJECTION_MESSAGE matches the Rust binary wording', () => {
   assert.match(EMBEDDED_REJECTION_MESSAGE, /embedded schemes/)
   assert.match(
@@ -105,10 +84,6 @@ test('EMBEDDED_REJECTION_MESSAGE matches the Rust binary wording', () => {
     /Use the full `red` binary for in-memory or file-backed engines\./,
   )
 })
-
-// -----------------------------------------------------------------
-// Type guards.
-// -----------------------------------------------------------------
 
 test('connect() with empty/non-string URI throws TypeError', async () => {
   await assert.rejects(() => connect(''), TypeError)

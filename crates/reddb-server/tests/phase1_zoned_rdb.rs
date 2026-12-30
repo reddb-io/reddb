@@ -1,19 +1,6 @@
-//! ADR 0038 §4 phase 1 acceptance suite for the zoned `.rdb`.
-//!
-//! Exit criterion (a) — the **fresh-store sidecar census**: a store on the
-//! promoted embedded profile goes through DDL, DML, checkpoint and reopen, and
-//! at *every* step a directory glob asserts that no retired phase-1 artifact —
-//! `rdb-hdr`, `rdb-meta`, or their shadow-suffix companions — exists. A retired
-//! extension reappearing is a test failure, not a review comment.
-//!
-//! Exit criterion (c) — a legacy sidecar-backed store is read *only* through
-//! the explicit offline migration path, and that path is reversible.
-//!
-//! The census is deliberately scoped to the phase-1 family. The WAL region
-//! (phase 2) and the double-write buffer (phase 3) keep their sidecars for now,
-//! so a blanket "one file only" assertion would fail for the wrong reason and
-//! would silently start passing once those phases land.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,9 +12,6 @@ use reddb_server::storage::engine::page::PageType;
 use reddb_server::storage::engine::pager::{Pager, PagerError};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
-/// Suffixes the phase-1 retirement removed. Written out here rather than
-/// derived from `reddb_file::layout::retired` on purpose: the census must fail
-/// if a future change quietly redefines what "retired" means.
 const RETIRED_PHASE1_SUFFIXES: [&str; 4] = ["rdb-hdr", "rdb-meta", "-hdr", "-meta"];
 
 fn temp_dir(label: &str) -> tempfile::TempDir {
@@ -37,7 +21,6 @@ fn temp_dir(label: &str) -> tempfile::TempDir {
         .expect("temp dir")
 }
 
-/// Every retired phase-1 artifact anywhere under `dir`, by glob over the names.
 fn census(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -86,14 +69,10 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
         assert_no_phase1_sidecars(dir.path(), "store creation");
 
-        runtime
-            .execute_query("CREATE TABLE users (id INT, name TEXT)")
-            .expect("create table");
+        runtime.exec("CREATE TABLE users (id INT, name TEXT)");
         assert_no_phase1_sidecars(dir.path(), "DDL");
 
-        runtime
-            .execute_query("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')")
-            .expect("insert rows");
+        runtime.exec("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')");
         assert_no_phase1_sidecars(dir.path(), "DML");
 
         runtime.flush().expect("checkpoint");
@@ -106,18 +85,14 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen runtime");
         assert_no_phase1_sidecars(dir.path(), "reopen");
 
-        let rows = runtime
-            .execute_query("SELECT * FROM users")
-            .expect("select rows");
+        let rows = runtime.exec("SELECT * FROM users");
         assert_eq!(
             rows.result.records.len(),
             2,
             "the round trip must survive the zoned layout"
         );
 
-        runtime
-            .execute_query("INSERT INTO users (id, name) VALUES (3, 'grace')")
-            .expect("insert after reopen");
+        runtime.exec("INSERT INTO users (id, name) VALUES (3, 'grace')");
         runtime.flush().expect("checkpoint after reopen");
         assert_no_phase1_sidecars(dir.path(), "DML + checkpoint after reopen");
     }
@@ -126,8 +101,6 @@ fn a_promoted_embedded_store_never_creates_a_phase_one_sidecar() {
 
 #[test]
 fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
-    // The census above proves the phase-1 family is gone. This pins the wider
-    // promise for the profile the ADR binds: one operator-visible artifact.
     let dir = temp_dir("single_file");
     let path = dir.path().join("data.rdb");
 
@@ -136,12 +109,8 @@ fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
         .expect("open runtime");
-        runtime
-            .execute_query("CREATE TABLE t (id INT)")
-            .expect("create table");
-        runtime
-            .execute_query("INSERT INTO t (id) VALUES (1)")
-            .expect("insert row");
+        runtime.exec("CREATE TABLE t (id INT)");
+        runtime.exec("INSERT INTO t (id) VALUES (1)");
         runtime.flush().expect("checkpoint");
     }
 
@@ -153,10 +122,6 @@ fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
     assert_eq!(names, vec!["data.rdb".to_string()]);
 }
 
-// ── Exit criterion (c): the offline migration path ─────────────────────────
-
-/// Build a zoned store holding `rows` distinct cells on a data page, and return
-/// the page id so a later read can prove the payload survived the round trip.
 fn populate(path: &Path, rows: usize) -> u32 {
     let pager = Pager::open_default(path).expect("create store");
     let mut page = pager
@@ -226,8 +191,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
     let dir = temp_dir("round_trip");
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 8);
-
-    // De-zone into the legacy shape. This is the inverse the migration undoes.
     revert_to_sidecars(&path).expect("revert to sidecars");
     assert!(sidecars_present(&path), "revert must write the sidecars");
     let legacy_bytes = fs::read(&path).expect("read legacy data file");
@@ -235,8 +198,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
         fs::read(retired::pager_header_shadow_path_v0(&path)).expect("read header shadow");
     let legacy_meta =
         fs::read(retired::pager_meta_shadow_path_v0(&path)).expect("read meta shadow");
-
-    // The engine refuses the legacy store rather than reading it silently.
     match Pager::open_default(&path) {
         Ok(_) => panic!("a legacy sidecar store must not open"),
         Err(err) => {
@@ -244,8 +205,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
             assert!(err.to_string().contains("migration tool"));
         }
     }
-
-    // Forward: legacy -> zoned. The rows are intact and the sidecars are gone.
     let report = migrate_to_zoned(&path).expect("migrate to zoned");
     assert!(!report.removed_sidecars.is_empty());
     assert!(!report.header_recovered_from_shadow);
@@ -255,8 +214,6 @@ fn migrate_and_revert_round_trip_preserves_a_populated_store_byte_for_byte() {
         "migration must retain a rollback point"
     );
     assert_rows_readable(&path, page_id, 8);
-
-    // Backward: zoned -> legacy, byte for byte.
     revert_to_sidecars(&path).expect("revert again");
     assert_eq!(
         fs::read(&path).expect("read reverted data file"),
@@ -378,11 +335,8 @@ fn migration_recovers_the_header_from_the_shadow_when_page_zero_is_torn() {
     let path = dir.path().join("data.rdb");
     let page_id = populate(&path, 3);
     revert_to_sidecars(&path).expect("revert to sidecars");
-
-    // Tear page 0 the way an interrupted whole-page write did. The `rdb-hdr`
-    // shadow is precisely the copy that existed to survive this.
     let mut torn = fs::read(&path).expect("read data file");
-    torn[32..36].copy_from_slice(&[0, 0, 0, 0]); // clobber the RDDB magic
+    torn[32..36].copy_from_slice(&[0, 0, 0, 0]);
     fs::write(&path, &torn).expect("write torn page 0");
 
     let report = migrate_to_zoned(&path).expect("migrate a torn legacy store");
@@ -403,9 +357,6 @@ fn migrating_a_zoned_store_is_refused_rather_than_discarding_its_superblocks() {
         Ok(_) => panic!("a zoned store must not be migrated again"),
         Err(err) => assert!(matches!(err, ZoneMigrationError::NotALegacyStore(_))),
     }
-
-    // Even with a stray sidecar beside it, a valid superblock zone wins: the
-    // migration would otherwise overwrite live generations with stale bytes.
     fs::write(retired::pager_header_shadow_path_v0(&path), [0u8; 16_384]).expect("stray sidecar");
     match migrate_to_zoned(&path) {
         Ok(_) => panic!("a zoned store must not be migrated again"),

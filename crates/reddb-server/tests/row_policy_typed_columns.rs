@@ -1,9 +1,7 @@
-//! Row policies on columns that hold no text: dates, decimals, UUIDs and ENUMs.
-//! A policy compares them by value.
 use reddb_server::auth::Role;
 use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
 use reddb_server::runtime::RuntimeQueryResult;
-use reddb_server::{RedDBOptions, RedDBResult, RedDBRuntime};
+use reddb_server::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 
 const FIRST: &str = "00000000-0000-4000-8000-00000000000a";
@@ -65,7 +63,7 @@ fn fill(runtime: &RedDBRuntime) {
 }
 
 fn deals(index: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(
         &runtime,
         "CREATE TABLE deals (id INT PRIMARY KEY, val INT, made TIMESTAMP, seen TIMESTAMPTZ, \
@@ -145,7 +143,6 @@ fn a_policy_on_a_typed_column_shows_only_its_rows() {
                     as_clerk(&runtime, sql).unwrap_or_else(|error| panic!("{what}: {error}"));
                 assert_eq!(ids(rows), *visible, "{sql}: {what}");
             }
-            // A row without a visible partner is no row with a hidden one.
             let joined = as_clerk(
                 &runtime,
                 "SELECT d.id AS id FROM deals d JOIN notes n ON d.price = n.price",
@@ -175,7 +172,6 @@ fn a_policy_on_a_typed_column_shows_only_its_rows() {
     }
 }
 
-/// A policy is refused if its text is no value of the type.
 #[test]
 fn a_policy_that_cannot_be_tested_is_refused() {
     let runtime = deals("");
@@ -190,9 +186,6 @@ fn a_policy_that_cannot_be_tested_is_refused() {
         let sql = format!("CREATE POLICY p ON deals USING ({using})");
         assert!(runtime.execute_query(&sql).is_err(), "{using}");
     }
-
-    // The column can get its type after the policy. Then the statement is
-    // refused.
     for sql in [
         "CREATE TABLE moved (id INT, made TEXT)",
         "CREATE POLICY p ON moved USING (NOT (made >= 'yesterday'))",
@@ -220,9 +213,6 @@ fn a_policy_that_cannot_be_tested_is_refused() {
     assert_eq!(ids(root(&runtime, "SELECT id FROM moved")), [1]);
 }
 
-/// A row of an ENUM column can't be compared with a text that is none of its
-/// values. The refusal must not depend on whether a hidden row meets it, or it
-/// confirms a guess about that row.
 #[test]
 fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
     let runtime = deals("");
@@ -253,7 +243,6 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
             "INSERT INTO notes (id) SELECT id FROM deals WHERE {}",
             "INSERT INTO deals (id, val) VALUES (2, 1) ON CONFLICT (id) DO UPDATE SET val = 1 WHERE {}",
         ] {
-            // Row 2 is hidden and has the first price. No row has the second.
             let answers = ["50.25", "50.75"].map(|price| {
                 let sql = statement.replace("{}", &format!("price = {price} AND {test}"));
                 as_clerk(&runtime, &sql)
@@ -274,8 +263,6 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
         )
     );
     assert_eq!(stored(&runtime, "val = 0"), [1, 2, 3, 4]);
-
-    // The names of the type still find their rows.
     for (test, found) in [
         ("status IN (SELECT status FROM blocked)", vec![1, 3]),
         ("status = (SELECT 'open') AND id > 1", vec![3]),
@@ -285,11 +272,9 @@ fn a_refused_enum_value_tells_nothing_of_a_hidden_row() {
     }
 }
 
-/// A policy can calculate, and a stored value can make that fail. The row is
-/// then hidden: an error would tell of it, and quote its value.
 #[test]
 fn a_policy_that_fails_on_a_row_hides_it() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     root(&runtime, "CREATE TABLE own (id INT)");
     root(&runtime, "INSERT INTO own (id) VALUES (1), (2), (3), (4)");
     let rows = [
@@ -309,7 +294,6 @@ fn a_policy_that_fails_on_a_row_hides_it() {
         ("NOT (CAST(note AS BOOLEAN) = TRUE)", vec![4]),
         ("org = 'b' AND CAST(note AS BOOLEAN) = TRUE", vec![3]),
         ("10 / n > 5", vec![1, 3, 4]),
-        // The rest of the policy still counts.
         ("CAST(note AS BOOLEAN) = TRUE OR id = 2", vec![1, 2, 3]),
     ]
     .into_iter()
@@ -388,7 +372,6 @@ fn a_policy_that_fails_on_a_row_hides_it() {
                 Err(error) => wrong.push(format!("{policy}: {sql}: {error}")),
             }
         }
-        // A new row that nobody can judge is not stored.
         let sql = format!("INSERT INTO {table} (id, org, note, n) VALUES (9, 'b', 'other', 0)");
         if as_clerk(&runtime, &sql).is_ok() {
             wrong.push(format!("{policy}: {sql}: stored"));

@@ -51,8 +51,6 @@ fn linux_fstatfs_type(file: &File) -> Option<i64> {
         return None;
     }
     let stat = unsafe { stat.assume_init() };
-    // `statfs.f_type` is i32 on 32-bit glibc targets (armv7) and i64 on
-    // 64-bit ones — widen explicitly so both compile.
     #[allow(clippy::unnecessary_cast)]
     Some(stat.f_type as i64)
 }
@@ -142,8 +140,6 @@ fn mountinfo_unescape_path(value: &str) -> PathBuf {
 }
 
 impl Pager {
-    /// Open or create a database file with an explicit PG 19 split
-    /// `readahead_distance` / `combine_distance` cold-scan configuration.
     pub fn open_with_read_stream<P: AsRef<Path>>(
         path: P,
         config: PagerConfig,
@@ -152,7 +148,6 @@ impl Pager {
         Self::open_inner(path, config, read_stream)
     }
 
-    /// Open or create a database file
     pub fn open<P: AsRef<Path>>(path: P, config: PagerConfig) -> Result<Self, PagerError> {
         Self::open_inner(
             path,
@@ -174,10 +169,6 @@ impl Pager {
                 "Database does not exist".into(),
             ));
         }
-
-        // ADR 0038 §4 phase 1 is a clean break: a store still carrying the
-        // retired `rdb-hdr`/`rdb-meta` sidecars is never read by the engine.
-        // The offline migration tool is the only path forward.
         if exists {
             if let Some(sidecar) = reddb_file::layout::retired::first_present_phase1_sidecar(&path)
             {
@@ -190,20 +181,12 @@ impl Pager {
                 "Cannot create read-only database".into(),
             ));
         }
-
-        // Open file
-        // Note: create requires write access, so disable it for read-only mode
         let file = OpenOptions::new()
             .read(true)
             .write(!config.read_only)
             .create(config.create && !config.read_only)
             .open(&path)?;
 
-        // gh-892: diagnostic probe of the filesystem block size. If the
-        // compile-time 16 KiB PAGE_SIZE is not a multiple of the FS block
-        // size, page writes straddle FS blocks and incur read-modify-write
-        // amplification. Pure diagnostic — emitted once per open, never
-        // mutates the page size. `blksize()` is the fstat `st_blksize`.
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -223,9 +206,6 @@ impl Pager {
             }
         }
 
-        // Lock the same handle that performs page I/O. Windows byte-range
-        // locks deny reads/writes through a separately opened handle even in
-        // this process. The owned VFS handle holds the fence until it closes.
         #[cfg(target_os = "wasi")]
         let file_lock = reddb_file::embedded::try_lock_pager_file(&file, config.read_only);
         #[cfg(not(target_os = "wasi"))]
@@ -235,20 +215,9 @@ impl Pager {
             file.try_lock()
         };
         file_lock.map_err(|_| PagerError::Locked)?;
-        // Own lock release across both ordinary close and later open failures.
         let file = NativePagerFile::new(file);
         #[cfg(test)]
         let faults = file.3.clone();
-
-        // ADR 0038 phase 3: the DWB sidecar is retired. When DWB is active,
-        // the recovery frame is written to a reserved zone inside the data
-        // file and fsynced before in-place page writes. A pre-existing sidecar
-        // marks a legacy store that must go through the offline migration tool.
-        //
-        // gh-895: an explicit `double_write = false` request is honored only
-        // when the already-open data file is proven to live on a filesystem
-        // with atomic CoW page writes. Unknown and non-CoW filesystems fail
-        // closed by keeping the in-file DWB zone enabled.
         if exists {
             if let Some(sidecar) =
                 reddb_file::layout::retired::first_present_phase3_dwb_sidecar(&path)
@@ -268,9 +237,6 @@ impl Pager {
                 config.double_write = true;
             }
         }
-        // A WAL full-page image cannot publish the generation of an in-file
-        // recovery frame. Keep the pager's protection independent of the WAL
-        // policy, including for Max and when another runtime changes tiers.
         let dwb_enabled = config.double_write && !config.read_only;
 
         let core = SharedPager::open_owned(
@@ -304,19 +270,12 @@ impl Pager {
             pager.bind_encryption_for_existing()?;
             let _ = pager.prewarm_from_manifest();
         } else {
-            // Initialize new database
             pager.bind_encryption_for_new()?;
         }
 
         Ok(pager)
     }
 
-    /// gh-892 diagnostic predicate: returns `true` when the database
-    /// `page_size` is **not** an integer multiple of the filesystem's
-    /// reported block size (`st_blksize`), i.e. `page_size % fs_block_size
-    /// != 0`. A `fs_block_size` of `0` (probe unavailable / unknown) is
-    /// treated as aligned so a missing probe never produces a warning.
-    /// Pure function with no I/O so the warn decision is unit-testable.
     pub(crate) fn page_size_misaligned_with_block(page_size: usize, fs_block_size: u64) -> bool {
         fs_block_size != 0 && !(page_size as u64).is_multiple_of(fs_block_size)
     }
@@ -364,15 +323,6 @@ impl Pager {
         None
     }
 
-    /// Inspect page 0 for the `RDBE` encryption marker, then resolve
-    /// the (key, marker) matrix:
-    ///
-    /// | Marker | Key supplied | Result                              |
-    /// |--------|--------------|-------------------------------------|
-    /// | yes    | yes          | Bind encryptor; validate key        |
-    /// | yes    | no           | `EncryptionRequired` (fail closed)  |
-    /// | no     | yes          | `PlainDatabaseRefusesKey`           |
-    /// | no     | no           | Plain pager — no binding needed     |
     fn bind_encryption_for_existing(&mut self) -> Result<(), PagerError> {
         if self.page_count().unwrap_or(0) == 0 {
             return self.bind_encryption_for_new();
@@ -405,17 +355,12 @@ impl Pager {
         }
     }
 
-    /// New DB: if a key is configured, write the marker + header to
-    /// page 0 so subsequent opens detect encryption.
     fn bind_encryption_for_new(&mut self) -> Result<(), PagerError> {
         let Some(key) = self.config.encryption.clone() else {
             return Ok(());
         };
         let header = crate::storage::encryption::EncryptionHeader::new(&key);
         let encryptor = crate::storage::encryption::PageEncryptor::new(key);
-
-        // Stamp the marker + header into the superblock zone if `initialize()`
-        // has already published it.
         if self.page_count().unwrap_or(0) > 0 {
             let header_bytes = header.to_bytes();
             self.commit_superblock(|image| {
@@ -427,15 +372,10 @@ impl Pager {
         Ok(())
     }
 
-    /// Open with default configuration
     pub fn open_default<P: AsRef<Path>>(path: P) -> Result<Self, PagerError> {
         Self::open(path, PagerConfig::default())
     }
 
-    /// Read a page through the configured encryptor if any. Page 0
-    /// is always returned plaintext (it carries the encryption marker
-    /// + header). Callers that want raw cipher bytes can use
-    ///   `read_page_no_checksum` directly.
     pub fn read_page_decrypted(&self, page_id: u32) -> Result<Page, PagerError> {
         if page_id == 0 || self.encryption.is_none() {
             return self.read_page(page_id);
@@ -456,17 +396,11 @@ impl Pager {
         Ok(page)
     }
 
-    /// Write a page through the configured encryptor if any. Page 0
-    /// bypasses encryption and goes through the normal checksummed
-    /// path. Encrypted pages skip the checksum update because
-    /// AES-GCM's authentication tag is the integrity guarantee.
     pub fn write_page_encrypted(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         if page_id == 0 || self.encryption.is_none() {
             return self.write_page(page_id, page);
         }
         reddb_engine::storage::pager_io::check_page_identity(&page, page_id)?;
-        // Canonical per-page envelope overhead (nonce + GCM tag),
-        // owned by reddb-io-crypto (#1053, ADR 0054).
         const OVERHEAD: usize = crate::storage::encryption::page_encryptor::OVERHEAD;
         let plaintext_len = PAGE_SIZE - OVERHEAD;
         let plaintext = &page.as_bytes()[..plaintext_len];
@@ -482,17 +416,6 @@ impl Pager {
         self.write_page_no_checksum(page_id, cipher_page)
     }
 
-    /// Attach a WAL writer to enforce WAL-first flush ordering.
-    ///
-    /// After this call, [`Pager::flush`] computes the maximum
-    /// `header.lsn` over all dirty pages and calls
-    /// `WalWriter::flush_until(max_lsn)` before any page is written
-    /// to the data file. This is the postgres rule: a page on disk
-    /// implies its WAL record is already durable on disk.
-    ///
-    /// Cold checksummed reads with a nonzero page LSN beyond the completed
-    /// checkpoint also require this durable WAL authority. LSN-zero pages
-    /// remain protected by DWB and do not need an attached writer.
     pub fn set_wal_writer(&self, wal: Arc<Mutex<crate::storage::wal::writer::WalWriter>>) {
         let mut slot = self
             .core
@@ -503,7 +426,6 @@ impl Pager {
         *slot = Some(wal);
     }
 
-    /// Detach the WAL writer (test / shutdown path).
     pub fn clear_wal_writer(&self) {
         let mut slot = self
             .core
@@ -514,7 +436,6 @@ impl Pager {
         *slot = None;
     }
 
-    /// Has a WAL writer been attached?
     pub fn has_wal_writer(&self) -> bool {
         self.core
             .wal_barrier()
@@ -523,9 +444,7 @@ impl Pager {
             .map(|s| s.is_some())
             .unwrap_or(false)
     }
-
-    /// Install an ownership recorder while all other mutators are fenced.
-    #[allow(dead_code)] // Used when ownership recovery is activated.
+    #[allow(dead_code)]
     pub(crate) fn install_ownership_recorder(
         &self,
         recorder: Arc<dyn super::PageOwnershipRecorder>,
@@ -545,8 +464,6 @@ impl Pager {
         Ok(())
     }
 
-    /// Remove the recorder after allocator copies and journal completion are
-    /// durable, while other mutators remain fenced.
     pub(crate) fn clear_ownership_recorder(&self) -> std::io::Result<()> {
         let mut slot = self
             .core
@@ -560,8 +477,6 @@ impl Pager {
         Ok(())
     }
 
-    /// Configure PG 19 split `readahead_distance` / `combine_distance` cold-scan
-    /// tuning (typically sourced from `AutoTuningPlan::read_stream_config`).
     pub fn configure_read_stream(&self, config: reddb_file::read_stream::ReadStreamConfig) {
         let mut planner = self.read_stream.lock();
         planner.reconfigure(config);
@@ -571,8 +486,6 @@ impl Pager {
         );
     }
 
-    /// Dynamically adjust the live lookahead ceiling (e.g., halving under
-    /// `HardwarePosture::Yielding` PSI contention) without dropping scan state.
     pub fn set_readahead_ceiling(&self, max_pages: usize) {
         let mut planner = self.read_stream.lock();
         planner.set_max_readahead_distance(max_pages);
@@ -582,8 +495,6 @@ impl Pager {
         );
     }
 
-    /// Record a hot buffer-pool hit so adaptive lookahead decays smoothly (`d/2`,
-    /// min `1`) and avoids wasted prefetch syscalls on resident working sets.
     pub fn record_read_stream_hit(&self) {
         let mut planner = self.read_stream.lock();
         let distance = planner.record_hit();
@@ -591,7 +502,6 @@ impl Pager {
             .store(distance, std::sync::atomic::Ordering::Release);
     }
 
-    /// Snapshot current read-stream planner state and OS batching counters.
     pub fn read_stream_snapshot(&self) -> reddb_file::read_stream::ReadStreamSnapshot {
         let planner = self.read_stream.lock();
         let exec = self
@@ -601,12 +511,6 @@ impl Pager {
         planner.snapshot(Some(&exec))
     }
 
-    /// Issue an adaptive, coalesced OS read-ahead hint under the shared file read lock.
-    ///
-    /// Consecutive sequential hints ramp lookahead exponentially (`1 -> 2 -> 4 -> ...`
-    /// up to `readahead_distance`) while coalescing contiguous pages into `<= 128 KiB`
-    /// runs; random jumps immediately decay back to a single-page hint (`distance = 1`).
-    /// A page in the page cache needs no hint: scans ask for one per leaf.
     pub fn prefetch_hint(&self, page_id: u32) {
         if self.core.page_is_cached(page_id) {
             return;
@@ -638,9 +542,6 @@ impl Pager {
         });
     }
 
-    /// Issue a batched, coalesced prefetch for an explicit lookahead list of
-    /// upcoming page IDs (e.g., B-tree leaf chain or bitmap scan), respecting
-    /// both `readahead_distance` and `combine_distance`.
     pub fn prefetch_pages(&self, page_ids: &[u32]) {
         if page_ids.is_empty() {
             return;
@@ -667,13 +568,6 @@ impl Pager {
         });
     }
 
-    /// Read a batch of pages in input order using coalesced contiguous runs
-    /// (`io_uring` `IORING_OP_READ` -> `preadv` -> portable fallback), capped at
-    /// `combine_distance` (`<= 128 KiB`).
-    ///
-    /// Automatically falls back to per-page [`Self::read_page_decrypted`] when
-    /// page encryption or uncommitted dirty pages are present so readers never
-    /// observe stale on-disk bytes.
     pub fn read_pages_coalesced(&self, page_ids: &[u32]) -> Result<Vec<Page>, PagerError> {
         if page_ids.is_empty() {
             return Ok(Vec::new());
@@ -731,9 +625,6 @@ impl Pager {
         Ok(pages)
     }
 
-    /// Flush and fsync all dirty pages to disk, then refresh the cold-start
-    /// working-set warmup manifest (`<db>.warmup`) when due (debounced to
-    /// [`crate::storage::engine::pager_warmup::SYNC_MANIFEST_DEBOUNCE_SECS`]).
     pub fn sync(&self) -> Result<(), PagerError> {
         self.core.sync()?;
         self.persist_warmup_manifest_if_due();
@@ -760,10 +651,6 @@ impl Pager {
         let _ = self.persist_warmup_manifest();
     }
 
-    /// Persist up to `warmup_page_cap(cache_capacity)` hot resident page IDs
-    /// into `<db>.warmup` atomically so cold restarts pre-warm sequentially
-    /// via `read_stream`. Returns the number of page IDs written (`0` on
-    /// read-only, disabled via `REDDB_DISABLE_WARMUP_MANIFEST=1`, or empty cache).
     pub fn persist_warmup_manifest(&self) -> usize {
         use crate::storage::engine::pager_warmup::{
             encode_warmup_manifest, record_warmup_save, warmup_manifest_enabled, warmup_page_cap,
@@ -796,12 +683,6 @@ impl Pager {
         }
     }
 
-    /// Pre-warm the hot working set recorded in `<db>.warmup` on cold open
-    /// using batched `read_stream` coalesced I/O (`io_uring` / `preadv`).
-    ///
-    /// Fails open on missing, corrupt, truncated, or mismatched manifests so
-    /// warmup hints can never break `Pager::open` or weaken page checksum/LSN
-    /// verification.
     pub fn prewarm_from_manifest(&self) -> usize {
         use crate::storage::engine::pager_warmup::{
             decode_warmup_manifest, read_warmup_manifest_bounded, record_warmup_corrupt_fallback,
@@ -854,9 +735,6 @@ impl Pager {
         let stream_cfg = self.read_stream.lock().config();
         let mut warmup_exec = reddb_file::read_stream::ReadStreamExecutor::new();
         if self.encryption.is_some() {
-            // Encrypted databases store authenticated ciphertext on disk; issue
-            // coalesced OS page-cache prefetch without bypassing per-page AEAD
-            // or perturbing query-time `read_stream` telemetry counters.
             let pages_u64: Vec<u64> = page_ids.iter().map(|&id| u64::from(id)).collect();
             let planner = reddb_file::read_stream::ReadStreamPlanner::new(stream_cfg);
             let runs = planner.plan_lookahead_runs(&pages_u64);
@@ -935,8 +813,6 @@ mod tests {
         writer.write_page(id, versioned(id, 7)).expect("write");
         writer.sync().expect("publish");
         drop(writer);
-
-        // A fresh pager has nothing cached, so the read below is a miss.
         let pager = Arc::new(
             Pager::open(
                 &path,
@@ -978,8 +854,6 @@ mod tests {
             )
             .expect("pager"),
         );
-        // Several cache generations, so every round of writes evicts dirty
-        // images whose only copy is then on its way to the file.
         let ids: Vec<u32> = (0..pager.cache_capacity() * 4)
             .map(|_| {
                 pager
@@ -1010,7 +884,6 @@ mod tests {
                     let mut at = reader;
                     while !done.load(Ordering::Acquire) {
                         at = (at + 7) % ids.len();
-                        // A write that has returned is the least this read may see.
                         let floor = written[at].load(Ordering::SeqCst);
                         let page = pager.read_page(ids[at]).expect("read");
                         assert!(
@@ -1024,8 +897,6 @@ mod tests {
                 })
             })
             .collect();
-
-        // One epoch for every round, as a checkpoint holds it.
         let epoch = pager.lock_ownership_mutations();
         for round in 1..=40u64 {
             for (at, &id) in ids.iter().enumerate() {
@@ -1139,7 +1010,6 @@ mod tests {
         ))
         .expect("DWB offset");
         file.write_all(&frame).expect("stage durable image");
-        // Simulate interruption before the staged tail page reached its home.
         file.set_len(u64::from(staged.page_id()) * PAGE_SIZE as u64)
             .expect("truncate tail");
         file.sync_all().expect("fixture sync");
@@ -1193,7 +1063,6 @@ mod tests {
             .page_id();
         writer.sync().expect("checkpoint");
         drop(writer);
-        // Ciphertext does not carry a plaintext PageHeader or page checksum.
         let raw = [91; PAGE_SIZE];
         let frame = reddb_file::encode_paged_dwb_frame([(id, &raw)]);
         let mut file = OpenOptions::new().write(true).open(&path).expect("fixture");
@@ -1264,7 +1133,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("unchanged source"), before);
     }
 
-    /// Overwrite one superblock slot in place, leaving the sibling untouched.
     fn poke_slot(path: &Path, copy_index: usize, bytes: &[u8]) {
         let mut file = OpenOptions::new()
             .write(true)
@@ -1303,10 +1171,6 @@ mod tests {
         let path = temp_db_path("future-version");
         let pager = Pager::open_default(&path).expect("open_default() should succeed");
         drop(pager);
-
-        // A *valid* superblock slot — correct magic, copy index and CRC — whose
-        // database header names a version we cannot read. The slot is intact;
-        // the header is from the future.
         let selection = reddb_file::select_paged_superblock(&read_zone(&path))
             .expect("operation should succeed");
         let mut slot = vec![0u8; SUPERBLOCK_SLOT_SIZE];
@@ -1338,8 +1202,6 @@ mod tests {
 
     #[test]
     fn a_fresh_store_publishes_both_superblock_copies() {
-        // The ping-pong invariant must hold from the very first update, which
-        // means creation cannot leave one copy blank.
         let path = temp_db_path("fresh-pair");
         let pager = Pager::open_default(&path).expect("open_default() should succeed");
         drop(pager);
@@ -1379,10 +1241,6 @@ mod tests {
             "an update must target the stale copy"
         );
         assert!(after.generation > before.generation);
-
-        // The copy that was newest before the update is still readable — this
-        // is the byte-level statement of "a crash mid-write always leaves one
-        // valid copy".
         let start = before.copy_index * SUPERBLOCK_SLOT_SIZE;
         assert_eq!(
             reddb_file::paged_superblock_slot_generation(
@@ -1396,8 +1254,6 @@ mod tests {
         cleanup(&path);
     }
 
-    // A second handle to the locked database fails on *read* on Windows.
-    // A read-only copy lets the allocator reach the intended write failure.
     fn fail_trunk_write(pager: &Pager) {
         let copy = tempfile::NamedTempFile::new().unwrap();
         let writable = pager
@@ -1417,24 +1273,16 @@ mod tests {
     fn failed_trunk_fence_is_completed_by_the_next_pager() {
         let path = temp_db_path("retry-trunk-fence");
         let pager = Pager::open_default(&path).expect("pager");
-        // An empty trunk is itself reusable, so consuming its last page must
-        // still fence both superblocks even outside an ownership epoch.
         let page = pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id();
         pager.sync().unwrap();
         pager.free_page(page).unwrap();
         pager.sync().unwrap();
         let trunk = pager.header().unwrap().freelist_head;
         assert_ne!(trunk, 0);
-
-        // A checkpoint has staged a header but its native pages are not durable yet.
         let published = pager.physical_header().unwrap();
         let mut staged = published;
         staged.sequence += 1;
         pager.update_physical_header(staged).unwrap();
-
-        // A real write error after the trunk has been read must not turn a
-        // subsequent allocation into an unfenced fast-path reuse. This pager
-        // no longer knows what is on the disk, so it writes nothing more.
         fail_trunk_write(&pager);
         let error = pager
             .allocate_page(PageType::BTreeLeaf)
@@ -1512,8 +1360,6 @@ mod tests {
             assert!(pages.contains(&id), "unexpected free page {id}");
             assert!(reused.insert(id), "duplicate reuse {id}");
         }
-        // Only the single uncertain reservation may have been removed. The
-        // protected write must never detach and lose the rest of the trunk.
         assert!(reused.len() >= pages.len() - 1, "lost free-page remainder");
         drop(recovered);
         cleanup(&path);
@@ -1577,7 +1423,6 @@ mod tests {
 
         let newest = reddb_file::select_paged_superblock(&read_zone(&path))
             .expect("operation should succeed");
-        // Tear the newest copy: a torn write leaves its CRC broken.
         let mut torn = vec![0u8; SUPERBLOCK_SLOT_SIZE];
         torn.copy_from_slice(
             &read_zone(&path)[newest.copy_index * SUPERBLOCK_SLOT_SIZE
@@ -1744,19 +1589,14 @@ mod tests {
             }
             pager.sync().expect("sync() should succeed");
         }
-        // Without the list of recently used pages: only a page on disk gets a hint.
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
-
-        // Reopen cold and exercise split readahead_distance / combine_distance.
         {
             let pager = Pager::open_default(&path).expect("reopen should succeed");
             pager.configure_read_stream(reddb_file::read_stream::ReadStreamConfig::new(
                 16, 4, PAGE_SIZE,
             ));
-
-            // Sequential prefetch hints ramp distance exponentially.
             for &id in &page_ids[..6] {
                 pager.prefetch_hint(id);
             }
@@ -1767,12 +1607,8 @@ mod tests {
                 snap_mid.current_distance
             );
             assert!(snap_mid.pages_prefetched >= 6);
-
-            // Governor yielding live cap shrinks lookahead immediately.
             pager.set_readahead_ceiling(4);
             assert_eq!(pager.read_stream_snapshot().current_distance, 4);
-
-            // Coalesced multi-page read matches individual read_page byte-for-byte.
             let batched = pager
                 .read_pages_coalesced(&page_ids)
                 .expect("read_pages_coalesced() should succeed");
@@ -1788,8 +1624,6 @@ mod tests {
                 snap_end.pages_coalesced > 0,
                 "contiguous pages must be coalesced into fewer syscalls"
             );
-
-            // Hot buffer-pool hit decays distance smoothly.
             pager.record_read_stream_hit();
             assert!(pager.read_stream_snapshot().current_distance <= 2);
         }
@@ -1825,7 +1659,6 @@ mod tests {
             pager.read_page(*id).expect("read");
         }
         for id in &ids {
-            // As a scan does, with the page before it still borrowed.
             pager
                 .with_read_page(ids[0], |_| pager.prefetch_hint(*id))
                 .expect("borrow");
@@ -1852,11 +1685,9 @@ mod tests {
             }
             pager.sync().expect("sync");
         }
-        // Without the list of recently used pages: only a page on disk gets a hint.
         let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
             &path,
         ));
-
         {
             let cfg = reddb_file::read_stream::ReadStreamConfig::new(24, 8, PAGE_SIZE);
             let pager = Pager::open_with_read_stream(
@@ -1868,14 +1699,10 @@ mod tests {
                 cfg,
             )
             .expect("reopen with explicit read_stream config");
-
-            // Pager::open_with_read_stream must honor ReadStreamConfig directly at initialization.
             let initial = pager.read_stream_snapshot();
             assert_eq!(initial.max_readahead_distance, 24);
             assert_eq!(initial.effective_combine_pages, 8);
             assert_eq!(initial.current_distance, 1);
-
-            // Cold sequential prefetch hints ramp lookahead distance and record live OS backend calls.
             for &id in &page_ids[..6] {
                 pager.prefetch_hint(id);
             }
@@ -1891,9 +1718,6 @@ mod tests {
                 ramped.io_uring_submissions > 0 || ramped.fadvise_hits > 0,
                 "expected nonzero io_uring submissions or fadvise hits"
             );
-
-            // First read_page is a cold miss (loads into PageCache); second read_page
-            // is a hot PageCache HIT and MUST invoke the live read-stream decay callback!
             let _ = pager.read_page(page_ids[0]).expect("cold read");
             let before_hit_dist = pager.read_stream_snapshot().current_distance;
             let _ = pager.read_page(page_ids[0]).expect("warm cache hit");
@@ -1907,8 +1731,6 @@ mod tests {
                 "lookahead distance must decay on cache hit ({before_hit_dist} -> {})",
                 after_hit.current_distance
             );
-
-            // Coalesced batch read exercises preadv / io_uring READ counters.
             let pages = pager
                 .read_pages_coalesced(&page_ids[..4])
                 .expect("coalesced read");
@@ -1972,7 +1794,6 @@ mod tests {
 
         {
             let pager = Arc::new(Pager::open_default(&path).expect("open seed"));
-            // Reserve 8 dedicated OLTP pages on the same pager.
             for idx in 0..8u64 {
                 let mut page = pager.allocate_page(PageType::Overflow).expect("alloc hot");
                 let id = page.page_id();
@@ -1980,7 +1801,6 @@ mod tests {
                 pager.write_page(id, page).expect("write hot");
                 hot_ids.push(id);
             }
-            // Bulk-load 600 × ~1 KiB rows into a B-tree (> 40 leaf pages, > 2× BulkRead ring).
             let tree = BTree::new(Arc::clone(&pager));
             let items: Vec<(Vec<u8>, Vec<u8>)> = (0..expected_rows as u64)
                 .map(|i| {
@@ -1999,9 +1819,6 @@ mod tests {
             after_bulk.bulk_write_pages_total > before_bulk.bulk_write_pages_total,
             "bulk_insert_sorted (>= 64 items) must route writes through BulkWrite ring"
         );
-
-        // Reopen cold with a tight 48-page cache (`< hot + cold_leaves`) so an
-        // unguarded sequential scan would evict hot OLTP pages.
         {
             let pager = Arc::new(
                 Pager::open(
@@ -2014,7 +1831,6 @@ mod tests {
                 )
                 .expect("reopen tight cache"),
             );
-            // Warm the 8 hot OLTP pages via normal OLTP reads (`visited = 1`).
             for &id in &hot_ids {
                 let _ = pager.read_page(id).expect("cold hot load");
                 let (_, was_hit) = pager.core.read_page_observed(id).expect("warm hot");
@@ -2040,8 +1856,6 @@ mod tests {
                 after_scan.recycled_pages_total > before_scan.recycled_pages_total,
                 "multi-leaf sequential scan must recycle its own BulkRead ring slots"
             );
-
-            // Every single hot OLTP page must STILL be resident in the PageCache!
             for &id in &hot_ids {
                 let (_, still_hot) = pager.core.read_page_observed(id).expect("re-read hot");
                 assert!(
@@ -2049,8 +1863,6 @@ mod tests {
                     "hot OLTP page {id} was evicted by sequential scan despite BulkRead ring"
                 );
             }
-
-            // Multi-leaf `cursor_seek` range scan also promotes to BulkRead ring.
             let before_seek = scan_ring_stats_snapshot();
             let mut seek_cur = tree.cursor_seek(&50u64.to_be_bytes()).expect("cursor_seek");
             let mut seek_seen = 0usize;
@@ -2075,9 +1887,6 @@ mod tests {
 
         let path = temp_db_path("m15-borrowed-page-hits");
         cleanup(&path);
-
-        // 1. Multi-level B-tree with BOTH inline (~256 B) and overflow (~12 KiB)
-        //    values, sealed with BLAKE3 page proofs, verified zero-clone on hot hits.
         let inline_key = 150u64.to_be_bytes().to_vec();
         let inline_val = vec![0x4Au8; 256];
         let overflow_key = 250u64.to_be_bytes().to_vec();
@@ -2115,9 +1924,6 @@ mod tests {
             sealed_proof = proof;
             pager.sync().expect("sync");
         }
-
-        // Reopen cold, warm once, then verify hot zero-clone borrowed hits on
-        // BLAKE3-verified inline, overflow, and missing-key point lookups.
         {
             let pager = Arc::new(
                 Pager::open(
@@ -2131,8 +1937,6 @@ mod tests {
             );
             let tree = BTree::with_verified_root(Arc::clone(&pager), root_id, sealed_proof)
                 .expect("open verified");
-
-            // Cold pass loads root, interior, and leaf pages into cache.
             assert_eq!(
                 tree.get(&inline_key).expect("cold inline"),
                 Some(inline_val.clone())
@@ -2142,8 +1946,6 @@ mod tests {
                 Some(overflow_val.clone())
             );
             assert_eq!(tree.get(&missing_key).expect("cold missing"), None);
-
-            // Warm pass must hit PageCache zero-clone (`borrowed_hits_total` grows).
             let before = borrowed_page_stats_snapshot();
             assert_eq!(
                 tree.get(&inline_key).expect("warm inline"),
@@ -2168,9 +1970,6 @@ mod tests {
                 "expected >= 64 KiB of Page::clone avoided"
             );
         }
-
-        // 2. Read-only recovery overlay precedence: `with_read_page` MUST observe
-        //    the staged DWB recovery image and invoke its callback exactly once.
         {
             let mut staged = Page::new(PageType::Overflow, extra_page_id);
             staged.content_mut()[0] = 0x7E;

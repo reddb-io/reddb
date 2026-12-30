@@ -1,5 +1,3 @@
-//! Synchronous group commit: all members wait for both WAL publication barriers.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -35,11 +33,6 @@ struct GroupState {
     pending: VecDeque<PendingAppend>,
     pending_bytes: u64,
     next_seq: u64,
-    /// Highest `seq` absorbed into the currently in-flight `fdatasync` wave.
-    /// Waiters with `seq <= flushing_max_seq` are already covered and park on
-    /// `changed`; the first uncovered waiter (`seq > flushing_max_seq`) claims
-    /// the single-leader `next_leader` handoff baton so wave `N+1` starts
-    /// immediately on wave `N` completion before waking wave `N`'s followers.
     flushing_max_seq: u64,
     durable_seq: u64,
     handoff_waiters: usize,
@@ -52,9 +45,6 @@ struct GroupState {
 struct GroupCommit {
     state: Mutex<GroupState>,
     changed: Condvar,
-    /// Dedicated single-leader handoff baton (`XLogFlushPipelined` pattern):
-    /// woken FIRST with `notify_one()` for the lowest uncovered waiter when
-    /// wave `N` completes while wave `N+1` is already queued.
     next_leader: Condvar,
     predictor: BurstLingerPredictor,
 }
@@ -94,7 +84,6 @@ fn coordinator(path: &Path) -> Arc<GroupCommit> {
     if let Some(group) = groups.get(&key).and_then(Weak::upgrade) {
         return group;
     }
-    // No worker thread or path entry survives the last active caller.
     groups.retain(|_, group| group.strong_count() != 0);
     let group = Arc::new(GroupCommit::default());
     groups.insert(key, Arc::downgrade(&group));
@@ -130,8 +119,6 @@ impl FlushBatch<'_> {
                 Err(error) => Err(copy_error(error)),
             });
         }
-        // Feed observed concurrent writers (`flushed + queued behind`) and
-        // publication latency into the lock-free EWMA burst predictor.
         let now = Instant::now();
         if result.is_ok() {
             state.durable_seq = state.durable_seq.max(max_batch_seq);
@@ -147,9 +134,6 @@ impl FlushBatch<'_> {
         state.flushing = false;
         state.flushing_max_seq = 0;
         self.completed = true;
-        // XLogFlushPipelined handoff: wake the single uncovered wave N+1
-        // leader FIRST so the next fdatasync starts before waking wave N's
-        // covered followers.
         if state.handoff_waiters > 0 {
             if !state.pending.is_empty() && result.is_ok() {
                 self.group.next_leader.notify_one();
@@ -207,8 +191,6 @@ impl GroupCommit {
         if let Some(error) = &state.failure {
             return Err(copy_error(error));
         }
-        // Bound queued work. One indivisible oversized operation is permitted
-        // only on an empty queue; an operation is never split across commits.
         while !state.pending.is_empty()
             && (state.pending.len() >= options.max_statements.max(1)
                 || state.pending_bytes.saturating_add(bytes) > options.max_wal_bytes.max(1))
@@ -250,8 +232,6 @@ impl GroupCommit {
         let seq = completion.seq;
         loop {
             let mut state = lock(&self.state);
-            // Absorb fast-path: if an earlier leader wave already confirmed
-            // durability for our request, return immediately without flushing.
             if let Some(result) = lock(&completion.result).as_ref() {
                 return match result {
                     Ok(open) => Ok(open.clone()),
@@ -305,8 +285,6 @@ impl GroupCommit {
                     options.window,
                 )
             };
-            // Time spent waiting for the previous publication cannot gather its
-            // members again: they can submit their next write only after it returns.
             let deadline = started
                 .checked_add(decision.max_linger)
                 .unwrap_or(first.deadline);
@@ -326,9 +304,6 @@ impl GroupCommit {
                 };
                 #[cfg(windows)]
                 if remaining <= Duration::from_millis(2) {
-                    // Windows `Condvar::wait_timeout` rounds sub-ms waits up to
-                    // the 15.625 ms system timer quantum. Yield briefly instead
-                    // so concurrent writers coalesce within the exact microsecond window.
                     drop(state);
                     std::thread::yield_now();
                     state = lock(&self.state);
@@ -345,10 +320,6 @@ impl GroupCommit {
             }
             let mut batch_bytes = 0_u64;
             while let Some(front) = state.pending.front() {
-                // An empty member fences earlier work; it must not inherit a
-                // retryable full-region error from a data batch. Process it
-                // alone, after earlier requests complete. Sticky IO failures
-                // still reject it through GroupState::failure above.
                 if !batch.requests.is_empty()
                     && (front.payloads.is_empty()
                         || batch.requests[0].payloads.is_empty()
@@ -371,22 +342,16 @@ impl GroupCommit {
                 .flat_map(|request| std::mem::take(&mut request.payloads))
                 .collect();
             batch.complete(write(&payloads));
-            // Relinquish leadership after one bounded batch. This caller can
-            // return once its own batch is durable even under sustained load.
         }
     }
 }
 
-/// A queued write is not an acknowledgement. Call wait() outside publication
-/// locks; only its successful return confirms the WAL and superblock syncs.
 pub struct PendingEmbeddedAppend {
     group: Arc<GroupCommit>,
     completion: Completion,
     path: PathBuf,
 }
 
-/// Keep a failed publication fenced until its owning database is closed.
-/// A new store must reload the durable image before accepting more writes.
 pub struct EmbeddedGroupCommitSession {
     group: Arc<GroupCommit>,
     path: PathBuf,
@@ -458,9 +423,6 @@ impl PendingEmbeddedAppend {
 }
 
 pub(super) fn wait_for_pending_appends(path: &Path) -> RdbFileResult<()> {
-    // An empty FIFO member is a publication fence, not a new WAL frame. Use
-    // unbounded enqueue limits so the checkpoint itself can drain a full queue;
-    // every flush still uses the first member's configured batch limits.
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let group = {
         let groups = lock(GROUPS.get_or_init(Mutex::default));
@@ -519,8 +481,6 @@ impl EmbeddedRdbArtifact {
             path: path.to_path_buf(),
         })
     }
-    /// Concurrent requests share WAL + alternate-superblock publication. Every
-    /// successful caller waits for the same two syncs as an ungrouped append.
     pub fn append_wal_payloads_grouped(
         path: impl AsRef<Path>,
         payloads: &[Vec<u8>],
@@ -599,7 +559,6 @@ mod tests {
         let path = directory.path().join("solo.rdb");
         EmbeddedRdbArtifact::create(&path).expect("artifact");
         let group = GroupCommit::default();
-        // Even a previously busy but now idle session must flush immediately.
         group
             .predictor
             .set_burst_state_for_test(2, Instant::now() - Duration::from_millis(1));
@@ -622,7 +581,6 @@ mod tests {
             });
             let published = observed.recv_timeout(Duration::from_secs(5));
             if published.is_err() {
-                // Wake a regressed leader at the two-statement bound before joining it.
                 group.enqueue(&[vec![2]], limits).expect("wake leader");
             }
             assert_eq!(published, Ok(1));
@@ -656,8 +614,6 @@ mod tests {
         let second = second.expect("queued during publication");
         {
             assert_eq!(group.predictor.predicted_writers(), 2);
-            // Model a long preceding flush with a still-recent publication.
-            // Control both clocks explicitly so scheduling cannot age out the setup.
             group
                 .predictor
                 .set_burst_state_for_test(2, Instant::now() + Duration::from_secs(10));
@@ -902,7 +858,6 @@ mod tests {
         let group = GroupCommit::default();
         let mut limits = options();
         limits.max_statements = 2;
-        // Queue with loose admission limits; the first member determines each flush.
         let first = group.enqueue(&[vec![1], vec![2]], limits).expect("first");
         let second = group.enqueue(&[vec![3]], options()).expect("second");
         let third = group.enqueue(&[vec![4]], options()).expect("third");

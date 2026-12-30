@@ -1,4 +1,7 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_types::encoding::hex;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -25,9 +28,7 @@ fn corrupt_replication_timeline_preserves_standalone_cold_reads() {
     let corrupt = hex::encode(b"invalid replication timeline");
     {
         let writer = RedDBRuntime::with_options(options()).expect("fixture writer");
-        writer
-            .execute_query("INSERT INTO inspection_items (id, name) VALUES (1, 'preserved')")
-            .expect("fixture row");
+        writer.exec("INSERT INTO inspection_items (id, name) VALUES (1, 'preserved')");
         writer
             .db()
             .store()
@@ -45,9 +46,7 @@ fn corrupt_replication_timeline_preserves_standalone_cold_reads() {
     );
     let reader = RedDBRuntime::with_options(options().with_read_only(true))
         .expect("standalone inspection must not require unrelated replication metadata");
-    let row = reader
-        .execute_query("SELECT name FROM inspection_items WHERE id = 1")
-        .expect("cold inspection read");
+    let row = reader.exec("SELECT name FROM inspection_items WHERE id = 1");
     assert_eq!(row.result.len(), 1);
     assert_eq!(
         row.result.records[0]
@@ -84,9 +83,7 @@ fn cold_primary_rejects_unrelated_slot_history_without_overwriting_it() {
     let encoded = hex::encode(foreign.encode().expect("valid catalog checksum"));
     {
         let runtime = RedDBRuntime::with_options(options()).expect("fixture writer");
-        runtime
-            .execute_query("INSERT INTO preserved_items (id, name) VALUES (1, 'preserved')")
-            .expect("fixture row");
+        runtime.exec("INSERT INTO preserved_items (id, name) VALUES (1, 'preserved')");
         runtime
             .db()
             .store()
@@ -133,9 +130,7 @@ fn cold_primary_rejects_unrelated_slot_history_without_overwriting_it() {
         .expect("read unmodified catalog")
         .expect("catalog retained");
     assert_eq!(catalog.as_text(), Some(encoded.as_str()));
-    let row = reader
-        .execute_query("SELECT name FROM preserved_items WHERE id = 1")
-        .expect("read retained row");
+    let row = reader.exec("SELECT name FROM preserved_items WHERE id = 1");
     assert_eq!(row.result.len(), 1);
 }
 
@@ -153,13 +148,9 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
         options(&source_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("source primary");
-    source
-        .execute_query("INSERT INTO promotion_items (id, name) VALUES (1, 'shared-first')")
-        .expect("first committed row");
+    source.exec("INSERT INTO promotion_items (id, name) VALUES (1, 'shared-first')");
     let shared_slot_lsn = source.primary_logical_head_lsn();
-    source
-        .execute_query("INSERT INTO promotion_items (id, name) VALUES (2, 'shared-second')")
-        .expect("second committed row");
+    source.exec("INSERT INTO promotion_items (id, name) VALUES (2, 'shared-second')");
     let manifest = source
         .create_primary_replica_basebackup(64 * 1024)
         .expect("checkpoint at the promotion boundary")
@@ -175,17 +166,13 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
         )
         .expect("materialize the future promoted replica");
     let divergent_bookmark = source
-        .execute_query("INSERT INTO promotion_items (id, name) VALUES (3, 'old-branch-only')")
-        .expect("old primary extends its divergent branch")
+        .exec("INSERT INTO promotion_items (id, name) VALUES (3, 'old-branch-only')")
         .bookmark
         .expect("bookmark for the divergent commit");
     let divergent_lsn = source.primary_logical_head_lsn();
     assert!(shared_slot_lsn < fork_lsn && fork_lsn < divergent_lsn);
     source.flush().expect("persist old branch");
     drop(source);
-
-    // Restore an ancestor catalog. Both positions belong to real source
-    // commits, but only one is inside this checkpoint's common ancestry.
     let mut inherited = reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId(1));
     for (id, lsn) in [("shared", shared_slot_lsn), ("divergent", divergent_lsn)] {
         inherited
@@ -253,16 +240,12 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
             .expect("retention plan");
         assert_eq!(retention.oldest_required_lsn, Some(shared_slot_lsn));
         for id in [1, 2, 3] {
-            let row = promoted
-                .execute_query(&format!("SELECT name FROM promotion_items WHERE id = {id}"))
-                .expect("cold point read before scan");
+            let row = promoted.exec(&format!("SELECT name FROM promotion_items WHERE id = {id}"));
             assert_eq!(row.result.len(), usize::from(id != 3));
         }
-        let committed = promoted
-            .execute_query(&format!(
-                "INSERT INTO promotion_items (id, name) VALUES ({new_id}, 'promoted')"
-            ))
-            .expect("write on the new timeline");
+        let committed = promoted.exec(&format!(
+            "INSERT INTO promotion_items (id, name) VALUES ({new_id}, 'promoted')"
+        ));
         assert!(promoted.primary_logical_head_lsn() >= divergent_lsn);
         let mut session = promoted.causal_session();
         session
@@ -270,7 +253,7 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
             .expect("inject old primary's bookmark");
         let error = session
             .execute_query("SELECT name FROM promotion_items WHERE id = 3")
-            .expect_err("a matching LSN on the new term cannot satisfy a divergent bookmark");
+            .expect_err("stale bookmark rejected");
         assert!(error.to_string().contains("term"), "{error}");
         session
             .inject_bookmark(&committed.bookmark.expect("new primary bookmark"))
@@ -279,7 +262,7 @@ fn promoted_checkpoint_preserves_shared_slots_and_invalidates_divergent_acks() {
             .execute_query(&format!(
                 "SELECT name FROM promotion_items WHERE id = {new_id}"
             ))
-            .expect("new primary can satisfy its own bookmark");
+            .expect("current bookmark read");
         assert_eq!(
             row.result.records[0].get("name").and_then(|v| v.as_text()),
             Some("promoted")
@@ -298,8 +281,6 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
     use reddb_server::replication::CausalBookmark;
     use std::net::TcpListener;
     use std::time::Duration;
-
-    // Keep the primary's WAL stream paused until the causal read has started.
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test primary");
     let endpoint = listener.local_addr().expect("bound address").to_string();
     let directory = tempfile::tempdir().expect("replica directory");
@@ -309,16 +290,11 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
         )
         .expect("primary");
-        primary
-            .execute_query("CREATE TABLE causal_items (id INT PRIMARY KEY, name TEXT)")
-            .expect("create table");
+        primary.exec("CREATE TABLE causal_items (id INT PRIMARY KEY, name TEXT)");
         let token = primary
-            .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'replayed')")
-            .expect("write on primary")
+            .exec("INSERT INTO causal_items (id, name) VALUES (1, 'replayed')")
             .bookmark
             .expect("write bookmark");
-        // Create a local store so opening the follower can start with WAL
-        // replay instead of trying to fetch a basebackup from the paused server.
         let options = RedDBOptions::persistent(replica_path).with_bounded_disk_residency(false);
         {
             let empty = RedDBRuntime::with_options(options.clone()).expect("empty replica store");
@@ -395,30 +371,30 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
 
 #[test]
 fn causal_reads_reject_a_pinned_snapshot_and_allow_read_committed() {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("runtime");
     let mut session = runtime.causal_session();
     session
         .execute_query("INSERT INTO causal_items (id, name) VALUES (1, 'committed')")
-        .expect("commit and record bookmark");
+        .expect("insert");
     assert!(session.bookmark_token().is_some());
 
     session
         .execute_query("BEGIN ISOLATION LEVEL REPEATABLE READ")
-        .expect("begin pinned snapshot");
+        .expect("begin repeatable read");
     let error = session
         .execute_query("SELECT name FROM causal_items WHERE id = 1")
-        .expect_err("causal guard cannot certify a pinned snapshot");
+        .expect_err("pinned snapshot rejected");
     assert!(error.to_string().contains("fresh snapshot"), "{error}");
-    session.execute_query("ROLLBACK").expect("end pinned read");
+    session.execute_query("ROLLBACK").expect("rollback");
 
     session
         .execute_query("BEGIN ISOLATION LEVEL READ COMMITTED")
         .expect("begin read committed");
     let rows = session
         .execute_query("SELECT name FROM causal_items WHERE id = 1")
-        .expect("causal read with a fresh snapshot");
+        .expect("select");
     assert_eq!(rows.result.len(), 1);
-    session.execute_query("COMMIT").expect("end read");
+    session.execute_query("COMMIT").expect("commit");
 }
 
 #[test]
@@ -523,7 +499,6 @@ fn runtime_timeline_promotion_survives_atomic_crash_points() {
             .primary_replica_timeline_history()
             .expect("read timeline")
             .expect("history");
-        // The child is the next writer; an embedded store admits one at a time.
         drop(runtime);
 
         let child = Command::new(std::env::current_exe().expect("current test exe"))

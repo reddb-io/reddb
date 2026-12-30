@@ -203,8 +203,6 @@ fn count_batch_limits_mixed_keys_and_groups_uniform_keys() {
         let visits = Arc::new(AtomicUsize::new(0));
         build.projector = Arc::new(CountVisits(Arc::clone(&visits)));
         assert!(!build.step(&store).unwrap());
-        // Speculative decoding can visit the rest of a group, but only the
-        // bounded prefix may be published in this ownership epoch.
         assert!(visits.load(Ordering::Relaxed) >= expected_visits);
         let mut cursor = build.tree.cursor_first().unwrap();
         let mut published = 0;
@@ -404,8 +402,6 @@ fn incremental_count_build_allows_writes_and_survives_a_restart() {
     let mut build = store.start_count_build("rows").unwrap().unwrap();
     assert!(!build.step(&store).unwrap());
     assert_eq!(store.try_count_from_index("rows", None).unwrap(), None);
-    // Writes and reads proceed between batches while the partial tree is
-    // durable but invisible.
     store
         .insert(
             "rows",
@@ -419,8 +415,6 @@ fn incremental_count_build_allows_writes_and_survives_a_restart() {
     while !build.step(&store).unwrap() {}
     compare(&store, None, rows + 1);
     drop(build);
-    // Completed batch epochs remain in the WAL until the next checkpoint.
-    // A subsequent acknowledged write must still replay after restart.
     store
         .insert(
             "rows",
@@ -482,16 +476,12 @@ fn a_checkpoint_during_a_count_build_cancels_it_and_publishes_the_projection() {
             UnifiedEntity::table_row(EntityId::new(rows + 1), "rows", rows + 1, vec![]),
         )
         .unwrap();
-    // A changed data root invalidates the builder.
     store.persist().unwrap();
     assert!(
         build.step(&store).unwrap(),
         "replaced generation must cancel the old build"
     );
     drop(build);
-    // The checkpoint that replaced the generation built the projection with
-    // it: nothing is left for a second background build, which the next
-    // checkpoint would have cancelled in the same way.
     assert!(store.start_count_build("rows").unwrap().is_none());
     compare(&store, None, rows + 1);
 }
@@ -975,7 +965,6 @@ fn paged_count_legacy_positional_moderation_uses_bound_schema() {
         ])),
     };
     for (marker, hidden) in [("pending", 1), ("rejected", 1), ("", 0)] {
-        // Legacy positional records have neither per-row names nor a schema.
         let entity = UnifiedEntity::table_row(
             EntityId::new(1),
             "rows",

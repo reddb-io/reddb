@@ -1,12 +1,7 @@
-//! Minimal JSON parser and serializer with zero dependencies.
-//! Implements a subset of JSON sufficient for MCP message handling.
-
 use std::fmt;
 
-// The nearest f64 to i64::MAX is 2^63, already outside the signed range.
 pub(crate) const I64_RANGE: std::ops::Range<f64> = (i64::MIN as f64)..-(i64::MIN as f64);
 
-// Parsing a finite decimal can still yield infinity or silently round to zero.
 fn nonzero_mantissa(s: &str) -> bool {
     s.bytes()
         .take_while(|b| !matches!(b, b'e' | b'E'))
@@ -18,14 +13,11 @@ pub(crate) fn decimal_f64(s: &str) -> Option<f64> {
     (n.is_finite() && (n != 0.0 || !nonzero_mantissa(s))).then_some(n)
 }
 
-// Decimal is a public string variant. Only a single complete number may
-// cross a JSON boundary, even when the value did not come from the parser.
 pub(crate) fn valid_number(s: &str) -> bool {
     let mut parser = JsonParser::new(s);
     !s.is_empty() && parser.scan_number().is_ok() && parser.eof()
 }
 
-/// Simplified JSON value representation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
     Null,
@@ -39,7 +31,6 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    /// Returns the value as string reference if it is a string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s.as_str()),
@@ -47,7 +38,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the value as f64 if it is a number.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             JsonValue::Number(n) => n.is_finite().then_some(*n),
@@ -57,7 +47,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the value as i64 if it is an exact integer.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Integer(n) => Some(*n),
@@ -65,7 +54,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the value as boolean.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
@@ -73,7 +61,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the value as array.
     pub fn as_array(&self) -> Option<&[JsonValue]> {
         match self {
             JsonValue::Array(items) => Some(items.as_slice()),
@@ -81,7 +68,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the value as mutable array.
     pub fn as_array_mut(&mut self) -> Option<&mut Vec<JsonValue>> {
         match self {
             JsonValue::Array(items) => Some(items),
@@ -89,7 +75,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns the object entries if the value is an object.
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
         match self {
             JsonValue::Object(entries) => Some(entries.as_slice()),
@@ -97,7 +82,6 @@ impl JsonValue {
         }
     }
 
-    /// Returns a mutable reference to the object entries.
     pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, JsonValue)>> {
         match self {
             JsonValue::Object(entries) => Some(entries),
@@ -105,7 +89,6 @@ impl JsonValue {
         }
     }
 
-    /// Retrieves field value from object by key.
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         if let JsonValue::Object(entries) = self {
             for (k, v) in entries {
@@ -117,7 +100,6 @@ impl JsonValue {
         None
     }
 
-    /// Retrieves mutable field value from object by key.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut JsonValue> {
         if let JsonValue::Object(entries) = self {
             for (k, v) in entries.iter_mut() {
@@ -129,17 +111,13 @@ impl JsonValue {
         None
     }
 
-    /// Convenience constructor for JSON objects.
     pub fn object(entries: Vec<(String, JsonValue)>) -> JsonValue {
         JsonValue::Object(entries)
     }
 
-    /// Convenience constructor for JSON arrays.
     pub fn array(items: Vec<JsonValue>) -> JsonValue {
         JsonValue::Array(items)
     }
-
-    /// Compatibility entry point. Only the shared writer defines the bytes.
     #[deprecated(note = "Use crate::json::canonicalize_v1 for external documents")]
     pub fn to_json_string(&self) -> String {
         crate::serde_json::Value::from(self.clone()).to_string_compact()
@@ -186,10 +164,6 @@ impl From<usize> for JsonValue {
 
 impl fmt::Display for JsonValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Internal route — Display is the legacy entry point and
-        // routes through the (now deprecated for boundary use)
-        // `to_json_string`. Silence the warning here so the lint
-        // surfaces only at external call sites.
         #[allow(deprecated)]
         let s = self.to_json_string();
         write!(f, "{s}")
@@ -203,24 +177,16 @@ pub(crate) enum Syntax {
     TimeseriesTags,
 }
 
-/// Parser for JSON strings into [`JsonValue`].
 pub struct JsonParser<'a> {
     input: &'a str,
     pos: usize,
     syntax: Syntax,
-    /// Current array/object nesting depth. Bounded by
-    /// [`JSON_MAX_NESTING_DEPTH`] so a hostile body such as `[[[[…` cannot
-    /// overflow the stack of the (recursive) parser before authentication.
     depth: u32,
 }
 
-/// Maximum array/object nesting the parser accepts. Mirrors
-/// `reddb_rql::limits::JSON_LITERAL_MAX_DEPTH` so JSON reaching the engine
-/// through HTTP bodies and through SQL literals is bounded identically.
 pub const JSON_MAX_NESTING_DEPTH: u32 = 128;
 
 impl<'a> JsonParser<'a> {
-    /// Creates a new parser from input slice.
     pub fn new(input: &'a str) -> Self {
         Self {
             input,
@@ -230,7 +196,6 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    /// Enter one nesting level; errors once the depth cap is reached.
     fn push_depth(&mut self) -> Result<(), String> {
         if self.depth >= JSON_MAX_NESTING_DEPTH {
             return Err(format!(
@@ -241,7 +206,6 @@ impl<'a> JsonParser<'a> {
         Ok(())
     }
 
-    /// Parses a JSON value from the current position.
     pub fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_whitespace();
         if self.eof() {
@@ -286,8 +250,6 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    // Consume exactly the number grammar and report whether it contains
-    // a decimal point or exponent. The caller has checked for end of input.
     fn scan_number(&mut self) -> Result<bool, String> {
         if self.current_char() == b'-' {
             self.pos += 1;
@@ -342,7 +304,6 @@ impl<'a> JsonParser<'a> {
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
         let is_float = self.scan_number()?;
-        // Only ASCII bytes were consumed, so both offsets are UTF-8 boundaries.
         let s = &self.input[start..self.pos];
         if !is_float {
             if let Ok(value) = s.parse::<i64>() {
@@ -356,19 +317,13 @@ impl<'a> JsonParser<'a> {
         let Some(value) = decimal_f64(s) else {
             return Ok(JsonValue::Decimal(s.to_string()));
         };
-        // A short mantissa can still become a wide integer. Expand only
-        // the bounded range needed for integer conversion. Keep larger
-        // exponents as text rather than padding an unbounded string.
         if value.abs() >= (1u64 << f64::MANTISSA_DIGITS) as f64 {
             if let Some((mantissa, exponent)) = s.split_once(['e', 'E']) {
                 let power = exponent.parse::<usize>().map_err(|_| "invalid exponent")?;
                 if power > 20 {
                     return Ok(JsonValue::Decimal(s.to_string()));
                 }
-                // The mantissa has at most 15 digits, so a value of this
-                // magnitude necessarily shifts past its fractional digits.
                 let fraction = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
-                // At most 15 mantissa digits and 20 zeros fit in i128.
                 let coefficient = mantissa
                     .replace('.', "")
                     .parse::<i128>()
@@ -413,15 +368,8 @@ impl<'a> JsonParser<'a> {
                         b'r' => result.push('\r'),
                         b't' => result.push('\t'),
                         b'u' => {
-                            // RFC 8259 §7: `\uXXXX` covers code points in
-                            // the BMP. Code points above U+FFFF (e.g. emoji,
-                            // U+1F4A9 PILE OF POO) are represented in JSON
-                            // as a UTF-16 surrogate pair `💩` and
-                            // MUST be decoded as one Unicode scalar.
                             let code = self.parse_unicode_escape()?;
                             if (0xD800..=0xDBFF).contains(&code) {
-                                // High surrogate — must be followed by a
-                                // `\uXXXX` low surrogate.
                                 if self.pos + 2 > self.input.len()
                                     || self.input.as_bytes()[self.pos] != b'\\'
                                     || self.input.as_bytes()[self.pos + 1] != b'u'
@@ -461,14 +409,10 @@ impl<'a> JsonParser<'a> {
                 }
                 0x00..=0x1f => return Err("unescaped control character in string".to_string()),
                 _ if ch < 0x80 => {
-                    // ASCII fast path: byte == codepoint.
                     self.pos += 1;
                     result.push(ch as char);
                 }
                 _ => {
-                    // Consume a whole UTF-8 run. ASCII delimiters cannot
-                    // occur inside a multibyte scalar. Validating the entire
-                    // remaining document per character would be quadratic.
                     let start = self.pos;
                     while self.peek_char().is_some_and(|byte| !byte.is_ascii()) {
                         self.pos += 1;
@@ -552,15 +496,11 @@ impl<'a> JsonParser<'a> {
                 _ => return Err("expected ',' or '}' in object".to_string()),
             }
         }
-        // RQL literals and the outer tag map are canonicalized into a
-        // last-write-wins map before storage. Nested tags stay strict.
         if self.syntax == Syntax::RqlLiteral
             || (self.syntax == Syntax::TimeseriesTags && self.depth == 1)
         {
             return Ok(JsonValue::Object(entries));
         }
-        // Compare decoded keys, including escaped spellings. Borrow keys
-        // only after parsing so large names never need to be cloned.
         let duplicate = if entries.len() <= 8 {
             entries
                 .iter()
@@ -633,13 +573,10 @@ fn should_preserve_decimal_text(input: &str) -> bool {
     significant_digits > 15
 }
 
-/// Parses the provided JSON string into a [`JsonValue`].
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     parse_document(input, Syntax::Json)
 }
 
-/// Parse an inline RQL object literal for depth validation and immediate
-/// canonicalization. Repeated keys retain source order until map conversion.
 pub fn parse_rql_literal(input: &str) -> Result<JsonValue, String> {
     parse_document(input, Syntax::RqlLiteral)
 }
@@ -816,10 +753,6 @@ mod tests {
 
     #[test]
     fn deeply_nested_json_is_rejected_instead_of_overflowing_the_stack() {
-        // `parse_value` recurses through arrays and objects, and the HTTP
-        // edge feeds it 32 MiB bodies on unauthenticated routes
-        // (`/auth/login`, `/auth/bootstrap`). Without a depth cap a body of
-        // a few hundred thousand `[` aborts the process.
         let bomb = "[".repeat((JSON_MAX_NESTING_DEPTH as usize) + 5);
         let err = parse_json(&bomb).expect_err("nesting bomb must be refused");
         assert!(err.contains("nesting depth"), "unexpected error: {err}");

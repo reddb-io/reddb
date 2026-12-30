@@ -1,15 +1,7 @@
+use crate::runtime_ext::{exec, rt as runtime};
 use reddb::storage::query::unified::UnifiedRecord;
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 use reddb_types::Value;
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime should open in-memory")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> reddb::runtime::RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("{sql}: {err:?}"))
-}
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
@@ -179,10 +171,6 @@ fn edge_update_order_by_limit_uses_graph_edge_properties() {
 #[test]
 fn ordered_non_row_updates_require_limit_and_top_level_fields() {
     let rt = runtime();
-
-    // The DOCUMENTS/KV markers are removed (ADR 0067, #1711), so document and
-    // KV updates are written unmarked; NODES/EDGES stay. The ORDER-BY guards
-    // are parse-level and fire identically for every target.
     for (marker, collection) in [
         ("", "ordered_docs"),
         ("", "ordered_kv"),

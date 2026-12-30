@@ -23,14 +23,10 @@ import time
 import urllib.error
 import urllib.request
 
-# Every statement must work on the old release: a kind that is missing here is
-# a kind nobody checks.
-# Release and the SHA-256 of its red-linux-x86_64-static.
 OLD = {
     "v1.51.5": "db1e70dfe5d51bef4428c0e4802db27c4eee0dde40f6bb098fccf4b2a96ca4c1",
     "v1.61.15": "6323d2283983e1be2090329474d577f120b57619670a50a24cbbe33a4aee7098",
 }
-# The two ways a server stores a database.
 STORAGE = {"one file": [], "pages": ["--storage-preset", "primary-replica-dev"]}
 RESTART = None
 FIXTURE = [
@@ -70,12 +66,10 @@ FIXTURE = [
     "CREATE HLL gone",
     "HLL ADD gone 'ann'",
     RESTART,
-    # From here on, a killed server leaves the changes only in its log.
     "HLL ADD visitors 'cy'",
     "SKETCH ADD hits 'about' 1",
     "DROP HLL gone",
 ]
-# Old releases refuse a tree in a database of one file.
 TREE = "CREATE TREE org IN forest ROOT LABEL company TYPE root MAX_CHILDREN 2"
 CHECKS = [
     "SELECT id, name, score FROM people ORDER BY id",
@@ -102,12 +96,10 @@ SKETCHES = {"visitors", "empty_visitors", "hits", "seen", "gone"}
 RUNNING = []
 atexit.register(lambda: [p.kill() for p in RUNNING if p.poll() is None])
 
-
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
-
 
 class Server:
     """A server without login, or one with a vault if `vault` is a folder for
@@ -181,10 +173,8 @@ class Server:
             self.process.kill() if kill else self.process.terminate()
         return self.process.wait(timeout=60)
 
-
 def answers(server, checks):
     return {sql: server.query(sql) for sql in checks}
-
 
 def compare(name, expected, server):
     assert server.ready, f"{name}: no start\n{server.tail()}"
@@ -194,11 +184,9 @@ def compare(name, expected, server):
         f"\n  {sql}\n    old {old}\n    new {new}" for sql, (old, new) in wrong.items())
     print("ok", name, flush=True)
 
-
 def data_files(folder):
     return {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
             for path in folder.glob("data.rdb*") if path.is_file() and path.suffix != ".warmup"}
-
 
 def download(release):
     url = f"https://github.com/reddb-io/reddb/releases/download/{release}/red-linux-x86_64-static"
@@ -206,7 +194,6 @@ def download(release):
         binary = reply.read()
     assert hashlib.sha256(binary).hexdigest() == OLD[release], f"{release}: other SHA-256"
     return binary
-
 
 def write_fixture(red, folder, flags, kill):
     folder.mkdir()
@@ -231,7 +218,6 @@ def write_fixture(red, folder, flags, kill):
     except AssertionError as error:
         print("no tree in this folder:", error)
     server.stop(kill)
-    # What the old release itself still knows after such a stop.
     probe = folder.parent / f"{folder.name}-probe"
     shutil.copytree(folder, probe)
     server = Server(red, probe, *flags)
@@ -242,14 +228,12 @@ def write_fixture(red, folder, flags, kill):
         print(f"{folder.name}: {sql}: {expected[sql]}")
     return expected
 
-
 def check_moved(name, server):
     """The old collections are gone, and the sketches still count."""
     collections = {row["name"] for row in server.query("SHOW COLLECTIONS")}
     assert not collections & SKETCHES, f"{name}: still a collection: {collections & SKETCHES}"
     listed = {row["name"] for row in server.query("SELECT name FROM red.sketches")}
     assert listed == SKETCHES - {"gone"}, f"{name}: red.sketches has {listed}"
-
 
 def check_upgrade(new, source, flags, expected, work, label):
     def copy(name):
@@ -293,7 +277,6 @@ def check_upgrade(new, source, flags, expected, work, label):
         check_moved(label, server)
         server.stop()
 
-
 def check_vault(old, new, work, release):
     """A first boot with a vault and the cloud preset, and one small HLL."""
     folder, vault = work / f"{release}-vault", work / f"{release}-vault-secrets"
@@ -311,7 +294,6 @@ def check_vault(old, new, work, release):
         assert info[0].get("precision") == 6, f"{release}, vault, {name}: {info}"
         assert server.stop() == 0, server.tail()
         print("ok", f"{release}, vault: {name}", flush=True)
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
@@ -343,7 +325,6 @@ def main():
                     print("FAIL", label, error, flush=True)
                     failures.append(label)
     raise SystemExit(f"failed: {'; '.join(failures)}" if failures else 0)
-
 
 if __name__ == "__main__":
     main()

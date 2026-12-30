@@ -1,22 +1,3 @@
-//! Read the large table of a join through its index when the other side is small.
-//!
-//! `SELECT … FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 42`
-//! needs one customer and the orders of that customer. The small side is read
-//! first, with the conditions that name only its own columns. The values of its
-//! join column then name the rows of the other table, as `IN (SELECT …)` does.
-//! The join and the complete `WHERE` run on these rows as on every other input,
-//! and unchanged rows keep the order of a scan.
-//!
-//! This only leaves out rows that cannot be in the answer:
-//! - Only an inner join, or an outer join whose small side keeps all its rows.
-//! - Both join columns have the same kind of type, so an index finds every
-//!   equal value.
-//! - The conditions compare a column with a value and cannot fail. A row policy
-//!   is tested before them.
-//! - A condition on `c.note` is not used early when the other table can have a
-//!   `note` too. A joined row without a `c.note` shows that other value.
-//!
-//! In all other cases both sides are read as before.
 use super::*;
 use crate::catalog::{CollectionModel, SchemaMode};
 use crate::physical::CollectionContract;
@@ -35,15 +16,12 @@ use std::collections::BTreeMap;
 
 type JoinInputs = (Vec<UnifiedRecord>, Vec<UnifiedRecord>);
 
-/// The most rows of the small side.
 const SMALL_SIDE_ROWS_MAX: usize = 1_000;
 
-/// A row through the index costs two to three times what it costs in a scan.
 const LARGE_SIDE_SHARE: usize = 5;
 const LARGE_SIDE_ROWS_MIN: usize = 1_024;
 const LARGE_SIDE_ROWS_MAX: usize = 200_000;
 
-/// The names of the columns that every row has by itself.
 const ROW_COLUMNS: [&str; 14] = [
     "rid",
     "entity_id",
@@ -84,13 +62,11 @@ struct Side<'a> {
     contract: std::sync::Arc<CollectionContract>,
     join_column: &'a str,
     rows: usize,
-    /// The condition that this table has of its own, as from a view.
     own: Option<Filter>,
     policy: Option<Filter>,
 }
 
 impl<'a> Side<'a> {
-    /// `None` if only the normal read is right for this table.
     fn new(
         runtime: &RedDBRuntime,
         db: &RedDB,
@@ -151,7 +127,6 @@ impl<'a> Side<'a> {
         } else {
             None
         };
-        // A policy that needs the row of its own table is a part of its filter.
         let folded = policy.as_ref().and_then(|policy| {
             let policy = TableQuery {
                 filter: Some(policy.clone()),
@@ -201,8 +176,6 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// Whether `filter` compares a column of this table with values of its
-    /// type. Such a test cannot fail.
     fn compares_own_column(&self, filter: &Filter, unqualified: bool) -> bool {
         let compares = |field: &FieldRef, values: &[&Value]| {
             let FieldRef::TableColumn { table, column } = field else {
@@ -224,8 +197,6 @@ impl<'a> Side<'a> {
         }
     }
 
-    /// The conditions to read this side with: its own ones, and the parts of
-    /// the `WHERE` that only look at one of its columns.
     fn conditions(&self, filter: Option<&Filter>, other: &Side<'_>) -> Vec<Filter> {
         let early = filter.into_iter().flat_map(conjuncts).filter(|part| {
             self.compares_own_column(part, false)
@@ -239,7 +210,6 @@ impl<'a> Side<'a> {
             .collect()
     }
 
-    /// Whether a joined row always shows the value of this table for `column`.
     fn is_only_here(&self, column: &str, other: &Side<'_>) -> bool {
         let key = |declared: &crate::physical::DeclaredColumnContract| {
             declared.primary_key && declared.name == column
@@ -258,14 +228,10 @@ impl<'a> Side<'a> {
     }
 }
 
-/// Whether `name` is the name of `table` in this statement.
 fn names(table: &TableQuery, name: &str) -> bool {
     table.alias.as_deref().unwrap_or(&table.table) == name
 }
 
-/// In (orders JOIN customers) JOIN regions, a condition on customers.id
-/// normally reaches the executor after the first join has read every order.
-/// Give that join the same condition. Keep the final check as well.
 pub(super) fn copy_inner_key_condition(runtime: &RedDBRuntime, db: &RedDB, query: &mut JoinQuery) {
     #[cfg(test)]
     if tests::OFF.get() {
@@ -320,8 +286,6 @@ pub(super) fn copy_inner_key_condition(runtime: &RedDBRuntime, db: &RedDB, query
     {
         return;
     }
-    // The key is always present. A missing value from an optional column
-    // could resolve to the same name on the third table instead.
     let source = if names(left, table) { left } else { right };
     let Some(contract) = db.collection_contract_arc(&source.table) else {
         return;
@@ -342,7 +306,6 @@ pub(super) fn copy_inner_key_condition(runtime: &RedDBRuntime, db: &RedDB, query
     }
 }
 
-/// The parts of `filter` that must all be true.
 fn conjuncts(filter: &Filter) -> Box<dyn Iterator<Item = &Filter> + '_> {
     match filter {
         Filter::And(left, right) => Box::new(conjuncts(left).chain(conjuncts(right))),
@@ -368,7 +331,6 @@ fn all_of(filters: impl IntoIterator<Item = Filter>) -> Option<Filter> {
         .reduce(|left, right| Filter::And(Box::new(left), Box::new(right)))
 }
 
-/// The index that finds the rows of `table` with one value of `column`.
 fn index_of(indexes: &IndexStore, table: &str, column: &str) -> Option<RegisteredIndex> {
     indexes.list_indices(table).into_iter().find(|index| {
         index.columns.first().is_some_and(|first| first == column)
@@ -521,8 +483,6 @@ pub(super) fn try_inputs(
     }))
 }
 
-/// The different values of the join column, in the type of the other table.
-/// `None` if the index cannot find the rows of each of them.
 fn join_keys(
     small: &Side<'_>,
     field: &FieldRef,
@@ -547,7 +507,6 @@ fn join_keys(
             small.table.alias.as_deref(),
         );
         let value = match value {
-            // NULL is equal to nothing.
             None | Some(Value::Null) => continue,
             Some(value) if kind_of_value(&value) == Some(kind) => value,
             Some(_) => return None,
@@ -562,8 +521,6 @@ fn join_keys(
     Some(keys)
 }
 
-/// The rows of `table` with one of `keys`, through the lookups of `IN`. The
-/// caller drops an answer with more than `rows_max` rows.
 fn rows_with_keys(
     indexes: &IndexStore,
     table: &str,
@@ -595,7 +552,6 @@ fn rows_with_keys(
         let Some(key) = super::super::helpers::hash_lookup_key(value) else {
             return Ok(None);
         };
-        // The normal read reports what is wrong with an index.
         let Ok(rows) = indexes.hash_lookup(table, &name, key.as_ref()) else {
             return Ok(None);
         };
@@ -614,8 +570,6 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Reads the rows that `find` names. `None` if there are too many of them,
-    /// or if the indexes are behind the snapshot of the statement.
     fn read_found(
         &self,
         side: &Side<'_>,
@@ -642,11 +596,9 @@ impl Reader<'_> {
         let Some(found) = find(table, rows_max)?.filter(|found| found.len() <= rows_max) else {
             return Ok(None);
         };
-        // The order of a scan.
         let mut ids: Vec<_> = found.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        // Hidden writers change other tables: the indexes of this one are current.
         let mut current_snapshot = snapshot.clone();
         current_snapshot.requires_index_fallback = false;
         current_snapshot.hidden_writers_only = false;
@@ -658,8 +610,6 @@ impl Reader<'_> {
         rows.map(Some)
     }
 
-    /// Reads the rows of `ids`, or of the table, that the row policy and then
-    /// `conditions` accept.
     fn read(
         &self,
         side: &Side<'_>,
@@ -684,7 +634,6 @@ impl Reader<'_> {
             candidate_ids: ids,
         };
         let mut rows = execute_runtime_canonical_table_node(self.db, &plan.root, &context)?;
-        // As the scan of a table without conditions does.
         if side.own.is_none() && side.policy.is_none() {
             for row in &mut rows {
                 set_source_collection(row, table_name);

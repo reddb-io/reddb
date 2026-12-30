@@ -1,3 +1,5 @@
+use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{exec, only_record, rt as runtime, uint_value};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -6,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
 use reddb::api::DurabilityMode;
-use reddb::runtime::{RedDBRuntime, RuntimeQueryResult};
+use reddb::runtime::RedDBRuntime;
 use reddb::server::RedDBServer;
 use reddb::storage::query::UnifiedRecord;
 use reddb::storage::wal::{WalReader, WalRecord};
@@ -20,33 +22,6 @@ const PROB_HLL_STATE_PREFIX: &str = "probabilistic.hll.";
 const PROB_SKETCH_STATE_PREFIX: &str = "probabilistic.sketch.";
 const PROB_FILTER_STATE_PREFIX: &str = "probabilistic.filter.";
 const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
-
-fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
-}
-
-fn exec(rt: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
-    rt.execute_query(sql)
-        .unwrap_or_else(|err| panic!("query failed: {sql}\n{err:?}"))
-}
-
-fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
-    &result.result.records[0]
-}
-
-fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
-    match row.get(column) {
-        Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
-    }
-}
 
 fn bool_value(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
@@ -179,7 +154,6 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
             row_id: 0,
         },
         EntityData::Row(RowData {
-            columns: Vec::new(),
             named: Some(Box::new(
                 [
                     ("key".to_string(), Value::text(key.to_string())),
@@ -188,7 +162,7 @@ fn insert_config_value(rt: &RedDBRuntime, key: &str, value: Value) {
                 .into_iter()
                 .collect(),
             )),
-            schema: None,
+            ..Default::default()
         }),
     );
     store
@@ -299,9 +273,7 @@ fn probabilistic_sql_read_forms_have_default_columns_and_star_guidance() {
     assert_eq!(filter.result.columns, vec!["contains"]);
     assert!(bool_value(only_record(&filter), "contains"));
 
-    let star = rt
-        .execute_query("SELECT * FROM visitors")
-        .expect_err("SELECT * from a probabilistic collection should guide callers");
+    let star = rt.exec_err("SELECT * FROM visitors");
     let message = format!("{star:?}");
     assert!(
         message.contains("SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms"),
@@ -395,9 +367,6 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
             "new sketches must not pollute red.config ({legacy_key})"
         );
     }
-
-    // ADR 0087: standalone sketches surface in `red.sketches` and stay out of
-    // user `red.collections`.
     let sketches = exec(
         &rt,
         "SELECT name, kind, estimate, memory_bytes, parameters FROM red.sketches ORDER BY name",
@@ -448,9 +417,7 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         );
     }
 
-    let insert_err = rt
-        .execute_query("INSERT INTO visitors (id) VALUES (1)")
-        .expect_err("table INSERT into a standalone sketch must fail");
+    let insert_err = rt.exec_err("INSERT INTO visitors (id) VALUES (1)");
     assert!(
         format!("{insert_err:?}").contains("red.sketches"),
         "unexpected error: {insert_err:?}"
@@ -512,9 +479,6 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let reopened = path.open_runtime();
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
-
-    // Subsequent mutation + checkpoint persists into `red.sketches.state` as a
-    // raw blob and never writes probabilistic state back to `red.config`.
     exec(&reopened, "HLL ADD visitors 'carol'");
     reopened.checkpoint().expect("checkpoint migrated sketch");
     let values = sketch_state_values(&reopened, "visitors");
@@ -586,18 +550,14 @@ fn hll_union_rejects_precision_mismatch() {
     exec(&rt, "CREATE HLL visitors_a PRECISION 12");
     exec(&rt, "CREATE HLL visitors_b PRECISION 14");
 
-    let count_err = rt
-        .execute_query("HLL COUNT visitors_a visitors_b")
-        .expect_err("multi-HLL count must reject mixed precision");
+    let count_err = rt.exec_err("HLL COUNT visitors_a visitors_b");
     let count_message = format!("{count_err:?}");
     assert!(
         count_message.contains("HLL COUNT requires matching precision"),
         "unexpected error: {count_message}"
     );
 
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all visitors_a visitors_b")
-        .expect_err("HLL merge must reject mixed precision");
+    let merge_err = rt.exec_err("HLL MERGE visitors_all visitors_a visitors_b");
     let merge_message = format!("{merge_err:?}");
     assert!(
         merge_message.contains("HLL MERGE requires matching precision"),
@@ -609,18 +569,14 @@ fn hll_union_rejects_precision_mismatch() {
 fn hll_count_and_merge_require_operands() {
     let rt = runtime();
 
-    let count_err = rt
-        .execute_query("HLL COUNT")
-        .expect_err("HLL COUNT without names should fail");
+    let count_err = rt.exec_err("HLL COUNT");
     let count_message = format!("{count_err:?}");
     assert!(
         count_message.contains("HLL COUNT requires at least one HLL name"),
         "unexpected error: {count_message}"
     );
 
-    let merge_err = rt
-        .execute_query("HLL MERGE visitors_all")
-        .expect_err("HLL MERGE without sources should fail");
+    let merge_err = rt.exec_err("HLL MERGE visitors_all");
     let merge_message = format!("{merge_err:?}");
     assert!(
         merge_message.contains("HLL MERGE requires at least one source HLL"),

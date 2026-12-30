@@ -5,12 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{layout, RdbFileResult};
 
-/// Process-global monotonic counter that makes every temp-file name unique
-/// even when `now_nanos()` collides (coarse clock resolution) or when
-/// concurrent archives stage the same LSN range. Without it, two threads in
-/// the same process could write distinct payloads to the same staging path,
-/// uploading one body under the other's manifest digest and failing the WAL
-/// segment integrity check on restore.
 static BACKUP_TEMP_JSON_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const BACKUP_JSON_OBJECT_TEMP_PREFIX: &str = "reddb-json-object";
@@ -18,11 +12,6 @@ pub const BACKUP_JSON_OBJECT_READ_TEMP_PREFIX: &str = "reddb-json-object-read";
 pub const ARCHIVED_CHANGE_RECORDS_TEMP_PREFIX: &str = "reddb-archived-change-records";
 pub const ARCHIVED_CHANGE_RECORDS_READ_TEMP_PREFIX: &str = "reddb-archived-change-records-read";
 
-/// Local temporary JSON artifact used while publishing or reading backup metadata.
-///
-/// Remote backends still own upload/download transport. This type owns the local
-/// file contract around backup JSON staging: canonical name, path, byte IO, and
-/// best-effort cleanup.
 #[derive(Debug)]
 pub struct BackupTempJsonFile {
     path: PathBuf,
@@ -211,9 +200,6 @@ mod tests {
 
     #[test]
     fn same_lsn_range_stagings_get_distinct_paths() {
-        // Two stagings of the identical LSN range within one process must
-        // never share a path, otherwise concurrent archives could overwrite
-        // each other's payload and break WAL segment integrity on restore.
         let a = BackupTempJsonFile::archived_change_records(1, 5);
         let b = BackupTempJsonFile::archived_change_records(1, 5);
         assert_ne!(a.path(), b.path());

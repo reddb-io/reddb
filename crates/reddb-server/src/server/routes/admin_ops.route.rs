@@ -69,10 +69,6 @@ const OPS_PUBLIC_PROBE: RouteGroupDefaults = RouteGroupDefaults {
     middlewares: PUBLIC_NO_QUOTA_MIDDLEWARE,
 };
 
-// Eventual-consistency per-field mutation + status endpoints. The legacy
-// dispatcher served these from the untyped `/ec/{collection}/{field}/{action}`
-// fallthrough (authenticated user, public listener only, quota-gated, no ops
-// policy); the discovered group reproduces that surface/auth/middleware shape.
 const OPS_EC_FIELD: RouteGroupDefaults = RouteGroupDefaults {
     family: "ops",
     audience: RouteAudience::Client,
@@ -183,6 +179,20 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         admin_cluster_join,
     ),
     RouteEntry::with_aliases(
+        "admin.cluster.drain",
+        RouteMethod::Post,
+        "/cluster/drain",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/drain"),
+        admin_cluster_drain,
+    ),
+    RouteEntry::with_aliases(
+        "admin.cluster.remove",
+        RouteMethod::Post,
+        "/cluster/remove",
+        admin_aliases!(RouteMethod::Post, "/v1/admin/cluster/remove"),
+        admin_cluster_remove,
+    ),
+    RouteEntry::with_aliases(
         "admin.cluster.split",
         RouteMethod::Post,
         "/cluster/split",
@@ -248,8 +258,6 @@ const ADMIN_MUTATION_ROUTES: &[RouteEntry] = &[
         ),
         admin_replication_confirm_rewind,
     ),
-    // Taking a replication snapshot writes to the backend; it sat in the
-    // read-capability group, so any read-role bearer could trigger one.
     RouteEntry::with_aliases(
         "ops.replication.snapshot",
         RouteMethod::Post,
@@ -449,6 +457,13 @@ const OPS_READ_ROUTES: &[RouteEntry] = &[
         ops_cluster_status,
     ),
     RouteEntry::with_aliases(
+        "ops.cluster.drain.status",
+        RouteMethod::Get,
+        "/cluster/drain/status",
+        ops_aliases!(RouteMethod::Get, "/v1/ops/cluster/drain/status"),
+        ops_cluster_drain_status,
+    ),
+    RouteEntry::with_aliases(
         "ops.deployment.profiles",
         RouteMethod::Get,
         "/deployment/profiles",
@@ -624,9 +639,6 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(OPS_EC_FIELD, OPS_EC_FIELD_ROUTES);
 }
 
-// Handlers. Each route above binds one of these by fn pointer, so a
-// declared route always has a live handler behind it.
-
 fn admin_shutdown(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_admin_shutdown())
 }
@@ -733,10 +745,39 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
             "cluster join requires non-empty `node_id` and `grpc_addr`",
         ));
     }
+    let failure_domains = match body.get("failure_domains") {
+        None | Some(serde_json::Value::Null) => std::collections::BTreeMap::new(),
+        Some(serde_json::Value::Object(map)) => {
+            let mut raw = std::collections::BTreeMap::new();
+            for (key, value) in map {
+                let Some(val_str) = value.as_str() else {
+                    return Some(json_error(
+                        400,
+                        format!("failure_domains[{key:?}] must be a string"),
+                    ));
+                };
+                raw.insert(key.clone(), val_str.to_string());
+            }
+            match crate::cluster::failure_domain::FailureDomainMap::from_map(raw) {
+                Ok(valid) => valid.into_map(),
+                Err(err) => {
+                    return Some(json_error(400, format!("invalid failure_domains: {err}")));
+                }
+            }
+        }
+        Some(_) => {
+            return Some(json_error(
+                400,
+                "cluster join `failure_domains` must be a JSON object of string labels",
+            ));
+        }
+    };
     let peer = if is_witness {
         crate::cluster::ClusterPeerInfo::witness(node_id, grpc_addr)
+            .with_failure_domains(failure_domains)
     } else {
         crate::cluster::ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
+            .with_failure_domains(failure_domains)
     };
     match coord.join_member_for_http(peer, auto_rebalance) {
         Ok(status) => {
@@ -745,6 +786,148 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
             topology["rebalance_status"] = crate::json::Value::String(status.into());
             Some(json_response(200, topology))
         }
+        Err(err) => Some(json_error(500, err.to_string())),
+    }
+}
+
+fn admin_cluster_drain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster drain requires a non-empty `node_id`",
+        ));
+    }
+    let remove_on_complete = body
+        .get("remove_on_complete")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    match coord.drain_member_blocking(node_id) {
+        Ok(report) => {
+            let mut removed = false;
+            if remove_on_complete && report.status.removable {
+                match coord.remove_drained_member_blocking(node_id) {
+                    Ok(()) => removed = true,
+                    Err(
+                        crate::api::RedDBError::InvalidOperation(msg)
+                        | crate::api::RedDBError::InvalidConfig(msg),
+                    ) => return Some(json_error(409, msg)),
+                    Err(err) => return Some(json_error(500, err.to_string())),
+                }
+            }
+            let payload = serde_json::json!({
+                "ok": true,
+                "node_id": report.node_id,
+                "handoffs_completed": report.handoffs_completed,
+                "evacuations_completed": report.evacuations_completed,
+                "removed": removed,
+                "status": crate::cluster::live_coordinator::drain_status_json(&report.status),
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(
+            crate::api::RedDBError::InvalidOperation(msg)
+            | crate::api::RedDBError::InvalidConfig(msg),
+        ) => Some(json_error(409, msg)),
+        Err(err) => Some(json_error(500, err.to_string())),
+    }
+}
+
+fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    let body: serde_json::Value = match serde_json::from_slice(req.body) {
+        Ok(v) => v,
+        Err(err) => return Some(json_error(400, format!("invalid JSON body: {err}"))),
+    };
+    let node_id = body
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if node_id.is_empty() {
+        return Some(json_error(
+            400,
+            "cluster remove requires a non-empty `node_id`",
+        ));
+    }
+    let force = body
+        .get("force")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let reason = body
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    if force {
+        if reason.trim().is_empty() {
+            return Some(json_error(
+                400,
+                "forced cluster removal requires a non-empty `reason`",
+            ));
+        }
+        let operator = crate::server::handlers_auth::resolve_auth_caller(server, req.headers)
+            .map(|caller| caller.id.to_string())
+            .unwrap_or_else(|| "admin".to_string());
+        return match coord.force_remove_member_blocking(node_id, &operator, reason) {
+            Ok(audit) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "forced": true,
+                    "audit": crate::cluster::live_coordinator::force_remove_audit_json(&audit),
+                });
+                Some(json_response(
+                    200,
+                    crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+                ))
+            }
+            Err(
+                crate::api::RedDBError::InvalidOperation(msg)
+                | crate::api::RedDBError::InvalidConfig(msg),
+            ) => Some(json_error(409, msg)),
+            Err(err) => Some(json_error(500, err.to_string())),
+        };
+    }
+
+    match coord.remove_drained_member_blocking(node_id) {
+        Ok(()) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "node_id": node_id,
+                "removed": true,
+            });
+            Some(json_response(
+                200,
+                crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+            ))
+        }
+        Err(
+            crate::api::RedDBError::InvalidOperation(msg)
+            | crate::api::RedDBError::InvalidConfig(msg),
+        ) => Some(json_error(409, msg)),
         Err(err) => Some(json_error(500, err.to_string())),
     }
 }
@@ -1181,7 +1364,9 @@ fn admin_users_groups_add(server: &RedDBServer, req: &RouteRequest<'_>) -> Optio
 fn admin_users_groups_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let user = req.matched.params.get("user")?;
     let group = req.matched.params.get("group")?;
-    Some(server.warn_unsaved_accounts(server.handle_iam_remove_user_group(req.headers, user, group)))
+    Some(
+        server.warn_unsaved_accounts(server.handle_iam_remove_user_group(req.headers, user, group)),
+    )
 }
 
 fn admin_users_policies_attach(
@@ -1232,8 +1417,6 @@ fn ops_ec_status(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpRe
     Some(handlers_ec::handle_ec_global_status(&server.runtime))
 }
 
-/// EC reads and writes bypass the normal query engine and touch raw rows.
-/// Gate the collection here, before any transaction is queued or field read.
 fn ec_collection_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,
@@ -1354,6 +1537,48 @@ fn ops_topology_graph(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<H
 
 fn ops_cluster_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     Some(server.handle_cluster_status(req.query.get("members").is_some_and(|s| s == "1")))
+}
+
+fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
+    let Some(coord) = server.runtime.cluster_coordinator() else {
+        return Some(json_error(
+            400,
+            "sharded cluster coordinator is not active on this node",
+        ));
+    };
+    if let Some(node_id) = req
+        .query
+        .get("node_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let status = coord.member_drain_status(node_id);
+        let mut payload = crate::cluster::live_coordinator::drain_status_json(&status);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        return Some(json_response(
+            200,
+            crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+        ));
+    }
+
+    let draining: Vec<String> = coord.draining_peer_ids().into_iter().collect();
+    let statuses: Vec<serde_json::Value> = draining
+        .iter()
+        .map(|id| {
+            crate::cluster::live_coordinator::drain_status_json(&coord.member_drain_status(id))
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "ok": true,
+        "draining_peers": draining,
+        "statuses": statuses,
+    });
+    Some(json_response(
+        200,
+        crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
+    ))
 }
 
 fn ops_deployment_profiles(_server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {

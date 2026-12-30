@@ -3,7 +3,6 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 import { createServer } from 'vite'
 
-// Prerender the native components so both actions work before any client JS loads.
 export async function renderDocsHero(props) {
   const server = await createServer({
     configFile: false,
@@ -24,7 +23,6 @@ export async function renderDocsHero(props) {
     const editorial = props => render(Editorial, { props }).body
     const breadcrumbs = items => render(Breadcrumbs, { props: { items, overflow: 'wrap' } }).body
     const skipLink = render(SkipLink, { props: { href: '#content' } }).body
-    // Static form controls keep their native submission, keyboard and disabled behavior.
     const controls = {
       primary: button({ variant: 'primary', size: 'sm' }),
       button: button({ size: 'sm' }), input: input({ size: 'sm' }),

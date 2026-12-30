@@ -1,6 +1,5 @@
 use super::*;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 pub(crate) fn analytics_job_json(job: &crate::PhysicalAnalyticsJob) -> JsonValue {
     crate::presentation::admin_json::analytics_job_json(job)
@@ -56,9 +55,7 @@ pub(crate) fn create_row_typed_reply(
         .create_row(CreateRowInput {
             collection: request.collection,
             fields,
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)
@@ -126,8 +123,7 @@ pub(crate) fn create_document_reply(
             collection: request.collection,
             body,
             metadata,
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         })
         .map(entity_reply_from_output)
         .map_err(entity_error_to_status)
@@ -173,9 +169,6 @@ pub(crate) fn create_kv_reply(
         .map_err(entity_error_to_status)
 }
 
-/// Fast-path bulk insert for rows. Parses all JSONs up front, then calls
-/// the canonical runtime row-batch path so every transport shares the same
-/// validation, contract, indexing and persistence semantics.
 pub(crate) fn bulk_create_rows_fast(
     runtime: &GrpcRuntime,
     request: JsonBulkCreateRequest,
@@ -296,10 +289,6 @@ pub(crate) fn entity_error_to_status(err: crate::api::RedDBError) -> Status {
             super::control_support::to_status(error)
         }
         crate::api::RedDBError::NotFound(msg) => Status::not_found(msg),
-        // PLAN.md Phase 4.1 — operator-pinned cap exceeded. gRPC
-        // doesn't have a 1:1 status for "storage full" or "rate
-        // limited"; `ResourceExhausted` is the canonical match and
-        // gives clients a clear retry-or-back-off signal.
         crate::api::RedDBError::QuotaExceeded(msg) => Status::resource_exhausted(msg),
         crate::api::RedDBError::InvalidConfig(msg)
         | crate::api::RedDBError::FeatureNotEnabled(msg)
@@ -316,11 +305,6 @@ pub(crate) fn parse_json_payload(payload_json: &str) -> Result<JsonValue, Status
         .map_err(|err| Status::invalid_argument(format!("invalid payload_json: {err}")))
 }
 
-/// Binary bulk insert — ZERO JSON. Converts protobuf typed values into the
-/// canonical row batch input and hands execution to the shared runtime path.
-///
-/// This keeps binary as just an encoding optimization; validation,
-/// uniqueness, index maintenance and persistence stay centralized.
 pub(crate) fn bulk_insert_binary(
     runtime: &GrpcRuntime,
     request: super::proto::BinaryBulkInsertRequest,
@@ -361,9 +345,7 @@ pub(crate) fn bulk_insert_binary(
         rows.push(crate::application::CreateRowInput {
             collection: collection.clone(),
             fields,
-            metadata: Vec::new(),
-            node_links: Vec::new(),
-            vector_links: Vec::new(),
+            ..Default::default()
         });
     }
 

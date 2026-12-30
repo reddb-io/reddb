@@ -1,5 +1,3 @@
-//! Decode the producer's two hexadecimal fields while bytes arrive. Large rows
-//! retain their binary payload once, without a JSON buffer and two hex strings.
 use super::{invalid, json_whitespace, AppendOnlySegmentRow};
 use std::io;
 

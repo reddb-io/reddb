@@ -1,6 +1,8 @@
-//! Native read-only recovery must never publish to the source tree.
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_server::api::DurabilityMode;
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -28,7 +30,6 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, ([u8; 32], std::time::SystemTime
         for entry in std::fs::read_dir(path).expect("source directory") {
             let entry = entry.expect("source entry");
             let path = entry.path();
-            // Query the path itself: Windows directory entries can retain stale mtimes.
             let metadata = std::fs::metadata(&path).expect("source metadata");
             let bytes = if metadata.is_dir() {
                 Vec::new()
@@ -56,26 +57,18 @@ fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, ([u8; 32], std::time::SystemTime
 
 fn seed(path: &Path, bounded: bool) -> RedDBRuntime {
     let runtime = RedDBRuntime::with_options(options(path, bounded)).expect("native writer");
-    runtime
-        .execute_query("CREATE TABLE samples (id INT PRIMARY KEY, payload TEXT)")
-        .expect("schema");
-    runtime
-        .execute_query("INSERT INTO samples (id, payload) VALUES (1, 'old'), (2, 'removed')")
-        .expect("seed rows");
-    runtime
-        .execute_query("CREATE INDEX samples_payload ON samples (payload) USING HASH")
-        .expect("index");
+    runtime.exec("CREATE TABLE samples (id INT PRIMARY KEY, payload TEXT)");
+    runtime.exec("INSERT INTO samples (id, payload) VALUES (1, 'old'), (2, 'removed')");
+    runtime.exec("CREATE INDEX samples_payload ON samples (payload) USING HASH");
     runtime.checkpoint().expect("baseline checkpoint");
     runtime
 }
 
 fn verify(runtime: &RedDBRuntime, recovered: bool) {
     let predicate = if recovered { "new" } else { "old" };
-    let result = runtime
-        .execute_query(&format!(
-            "SELECT id FROM samples WHERE payload = '{predicate}'"
-        ))
-        .expect("indexed query");
+    let result = runtime.exec(&format!(
+        "SELECT id FROM samples WHERE payload = '{predicate}'"
+    ));
     let mut ids: Vec<_> = result
         .result
         .records
@@ -86,20 +79,14 @@ fn verify(runtime: &RedDBRuntime, recovered: bool) {
     assert_eq!(ids, if recovered { vec!["1", "3"] } else { vec!["1"] });
     assert_eq!(
         runtime
-            .execute_query("SELECT id FROM samples WHERE id = 2")
-            .expect("point lookup")
+            .exec("SELECT id FROM samples WHERE id = 2")
             .result
             .records
             .len(),
         usize::from(!recovered)
     );
     assert_eq!(
-        runtime
-            .execute_query("SELECT id FROM samples")
-            .expect("scan")
-            .result
-            .records
-            .len(),
+        runtime.exec("SELECT id FROM samples").result.records.len(),
         2
     );
     assert!(runtime
@@ -143,12 +130,7 @@ fn native_paged_read_only_cold_boot_preserves_every_source_file() {
         let writer =
             RedDBRuntime::with_options(options(&path, bounded)).expect("writer after readers");
         assert_eq!(
-            writer
-                .execute_query("SELECT id FROM samples")
-                .expect("unchanged rows")
-                .result
-                .records
-                .len(),
+            writer.exec("SELECT id FROM samples").result.records.len(),
             2
         );
     }
@@ -164,16 +146,9 @@ fn native_paged_crash_fixture() {
     };
     let bounded = std::env::var(CRASH_BOUNDED).expect("fixture mode") == "true";
     let runtime = seed(Path::new(&path), bounded);
-    runtime
-        .execute_query("UPDATE samples SET payload = 'new' WHERE id = 1")
-        .expect("committed update");
-    runtime
-        .execute_query("DELETE FROM samples WHERE id = 2")
-        .expect("committed delete");
-    runtime
-        .execute_query("INSERT INTO samples (id, payload) VALUES (3, 'new')")
-        .expect("committed insert");
-    // Grouped durability has acknowledged the WAL. Skip Drop/checkpoint.
+    runtime.exec("UPDATE samples SET payload = 'new' WHERE id = 1");
+    runtime.exec("DELETE FROM samples WHERE id = 2");
+    runtime.exec("INSERT INTO samples (id, payload) VALUES (3, 'new')");
     std::process::exit(0);
 }
 
@@ -205,8 +180,7 @@ fn native_paged_read_only_recovers_wal_without_consuming_it() {
             .expect("ordinary recovery remains possible");
         assert_eq!(
             writer
-                .execute_query("SELECT id FROM samples WHERE payload = 'new'")
-                .expect("writer sees committed WAL")
+                .exec("SELECT id FROM samples WHERE payload = 'new'")
                 .result
                 .records
                 .len(),
@@ -256,8 +230,6 @@ fn native_paged_read_only_needs_no_writable_files_or_wal() {
         }
     }
     let mut config = options(&path, false).with_read_only(true);
-    // A read-only copy must not start a replication spool even if the writer's
-    // primary configuration was reused by the operator.
     config.replication = reddb_server::replication::ReplicationConfig::primary();
     let opened = RedDBRuntime::with_options(config);
     for (file, original) in permissions {
@@ -313,7 +285,6 @@ fn native_paged_read_only_does_not_start_replica_apply() {
     verify(&reader, false);
     drop(reader);
     assert_eq!(tree_bytes(directory.path()), before);
-    // A spawned replica loop would retain the runtime and its shared file lock.
     let writer =
         RedDBRuntime::with_options(options(&path, false)).expect("reader released its lock");
     drop(writer);

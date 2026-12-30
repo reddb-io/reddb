@@ -45,7 +45,6 @@ for (const workload of workloads) {
   const receiveCopies: Record<string, ReturnType<typeof countReceiveCopies>> = {}
   for (const [variant, Constructor] of Object.entries({ baseline: baseline.RedDBConnection, javascript: RedDBConnection })) {
     const { db, socket } = connection(Constructor)
-    // Keep sent frames out of both memory pressure and timings; this socket performs no I/O.
     socket.write = bytes => bytes.length
     const start = () => expected.map(() => db.query('SELECT probe'))
     const deliver = () => { for (const chunk of chunks) db._onData(chunk) }

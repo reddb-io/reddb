@@ -1,8 +1,8 @@
-//! A server with a log whose last write a power cut left incomplete, and with
-//! one that is damaged elsewhere.
-
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
 use reddb_file::{WalFrames, WAL_FILE_HEADER_BYTES};
 use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
+use runtime_ext::RuntimeTestExt;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,6 @@ const ROWS: usize = 24;
 const BLOCK: usize = 512;
 
 fn open(folder: &Path) -> Result<RedDBRuntime, String> {
-    // The log is a file of its own here, as in the server.
     let options = RedDBOptions::persistent(folder.join("data.rdb"))
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
         .expect("profile")
@@ -19,9 +18,7 @@ fn open(folder: &Path) -> Result<RedDBRuntime, String> {
 }
 
 fn ids(runtime: &RedDBRuntime) -> Vec<String> {
-    let rows = runtime
-        .execute_query("SELECT id FROM t ORDER BY id")
-        .expect("rows");
+    let rows = runtime.exec("SELECT id FROM t ORDER BY id");
     let ids = rows.result.records.iter();
     ids.map(|row| row.get("id").expect("id").display_string())
         .collect()
@@ -40,8 +37,6 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// Where the records of a log begin, and where the write of its last row begins
-/// and ends.
 fn records(log: &Path) -> (Vec<u64>, u64, u64) {
     let file = std::fs::File::open(log).expect("log");
     let mut reader = BufReader::new(file);
@@ -60,20 +55,15 @@ fn records(log: &Path) -> (Vec<u64>, u64, u64) {
     (starts, last_row.0, last_row.1)
 }
 
-/// A server that stored `ROWS` rows, each with a commit of its own of several
-/// blocks, and was killed right behind the last one. Returns its log.
 fn killed_server(folder: &Path) -> PathBuf {
     let running = folder.with_extension("running");
     std::fs::create_dir_all(&running).expect("folder");
     let runtime = open(&running).expect("start");
     let run = |sql: &str| {
-        runtime
-            .execute_query(sql)
-            .unwrap_or_else(|error| panic!("{sql:.60}: {error}"));
+        runtime.exec(sql);
     };
     run("CREATE TABLE t (id INT, v TEXT)");
     for id in 0..ROWS {
-        // Without repeats, or the server stores a short form of it.
         let mut state = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(id as u64 + 1);
         let text: String = (0..12 * BLOCK)
             .map(|_| {
@@ -86,7 +76,6 @@ fn killed_server(folder: &Path) -> PathBuf {
         run(&format!("INSERT INTO t (id, v) VALUES ({id}, '{text}')"));
     }
     assert_eq!(ids(&runtime).len(), ROWS);
-    // What a kill leaves. An ordinary stop could still write something.
     copy(&running, folder);
     drop(runtime);
     let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
@@ -96,7 +85,6 @@ fn killed_server(folder: &Path) -> PathBuf {
         .map(|lane| (records(&lane).0.len(), lane))
         .collect();
     let log = lanes.into_iter().max().expect("a log").1;
-    // The server can write something of its own behind the row.
     let (starts, start, end) = records(&log);
     let before = starts.iter().filter(|at| **at < start).count();
     assert!(before >= ROWS, "the last row is not in the log");
@@ -106,8 +94,6 @@ fn killed_server(folder: &Path) -> PathBuf {
     log
 }
 
-/// Any block of the last write can be missing. Nobody was told that this write
-/// is stored, so the server starts without it, and with every other row.
 #[test]
 fn a_write_that_never_finished_does_not_stop_the_start() {
     let directory = tempfile::tempdir().expect("directory");
@@ -125,15 +111,11 @@ fn a_write_that_never_finished_does_not_stop_the_start() {
         let cut = directory.path().join(format!("cut-{block}"));
         copy(&folder, &cut);
         let mut bytes = bytes.clone();
-        // The write begins and ends inside of a block; the rest is not its own.
         bytes[(block * BLOCK).max(last)..((block + 1) * BLOCK).min(end)].fill(0);
         std::fs::write(cut.join(name), &bytes).expect("log");
         let runtime = open(&cut).unwrap_or_else(|error| panic!("block {block}: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS - 1, "block {block}");
-        // What comes next is stored behind the dropped write.
-        runtime
-            .execute_query("INSERT INTO t (id, v) VALUES (100, 'x')")
-            .expect("insert");
+        runtime.exec("INSERT INTO t (id, v) VALUES (100, 'x')");
         let stored = ids(&runtime);
         drop(runtime);
         let runtime = open(&cut).unwrap_or_else(|error| panic!("block {block}, again: {error}"));
@@ -141,8 +123,6 @@ fn a_write_that_never_finished_does_not_stop_the_start() {
     }
 }
 
-/// A power cut while a checkpoint empties the logs, or while they are made, can
-/// leave files without a header. The server and its tools take them for empty.
 #[test]
 fn a_log_without_a_header_does_not_stop_the_start() {
     let directory = tempfile::tempdir().expect("directory");
@@ -163,17 +143,13 @@ fn a_log_without_a_header_does_not_stop_the_start() {
         }
         let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS, "{name}");
-        runtime
-            .execute_query("INSERT INTO t (id, v) VALUES (100, 'x')")
-            .expect("insert");
+        runtime.exec("INSERT INTO t (id, v) VALUES (100, 'x')");
         drop(runtime);
         let runtime = open(&cut).unwrap_or_else(|error| panic!("{name}, again: {error}"));
         assert_eq!(ids(&runtime).len(), ROWS + 1, "{name}");
     }
 }
 
-/// A block of an earlier write was confirmed: the server must not start as if
-/// nothing was missing, and it leaves the log as it is.
 #[test]
 fn a_damaged_log_is_refused_and_not_changed() {
     let directory = tempfile::tempdir().expect("directory");

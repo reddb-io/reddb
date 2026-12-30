@@ -1,6 +1,3 @@
-//! B-664: the durability mode can change while clients write. A kill after it
-//! loses no confirmed row, checkpoints go on, and so do writes.
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +10,6 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 const CHILD: &str = "REDDB_DURABILITY_CHANGE_CHILD";
-/// Confirmed rows of each client in each mode.
 const ROWS: u64 = 25;
 
 fn open(path: &Path, mode: &str) -> RedDBRuntime {
@@ -36,8 +32,6 @@ fn confirmed_path(path: &Path, client: u64) -> PathBuf {
     path.with_extension(format!("confirmed-{client}"))
 }
 
-/// Clients insert one row after the other and note each confirmed one, while
-/// the mode changes. Then wait to be killed.
 fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
     let runtime = open(path, modes[0]);
     exec(&runtime, "CREATE TABLE changes (id INTEGER, note TEXT)");
@@ -67,7 +61,6 @@ fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
                 clear_current_connection_id();
             });
         }
-        // Between two writes of every client, never after a pause of them.
         for (number, mode) in modes.iter().enumerate().skip(1) {
             let enough = ROWS * number as u64;
             while written
@@ -150,7 +143,6 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
     let last = modes[modes.len() - 1];
     let runtime = open(&path, last);
     assert_eq!(stored(&runtime), confirmed, "after the kill");
-    // The same change once more, now with a checkpoint after each mode.
     let mut expected = confirmed;
     for (number, mode) in modes.iter().enumerate() {
         exec(&runtime, &format!("SET CONFIG durability.mode = '{mode}'"));
@@ -188,7 +180,6 @@ fn one_client_from_grouped_to_strict_and_back() {
     );
 }
 
-/// Also the rows between the two changes.
 #[test]
 fn one_client_from_strict_to_grouped_and_back() {
     keeps_confirmed_rows(
@@ -198,7 +189,6 @@ fn one_client_from_strict_to_grouped_and_back() {
     );
 }
 
-/// `async` may lose its last rows at a kill, so it isn't the last mode.
 #[test]
 fn eight_clients_through_every_mode_to_grouped() {
     keeps_confirmed_rows(
@@ -217,7 +207,6 @@ fn eight_clients_through_every_mode_to_strict() {
     );
 }
 
-/// Without a kill: only writes, a change of mode, more writes and a stop.
 #[test]
 fn a_normal_stop_after_a_change_keeps_every_row() {
     for modes in [

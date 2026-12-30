@@ -438,7 +438,6 @@ fn wal_transaction_never_recovers_a_partial_commit() {
     stage(&mut database);
     operations.borrow_mut().clear();
     run(&mut database, "COMMIT");
-    // This transaction fits in one V3 frame and one durability barrier.
     let frame_len = match operations.borrow().as_slice() {
         [pager::Operation::Write(_, len), pager::Operation::Sync] => *len,
         other => panic!("one frame and one barrier expected: {other:?}"),
@@ -462,7 +461,6 @@ fn wal_transaction_never_recovers_a_partial_commit() {
         assert!(database.query("SELECT * FROM people", 2000).is_err());
         database.into_inner()
     };
-    // Recovery must also leave the log ready for the next commit.
     let recovers = |bytes, expected: &[Vec<Value>], context: &str| {
         let select = "SELECT id, total FROM people ORDER BY id";
         let mut recovered = Database::open(pager::MemoryFile::from_bytes(bytes), "sql.rdb")

@@ -1,3 +1,6 @@
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+use runtime_ext::RuntimeTestExt;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,8 +17,6 @@ const SLOT_CRASH_CHILD_ENV: &str = "REDDB_PRIMARY_REPLICA_SLOT_RUNTIME_CRASH_CHI
 const SLOT_CRASH_DATA_PATH_ENV: &str = "REDDB_PRIMARY_REPLICA_SLOT_RUNTIME_CRASH_DATA_PATH";
 const PRIMARY_REPLICA_CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
 
-/// Auto-cleaning data path: holds the [`tempfile::TempDir`] guard so the temp
-/// directory and all WAL/sidecar artifacts are removed on drop (incl. panic).
 struct TempDataPath {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -360,12 +361,8 @@ fn primary_runtime_materializes_reddb_file_wal_segments_for_commits() {
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO redwal_items (id, name) VALUES (1, 'alpha')")
-        .expect("insert row");
-    runtime
-        .execute_query("INSERT INTO redwal_items (id, name) VALUES (2, 'beta')")
-        .expect("insert second row");
+    runtime.exec("INSERT INTO redwal_items (id, name) VALUES (1, 'alpha')");
+    runtime.exec("INSERT INTO redwal_items (id, name) VALUES (2, 'beta')");
 
     let head_lsn = runtime.primary_logical_head_lsn();
     assert!(head_lsn >= 2, "primary should advance logical WAL");
@@ -483,14 +480,10 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
     )
     .expect("runtime boots");
-    runtime
-        .execute_query("INSERT INTO promoted_wal_items (id, name) VALUES (1, 'before')")
-        .expect("insert before promotion");
+    runtime.exec("INSERT INTO promoted_wal_items (id, name) VALUES (1, 'before')");
     runtime
         .record_failover_timeline_promotion("replica-a", runtime.primary_logical_head_lsn())
         .expect("record promotion timeline");
-    // A primary keeps its timeline while it runs. A promoted node starts as
-    // primary after the new timeline is stored.
     drop(runtime);
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
@@ -502,9 +495,7 @@ fn primary_runtime_writes_redwal_to_promoted_timeline() {
         .expect("promoted primary-replica file plan");
     assert_eq!(promoted_plan.timeline, reddb_file::TimelineId(2));
 
-    runtime
-        .execute_query("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')")
-        .expect("insert after promotion");
+    runtime.exec("INSERT INTO promoted_wal_items (id, name) VALUES (2, 'after')");
     let head_lsn = runtime.primary_logical_head_lsn();
     runtime
         .primary_replication()
@@ -652,8 +643,6 @@ fn runtime_prunes_primary_replica_redwal_segments_after_replica_ack() {
     let plan = runtime
         .primary_replica_file_plan()
         .expect("primary-replica file plan");
-    // A primary sends its access rules when it opens, so its first segment
-    // already holds that record.
     let opened = runtime.primary_logical_head_lsn();
     let mut segment_bytes = Vec::new();
     for index in 0..=18 {

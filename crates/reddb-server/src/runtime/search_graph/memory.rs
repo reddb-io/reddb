@@ -1,4 +1,3 @@
-//! Conservative query-lifetime credits. Admission always runs outside storage locks.
 use super::*;
 use crate::runtime::memory_admission::MemoryReservation;
 use crate::storage::memory_pools::MemoryPool;
@@ -29,12 +28,9 @@ pub(super) fn payload_bytes(entity: &UnifiedEntity) -> usize {
             properties_capacity
                 .saturating_mul(std::mem::size_of::<(String, Value)>().saturating_mul(2)),
         )
-        // Boxed kind/data and optional auxiliary headers.
         .saturating_add(256)
 }
 
-/// Query-local scopes spend the same admitted credits. Temporary scopes refund
-/// their usage only after their payloads/buffers have been dropped.
 pub(crate) struct GraphMemory<'a> {
     credits: std::rc::Rc<std::cell::RefCell<GraphMemoryCredits<'a>>>,
     refundable_bytes: Option<u64>,
@@ -73,8 +69,6 @@ impl<'a> GraphMemory<'a> {
         }
     }
 
-    /// The caller must retain this scope until all its temporary allocations
-    /// are gone. Permanent identity/adjacency state stays on the enclosing scope.
     pub(super) fn scratch(&self) -> Self {
         Self {
             credits: std::rc::Rc::clone(&self.credits),
@@ -82,8 +76,6 @@ impl<'a> GraphMemory<'a> {
         }
     }
 
-    /// Transfer a temporary scope's admitted allocations into query-owned
-    /// state without cloning or reserving the same payload a second time.
     pub(super) fn retain_for_query(mut self) {
         assert!(
             self.refundable_bytes.take().is_some(),
@@ -121,7 +113,6 @@ impl<'a> GraphMemory<'a> {
         Ok(())
     }
 
-    /// Covers container occupancy/growth slack and independently owned strings.
     pub(super) fn entry<T>(&mut self, string_bytes: usize) -> RedDBResult<()> {
         self.admit(
             std::mem::size_of::<T>()
@@ -140,8 +131,6 @@ impl<'a> GraphMemory<'a> {
         self.entity_if(store, collection, id, |_| true)
     }
 
-    /// The predicate is a pure visibility check under the owning segment lock.
-    /// Hidden retained versions must not allocate payloads or consume credits.
     pub(super) fn entity_if(
         &mut self,
         store: &UnifiedStore,
@@ -170,7 +159,6 @@ impl<'a> GraphMemory<'a> {
                 None => return Ok(None),
                 Some(Ok(entity)) => return Ok(entity),
                 Some(Err(bytes)) => {
-                    // A concurrent replacement may have grown since the size probe.
                     self.admit(bytes - admitted)?;
                     admitted = bytes;
                 }

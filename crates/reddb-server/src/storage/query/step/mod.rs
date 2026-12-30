@@ -1,28 +1,3 @@
-//! Step Architecture
-//!
-//! TinkerPop-inspired step hierarchy for graph traversal execution.
-//!
-//! # Architecture
-//!
-//! ```text
-//! Step (trait)
-//! ├── SourceStep       - Start of traversal (V(), E())
-//! ├── FilterStep       - Predicate filtering (has, where)
-//! ├── MapStep          - 1:1 transformation (map, select)
-//! ├── FlatMapStep      - 1:N expansion (out, in, both)
-//! ├── SideEffectStep   - Side-effect execution (store, aggregate)
-//! ├── BranchStep       - Conditional branching (choose, union)
-//! └── BarrierStep      - Synchronization (fold, group, dedup)
-//! ```
-//!
-//! # TraverserRequirements
-//!
-//! Steps declare their requirements, enabling optimization:
-//! - `PATH`: Needs path tracking
-//! - `BULK`: Supports bulk processing
-//! - `LOOP`: Uses loop counters
-//! - `LABELS`: Uses step labels
-
 pub mod barrier;
 pub mod branch;
 pub mod filter;
@@ -32,7 +7,6 @@ pub mod sideeffect;
 pub mod source;
 pub mod traverser;
 
-// Re-export common types
 pub use barrier::{
     BarrierStep, CollectingBarrierStep, FoldStep, GroupStep, OrderStep, ReducingBarrierStep,
 };
@@ -49,59 +23,73 @@ pub use traverser::{
 use std::any::Any;
 use std::fmt::Debug;
 
-/// Core step trait - all traversal steps implement this
 pub trait Step: Send + Sync + Debug {
-    /// Step identifier (unique in traversal)
     fn id(&self) -> &str;
 
-    /// Human-readable name
     fn name(&self) -> &str;
 
-    /// Labels assigned to this step
     fn labels(&self) -> &[String];
 
-    /// Add a label to this step
     fn add_label(&mut self, label: String);
 
-    /// Requirements this step declares
     fn requirements(&self) -> &[TraverserRequirement];
 
-    /// Process a single traverser (standard algorithm)
     fn process_traverser(&self, traverser: Traverser) -> StepResult;
 
-    /// Reset step state for reuse
     fn reset(&mut self);
 
-    /// Clone as trait object
     fn clone_step(&self) -> Box<dyn Step>;
 
-    /// Downcast to concrete type
     fn as_any(&self) -> &dyn Any;
 
-    /// Downcast to mutable concrete type
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
-/// Result of processing a traverser through a step
+macro_rules! step_common_methods {
+    () => {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn labels(&self) -> &[String] {
+            &self.labels
+        }
+        fn add_label(&mut self, label: String) {
+            if !self.labels.contains(&label) {
+                self.labels.push(label);
+            }
+        }
+        fn clone_step(&self) -> Box<dyn super::Step> {
+            Box::new(self.clone())
+        }
+        fn as_any(&self) -> &dyn ::std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn ::std::any::Any {
+            self
+        }
+    };
+    ($name:expr) => {
+        super::step_common_methods!();
+        fn name(&self) -> &str {
+            $name
+        }
+    };
+}
+pub(super) use step_common_methods;
+
 #[derive(Debug, Clone)]
 pub enum StepResult {
-    /// Emit these traversers to next step
     Emit(Vec<Traverser>),
-    /// Filter out (no traversers emitted)
     Filter,
-    /// Hold traversers (barrier steps)
     Hold(Vec<Traverser>),
-    /// Error during processing
     Error(String),
 }
 
 impl StepResult {
-    /// Create emit result with single traverser
     pub fn emit_one(traverser: Traverser) -> Self {
         StepResult::Emit(vec![traverser])
     }
 
-    /// Create emit result with multiple traversers
     pub fn emit_many(traversers: Vec<Traverser>) -> Self {
         if traversers.is_empty() {
             StepResult::Filter
@@ -110,12 +98,10 @@ impl StepResult {
         }
     }
 
-    /// Check if result is a filter
     pub fn is_filter(&self) -> bool {
         matches!(self, StepResult::Filter)
     }
 
-    /// Check if result has traversers
     pub fn has_traversers(&self) -> bool {
         match self {
             StepResult::Emit(t) => !t.is_empty(),
@@ -124,7 +110,6 @@ impl StepResult {
         }
     }
 
-    /// Extract traversers if present
     pub fn into_traversers(self) -> Vec<Traverser> {
         match self {
             StepResult::Emit(t) | StepResult::Hold(t) => t,
@@ -133,35 +118,24 @@ impl StepResult {
     }
 }
 
-/// Step execution mode
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionMode {
-    /// Single-machine standard execution
     Standard,
-    /// Distributed graph computer execution
     Computer,
 }
 
-/// Step position in traversal
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepPosition {
-    /// Start step (source)
     Start,
-    /// Middle step
     Middle,
-    /// End step (terminal)
     End,
 }
 
-/// Traversal parent for nested traversals
 pub trait TraversalParent: Send + Sync {
-    /// Get global child traversals (executed once)
     fn global_children(&self) -> Vec<&dyn Traversal>;
 
-    /// Get local child traversals (per-traverser)
     fn local_children(&self) -> Vec<&dyn Traversal>;
 
-    /// Get all child traversals
     fn children(&self) -> Vec<&dyn Traversal> {
         let mut all = self.global_children();
         all.extend(self.local_children());
@@ -169,37 +143,26 @@ pub trait TraversalParent: Send + Sync {
     }
 }
 
-/// Traversal interface for step pipelines
 pub trait Traversal: Send + Sync + Debug {
-    /// Get all steps in order
     fn steps(&self) -> &[Box<dyn Step>];
 
-    /// Get mutable steps
     fn steps_mut(&mut self) -> &mut Vec<Box<dyn Step>>;
 
-    /// Add a step to the end
     fn add_step(&mut self, step: Box<dyn Step>);
 
-    /// Insert step at position
     fn insert_step(&mut self, index: usize, step: Box<dyn Step>);
 
-    /// Remove step at position
     fn remove_step(&mut self, index: usize) -> Box<dyn Step>;
 
-    /// Get step by index
     fn get_step(&self, index: usize) -> Option<&dyn Step>;
 
-    /// Find step by id
     fn find_step(&self, id: &str) -> Option<&dyn Step>;
 
-    /// Get aggregated requirements
     fn requirements(&self) -> Vec<TraverserRequirement>;
 
-    /// Reset all steps
     fn reset(&mut self);
 }
 
-/// Basic traversal implementation
 #[derive(Debug)]
 pub struct BasicTraversal {
     steps: Vec<Box<dyn Step>>,
@@ -207,7 +170,6 @@ pub struct BasicTraversal {
 }
 
 impl BasicTraversal {
-    /// Create empty traversal
     pub fn new() -> Self {
         Self {
             steps: Vec::new(),
@@ -215,7 +177,6 @@ impl BasicTraversal {
         }
     }
 
-    /// Create traversal with steps
     pub fn with_steps(steps: Vec<Box<dyn Step>>) -> Self {
         Self {
             steps,
@@ -223,7 +184,6 @@ impl BasicTraversal {
         }
     }
 
-    /// Invalidate requirements cache
     fn invalidate_cache(&mut self) {
         self.requirements_cache = None;
     }

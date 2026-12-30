@@ -1,6 +1,5 @@
 use super::*;
 
-/// A failed tree is unverified; the number of affected records is unknown.
 #[derive(Debug)]
 pub struct PagedTreeFinding {
     pub collection: String,
@@ -9,7 +8,6 @@ pub struct PagedTreeFinding {
     pub reason: String,
 }
 
-/// This is a tree-only diagnostic, not a complete store integrity check.
 #[derive(Debug, Default)]
 pub struct PagedTreeScrubReport {
     pub trees_verified: u64,
@@ -17,18 +15,13 @@ pub struct PagedTreeScrubReport {
     pub findings: Vec<PagedTreeFinding>,
 }
 
-/// A physical scrub of a supported, closed and checkpointed standalone store.
-/// If a tree fails, auxiliary checks are not considered complete.
 #[derive(Debug)]
 pub struct PagedScrubReport {
     pub trees: PagedTreeScrubReport,
     pub assets_verified: bool,
-    /// Allocated pages not identified as free or owned by a verified structure.
     pub unclassified_pages: u64,
 }
 
-/// Verify the supported offline layout without writing to the source. Pending
-/// recovery, vaults without valid credentials and unsupported sidecars fail closed.
 pub fn scrub_paged(path: &Path) -> Result<PagedScrubReport> {
     let canonical_path = path.canonicalize()?;
     let path = canonical_path.as_path();
@@ -55,7 +48,6 @@ pub fn scrub_paged(path: &Path) -> Result<PagedScrubReport> {
     })
 }
 
-/// Returns the number of pages without an owner.
 pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<u64> {
     let source = Arc::new(Source::open(path)?);
     super::salvage::verify_supported_source(path, &source)?;
@@ -73,9 +65,6 @@ pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<u64> {
     source.lost_pages(super::verified_without)
 }
 
-/// Inspect trees in a closed, checkpointed paged store without writing to it.
-/// Vault, physical assets, logical index correctness and replica state are not
-/// verified. The same layout and WAL restrictions as offline compaction apply.
 pub fn scrub_paged_trees(path: &Path) -> Result<PagedTreeScrubReport> {
     let source = Arc::new(Source::open(path)?);
     inspect_all_trees(&source).map(|(report, _)| report)

@@ -1,21 +1,3 @@
-/**
- * In-process embedded engine (the `reddb.node` Node addon).
- *
- * Embedded mode used to spawn `red rpc --stdio` and speak JSON-RPC over the
- * child's pipes. The addon serves both:
- * - the canonical JSON-RPC protocol (`call`, `callSync`) for back-compat and
- *   non-SQL methods (`tx.*`, `cache.*`, `insert`, `bulk_insert`, `version`,
- *   `health`, `ASK`, cursors), and
- * - direct zero-JSON binary N-API query & prepared-statement entry points
- *   (`queryDirect`, `queryDirectSync`, `prepare`, `executePrepared`,
- *   `executePreparedSync`, `releasePrepared`) that run concurrently across
- *   libuv worker threads for non-transactional reads.
- *
- * The addon ships inside the `@reddb-io/red-<platform>` package next to
- * `bin/red` (see `platform-binary.js` for how that package is found).
- * `REDDB_NATIVE_ADDON=/path/to/reddb.node` overrides the lookup.
- */
-
 import { existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
@@ -46,14 +28,6 @@ const SESSION_SCOPED_KEYWORDS = new Set([
 
 const READ_ONLY_KEYWORDS = new Set(['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'VALUES'])
 
-/**
- * Convert a native N-API error into a `RedDBError`. The Rust addon tags
- * structured errors with `REDDB_ERR:<CODE>:<message>` so error codes survive
- * across both sync throws and async libuv rejections without JSON framing.
- *
- * @param {unknown} err
- * @returns {RedDBError}
- */
 export function toRedDBError(err) {
   if (err instanceof RedDBError) return err
   const message = typeof err?.message === 'string' ? err.message : String(err)
@@ -66,13 +40,6 @@ export function toRedDBError(err) {
   return new RedDBError('QUERY_ERROR', message)
 }
 
-/**
- * Classify a SQL string for read/write concurrency scheduling and transaction
- * safety without allocating regexes or parsing an AST.
- *
- * @param {string} sql
- * @returns {{ keyword: string, isAsk: boolean, isSessionScoped: boolean, isReadOnly: boolean }}
- */
 export function classifySql(sql) {
   const len = sql.length
   let i = 0
@@ -107,7 +74,6 @@ export function classifySql(sql) {
   }
   const keyword = sql.slice(kwStart, i).toUpperCase()
 
-  // Scan the remainder for a non-trailing `;` outside quotes and comments.
   let seenSemicolon = false
   let hasMultiStatement = false
   while (i < len) {
@@ -257,10 +223,6 @@ function validateJsonTree(value, depth) {
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode JSON parameter property of type ${t}`)
 }
 
-/**
- * @returns {string | null} path to `reddb.node`, or null when no addon is
- *   installed for this host.
- */
 export function resolveNativeAddon({
   resolve = (id) => require.resolve(id),
   env = process.env,
@@ -281,59 +243,20 @@ export function resolveNativeAddon({
   return null
 }
 
-/**
- * Open an embedded engine through the addon.
- * @param {string | undefined} path database file, or undefined for in-memory
- * @param {string} addonPath
- */
 export function openNativeEngine(path, addonPath) {
   const { Engine } = require(addonPath)
   return Engine.open(path)
 }
 
-/**
- * In-process client over the native RedDB addon. Implements the `RpcClient`
- * surface (`call`, `close`) plus direct binary N-API query & prepared-statement
- * methods (`queryDirect`, `queryDirectSync`, `prepare`, `executePrepared`,
- * `executePreparedSync`, `releasePrepared`).
- *
- * Concurrency and ordering model (RW-barrier):
- * - Non-transactional read-only `queryDirect` / `executePrepared` calls run
- *   concurrently across libuv worker threads with zero promise chaining when
- *   no write/barrier is in flight (`Promise.all([...])` scales across cores).
- * - Multiple reads issued after an un-awaited write wait for that write to
- *   complete, then fan out in parallel together.
- * - Writes, session-scoped statements (`BEGIN`/`COMMIT`/`ROLLBACK`/etc.),
- *   transactional queries, and legacy JSON-RPC `call()` requests drain active
- *   reads and serialize strictly in call order so transaction isolation,
- *   un-awaited write ordering, and `close()` teardown remain deterministic.
- */
 export class NativeRpcClient {
-  /**
-   * @param {{
-   *   call(request: string): Promise<string>,
-   *   callSync?(request: string): string,
-   *   queryDirect?(sql: string, params?: unknown[]): Promise<unknown>,
-   *   queryDirectSync?(sql: string, params?: unknown[]): unknown,
-   *   prepare?(sql: string): number,
-   *   executePrepared?(stmtId: number, params?: unknown[]): Promise<unknown>,
-   *   executePreparedSync?(stmtId: number, params?: unknown[]): unknown,
-   *   releasePrepared?(stmtId: number): boolean,
-   *   inTransaction?(): boolean,
-   *   close(): void,
-   * }} engine
-   */
   constructor(engine) {
     this.engine = engine
     this.nextId = 1
     this.closed = false
     this.closing = false
     this.closeReason = null
-    /** @type {Promise<void> | null} */
     this.closePromise = null
-    /** @type {Promise<void> | null} */
     this.writeTail = null
-    /** @type {Set<Promise<void>>} */
     this.activeReads = new Set()
     this.sqlTxActive = false
     this.rpcTxActive = false
@@ -344,17 +267,9 @@ export class NativeRpcClient {
       typeof engine.executePrepared === 'function' &&
       typeof engine.executePreparedSync === 'function' &&
       typeof engine.releasePrepared === 'function'
-    /** @type {Map<number, { keyword: string, isAsk: boolean, isSessionScoped: boolean, isReadOnly: boolean }>} */
     this.preparedMeta = new Map()
   }
 
-  /**
-   * Execute a SQL query directly via binary N-API (zero JSON framing).
-   *
-   * @param {string} sql
-   * @param {unknown[] | undefined} params
-   * @param {{ inTransaction?: boolean }} [opts]
-   */
   queryDirect(sql, params, opts = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
@@ -377,12 +292,6 @@ export class NativeRpcClient {
     )
   }
 
-  /**
-   * Synchronous in-process direct query (zero thread-hop, zero Promise).
-   *
-   * @param {string} sql
-   * @param {unknown[] | undefined} params
-   */
   queryDirectSync(sql, params) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -417,12 +326,6 @@ export class NativeRpcClient {
     }
   }
 
-  /**
-   * Prepare a SQL statement once and return its native statement handle ID.
-   *
-   * @param {string} sql
-   * @returns {number}
-   */
   prepare(sql) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -443,13 +346,6 @@ export class NativeRpcClient {
     }
   }
 
-  /**
-   * Execute a prepared statement asynchronously via binary N-API.
-   *
-   * @param {number} stmtId
-   * @param {unknown[] | undefined} params
-   * @param {{ inTransaction?: boolean }} [opts]
-   */
   executePrepared(stmtId, params, opts = {}) {
     if (this.closed || this.closing) {
       return Promise.reject(this.#closedError())
@@ -477,12 +373,6 @@ export class NativeRpcClient {
     )
   }
 
-  /**
-   * Execute a prepared statement synchronously in-process.
-   *
-   * @param {number} stmtId
-   * @param {unknown[] | undefined} params
-   */
   executePreparedSync(stmtId, params) {
     if (this.closed || this.closing) {
       throw this.#closedError()
@@ -504,12 +394,6 @@ export class NativeRpcClient {
     }
   }
 
-  /**
-   * Release a prepared statement handle.
-   *
-   * @param {number} stmtId
-   * @returns {boolean}
-   */
   releasePrepared(stmtId) {
     this.preparedMeta.delete(stmtId)
     if (this.closed || !this.supportsPrepared) return false
@@ -561,7 +445,6 @@ export class NativeRpcClient {
     )
   }
 
-  /** Send `close` (draining active reads/writes and discarding any open tx), then release the file lock. */
   close() {
     if (this.closed) return Promise.resolve()
     if (this.closePromise) return this.closePromise
@@ -569,7 +452,6 @@ export class NativeRpcClient {
       try {
         await this.call('close', {})
       } catch {
-        // best effort — the engine may already be shut down
       }
       this.#shutdown('close requested')
       this.preparedMeta.clear()
@@ -592,8 +474,6 @@ export class NativeRpcClient {
       return this.#trackRead(wrapped)
     }
 
-    // Validate synchronously so invalid params throw immediately at call site
-    // even while queued behind a pending write.
     validateDirectParams(params)
     const waitFor = this.writeTail
     const wrapped = waitFor

@@ -759,8 +759,6 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
         connector.contains("reddb_grpc_proto") && connector.contains("RedDBClient"),
         "the deprecated connector should delegate to reddb-grpc-proto"
     );
-    // Shape-identical mirrors collapse to deprecated aliases; only the
-    // reshaped bulk reply keeps a real struct so `ids` still resolves.
     for aliased in [
         "HealthStatus",
         "QueryResponse",
@@ -811,9 +809,6 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
     );
 }
 
-/// The deprecation is only real if dependents see it. Crate-level
-/// `#![deprecated]` and plain `pub use` provably emit no warning for
-/// downstream crates, so every public item must carry its own attribute.
 #[test]
 fn client_connector_public_items_carry_item_level_deprecation() {
     const ITEM_PREFIXES: [&str; 8] = [
@@ -863,26 +858,20 @@ fn client_connector_public_items_carry_item_level_deprecation() {
     );
 }
 
-/// ADR 0011: a deprecation slice only adds attributes. The old connector
-/// surface must still compile for existing consumers — same names, same
-/// signatures, same display strings.
 #[test]
 fn client_connector_keeps_its_pre_deprecation_surface() {
     let root = repo_root();
     let connector = read(root.join("crates/reddb-client-connector/src/lib.rs"));
 
     for required in [
-        // Deleted by the fold; restored as delegating wrappers.
         "pub async fn health(&mut self) -> Result<String",
         "pub async fn create_row(",
-        // Display-string returns that must not become reply structs.
         "pub async fn scan(&mut self, collection: &str, limit: u64) -> Result<String",
         "pub async fn stats(&mut self) -> Result<String",
         "\"state: {}, healthy: {}\"",
         "\"total: {}, items: [{}]\"",
         "\"collections: {}, entities: {}, memory: {} bytes, started_at: {}\"",
         "\"id: {}, entity: {}\"",
-        // Reshaped reply that must keep its old field.
         "pub ids: Vec<u64>",
         "impl From<BulkEntityReply> for BulkCreateStatus",
     ] {
@@ -1302,9 +1291,6 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
 fn redwire_json_operation_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
-    // The RedWire reply renderers live in presentation (issue #2156); the
-    // session dispatches to them. Both files are held to the same rule:
-    // payload bytes come from reddb-wire, never hand-rolled server-side.
     let server = format!(
         "{}{}",
         read(root.join("crates/reddb-server/src/wire/redwire/session.rs")),
@@ -1999,10 +1985,6 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
     }
 }
 
-/// Issue #1055: the WebSocket edge's protocol-visible contracts — the WS
-/// subprotocol/path constants (item 2), the pure upgrade-gate decision
-/// (item 3), and the `0xFE` magic detector (item 4) — must be owned by
-/// reddb-wire, with the server crate delegating to them.
 #[test]
 fn redwire_ws_edge_contracts_live_in_reddb_wire() {
     let root = repo_root();
@@ -2010,16 +1992,12 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
     let wire_gate = read(root.join("crates/reddb-wire/src/redwire/ws_gate.rs"));
     let ws_edge = read(root.join("crates/reddb-server/src/server/ws_edge.rs"));
     let detector = read(root.join("crates/reddb-server/src/service_router/detector.rs"));
-
-    // ---- Item 2: WS subprotocol/path constants live in reddb-wire ----
     for required in ["REDWIRE_WS_SUBPROTOCOL", "REDWIRE_WS_PATH"] {
         assert!(
             wire_mod.contains(&format!("pub const {required}")),
             "reddb-wire should own WS edge constant {required}"
         );
     }
-    // The subprotocol token is the authority's single source of truth: the
-    // literal must appear only in reddb-wire, never inline in server src.
     for file in rust_files_under(root.join("crates/reddb-server/src")) {
         let text = read(&file);
         assert!(
@@ -2032,8 +2010,6 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
         ws_edge.contains("use reddb_wire::redwire::{REDWIRE_WS_PATH, REDWIRE_WS_SUBPROTOCOL}"),
         "ws_edge should source the WS constants from reddb-wire"
     );
-
-    // ---- Item 3: pure WS upgrade-gate decision lives in reddb-wire ----
     for required in ["pub fn evaluate_ws_upgrade", "pub enum WsUpgradeRefusal"] {
         assert!(
             wire_gate.contains(required),
@@ -2048,8 +2024,6 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
         !non_test_source(&ws_edge).contains("allowlist.iter().any(|allowed| allowed == o)"),
         "ws_edge must not re-implement the origin allowlist match inline"
     );
-
-    // ---- Item 4: 0xFE magic detector lives in reddb-wire ----
     for required in ["pub fn redwire_magic_match", "pub enum RedWireMagicMatch"] {
         assert!(
             wire_mod.contains(required),

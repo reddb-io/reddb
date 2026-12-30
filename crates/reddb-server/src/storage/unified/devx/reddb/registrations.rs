@@ -1,6 +1,3 @@
-//! Aggregates of `CA_REGISTER` and models of `MODEL_REGISTER`, stored so that
-//! they are there after a restart. The results of an aggregate are not stored.
-
 use super::*;
 use crate::storage::ml::ModelVersion;
 use crate::storage::timeseries::continuous_aggregate::{
@@ -12,12 +9,9 @@ use ::serde_json::Value as Json;
 const AGGREGATES: &str = "registrations.aggregates";
 const MODELS: &str = "registrations.models";
 
-/// One change at a time: every change writes the whole list again.
 static SAVE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl RedDB {
-    /// An unreadable list is reported and left as it is. The server still
-    /// starts, and a later registration is refused instead of replacing it.
     pub(super) fn load_registrations(&self) {
         for item in self.stored_registrations(AGGREGATES).unwrap_or_default() {
             match aggregate_from_json(&item) {
@@ -33,7 +27,6 @@ impl RedDB {
         }
     }
 
-    /// Store the aggregate `name` as it is registered now, or remove it.
     pub(crate) fn save_aggregate(&self, name: &str) -> crate::RedDBResult<()> {
         self.save_registration(AGGREGATES, "name", name, || {
             let spec = self.continuous_aggregates().spec(name);
@@ -41,8 +34,6 @@ impl RedDB {
         })
     }
 
-    /// Store the active version of the model `name`, or remove the model. No
-    /// SQL function can use the other versions.
     pub(crate) fn save_model(&self, name: &str) -> crate::RedDBResult<()> {
         self.save_registration(MODELS, "model", name, || {
             let active = self.ml_runtime().registry().get_active(name).ok().flatten();
@@ -60,7 +51,6 @@ impl RedDB {
         name: &str,
         current: impl FnOnce() -> crate::RedDBResult<Option<Json>>,
     ) -> crate::RedDBResult<()> {
-        // There the registration lasts until the next restart, as before.
         if self.options.read_only || self.is_replica_role() {
             return Ok(());
         }

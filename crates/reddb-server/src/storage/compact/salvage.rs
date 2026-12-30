@@ -11,7 +11,6 @@ pub struct PagedIndexSalvageFinding {
 #[derive(Debug)]
 pub struct PagedIndexSalvageReport {
     pub indexes: Vec<PagedIndexSalvageFinding>,
-    /// Pages without an owner. The output has none of them.
     pub lost_pages: u64,
 }
 
@@ -44,14 +43,9 @@ impl PagedIndexSalvageReport {
     }
 }
 
-/// Recover a closed, checkpointed store when only derived secondary index
-/// trees are damaged. Data and primary-key trees must verify. The output
-/// retains index definitions but omits damaged physical roots so the runtime
-/// can rebuild them from the surviving rows. Other corruption fails closed.
 pub fn salvage_paged_indexes(source: &Path, destination: &Path) -> Result<PagedIndexSalvageReport> {
     let canonical_path = source.canonicalize()?;
     let source = canonical_path.as_path();
-    // Hold the source lock across both verification and publication.
     let guard = Source::open(source)?;
     verify_supported_source(source, &guard)?;
     let scrub = scrub_paged_trees(source)?;
@@ -92,7 +86,6 @@ pub struct PagedCollectionLoss {
 #[derive(Debug)]
 pub struct PagedCollectionSalvageReport {
     pub collections: Vec<PagedCollectionLoss>,
-    /// Pages without an owner. The output has none of them.
     pub lost_pages: u64,
 }
 
@@ -118,8 +111,6 @@ impl PagedCollectionSalvageReport {
     }
 }
 
-/// Recover intact collections and verified leaves in a reference-free legacy
-/// store. Lost entity counts and identity high-water marks remain unknown.
 pub fn salvage_paged_collections(
     source: &Path,
     destination: &Path,
@@ -243,10 +234,6 @@ fn verify_supported_source_inner(
             page.page_type()? == PageType::NativeMeta,
             "invalid physical metadata page",
         )?;
-        // The published checksum covers the encoded payload, not the zero
-        // padding to the page boundary. Its length is not stored separately.
-        // Accept only a checksum matching a prefix with exclusively zero
-        // bytes after it; the compactor also decodes each payload below.
         let content = page.content();
         let minimum = content
             .iter()

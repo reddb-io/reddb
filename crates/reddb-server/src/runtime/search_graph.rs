@@ -1,4 +1,3 @@
-//! Context-search graph expansion under the enclosing statement's read view.
 use super::function_budget;
 use super::*;
 use crate::storage::unified::manager::SegmentManager;
@@ -21,15 +20,11 @@ struct SearchGraphNeighbor {
     physical_id: EntityId,
 }
 
-/// Only ranked candidates own these credits. Eviction drops their strings and
-/// refunds the slot; candidate count never follows incident degree.
 struct SearchGraphCandidate<'a> {
     neighbor: SearchGraphNeighbor,
     _memory: GraphMemory<'a>,
 }
 
-/// Policy evaluation happens outside storage locks. Keep the exact authorized
-/// payload while any selected parallel edge needs it; eviction releases it.
 struct SearchGraphCandidateNode<'a> {
     entity: UnifiedEntity,
     edges: usize,
@@ -59,8 +54,6 @@ impl<'a> SearchGraphSelection<'a> {
         if self.candidates.len() < self.slots {
             return Ok(());
         }
-        // Hash-table capacity can outlive individual payloads. Retain backing
-        // credits until both containers drop, including one replacement slot.
         self._slots_memory
             .entry::<((String, u64, EntityId), SearchGraphCandidate<'_>)>(40)?;
         self._slots_memory
@@ -166,13 +159,9 @@ impl<'a> SearchGraphSelection<'a> {
             if !hydrated.contains_key(logical) {
                 memory.entry::<(String, Option<UnifiedEntity>)>(logical.len())?;
                 let entity = if let Some(node) = nodes.remove(logical) {
-                    // The payload moves without a clone. Keep its existing
-                    // credits for the query instead of charging it twice.
                     node._memory.retain_for_query();
                     Some(node.entity)
                 } else {
-                    // Unrestricted destinations stay lazy: an early, large
-                    // payload that loses the ranking is never cloned.
                     graph
                         .entity(&neighbor.collection, neighbor.physical_id, memory)?
                         .filter(|entity| {
@@ -185,8 +174,6 @@ impl<'a> SearchGraphSelection<'a> {
                         })
                 };
                 if entity.is_none() {
-                    // A policy/catalog change or an unframed low-level mutation
-                    // invalidated selection. Never report a truncated success.
                     return Err(RedDBError::InvalidOperation(
                         "graph candidate changed during context expansion; retry the query".into(),
                     ));
@@ -200,7 +187,6 @@ impl<'a> SearchGraphSelection<'a> {
     }
 }
 
-/// Query-local caches contain only probed identities and reached adjacency.
 struct SearchGraphRead<'a> {
     runtime: &'a RedDBRuntime,
     store: &'a UnifiedStore,
@@ -213,7 +199,6 @@ struct SearchGraphRead<'a> {
 
 const EDGE_BATCH: usize = 256;
 
-/// Edges by node: `(node, edge, collection)`, sorted, both ends of each edge.
 #[derive(Default)]
 struct GraphEdgeList(Vec<(EntityId, (EntityId, usize))>);
 
@@ -227,7 +212,6 @@ impl GraphEdgeList {
     ) -> RedDBResult<()> {
         if self.0.len() == self.0.capacity() {
             let extra = self.0.capacity().max(256);
-            // The old buffer lives until its rows are copied to the new one.
             memory.admit(
                 extra.saturating_mul(2 * std::mem::size_of_val(&(node, (edge, collection)))),
             )?;
@@ -237,8 +221,6 @@ impl GraphEdgeList {
         Ok(())
     }
 
-    /// Replace stored endpoints by the nodes they mean now, without edges to
-    /// nodes that are gone.
     fn resolve_nodes(
         &mut self,
         mut resolve: impl FnMut(EntityId) -> RedDBResult<Option<EntityId>>,
@@ -270,7 +252,6 @@ impl GraphEdgeList {
         failure.map_or(Ok(()), Err)
     }
 
-    /// Edges at `node` in physical-ID, then collection order.
     fn of(&self, node: EntityId) -> impl Iterator<Item = (EntityId, usize)> + '_ {
         let start = self.0.partition_point(|(other, _)| *other < node);
         self.0[start..]
@@ -285,7 +266,6 @@ impl SearchGraphRead<'_> {
         super::impl_core::entity_visible_with_context(Some(&self.snapshot), entity)
     }
 
-    /// The visible row `id`, from memory or disk.
     fn entity(
         &self,
         collection: &str,
@@ -300,7 +280,6 @@ impl SearchGraphRead<'_> {
         let Some(manager) = self.store.get_collection(collection) else {
             return Ok(None);
         };
-        // A hidden version in memory replaces the one on disk.
         if !manager.has_backing() || manager.get_with(id, |_| ()).is_some() {
             return Ok(None);
         }
@@ -313,8 +292,6 @@ impl SearchGraphRead<'_> {
         Ok(entity)
     }
 
-    /// Whether any collection has rows on disk, where the in-memory graph
-    /// indexes do not reach.
     fn has_rows_on_disk(&self) -> RedDBResult<bool> {
         for collection in &self.collections {
             let rows = self
@@ -330,8 +307,6 @@ impl SearchGraphRead<'_> {
         Ok(false)
     }
 
-    /// Read every visible graph row in scope, from disk and memory. Nodes and
-    /// endpoints go to the caches of this query, which are complete afterwards.
     fn read_all_edges(&mut self, memory: &mut GraphMemory<'_>) -> RedDBResult<GraphEdgeList> {
         self.nodes.clear();
         self.endpoints.clear();
@@ -350,12 +325,10 @@ impl SearchGraphRead<'_> {
                 if !manager.has_backing() {
                     continue;
                 }
-                // A checkpoint moved rows to disk during the scan. Read again.
                 edges.0.truncate(start);
             }
             let cursor = {
                 let _publication = self.store.vault_publication_lock.lock();
-                // Hidden versions still translate old physical node IDs.
                 manager.try_paged_physical_cursor()?
             };
             for record in cursor.into_iter().flatten() {
@@ -371,7 +344,6 @@ impl SearchGraphRead<'_> {
             }
         }
         for (alias, logical) in aliases {
-            // A visible node with this ID wins over a retained old version.
             if !self.nodes.contains_key(&alias) && self.nodes.contains_key(&logical) {
                 memory.entry::<(String, Option<EntityId>)>(20)?;
                 self.endpoints
@@ -407,7 +379,6 @@ impl SearchGraphRead<'_> {
         if let Some(cause) = failure {
             return Err(cause);
         }
-        // A scan stopped by the budget must not look like a complete one.
         function_budget::charge(0)
     }
 
@@ -520,8 +491,6 @@ impl SearchGraphRead<'_> {
             if self.node(id, memory)?.is_some() {
                 resolved = Some(id);
             } else {
-                // Retained physical aliases reveal identity only. A visible
-                // logical version must still exist in the requested scope.
                 let mut logical = None;
                 for collection in &self.collections {
                     function_budget::charge(1)?;
@@ -547,7 +516,6 @@ impl SearchGraphRead<'_> {
         Ok(resolved)
     }
 
-    /// `all_edges` replaces the in-memory indexes once any row is on disk.
     fn neighbors<'a>(
         &mut self,
         current: &str,
@@ -595,7 +563,6 @@ impl SearchGraphRead<'_> {
                 if !self.has_rows_on_disk()? {
                     break selection.finish(self, hydrated, memory, policies)?;
                 }
-                // A checkpoint may have moved rows out of the indexes meanwhile.
                 *all_edges = Some(self.read_all_edges(memory)?);
             };
             memory.entry::<(String, Vec<SearchGraphNeighbor>)>(current.len())?;
@@ -665,8 +632,6 @@ impl SearchGraphRead<'_> {
             let Some(entity) = self.entity(collection, *id, &mut scratch)? else {
                 continue;
             };
-            // An invisible copy cannot hide a visible copy in a later
-            // collection. A visible but RLS-denied copy still wins precedence.
             *last_seen = Some(*id);
             if !self
                 .runtime
@@ -729,8 +694,6 @@ impl RedDBRuntime {
         policies: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     ) -> RedDBResult<usize> {
         let view = self.read_view()?;
-        // Retain these credits through result assembly in the caller. Input
-        // payloads are owned by the preceding search stages, not cloned here.
         let graph_count = scored
             .values()
             .filter(|(entity, _, _, collection)| {
@@ -756,7 +719,6 @@ impl RedDBRuntime {
         if seeds.is_empty() {
             return Ok(0);
         }
-        // Strongest source wins; stable identity resolves ties independently of hash order.
         seeds.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let store = self.db().store();
         let collections: Vec<_> = store
@@ -777,8 +739,6 @@ impl RedDBRuntime {
         let mut hydrated: HashMap<String, Option<UnifiedEntity>> = HashMap::new();
         let mut all_edges = None;
         let mut expanded = 0;
-        // Map logical identity to the existing result slot without changing the
-        // physical entity envelope used by the other context-search stages.
         memory.admit(
             scored
                 .values()
@@ -823,7 +783,6 @@ impl RedDBRuntime {
                     memory.entry::<String>(neighbor.len())?;
                     visited.insert(neighbor.clone());
                     memory.entry::<(String, usize)>(neighbor.len())?;
-                    // A direct match still acts as a bridge to deeper neighbors.
                     queue.push_back((neighbor.clone(), depth + 1));
                     let score = source_score * 0.7f32.powi((depth + 1) as i32);
                     if score < min_score {
@@ -1096,7 +1055,6 @@ mod tests {
         for mode in ["hidden", "denied", "visible"] {
             let (runtime, _) = memory_fixture(0, 0, false);
             let store = runtime.db().store();
-            // Deleted by a transaction that has ended.
             let deleted = runtime.snapshot_manager().begin();
             runtime.snapshot_manager().commit(deleted);
             for collection in ["earlier_edges", "later_edges", "nodes"] {
@@ -1159,9 +1117,7 @@ mod tests {
                     "CREATE POLICY edges ON EDGES OF earlier_edges USING (false)",
                     "ALTER TABLE earlier_edges ENABLE ROW LEVEL SECURITY",
                 ] {
-                    runtime
-                        .execute_query(query)
-                        .expect("deny first visible copy");
+                    runtime.exec(query);
                 }
             }
             let mut memory = GraphMemory::new(&runtime);
@@ -1501,7 +1457,7 @@ mod tests {
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
             ] {
-                runtime.execute_query(query).expect("policy");
+                runtime.exec(query);
             }
                 if sealed {
                     store
@@ -1601,9 +1557,7 @@ mod tests {
             "CREATE POLICY nodes ON NODES OF links USING (false)",
             "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
         ] {
-            runtime
-                .execute_query(query)
-                .expect("concurrent policy change");
+            runtime.exec(query);
         }
         let error = selection
             .finish(&graph, &mut hydrated, &mut memory, &mut policies)
@@ -1634,9 +1588,6 @@ mod tests {
                     );
                 }
             }
-            // Physical order differs from lexical logical order. The denied
-            // endpoint sorts first, then the self-loop, two parallel edges,
-            // and node 2 (which sorts after node 11).
             for (index, (from, to)) in [
                 (100, 2),
                 (100, 11),
@@ -1667,7 +1618,7 @@ mod tests {
                 "CREATE POLICY edges ON EDGES OF links USING (true)",
                 "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
             ] {
-                runtime.execute_query(query).expect("policy");
+                runtime.exec(query);
             }
             if sealed {
                 store
@@ -1884,18 +1835,15 @@ mod tests {
         let (runtime, _) = memory_fixture(128, 0, false);
         let request = SearchContextInput {
             query: "seed".into(),
-            field: None,
-            vector: None,
             collections: Some(vec!["links".into()]),
             limit: Some(2),
             graph_depth: Some(1),
             graph_max_edges: Some(1),
-            max_cross_refs: None,
             follow_cross_refs: Some(false),
             expand_graph: Some(true),
             global_scan: Some(true),
             reindex: Some(false),
-            min_score: None,
+            ..Default::default()
         };
         runtime.refresh_memory_accounting();
         let headroom =
@@ -2140,8 +2088,6 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Lets a test change storage right before a node's edges are read from
-    /// memory.
     pub(super) fn run_before_index_read() {
         if let Some(action) = BEFORE_INDEX_READ.take() {
             action();
@@ -2160,9 +2106,7 @@ mod tests {
     }
 
     fn execute(runtime: &RedDBRuntime, query: &str) {
-        runtime
-            .execute_query(query)
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        runtime.exec(query);
     }
 
     fn insert_nodes(runtime: &RedDBRuntime, collection: &str, labels: &[&str]) {
@@ -2193,7 +2137,6 @@ mod tests {
         }
     }
 
-    /// Labels of the nodes that a search for `seed` reached over edges.
     fn reached(
         runtime: &RedDBRuntime,
         collections: Option<&[&str]>,
@@ -2203,18 +2146,16 @@ mod tests {
         let result = runtime
             .search_context(SearchContextInput {
                 query: "seed".into(),
-                field: None,
-                vector: None,
                 collections: collections.map(names),
                 graph_depth: Some(3),
                 graph_max_edges: Some(max_edges),
-                max_cross_refs: None,
                 follow_cross_refs: Some(false),
                 expand_graph: Some(true),
                 global_scan: Some(true),
                 reindex: Some(false),
                 limit: Some(25),
                 min_score: Some(0.0),
+                ..Default::default()
             })
             .expect("context search");
         let (reached, direct): (Vec<_>, Vec<_>) = result
@@ -2237,7 +2178,6 @@ mod tests {
         labels
     }
 
-    /// As `reached`, from a seed that the caller already found.
     fn expanded(runtime: &RedDBRuntime, max_edges: usize) -> Vec<String> {
         let seed = crate::runtime::graph_dsl::resolve_graph_node_properties(runtime, "seed")
             .expect("seed");
@@ -2272,11 +2212,9 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// `seed -> near -> far` on disk, then `far -> fresh` in memory.
     fn paged_fixture(path: &std::path::Path, memory_collection: &str) -> RedDBRuntime {
         let runtime = open_paged(path);
         execute(&runtime, "CREATE GRAPH disk");
-        // The text index finds the seed after its row moved to disk.
         let store = runtime.db().store();
         store.context_index().set_collection_enabled("disk", true);
         insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
@@ -2317,7 +2255,6 @@ mod tests {
         let others: Vec<&str> = others.iter().map(String::as_str).collect();
         insert_nodes(&runtime, "disk", &["seed"]);
         insert_nodes(&runtime, "disk", &others);
-        // Parallel edges, a loop, incoming edges, and more than one batch.
         let mut edges = vec![("seed", "n7"), ("seed", "n7"), ("seed", "seed")];
         edges.extend(others[..200].iter().map(|other| ("seed", *other)));
         edges.extend(others[200..].iter().map(|other| (*other, "seed")));
@@ -2375,7 +2312,6 @@ mod tests {
         assert!(expanded(&runtime, 20).is_empty(), "deleted");
     }
 
-    /// Runs the cleanup of the background over every collection, twice.
     fn remove_old_versions(runtime: &RedDBRuntime) {
         let collections = runtime.db().store().list_collections().len();
         for _ in 0..4 * collections {
@@ -2387,7 +2323,6 @@ mod tests {
     fn the_cleanup_keeps_the_node_versions_that_edges_name() {
         let directory = tempfile::tempdir().expect("temporary database");
         let mut runtime = open_paged(&directory.path().join("graph.rdb"));
-        // The test runs the cleanup itself.
         runtime.stop_background_tasks_for_test();
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near"]);
@@ -2439,7 +2374,6 @@ mod tests {
         assert_eq!(expanded(&runtime, 20), ["near"]);
     }
 
-    /// The rows stay in the graph. No read and no label may lead to them.
     #[test]
     fn what_a_transaction_deleted_or_undid_in_a_graph_is_never_seen() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -2457,8 +2391,7 @@ mod tests {
         execute(&runtime, &edge("cut", "again"));
         let shown = |runtime: &RedDBRuntime, sql: &str, column: &str| -> Vec<String> {
             runtime
-                .execute_query(sql)
-                .unwrap_or_else(|error| panic!("{sql}: {error}"))
+                .exec(sql)
                 .result
                 .records
                 .iter()
@@ -2517,7 +2450,6 @@ mod tests {
         let ended = ["gone", "undone", "cut", "open"];
         check_hidden(&runtime, &ended, "after the transactions");
         check_hidden(&runtime, &["again"], "after the transactions");
-        // The label is free again, and leads to the new node only.
         insert_nodes(&runtime, "g", &["again"]);
         execute(&runtime, &edge("step", "again"));
 
@@ -2530,7 +2462,6 @@ mod tests {
             let count = shown(runtime, "SELECT COUNT(*) AS n FROM g", "n");
             assert_eq!(count, [rows.to_string()], "{when}");
             let found = {
-                // A search always reads under a snapshot, see `search_context`.
                 let _view = StatementExecutionFrame::build(
                     runtime,
                     StatementIdentity::UncachedText("SEARCH CONTEXT"),
@@ -2561,8 +2492,6 @@ mod tests {
         execute(&runtime, "CREATE GRAPH disk");
         insert_nodes(&runtime, "disk", &["seed", "near", "far"]);
         insert_edges(&runtime, "disk", &[("seed", "near"), ("near", "far")]);
-        // A new database already has a system row on disk. Only the graph is
-        // in scope, so the search starts in memory.
         assert!(!is_on_disk(&runtime, "disk"));
         let checkpointing = runtime.clone();
         BEFORE_INDEX_READ.set(Some(Box::new(move || {
@@ -2618,12 +2547,9 @@ mod tests {
         runtime.set_auth_store(auth);
         let as_user = |user: &str| {
             let bundle = SnapshotBundle {
-                anonymous: false,
-                snapshot: None,
                 auth: Some((user.to_string(), Role::Write)),
                 auth_principal: Some(UserId::from_parts(None, user)),
-                tenant: None,
-                peer: Default::default(),
+                ..Default::default()
             };
             with_snapshot_bundle(&bundle, || reached(&runtime, None, 20))
         };

@@ -1,50 +1,27 @@
-//! Index statistics and kind enumeration surfaced by [`super::IndexBase`].
-//!
-//! Separated from the traits so the planner and diagnostics layers can depend
-//! on the types without pulling in the generic trait definitions.
-
-/// Enumeration of all index families RedDB understands. New structures add a
-/// variant here so the planner can match on them and pick cost models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IndexKind {
-    /// Placeholder used by `IndexStats::default()`.
     #[default]
     Unknown,
-    /// Ordered B-tree / B+ tree (range + point).
     BTree,
-    /// Hash index (point-only, O(1)).
     Hash,
-    /// Bitmap index (low-cardinality, set operations).
     Bitmap,
-    /// Roaring bitmap compressed variant.
     RoaringBitmap,
-    /// Inverted index for full-text / tokenised lookups.
     Inverted,
-    /// HNSW approximate nearest-neighbour.
     Hnsw,
-    /// IVF-Flat vector index.
     IvfFlat,
-    /// Product-quantised vector index.
     ProductQuantization,
-    /// Adjacency index for graph edges.
     GraphAdjacency,
-    /// Cuckoo filter.
     Cuckoo,
-    /// Zone map / min-max summary.
     ZoneMap,
-    /// Cross-structure unified reference index.
     UnifiedRef,
-    /// Count-min sketch heavy-hitters (top-k frequency estimate).
     HeavyHitters,
 }
 
 impl IndexKind {
-    /// Does this kind support range queries out of the box?
     pub fn supports_range(self) -> bool {
         matches!(self, IndexKind::BTree | IndexKind::ZoneMap)
     }
 
-    /// Does this kind support approximate / similarity queries?
     pub fn supports_ann(self) -> bool {
         matches!(
             self,
@@ -53,32 +30,17 @@ impl IndexKind {
     }
 }
 
-/// Per-index statistics used by the cost-based planner and diagnostics.
-/// All fields are best-effort; zero means "unknown".
 #[derive(Debug, Clone, Default)]
 pub struct IndexStats {
-    /// Total number of `(key, value)` pairs stored.
     pub entries: usize,
-    /// Number of distinct keys. For hash/btree this equals the key set size.
     pub distinct_keys: usize,
-    /// Approximate memory footprint in bytes (0 if not tracked).
     pub approx_bytes: usize,
-    /// Family of index this originates from.
     pub kind: IndexKind,
-    /// Whether a bloom filter is attached (enables fast negative lookups).
     pub has_bloom: bool,
-    /// Physical correlation between index key order and heap row order.
-    /// 1.0 = perfectly correlated (monotonic insert, timeseries) → sequential I/O.
-    /// 0.0 = completely random → worst-case random I/O per row.
-    /// Default 0.0 (conservative). Used by Mackert-Lohman I/O cost formula.
     pub index_correlation: f64,
 }
 
 impl IndexStats {
-    /// Rough selectivity estimate for an equality predicate. Returns the
-    /// expected fraction of rows matching a random key, clamped to `[0, 1]`.
-    ///
-    /// Used by the planner to pick between index probes and full scans.
     pub fn point_selectivity(&self) -> f64 {
         if self.distinct_keys == 0 {
             return 1.0;
@@ -86,7 +48,6 @@ impl IndexStats {
         (1.0 / self.distinct_keys as f64).clamp(0.0, 1.0)
     }
 
-    /// Average number of values per distinct key.
     pub fn avg_values_per_key(&self) -> f64 {
         if self.distinct_keys == 0 {
             return 0.0;
@@ -94,20 +55,6 @@ impl IndexStats {
         self.entries as f64 / self.distinct_keys as f64
     }
 
-    /// Estimate the I/O cost (in arbitrary page-cost units) of fetching
-    /// `result_rows` rows via this index from a `heap_pages`-page table.
-    ///
-    /// Uses the Mackert-Lohman (1986) formula — the same model PostgreSQL
-    /// uses in `cost_index` (`optimizer/path/costsize.c:545-700`):
-    ///
-    /// ```text
-    /// pages_fetched = ML(selectivity, heap_pages)
-    /// io_cost = lerp(random_io, seq_io, correlation²)
-    /// ```
-    ///
-    /// Constants match PG GUC defaults:
-    /// - `random_page_cost = 4.0`
-    /// - `seq_page_cost    = 1.0`
     pub fn correlated_io_cost(&self, result_rows: f64, heap_pages: f64) -> f64 {
         const SEQ_PAGE_COST: f64 = 1.0;
         const RANDOM_PAGE_COST: f64 = 4.0;
@@ -115,22 +62,11 @@ impl IndexStats {
         if heap_pages <= 0.0 || result_rows <= 0.0 {
             return 0.0;
         }
-
-        // Mackert-Lohman: expected distinct pages fetched when picking
-        // `result_rows` rows at random from a `heap_pages`-page file.
-        // Approximation: min(result_rows, heap_pages) * (1 - e^(-result_rows/heap_pages))
-        // This is the standard finite-population coupon-collector formula.
         let frac = result_rows / heap_pages;
         let pages_fetched = heap_pages * (1.0 - (-frac).exp());
         let pages_fetched = pages_fetched.min(heap_pages);
-
-        // Random I/O: every page fetch is a seek
         let random_cost = RANDOM_PAGE_COST * pages_fetched;
-
-        // Sequential I/O: rows arrive in heap order (correlation ≈ 1)
         let seq_cost = SEQ_PAGE_COST * pages_fetched;
-
-        // Blend: correlation² weights sequential vs random
         let corr2 = self.index_correlation.powi(2).clamp(0.0, 1.0);
         seq_cost * corr2 + random_cost * (1.0 - corr2)
     }

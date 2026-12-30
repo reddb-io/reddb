@@ -1,34 +1,4 @@
-//! Issue #813 — slice of PRD #811 (replication convergence).
-//!
-//! A replica that lost its persisted cursor (crash, wiped config) and
-//! re-pulls a WAL prefix it already applied must converge to the same
-//! entity set — never accumulate duplicates. The stateful LSN machine
-//! in `LogicalChangeApplier` does NOT protect this case: a wiped cursor
-//! means a fresh applier anchored at LSN 0, so every record re-runs
-//! through `apply_record`. The only thing standing between a re-pull and
-//! a duplicated entity set is `apply_record`'s upsert logic.
-//!
-//! ## The 22×-inflation mechanism (pinned by
-//! `repull_with_updates_converges_to_primary_live_set`)
-//!
-//! Table rows are MVCC-versioned: an `UPDATE` does not mutate the row in
-//! place — it installs a NEW physical version (a fresh `EntityId`) that
-//! shares the row's stable `logical_id`, and marks the prior version
-//! superseded (`xmax != 0`) so snapshot reads skip it. The primary emits
-//! a single `Update` logical-WAL record carrying only the new version;
-//! the old version's supersession (`xmax`) is implicit and never sent on
-//! the wire. The replica therefore inserted the new version while
-//! leaving every prior version LIVE — so each update to a row left a
-//! stale live duplicate behind, and a full re-pull replayed them all.
-//! A row updated N times became N live rows on the replica: the observed
-//! 22× divergence.
-//!
-//! These tests harvest the exact logical-WAL records the primary spools
-//! for real SQL writes, then replay that prefix against a replica
-//! through fresh appliers anchored at 0 (the way a cursor-wiped replica
-//! reconnects) and assert the replica's live row set matches the
-//! primary's and stays flat across repeated re-pulls.
-
+use crate::runtime_ext::RuntimeTestExt;
 #[allow(dead_code)]
 #[path = "../../support/mod.rs"]
 mod support;
@@ -36,7 +6,6 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use reddb::application::ExecuteQueryInput;
 use reddb::replication::cdc::ChangeRecord;
 use reddb::replication::logical::{ApplyMode, LogicalChangeApplier};
 use reddb::replication::primary::LogicalWalSpool;
@@ -49,14 +18,9 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
 }
 
 fn exec(query: &RedDBRuntime, sql: &str) {
-    query
-        .execute(ExecuteQueryInput {
-            query: sql.to_string(),
-        })
-        .unwrap_or_else(|err| panic!("query should succeed: {sql}\nerror: {err:?}"));
+    query.exec(sql);
 }
 
-/// Count live entities in a collection on a replica store.
 fn entity_count(replica: &RedDB, collection: &str) -> usize {
     replica
         .store()
@@ -65,11 +29,6 @@ fn entity_count(replica: &RedDB, collection: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Snapshot the LIVE (xmax == 0) table rows of a collection keyed by
-/// stable logical id, each carrying its named-field projection. This is
-/// the user-visible row set — the contract a replica must converge to.
-/// Panics if two live versions share a logical id (a duplicate live
-/// row, the exact corruption this issue is about).
 fn live_rows(store: &Arc<UnifiedStore>, collection: &str) -> BTreeMap<u64, Vec<(String, String)>> {
     let Some(manager) = store.get_collection(collection) else {
         return BTreeMap::new();
@@ -77,7 +36,7 @@ fn live_rows(store: &Arc<UnifiedStore>, collection: &str) -> BTreeMap<u64, Vec<(
     let mut rows: BTreeMap<u64, Vec<(String, String)>> = BTreeMap::new();
     for entity in manager.query_all(|e| matches!(e.kind, EntityKind::TableRow { .. })) {
         if entity.xmax != 0 {
-            continue; // superseded version — not part of the live set
+            continue;
         }
         let Some(row) = entity.data.as_row() else {
             continue;
@@ -104,11 +63,6 @@ fn live_rows(store: &Arc<UnifiedStore>, collection: &str) -> BTreeMap<u64, Vec<(
     rows
 }
 
-/// Drive a primary through real SQL writes. Returns the logical-WAL
-/// records it spooled (in LSN order — the exact bytes a wire replica
-/// pulls) together with the primary's live-row snapshot, so tests can
-/// assert the replica converges to the *primary's* state rather than a
-/// hand-computed count.
 fn drive_primary(
     primary_path: &std::path::Path,
     collection: &str,
@@ -128,8 +82,6 @@ fn drive_primary(
     primary_rt.db().flush().expect("flush primary");
 
     let primary_live = live_rows(&primary_rt.db().store(), collection);
-
-    // A worker writes the spool a moment after each statement has answered.
     primary_rt
         .primary_replication()
         .expect("primary")
@@ -149,9 +101,6 @@ fn drive_primary(
     (records, primary_live)
 }
 
-/// Apply a full record prefix against a replica through a FRESH applier
-/// anchored at LSN 0 — exactly what a cursor-wiped replica does when it
-/// reconnects and re-pulls from the start.
 fn replay_from_zero(replica: &RedDB, records: &[ChangeRecord]) {
     let applier = LogicalChangeApplier::new(0);
     for record in records {
@@ -161,8 +110,6 @@ fn replay_from_zero(replica: &RedDB, records: &[ChangeRecord]) {
     }
 }
 
-/// Pure inserts: a 5-row table replayed from LSN 0, then re-pulled from
-/// LSN 0 (cursor wiped), must not inflate the replica's entity count.
 #[test]
 fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     let primary_path = temp_path("primary-rows");
@@ -183,7 +130,6 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     assert!(!records.is_empty(), "primary must spool the inserts");
 
     let replica = RedDB::open(&replica_path).expect("open replica");
-
     replay_from_zero(&replica, &records);
     let after_first = entity_count(&replica, "accounts");
     assert_eq!(after_first, 5, "first replay must land exactly 5 rows");
@@ -198,8 +144,6 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     drop(replica);
 }
 
-/// Reconnect storm: re-pulling from 0 repeatedly must keep the live row
-/// set flat, not multiply it.
 #[test]
 fn repeated_repull_from_zero_stays_flat() {
     let primary_path = temp_path("primary-flap");
@@ -230,13 +174,6 @@ fn repeated_repull_from_zero_stays_flat() {
     drop(replica);
 }
 
-/// THE 22×-inflation regression. A table row that is UPDATEd installs a
-/// new MVCC version (fresh `EntityId`, same `logical_id`) on the primary
-/// and supersedes the prior version. The replica receives only the new
-/// version, so before the fix it left the prior version live — every
-/// re-pull replaying the insert+update prefix grew the live set. After
-/// the fix the replica marks superseded versions on apply, so its live
-/// row set equals the primary's and stays flat across re-pulls.
 #[test]
 fn repull_with_updates_converges_to_primary_live_set() {
     let primary_path = temp_path("primary-upd");
@@ -254,14 +191,9 @@ fn repull_with_updates_converges_to_primary_live_set() {
             "UPDATE inventory SET qty = 555 WHERE id = 2",
         ],
     );
-
-    // Primary's live set is the ground truth: two rows, latest values.
     assert_eq!(primary_live.len(), 2, "primary must show two live rows");
 
     let replica = RedDB::open(&replica_path).expect("open replica");
-
-    // First replay: replica must match the primary's live row set
-    // exactly — no stale pre-update versions left live.
     replay_from_zero(&replica, &records);
     assert_eq!(
         live_rows(&replica.store(), "inventory"),
@@ -269,9 +201,6 @@ fn repull_with_updates_converges_to_primary_live_set() {
         "after first replay the replica's live rows must equal the primary's \
          (a stale live version would mean the pre-update row was never superseded)"
     );
-
-    // Cursor wiped → re-pull the same prefix from LSN 0 with a brand-new
-    // applier. Must still converge, not double the live set.
     replay_from_zero(&replica, &records);
     assert_eq!(
         live_rows(&replica.store(), "inventory"),
@@ -292,7 +221,6 @@ fn claim_update_replay_applies_primary_winner_not_replica_candidate() {
         "claim_jobs",
         &[
             "CREATE TABLE claim_jobs (id INTEGER, rank INTEGER, status TEXT)",
-            // ADR 0063: index-backed claim ordering on `rank`.
             "CREATE INDEX idx_claim_jobs_rank ON claim_jobs (rank)",
             "INSERT INTO claim_jobs (id, rank, status) VALUES (1, 10, 'ready')",
             "INSERT INTO claim_jobs (id, rank, status) VALUES (2, 20, 'ready')",

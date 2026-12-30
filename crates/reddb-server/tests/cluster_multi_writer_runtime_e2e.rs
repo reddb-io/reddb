@@ -1,11 +1,3 @@
-//! Cluster multi-writer runtime composition drill.
-//!
-//! The sharded cluster runtime is not yet transport-wired end to end. This test
-//! exercises the current integration boundary without pretending otherwise:
-//! the real ownership catalog admits concurrent writers for disjoint ranges,
-//! fences a stale owner after transfer, and the admitted writes cross the real
-//! persistent runtime/checkpoint/reopen path on the owning data members.
-
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 

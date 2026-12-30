@@ -18,10 +18,8 @@ PYTHON = "python:3.12-slim-trixie"
 WORKERS = ["mirror-1", "mirror-2", "mirror-3"]
 NAMESPACE = "reddb-chaos"
 
-
 def docker(*args, data=None, timeout=150):
     return subprocess.check_output(["docker", *args], input=data, timeout=timeout).decode().strip()
-
 
 def pod(name):
     member = name in WORKERS
@@ -53,9 +51,7 @@ def pod(name):
         ),
     )
 
-
 def provision(cluster, binary, digest, affinity):
-    # All kubectl calls use the disposable server's built-in client.
     k = ["exec", "-i", cluster, "kubectl"]
     for _ in range(90):
         if subprocess.run(["docker", *k, "get", "node", "chaos"], stdout=subprocess.DEVNULL,
@@ -123,8 +119,6 @@ with open('node.log', 'ab') as log:
 
         with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
             list(pool.map(deploy, names))
-    # Pod readiness precedes the controller process. Probe from the actual
-    # client before any case starts, without repeating a control or SQL call.
     docker(*k, "exec", "client", "--", "python", "-c", """
 import json, socket, time
 from pathlib import Path
@@ -141,7 +135,6 @@ for node in json.loads(Path("config").read_bytes())["nodes"]:
 """)
     return k
 
-
 def exercise(k, output, name, gap):
     trace = output / (name + ".jsonl")
     with trace.open("xb") as log:
@@ -149,7 +142,6 @@ def exercise(k, output, name, gap):
             ["docker", *k, "exec", "client", "--", "python", "-u", "client.py", name, str(gap)],
             stdout=log, timeout=480,
         )
-    # Keep bounded diagnostics even if the client exits before reporting a result.
     for worker in WORKERS:
         logs = docker(*k, "exec", worker, "--", "python", "-c", """
 from pathlib import Path
@@ -165,7 +157,6 @@ for path in sorted(Path(sys.argv[1]).glob('*.log')):
     if process.returncode or not events or events[-1]["stage"] != "done":
         return dict(name=name, issues=["client exited before completion"], errors=1, cycles=[])
     return events[-1]["result"]
-
 
 def run(args):
     affinity = {}
@@ -220,7 +211,6 @@ def run(args):
         )
         return 0 if summary["passed"] else 1
     finally:
-        # IDs originate exclusively from this invocation's successful create calls.
         if cluster:
             docker("rm", "-f", "-v", cluster)
         if network:
@@ -230,7 +220,6 @@ def run(args):
         save()
         if not summary["cleaned"]:
             raise RuntimeError(f"cleanup failed for {name}")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

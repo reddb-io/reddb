@@ -1,4 +1,3 @@
-// Test-only worker; the production SDK does not expose raw B-tree operations.
 import init, { runBtreeFixture } from './wasm/pager.js'
 
 self.onmessage = async ({ data: { phase, fixture } }) => {
@@ -25,8 +24,6 @@ self.onmessage = async ({ data: { phase, fixture } }) => {
       truncate: (size) => access.truncate(size),
       flush: () => access.flush(),
     }
-    // Phase 0 imports the native file; phase 1 mutates it; phase 2 verifies
-    // those changes through a new browser/worker and exports the same file.
     runBtreeFixture(handle, phase === 0 ? 3 : phase)
     let bytes
     if (phase === 2) {

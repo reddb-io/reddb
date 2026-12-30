@@ -1,14 +1,3 @@
-//! Direct primary-B-tree point lookup for `WHERE rid IN (...)` and
-//! `WHERE rid IN (...) AND <residual>` queries.
-//!
-//! Back-of-the-envelope data-plane sketch:
-//! 300 sorted rids × ~5–10 µs leaf-sharing primary-B-tree probe ≈ 1.5–3 ms
-//! (vs 52,615-row full collection scan ≈ 1,158 ms — ~400× faster).
-//!
-//! Unlike secondary-index candidate scans (`indexed_table_records_from_rows`),
-//! a missing `rid` in a user-supplied `IN (...)` list is NOT a dangling index
-//! posting and must never trigger a full-table fallback scan.
-
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -43,9 +32,6 @@ use crate::storage::query::unified::{
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, UnifiedEntity};
 use crate::RedDB;
 
-/// Maximum deduplicated `EntityId`s handled by the direct `rid IN (...)` path.
-/// Larger `IN` lists fall back to the canonical executor to bound point-lookup
-/// work and scratch memory.
 const RID_IN_LOOKUP_IDS_MAX: usize = 10_000;
 
 #[cfg(test)]
@@ -68,23 +54,12 @@ pub(crate) fn rid_in_lookup_counters() -> (u64, u64) {
     )
 }
 
-/// Extracted `rid IN (...)` lookup plan plus any residual predicate from `AND`.
 #[derive(Debug, Clone)]
 pub(super) struct RidInPlan {
-    /// Sorted, deduplicated candidate logical `EntityId`s (`len <= RID_IN_LOOKUP_IDS_MAX`).
     pub(super) candidate_ids: Vec<EntityId>,
-    /// Remaining conjuncts that still must be evaluated on each fetched row.
     pub(super) residual_filter: Option<Filter>,
 }
 
-/// Execute `WHERE rid IN (...)` (or `WHERE rid IN (...) AND <residual>`) via
-/// direct leaf-sharing primary-B-tree point lookups instead of scanning the
-/// whole collection.
-///
-/// Returns `Ok(None)` whenever the query shape is ineligible (not a single
-/// named collection, contains grouping/HAVING/AS OF/EXPAND/VCS branch, exceeds
-/// [`RID_IN_LOOKUP_IDS_MAX`], or cannot reserve scratch memory), so the caller
-/// transparently falls through to the regular execution path.
 pub(super) fn try_execute_rid_in_lookup(
     db: &RedDB,
     query: &TableQuery,
@@ -127,8 +102,6 @@ pub(super) fn try_execute_rid_in_lookup(
     let Some(manager) = store.get_collection(table_name) else {
         return Ok(None);
     };
-
-    // Admit scratch memory for the candidate/tracking arrays before probing.
     let scratch_bytes = plan
         .candidate_ids
         .len()
@@ -275,29 +248,21 @@ fn query_eligible_for_rid_lookup(
     {
         return false;
     }
-    // Vector metadata filters need the canonical path to hydrate metadata fields.
     if super::super::helpers::filters_metadata(filter, &query.table) {
         return false;
     }
-    // Branch-scoped VCS reads may hold multiple live physical versions per
-    // logical row across branch epochs; delegate those to the canonical scan.
     if crate::runtime::impl_core::capture_current_snapshot()
         .as_ref()
         .is_some_and(|ctx| ctx.branch.is_some())
     {
         return false;
     }
-    // Document-path predicates inside document collections rely on the
-    // canonical document-capability gate when projecting nested fields.
     if uses_document_projection && super::runtime_filter_uses_document_path(filter, query) {
         return false;
     }
     true
 }
 
-/// Extract sorted deduplicated `EntityId` candidates from `rid IN (...)`
-/// (or `entity_id IN (...)` / `rid = N` inside `AND`), together with any
-/// residual `AND` conjuncts.
 pub(super) fn extract_rid_in_plan(
     filter: &Filter,
     table_name: &str,
@@ -422,9 +387,7 @@ fn value_to_entity_id(value: &Value) -> Result<Option<EntityId>, ()> {
             Ok(Some(EntityId::new(*f as u64)))
         }
         Value::Text(text) => Ok(text.parse::<u64>().ok().map(EntityId::new)),
-        // Secret operands require the full secret-aware evaluator.
         Value::Secret(_) => Err(()),
-        // NULL or non-numeric literals can never match a u64 entity_id.
         _ => Ok(None),
     }
 }
@@ -461,11 +424,7 @@ fn expr_list_to_sorted_entity_ids(exprs: &[Expr]) -> Option<Vec<EntityId>> {
                     value: Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_),
                     ..
                 }
-            ) =>
-            {
-                // Negative integer literal cannot match a positive u64 rid.
-            }
-            // Non-literal element (column, subquery, expression): fall back.
+            ) => {}
             _ => return None,
         }
     }
@@ -626,8 +585,6 @@ fn fetch_rid_candidates(
         records.push((position, record));
         Ok(())
     };
-
-    // Pass 1: single sorted leaf-sharing probe across the primary B-tree.
     super::visit_index_candidates(manager, candidate_ids, None, |position, entity| {
         found[position] = true;
         let expected_id = candidate_ids[position];
@@ -646,8 +603,6 @@ fn fetch_rid_candidates(
             }
             true
         } else if is_table_row && entity.xmax != 0 {
-            // Row at its original physical slot was closed by an UPDATE or DELETE.
-            // A newer version may live under a different physical EntityId.
             unresolved.push((position, expected_id));
             true
         } else {
@@ -657,11 +612,6 @@ fn fetch_rid_candidates(
     if let Some(error) = failure.take() {
         return Err(error);
     }
-
-    // Pass 2: check O(1) live-row hints for any missing physical IDs that could
-    // have been allocated before `next_entity_id` (e.g. updated + vacuumed).
-    // Out-of-range IDs (`id >= next_entity_id`) provably never existed and
-    // require zero further I/O.
     for (position, was_found) in found.into_iter().enumerate() {
         if was_found {
             continue;
@@ -681,11 +631,6 @@ fn fetch_rid_candidates(
         }
         unresolved.push((position, logical_id));
     }
-
-    // Pass 3: resolve any remaining updated/relocated rows via at most one
-    // batched `OtherRowVersions` lookup. Crucially, unlike secondary-index
-    // scans, a missing row simply means that `rid` does not exist — we NEVER
-    // fall back to a full collection scan.
     if !unresolved.is_empty() {
         unresolved.sort_unstable_by_key(|(position, _)| *position);
         for &(position, logical_id) in &unresolved {
@@ -850,8 +795,6 @@ mod tests {
             vec![EntityId::new(10), EntityId::new(20), EntityId::new(30)]
         );
         assert!(plan.residual_filter.is_some());
-
-        // Intersection of two rid IN conjuncts.
         let intersected = Filter::And(
             Box::new(Filter::In {
                 field: FieldRef::column("", "rid"),
@@ -866,15 +809,11 @@ mod tests {
             .expect("intersected rid IN must extract");
         assert_eq!(plan.candidate_ids, vec![EntityId::new(2), EntityId::new(3)]);
         assert!(plan.residual_filter.is_none());
-
-        // Nested document qualifier must NOT be treated as row rid.
         let nested = Filter::In {
             field: FieldRef::column("deep", "rid"),
             values: vec![Value::Integer(1)],
         };
         assert!(extract_rid_in_plan(&nested, "messages", "m").is_none());
-
-        // Over-cap IN list falls back safely.
         let huge = Filter::In {
             field: FieldRef::column("", "rid"),
             values: (1..=(RID_IN_LOOKUP_IDS_MAX as i64 + 1))
@@ -889,8 +828,6 @@ mod tests {
         let _reset_conn = ResetConnectionId;
         let dir = tempfile::tempdir().expect("tempdir for paged rid lookup test");
         let db_path = dir.path().join("rid_lookup_10k.rdb");
-
-        // Populate 10,000 rows, checkpoint to paged B-tree, and drop runtime.
         {
             let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
                 .expect("open persistent runtime for seed");
@@ -931,13 +868,9 @@ mod tests {
                 .checkpoint()
                 .expect("checkpoint 10k rows to paged B-tree");
         }
-
-        // Reopen from disk so all 10,000 rows live in the paged primary B-tree.
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
             .expect("reopen persistent runtime");
         set_current_connection_id(1);
-
-        // Collect the real rids of 300 spread-out rows (every 33rd row).
         let sample = runtime
             .execute_query("SELECT rid, id, status, rank, note FROM messages WHERE id % 33 = 0")
             .expect("fetch sample rids");
@@ -965,9 +898,6 @@ mod tests {
             expected_ids.push(id);
         }
         expected_ids.sort_unstable();
-
-        // Build parameterized `WHERE rid IN ($1, ..., $302)` including a duplicate
-        // and a nonexistent rid (`999_999`), mixing BigInt and Integer binds.
         let mut params: Vec<Value> = target_rids
             .iter()
             .enumerate()
@@ -979,15 +909,12 @@ mod tests {
                 }
             })
             .collect();
-        params.push(Value::BigInt(target_rids[0])); // duplicate
-        params.push(Value::BigInt(999_999)); // nonexistent rid
+        params.push(Value::BigInt(target_rids[0]));
+        params.push(Value::BigInt(999_999));
         let placeholders = (1..=params.len())
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(", ");
-
-        // 1. Plain aliased hydration query — verify exact 300 rows, aliases,
-        //    zero full-table segment scans, O(k) probes, and fast latency.
         let hydrate_sql = format!(
             "SELECT id AS msg_id, thread_id, rank FROM messages WHERE rid IN ({placeholders})"
         );
@@ -1039,8 +966,6 @@ mod tests {
             .collect();
         got_ids.sort_unstable();
         assert_eq!(got_ids, expected_ids);
-
-        // 2. Residual AND filter + ORDER BY (note IS NULL) DESC, rank ASC + LIMIT/OFFSET.
         let filtered_sql = format!(
             "SELECT id AS msg_id, note, rank FROM messages \
              WHERE rid IN ({placeholders}) AND status = 'active' \
@@ -1081,8 +1006,6 @@ mod tests {
             })
             .collect();
         assert_eq!(got_slice, expected_slice);
-
-        // 3. MVCC snapshot visibility across concurrent UPDATE and DELETE.
         let first_rid = target_rids[0];
         let second_rid = target_rids[1];
         let mvcc_sql = format!(
@@ -1106,8 +1029,6 @@ mod tests {
         runtime
             .execute_query(&format!("DELETE FROM messages WHERE rid = {second_rid}"))
             .expect("concurrent delete on second_rid");
-
-        // Snapshot reader on connection 2 must still see both original rows.
         set_current_connection_id(2);
         runtime.invalidate_result_cache();
         let after_in_txn = runtime
@@ -1124,8 +1045,6 @@ mod tests {
         runtime
             .execute_query("COMMIT")
             .expect("commit snapshot txn");
-
-        // Fresh reader sees the updated row and does not see the deleted row.
         set_current_connection_id(3);
         runtime.invalidate_result_cache();
         let after_commit = runtime
@@ -1157,8 +1076,6 @@ mod tests {
                  (4, NULL, '42')",
             )
             .expect("insert items");
-
-        // ORDER BY (col IS NULL) DESC, col ASC puts NULLs first, then alpha, beta.
         let ordered = runtime
             .execute_query("SELECT id, col FROM items ORDER BY (col IS NULL) DESC, col ASC, id ASC")
             .expect("ORDER BY (col IS NULL) DESC");
@@ -1169,8 +1086,6 @@ mod tests {
             .map(|r| r.get("id").expect("id").plain_text())
             .collect();
         assert_eq!(ids, vec!["2", "4", "3", "1"]);
-
-        // WITH ... AS [NOT] MATERIALIZED end-to-end execution.
         let cte_mat = runtime
             .execute_query(
                 "WITH filtered AS MATERIALIZED (SELECT id FROM items WHERE col IS NOT NULL) \
@@ -1215,8 +1130,6 @@ mod tests {
             .map(|r| r.get("x").expect("x").plain_text())
             .collect();
         assert_eq!(rec_ids, vec!["1", "2", "3", "4"]);
-
-        // ORDER BY (flag IS TRUE) DESC on boolean column with NULL (3VL).
         runtime
             .execute_query("CREATE TABLE flags (id INT, active BOOLEAN)")
             .expect("create flags table");
@@ -1235,8 +1148,6 @@ mod tests {
             .map(|r| r.get("id").expect("id").plain_text())
             .collect();
         assert_eq!(flag_ids, vec!["3", "2", "1"]);
-
-        // SQLite JSON scalar helpers alongside PostgreSQL JSON_TYPEOF.
         let json_res = runtime
             .execute_query(
                 "SELECT id, \

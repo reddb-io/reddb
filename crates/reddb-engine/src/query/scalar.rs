@@ -1,5 +1,3 @@
-//! Experimental storage-free SELECT execution using the native scalar evaluator.
-//! Storage-backed statements must go through the full runtime, not this entrypoint.
 #![deny(
     clippy::unwrap_used,
     clippy::too_many_lines,
@@ -20,7 +18,6 @@ pub struct ScalarResult {
 }
 
 impl ScalarResult {
-    /// Preserve RedDB's exact integer and decimal tags at the JS/JSON boundary.
     pub fn to_json(&self) -> reddb_types::json::Value {
         reddb_types::json!({
             "columns": self.columns,
@@ -52,8 +49,6 @@ impl std::fmt::Display for ScalarError {
 
 impl std::error::Error for ScalarError {}
 
-/// Execute a bounded, canonical RQL scalar statement. Unsupported clauses are
-/// rejected explicitly so they cannot silently turn into unconditional reads.
 pub fn execute(sql: &str) -> Result<ScalarResult, ScalarError> {
     let statement = reddb_rql::parse_frontend(sql).map_err(ScalarError::Parse)?;
     let QueryExpr::Table(query) = statement.into_query_expr() else {

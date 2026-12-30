@@ -1,34 +1,18 @@
-//! End-to-end tests for the VCS ("Git for Data") surface.
-//!
-//! Exercises commit / branch / tag / checkout / log / status / lca /
-//! resolve_commitish / resolve_as_of / fast-forward merge / non-FF
-//! merge (creates merge_state) / reset --soft / --mixed.
-//!
-//! Phase 3 scope — cherry-pick / revert / hard reset / data merge
-//! remain stubbed and their tests live in Phase 4.
-
+use crate::runtime_ext::author;
+use crate::runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 use reddb::application::vcs::{
-    AsOfSpec, Author, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput,
-    CreateTagInput, DiffInput, LogInput, LogRange, MergeInput, MergeOpts, MergeStrategy,
-    ResetInput, ResetMode, StatusInput,
+    AsOfSpec, CheckoutInput, CheckoutTarget, CreateBranchInput, CreateCommitInput, CreateTagInput,
+    DiffInput, LogInput, LogRange, MergeInput, MergeOpts, MergeStrategy, ResetInput, ResetMode,
+    StatusInput,
 };
 use reddb::application::VcsUseCases;
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-use reddb::{RedDBOptions, RedDBRuntime};
+use reddb::RedDBRuntime;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(
-        RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime boots"),
-    )
-}
-
-fn author() -> Author {
-    Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
-    }
+    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime boots"))
 }
 
 fn commit_input(conn: u64, msg: &str) -> CreateCommitInput {
@@ -36,9 +20,8 @@ fn commit_input(conn: u64, msg: &str) -> CreateCommitInput {
         connection_id: conn,
         message: msg.to_string(),
         author: author(),
-        committer: None,
-        amend: false,
         allow_empty: true,
+        ..Default::default()
     }
 }
 
@@ -66,7 +49,6 @@ fn commit_and_log_linear_history() {
         })
         .expect("log");
     assert_eq!(log.len(), 3);
-    // Most recent first (height desc).
     assert_eq!(log[0].hash, c3.hash);
     assert_eq!(log[1].hash, c2.hash);
     assert_eq!(log[2].hash, c1.hash);
@@ -102,8 +84,6 @@ fn branches_and_checkout() {
 
     let c2 = vcs(&rt).commit(commit_input(1, "on-feature")).unwrap();
     assert_eq!(c2.parents, vec![c1.hash.clone()]);
-
-    // feature-x advanced, main stayed.
     let refs = vcs(&rt).branch_list().unwrap();
     let feature_target = refs
         .iter()
@@ -143,15 +123,10 @@ fn tags_pin_commits() {
 fn resolve_commitish_multiple_forms() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "only")).unwrap();
-
-    // Full hash.
     assert_eq!(vcs(&rt).resolve_commitish(&c1.hash).unwrap(), c1.hash);
-    // Short prefix (first 10 chars — unique with only one commit).
     let prefix = &c1.hash[..10];
     assert_eq!(vcs(&rt).resolve_commitish(prefix).unwrap(), c1.hash);
-    // Branch name short form.
     assert_eq!(vcs(&rt).resolve_commitish("main").unwrap(), c1.hash);
-    // Full ref.
     assert_eq!(
         vcs(&rt).resolve_commitish("refs/heads/main").unwrap(),
         c1.hash
@@ -192,7 +167,6 @@ fn resolve_as_of_by_snapshot_and_commit_and_branch() {
 fn lca_finds_common_ancestor() {
     let rt = rt();
     let c1 = vcs(&rt).commit(commit_input(1, "root")).unwrap();
-    // Branch off; checkout returns to main via branch_list / checkout.
     vcs(&rt)
         .branch_create(CreateBranchInput {
             name: "alpha".to_string(),
@@ -208,7 +182,6 @@ fn lca_finds_common_ancestor() {
         })
         .unwrap();
     let c2 = vcs(&rt).commit(commit_input(1, "alpha-1")).unwrap();
-    // Second connection on main.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 2,
@@ -242,8 +215,6 @@ fn fast_forward_merge_advances_branch() {
         .unwrap();
     let c2 = vcs(&rt).commit(commit_input(1, "feat-1")).unwrap();
     let c3 = vcs(&rt).commit(commit_input(1, "feat-2")).unwrap();
-
-    // Switch back to main, then fast-forward merge feature.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -288,8 +259,6 @@ fn non_fast_forward_merge_creates_commit_without_pending_state() {
             connection_id: 1,
         })
         .unwrap();
-
-    // Divergent commits on both branches.
     vcs(&rt)
         .checkout(CheckoutInput {
             connection_id: 1,
@@ -458,7 +427,6 @@ fn status_reflects_checkout() {
     assert_eq!(status.head_ref.as_deref(), Some("refs/heads/side"));
 }
 
-/// `main` one commit behind `feature`, and a table without history.
 fn branch_ahead() -> Arc<RedDBRuntime> {
     let rt = rt();
     for sql in [
@@ -493,12 +461,10 @@ fn a_finished_insert_does_not_stop_a_merge() {
                 rt.execute_query(sql).expect(sql);
             }
         }
-        rt.execute_query("INSERT INTO plain (id) VALUES (1)")
-            .expect("insert");
-        rt.execute_query("MERGE 'feature'").expect("merge");
+        rt.exec("INSERT INTO plain (id) VALUES (1)");
+        rt.exec("MERGE 'feature'");
         let rows = if diverge { 3 } else { 2 };
         assert_eq!(count(&rt, "kept"), rows, "diverge {diverge}");
-        // Later rows belong to the merged branch, and the merge is still clean.
         for sql in [
             "INSERT INTO plain (id) VALUES (2)",
             "INSERT INTO kept (id) VALUES (4)",
@@ -507,7 +473,7 @@ fn a_finished_insert_does_not_stop_a_merge() {
         }
         assert_eq!(count(&rt, "plain"), 2);
         assert_eq!(count(&rt, "kept"), rows + 1, "diverge {diverge}");
-        rt.execute_query("CHECKOUT feature").expect("checkout");
+        rt.exec("CHECKOUT feature");
         assert_eq!(count(&rt, "kept"), 2, "diverge {diverge}");
     }
     clear_current_connection_id();
@@ -552,12 +518,8 @@ fn an_open_transaction_still_stops_a_merge() {
 fn uncommitted_rows_of_a_versioned_table_still_stop_a_merge() {
     set_current_connection_id(5893);
     let rt = branch_ahead();
-    rt.execute_query("INSERT INTO kept (id) VALUES (3)")
-        .expect("insert");
-    let error = rt
-        .execute_query("MERGE 'feature'")
-        .expect_err("changes without a commit")
-        .to_string();
+    rt.exec("INSERT INTO kept (id) VALUES (3)");
+    let error = rt.exec_err("MERGE 'feature'").to_string();
     assert!(error.contains("commit changes in `kept`"), "{error}");
     clear_current_connection_id();
 }

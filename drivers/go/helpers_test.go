@@ -10,7 +10,6 @@ import (
 	"time"
 )
 
-// fakeQuerier records each SQL call and replays scripted JSON responses.
 type fakeQuerier struct {
 	calls   []fakeCall
 	replies [][]byte
@@ -108,8 +107,6 @@ func TestHelperRowsRejectSupersededExactNumberEnvelope(t *testing.T) {
 	}
 }
 
-// ----------------------------------------------------------------- KV path
-
 func TestKVPath_QuotesNamespacedKeys(t *testing.T) {
 	p, err := KVPath("kv_default", "corpus:version")
 	if err != nil {
@@ -179,8 +176,6 @@ func TestKVValueLiteral(t *testing.T) {
 		}
 	}
 }
-
-// ----------------------------------------------------------------- KV ops
 
 func TestKV_Set_EmitsExactKeyPath(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{})}}
@@ -255,8 +250,6 @@ func TestKV_List_RejectsNegativeLimit(t *testing.T) {
 		t.Fatalf("want INVALID_ARGUMENT, got %v", err)
 	}
 }
-
-// ----------------------------------------------------------------- Queue
 
 func TestQueue_Push_EmitsPriorityAndPayload(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{"affected": 1})}}
@@ -508,8 +501,6 @@ func TestSecrets_RequiresScopeAndSeparatesReveal(t *testing.T) {
 	}
 }
 
-// ----------------------------------------------------------------- Documents
-
 func TestDocuments_Insert_ReturnsRIDEnvelope(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{"rows": []any{}, "affected": 0}),
@@ -581,8 +572,6 @@ func TestDocuments_Insert_PassesThroughExistingCollection(t *testing.T) {
 	}
 }
 
-// ----------------------------------------------------------------- Tx
-
 func TestTx_Begin_Commit_Rollback_EmitsSQL(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
 		reply(t, map[string]any{}),
@@ -610,9 +599,9 @@ func TestTx_Begin_Commit_Rollback_EmitsSQL(t *testing.T) {
 
 func TestTx_Run_CommitsOnSuccess(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
-		reply(t, map[string]any{}), // BEGIN
-		reply(t, map[string]any{}), // body work
-		reply(t, map[string]any{}), // COMMIT
+		reply(t, map[string]any{}),
+		reply(t, map[string]any{}),
+		reply(t, map[string]any{}),
 	}}
 	tx := NewHelpers(fq).Tx()
 	err := tx.Run(context.Background(), func(child *TxClient) error {
@@ -629,8 +618,8 @@ func TestTx_Run_CommitsOnSuccess(t *testing.T) {
 
 func TestTx_Run_RollsBackOnError(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{
-		reply(t, map[string]any{}), // BEGIN
-		reply(t, map[string]any{}), // ROLLBACK
+		reply(t, map[string]any{}),
+		reply(t, map[string]any{}),
 	}}
 	tx := NewHelpers(fq).Tx()
 	err := tx.Run(context.Background(), func(_ *TxClient) error {
@@ -643,8 +632,6 @@ func TestTx_Run_RollsBackOnError(t *testing.T) {
 		t.Fatalf("expected ROLLBACK last, got %+v", fq.calls)
 	}
 }
-
-// ----------------------------------------------------------------- Documents extra
 
 func TestDocuments_Patch_EmptyRejects(t *testing.T) {
 	d := NewHelpers(&fakeQuerier{}).Documents()
@@ -670,8 +657,6 @@ func TestDocuments_Delete_PopulatesDeletedFlag(t *testing.T) {
 	}
 }
 
-// ----------------------------------------------------------------- Queues extra
-
 func TestQueue_Create_EmitsIfNotExists(t *testing.T) {
 	fq := &fakeQuerier{replies: [][]byte{reply(t, map[string]any{})}}
 	q := NewHelpers(fq).Queues()
@@ -690,15 +675,11 @@ func TestQueue_Create_RejectsBadIdentifier(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------- spec constant
-
 func TestHelperSpecVersion(t *testing.T) {
 	if HelperSpecVersion != "1.0" {
 		t.Fatalf("HelperSpecVersion: got %q want %q", HelperSpecVersion, "1.0")
 	}
 }
-
-// ---------------------------------------------------------- decode helpers
 
 func TestAffectedFromBody_HandlesNestedResult(t *testing.T) {
 	body := reply(t, map[string]any{"result": map[string]any{"affected": 7}})

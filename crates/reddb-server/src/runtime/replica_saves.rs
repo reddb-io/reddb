@@ -1,11 +1,3 @@
-//! Saves of a replica by the number of its changes (B-1223).
-//!
-//! A save writes the changed rows of a table one by one only while there are not
-//! too many of them. After that it writes the whole table again, which takes time
-//! and room on the disk. On a primary each statement looks whether a save is due
-//! before that. A replica runs no such statement, so it looks before it applies
-//! what the primary sent.
-
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -14,10 +6,7 @@ use parking_lot::Mutex;
 use super::RedDBRuntime;
 use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 
-/// Rows that are applied between two looks. As many as fit after the point where
-/// a replica waits for a save, also if each of them leaves an old version.
 const ROWS_PER_WAVE: usize = 1_024;
-/// A save that failed is not repeated before each wave.
 const BETWEEN_TRIES: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -26,8 +15,6 @@ pub(super) struct SavesOfReplica {
 }
 
 impl SavesOfReplica {
-    /// The caller holds no lock. A save that is due begins in the background, and
-    /// this waits for it only when there is no room for more changes.
     pub(super) fn before_changes(&self, runtime: &RedDBRuntime) {
         let mut failed = self.failed.lock();
         if failed.is_some_and(|failed| failed.elapsed() < BETWEEN_TRIES) {
@@ -35,16 +22,12 @@ impl SavesOfReplica {
         }
         *failed = None;
         if let Err(error) = runtime.checkpoint_before_statement() {
-            // The changes are applied all the same. The next periodic save tries
-            // again too.
             tracing::warn!(%error, "a save by the number of changes failed on this replica");
             *failed = Some(Instant::now());
         }
     }
 }
 
-/// Parts of `changes` with up to [`ROWS_PER_WAVE`] rows. A transaction is never
-/// divided, so one with more rows is a part of its own.
 pub(super) fn waves(changes: &[ChangeRecord]) -> Vec<Range<usize>> {
     let mut waves = Vec::new();
     let (mut start, mut rows) = (0, 0);
@@ -110,8 +93,6 @@ mod tests {
         assert_eq!(of(&[1, 5_000, 1]), [(0, 1), (1, 2), (2, 3)]);
     }
 
-    /// The replica gets more changes than a save writes one by one, faster than
-    /// it applies them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replica_saves_before_a_table_has_to_be_copied() {
         const ROWS: i64 = 40_000;
@@ -196,7 +177,6 @@ mod tests {
         replica.stop_replica_loop();
         task.abort();
         drop(replica);
-        // A thread of the loop can hold the file for a moment longer.
         let until = Instant::now() + Duration::from_secs(60);
         let replica = loop {
             match open(&path, config.clone()) {

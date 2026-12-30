@@ -1,5 +1,3 @@
-//! Incremental output buffers that admit growth without sampling inside scans.
-
 use super::{OwnedQueryBuffer, QueryBufferError};
 use crate::runtime::memory_admission::QueryBufferReservation;
 use crate::runtime::RedDBRuntime;
@@ -11,7 +9,6 @@ pub(crate) struct GrowingQueryBuffer<'a> {
 }
 
 impl<'a> GrowingQueryBuffer<'a> {
-    /// Call outside storage locks. Later growth uses only the admission ledger.
     pub(crate) fn new(runtime: &'a RedDBRuntime, limit: usize) -> Self {
         if !runtime.last_count_will_do(0) {
             runtime.refresh_memory_accounting();
@@ -23,8 +20,6 @@ impl<'a> GrowingQueryBuffer<'a> {
         }
     }
 
-    /// An empty sibling shares the already sampled governor. Safe in a scan
-    /// callback; all siblings compete for the same budget as mutations.
     pub(crate) fn sibling(&self, limit: usize) -> Self {
         Self {
             runtime: self.runtime,
@@ -72,9 +67,6 @@ impl<'a> GrowingQueryBuffer<'a> {
             .as_ref()
             .map_or(0, |buffer| buffer.value.capacity());
         if needed > capacity {
-            // Never grow by repeated exact per-row increments under pressure.
-            // Geometric growth bounds total copy work; both old and new owners
-            // must fit until the copy and old allocation release finish.
             let capacity = needed
                 .max(capacity.saturating_mul(2))
                 .max(1024)
@@ -198,8 +190,6 @@ mod tests {
         drop(held);
         buffer
             .append(1, |out| {
-                // The old 1 KiB allocation is freed before the callback; the new
-                // 2 KiB allocation was admitted while both were still alive.
                 assert_eq!(
                     runtime
                         .memory_accounting()
@@ -243,7 +233,6 @@ mod tests {
                 send.send(buffer.finish()).unwrap();
             });
             let result = receive.recv_timeout(std::time::Duration::from_secs(2));
-            // Release before joining even if the regression has deadlocked.
             drop(reservations);
             worker.join().unwrap();
             assert_eq!(
@@ -273,7 +262,6 @@ mod tests {
             Err(QueryBufferError::MemoryBudget)
         );
         drop(mutation);
-        // Completed mutation remains charged until publication is sampled.
         assert_eq!(
             buffer.append(8192, |_| panic!("not reconciled yet")),
             Err(QueryBufferError::MemoryBudget)
