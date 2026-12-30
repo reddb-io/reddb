@@ -206,31 +206,32 @@ the unit jobs fit, set the variable to `true` for the schedule. Unset it to
 restore the previous routing. Trial mode leaves the schedule unchanged.
 
 The organization runs selection, lint, version and contract checks, Helm,
-the validation sidecar, the unit build and its three partitions, and test reporting. The four
-integration shards alone used 52–54 GiB each in run 52533340678. Keep them
-and the other heavy jobs on hosted runners until larger workers are verified.
+the validation sidecar, the unit build and its six partitions, and test reporting.
+Keep the integration shards and the other heavy jobs on hosted runners
+until larger workers are verified.
 The issue reporter stays hosted so a worker failure can still be reported.
 PRs and release publishing keep their existing runners.
 
 ### Sharing Linux test binaries
 
-Two Linux x64 builds start independently. One archives library and binary
-tests for the three unit jobs. The other archives integration tests and their
-helper programs for four jobs. Each build uses the same runner pool as its
-consumers. Only the build jobs and the separate MCU, doctest and persistent
-checks restore Rust dependencies. No release job consumes a test archive.
+One Linux x64 job builds the library and binary tests. Six unit jobs fetch
+its Nextest archive by artifact ID, check its SHA-256 and run disjoint
+partitions. They use the same runner pool, workspace path and Nextest
+version as the build. If the one-day archive expires, rerun the workflow.
 
-Each partition checks out the same revision, downloads its producer's artifact
-by ID, verifies the checksum and runs its share with the same version of
-Nextest. Extraction restores `target/debug` at the original workspace path
-for tests that start programs through paths embedded by Cargo. Artifacts expire
-after one day. If a retry needs an expired archive, rerun the full workflow.
+Four hosted jobs start alongside the unit build. Each builds and runs
+only its share of the enabled integration targets. Cargo selects matching
+names across workspace packages, so targets with the same name stay on
+the same runner. Sharing one archive for these tests cost 11.47 GB per
+download in [the trial](https://github.com/reddb-io/reddb/actions/runs/52661492579).
 
-Use the build summaries for archive sizes and the step timings for transfer
-and execution costs. The report must show results from all seven partitions.
-Compare the totals and elapsed time with a run on equivalent source before
-judging the speedup. Windows, ARM, WebAssembly and release checks keep their
-own builds because the target or build profile differs.
+The unit build and integration shards restore the same Rust dependencies.
+Only the first integration shard saves that cache outside pull requests.
+The separate MCU, doctest and persistence job uses its own cache.
+
+The report requires all ten partition results and the separate MCU,
+doctest and persistence checks. Windows, ARM, WebAssembly and release
+checks keep their own builds because the target or build profile differs.
 
 ### Contract and release runners
 

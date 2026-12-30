@@ -155,13 +155,15 @@ test("Test Suite keeps integration shards hosted and reports one failure-propaga
 
   assert.match(jobs.get("test-shards"), /^ {4}uses: \.\/\.github\/workflows\/tests\.yml$/m);
   assert.match(build, /cargo nextest archive --workspace --lib --bins --locked --profile ci/);
-  assert.match(build, /cargo nextest archive --workspace --locked --profile ci -E 'kind\(test\)'/);
-  assert.match(build, /cargo build --locked --bin red_client .* --no-default-features/);
-  assert.match(build, /save-if: .*env\.SUITE == 'integration'/);
+  const shards = suite.get("shards");
+  assert.match(shards, /cargo build --locked --bin red_client .* --no-default-features/);
+  assert.match(shards, /integration_shard\.py "\$SHARD" 4/);
+  assert.match(shards, /save-if: .*matrix\.part == 1/);
+  assert.doesNotMatch(shards, /download-artifact|nextest archive/);
   assert.match(suite.get("units"), /SHARD: unit-\$\{\{ matrix\.part \}\}/);
   assert.match(suite.get("shards"), /SHARD: \$\{\{ matrix\.part \}\}/);
   const report = suite.get("report");
-  assert.match(report, /test_suite_report\.py test-results unit-1 unit-2 unit-3 1 2 3 4$/m);
+  assert.match(report, /test_suite_report\.py test-results unit-1 unit-2 unit-3 unit-4 unit-5 unit-6 1 2 3 4$/m);
   for (const job of ["units", "shards", "extra"]) {
     assert.ok(report.includes("needs." + job + ".result"));
   }
@@ -187,6 +189,7 @@ test("Test Suite keeps integration shards hosted and reports one failure-propaga
   const cacheKey = (block) => block.match(/shared-key: (.+)/)?.[1];
   assert.ok(cacheKey(clientSize));
   assert.ok(cacheKey(build));
+  assert.equal(cacheKey(shards), cacheKey(build));
   assert.notEqual(cacheKey(clientSize), cacheKey(build),
     "test shards must not restore a cache containing the release-size build");
 });

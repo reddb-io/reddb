@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import yaml
 import stage_nano
+from integration_shard import shard_targets
 from stage_nano import stage
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,36 +130,59 @@ for (const [job, route] of Object.entries(JSON.parse(require('node:fs').readFile
 """
         subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
 
-    def test_matching_build_artifact_supplies_each_test_partition(self):
+    def test_one_build_supplies_all_unit_partitions(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/tests.yml').read_text())
         self.assertEqual(workflow['permissions'], {'contents': 'read'})
         jobs = workflow['jobs']
-        for name in ('build-integration', 'shards', 'extra'):
+        for name in ('shards', 'extra'):
             self.assertEqual(jobs[name]['runs-on'], 'ubuntu-24.04')
-        for suite, name, total in [('unit', 'units', 3), ('integration', 'shards', 4)]:
-            producer = 'build-' + suite
-            build, run = jobs[producer], jobs[name]
-            self.assertNotIn('needs', build)
-            self.assertNotIn('strategy', build)
-            self.assertEqual(build['runs-on'], run['runs-on'])
-            self.assertEqual(build['env']['SUITE'], suite)
-            self.assertEqual(run['env']['SUITE'], suite)
-            self.assertEqual(run['needs'], producer)
-            self.assertEqual(run['strategy']['matrix'], {'part': list(range(1, total + 1))})
-            self.assertEqual(run['env']['PARTITION'], 'count:${{ matrix.part }}/' + str(total))
-            self.assertEqual(build['outputs']['archive'], '${{ steps.bundle.outputs.artifact-id }}')
-            self.assertEqual(run['env']['ARCHIVE_ID'], '${{ needs.' + producer + '.outputs.archive }}')
-            download = next(s for s in run['steps'] if 'actions/download-artifact@' in s.get('uses', ''))
-            self.assertEqual(download['with']['artifact-ids'], '${{ env.ARCHIVE_ID }}')
-            self.assertNotIn('run-id', download['with'])
-            commands = '\n'.join(step.get('run', '') for step in run['steps'])
-            self.assertNotRegex(commands, r'cargo (build|test|nextest archive)\b')
-            self.assertIn('cargo nextest run --archive-file', commands)
-            self.assertIn('--profile ci --partition "$PARTITION"', commands)
-            self.assertLess(commands.index('sha256sum --check'), commands.index('cargo nextest run'))
-            self.assertEqual(run['env']['RUST_MIN_STACK'], '8388608')
+            self.assertNotIn('needs', jobs[name])
+        self.assertEqual(jobs['shards']['strategy']['matrix'], {'part': [1, 2, 3, 4]})
+        build, run = jobs['build-unit'], jobs['units']
+        self.assertNotIn('needs', build)
+        self.assertNotIn('strategy', build)
+        self.assertEqual(build['runs-on'], run['runs-on'])
+        self.assertEqual(run['needs'], 'build-unit')
+        self.assertEqual(run['strategy']['matrix'], {'part': [1, 2, 3, 4, 5, 6]})
+        self.assertEqual(run['env']['PARTITION'], 'count:${{ matrix.part }}/6')
+        self.assertEqual(build['outputs']['archive'], '${{ steps.bundle.outputs.artifact-id }}')
+        self.assertEqual(run['env']['ARCHIVE_ID'], '${{ needs.build-unit.outputs.archive }}')
+        download = next(s for s in run['steps'] if 'actions/download-artifact@' in s.get('uses', ''))
+        self.assertEqual(download['with']['artifact-ids'], '${{ env.ARCHIVE_ID }}')
+        self.assertNotIn('run-id', download['with'])
+        commands = '\n'.join(step.get('run', '') for step in run['steps'])
+        self.assertNotRegex(commands, r'cargo (build|test|nextest archive)\b')
+        self.assertIn('cargo nextest run --archive-file', commands)
+        self.assertIn('--profile ci --partition "$PARTITION"', commands)
+        self.assertLess(commands.index('sha256sum --check'), commands.index('cargo nextest run'))
+        self.assertEqual(run['env']['RUST_MIN_STACK'], '8388608')
         self.assertEqual(set(jobs['report']['needs']), {'units', 'shards', 'extra'})
         self.assertEqual(jobs['report']['if'], 'always()')
+
+    def test_shards_cover_enabled_workspace_test_names_exactly_once(self):
+        def target(name, features=(), kind='test', test=True):
+            return {'name': name, 'kind': [kind], 'test': test, 'required-features': features}
+
+        metadata = {
+            'workspace_members': ['pkg', 'other'],
+            'packages': [
+                {'id': 'pkg', 'features': {'on': [], 'off': []}, 'targets': [
+                    target('shared'), target('enabled', ['on']), target('disabled', ['off']),
+                    target('library', kind='lib'), target('manual', test=False), target('plain'),
+                ]},
+                {'id': 'other', 'features': {}, 'targets': [target('shared'), target('last')]},
+                {'id': 'external', 'targets': [target('outside')]},
+            ],
+            'resolve': {'nodes': [{'id': 'pkg', 'features': ['on']}, {'id': 'other', 'features': []}]},
+        }
+        names = [name for part in range(1, 5) for name in shard_targets(metadata, part, 4)]
+        self.assertCountEqual(names, ['shared', 'enabled', 'plain', 'last'])
+        for part, total in [(0, 4), (5, 4), (5, 5)]:
+            with self.assertRaises(ValueError):
+                shard_targets(metadata, part, total)
+        metadata['packages'][0]['targets'].append(target('special', ['dep/feature']))
+        with self.assertRaises(ValueError):
+            shard_targets(metadata, 1, 4)
 
     def test_native_runner_only_measures_unpublished_main_builds(self):
         jobs = RELEASE['jobs']
