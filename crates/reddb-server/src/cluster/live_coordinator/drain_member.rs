@@ -202,7 +202,6 @@ impl LiveClusterCoordinator {
         };
         let member_id = node_identity_for_id(node_id);
         let mut status = drain_status(&member_id, &membership, &catalog, &signals);
-
         if self.config.spread_key.is_some() {
             for (coll, rid) in &status.replicated_ranges {
                 let already_blocked = status
@@ -249,7 +248,6 @@ impl LiveClusterCoordinator {
         if self.is_member_draining(node_id) {
             return Ok(());
         }
-
         let views = self.member_layout_views();
         let spread_key = self.config.spread_key.as_ref().map(SpreadLevel::as_key);
         let max_placed_rf = self.max_placed_replication_factor();
@@ -310,7 +308,6 @@ impl LiveClusterCoordinator {
 
             let mut made_progress = false;
             let mut saw_transient_retry = false;
-
             for handoff in handoffs {
                 let coll = handoff.collection.as_str();
                 let rid = handoff.range_id.value();
@@ -334,7 +331,6 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
-
             if !made_progress {
                 let no_target_blocks: Vec<(CollectionId, RangeId)> = plan
                     .blocked
@@ -381,7 +377,6 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
-
             for evac in evacuations {
                 let coll = &evac.collection;
                 let rid = evac.range_id;
@@ -732,7 +727,6 @@ impl LiveClusterCoordinator {
                 id != &owner_id && id != draining_node_id && !retained_mirrors.contains(id)
             });
         }
-
         let draining = self.draining_peers.read().clone();
         let mut copy_load: BTreeMap<String, usize> = BTreeMap::new();
         {
@@ -1029,10 +1023,8 @@ mod tests {
             .apply_update(range.clone())
             .expect("place");
         coord.draining_peers.write().insert("node-3".to_owned());
-
         let replacement = coord.select_evacuation_replacement(&range, "node-3", false);
         assert_eq!(replacement.as_deref(), Some("node-5"));
-
         coord.draining_peers.write().insert("node-5".to_owned());
         assert_eq!(
             coord.select_evacuation_replacement(&range, "node-3", false),
@@ -1061,7 +1053,6 @@ mod tests {
             PlacementMetadata::with_replication_factor(3),
         );
         coord.catalog.write().apply_update(range).expect("place");
-
         let begin_payload = serde_json::to_vec(&ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         })
@@ -1071,7 +1062,6 @@ mod tests {
             .await
             .expect_err("3-node RF=3 drain must fail closed");
         assert!(err.contains("below required RF 3"), "unexpected err: {err}");
-
         let peer4 = ClusterPeerInfo::data("node-4", "http://127.0.0.1:57004", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z2,host=h4,disk=d4")
@@ -1087,7 +1077,6 @@ mod tests {
             err.contains("distinct \"zone\" domains"),
             "unexpected err: {err}"
         );
-
         let peer5 = ClusterPeerInfo::data("node-5", "http://127.0.0.1:57005", "", "")
             .with_failure_domains(
                 FailureDomainMap::parse_member_spec("zone=z3,host=h5,disk=d5")
@@ -1100,7 +1089,6 @@ mod tests {
             .await
             .expect("valid drain guard")
             .is_some());
-
         let remove_payload = serde_json::to_vec(&ClusterCatalogEvent::RemoveMember {
             node_id: "node-3".to_owned(),
         })
@@ -1113,7 +1101,6 @@ mod tests {
             err.contains("must be marked draining"),
             "unexpected err: {err}"
         );
-
         coord.apply_catalog_event(ClusterCatalogEvent::BeginDrainMember {
             node_id: "node-3".to_owned(),
         });
@@ -1122,7 +1109,6 @@ mod tests {
             .await
             .expect_err("removal with owned range must fail closed");
         assert!(err.contains("still owns"), "unexpected err: {err}");
-
         let force_blank = serde_json::to_vec(&ClusterCatalogEvent::ForceRemoveMember {
             node_id: "node-3".to_owned(),
             operator: "ops:admin".to_owned(),

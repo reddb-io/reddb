@@ -5459,7 +5459,6 @@ mod tests {
             .any(|(peer, _, _)| peer == "node-3"));
         assert!(!tracker.peer_control_match_index.contains_key("node-3"));
         drop(tracker);
-
         sup.remove_dynamic_peer("node-2");
         assert!(!sup.remote_peers().iter().any(|p| p.id == "node-2"));
         assert!(!sup.is_voter("node-2"));

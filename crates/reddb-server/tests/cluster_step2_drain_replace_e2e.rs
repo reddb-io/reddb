@@ -464,7 +464,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     .await;
     let initial_peers = peers.clone();
     let initial_domains = domains.clone();
-
     let rt0 = nodes[0].runtime.clone();
     let mut expected_rows = BTreeMap::new();
     for id in 1..=18i64 {
@@ -483,7 +482,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     })
     .await
     .expect("join seed writes");
-
     let err_3node = find_leader(&nodes)
         .coordinator
         .drain_member("node-3")
@@ -494,7 +492,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         "unexpected 3-node drain refusal: {err_3node}"
     );
     assert!(!find_leader(&nodes).coordinator.is_member_draining("node-3"));
-
     boot_and_join_replacement(
         dir.path(),
         "step2-drain-replace-cluster",
@@ -521,7 +518,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         "unexpected wrong-zone drain refusal: {err_wrong_zone}"
     );
     assert!(!find_leader(&nodes).coordinator.is_member_draining("node-3"));
-
     boot_and_join_replacement(
         dir.path(),
         "step2-drain-replace-cluster",
@@ -535,7 +531,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         10_000,
     )
     .await;
-
     let stop_live = Arc::new(AtomicBool::new(false));
     let rf_dropped = Arc::new(AtomicBool::new(false));
     let live_committed = Arc::new(Mutex::new(BTreeMap::<i64, String>::new()));
@@ -635,7 +630,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         report.evacuations_completed >= 1,
         "at least 1 mirror evacuation expected"
     );
-
     let topo_draining: serde_json::Value =
         serde_json::from_str(&leader_coord.topology_json("orders").to_string())
             .expect("parse draining topology");
@@ -646,7 +640,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         .find(|p| p["node_id"].as_str() == Some("node-3"))
         .and_then(|p| p["state"].as_str());
     assert_eq!(peer3_state, Some("draining"));
-
     nodes[0]
         .coordinator
         .remove_drained_member("node-3")
@@ -660,7 +653,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
     removed_node3.kill_and_release().await;
 
     wait_for_cluster_ready(&nodes, 3).await;
-
     let expected_zones: BTreeSet<String> =
         ["z1", "z2", "z3"].into_iter().map(str::to_owned).collect();
     let coll_id = CollectionId::new("orders").expect("orders coll");
@@ -702,7 +694,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
             "every RF=3 range must span {{z1, z2, z3}}"
         );
     }
-
     let node2_idx = nodes
         .iter()
         .position(|n| n.node_id == "node-2")
@@ -746,7 +737,6 @@ async fn step2_drain_refuses_unsafe_and_replaces_member_zero_rf_drop_across_rest
         node2_ref.coordinator.peer_info("node-5").is_some(),
         "restarted node-2 must recover joined node-5"
     );
-
     for (id, label) in live_committed.lock().expect("lock committed").iter() {
         expected_rows.insert(*id, label.clone());
     }
@@ -799,7 +789,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         10_000,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE t_before (id INT PRIMARY KEY, v INT)")
@@ -816,7 +805,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
     .expect("join t_before");
 
     let leader = find_leader(&nodes);
-
     let err_not_draining = leader
         .coordinator
         .remove_drained_member("node-3")
@@ -828,7 +816,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
             .contains("must be marked draining"),
         "unexpected non-draining error: {err_not_draining}"
     );
-
     leader
         .coordinator
         .begin_drain_member("node-3")
@@ -851,7 +838,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
             node.node_id
         );
     }
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE t_after (id INT PRIMARY KEY, v INT)").expect("create t_after");
@@ -883,7 +869,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         );
         assert_eq!(1 + mirrors.len(), 3, "t_after must still be placed at RF=3");
     }
-
     let err_premature = leader
         .coordinator
         .remove_drained_member("node-3")
@@ -895,7 +880,6 @@ async fn step2_drain_excludes_new_tables_and_refuses_premature_removal() {
         "unexpected premature removal error: {err_msg}"
     );
     assert!(leader.coordinator.peer_info("node-3").is_some());
-
     let (http_listener, _) = bind_free_tcp();
     let http_addr = http_listener.local_addr().expect("http addr");
     let _http_handle =
@@ -977,7 +961,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         10_000,
     )
     .await;
-
     let mut expected_rows = BTreeMap::new();
     for id in 1..=16i64 {
         expected_rows.insert(id, format!("pre-{id}"));
@@ -996,7 +979,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     })
     .await
     .expect("join seed writes");
-
     let leader_idx = nodes
         .iter()
         .position(|n| n.supervisor.is_control_leader())
@@ -1011,7 +993,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         .begin_drain_member(&drain_target)
         .await
         .expect("commit BeginDrainMember");
-
     let sync_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -1025,7 +1006,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     assert!(nodes
         .iter()
         .all(|n| n.coordinator.is_member_draining(&drain_target)));
-
     for id in 17..=24i64 {
         expected_rows.insert(id, format!("mid-{id}"));
     }
@@ -1041,13 +1021,11 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     })
     .await
     .expect("join mid-drain writes");
-
     let killed_leader = nodes.remove(leader_idx);
     let killed_id = killed_leader.node_id.clone();
     let killed_port = killed_leader.grpc_port;
     let killed_path = killed_leader.db_path.clone();
     killed_leader.kill_and_release().await;
-
     let elect_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < elect_deadline {
         if nodes
@@ -1065,7 +1043,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
         "new leader {} must preserve draining_peers={{{drain_target}}} from FileControlPlaneLog",
         new_leader.node_id
     );
-
     let listener = bind_tcp_with_retry(killed_port).await;
     let restarted_leader = boot_single_node(NodeBootParams {
         cluster_id: "step2-leader-kill-drain-cluster".to_owned(),
@@ -1093,7 +1070,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     );
     nodes.push(restarted_leader);
     wait_for_cluster_ready(&nodes, 3).await;
-
     let resume_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let report = resume_coord
         .drain_member(&drain_target)
@@ -1123,7 +1099,6 @@ async fn step2_leader_kill_mid_drain_persists_state_and_resumes_cleanly() {
     drained_node.kill_and_release().await;
 
     wait_for_cluster_ready(&nodes, 2).await;
-
     for id in 25..=32i64 {
         expected_rows.insert(id, format!("post-{id}"));
     }
@@ -1172,7 +1147,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         60_000,
     )
     .await;
-
     let mut expected_rows = BTreeMap::new();
     for id in 1..=18i64 {
         expected_rows.insert(id, format!("seed-{id}"));
@@ -1205,9 +1179,7 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     );
     let (fenced_range_id, old_epoch) = node3_owned[0];
     let fenced_key = keys_owned_by(&nodes[0].coordinator, "orders", "node-3", 5_000, 1)[0];
-
     tokio::time::sleep(Duration::from_millis(150)).await;
-
     let node3_idx = nodes
         .iter()
         .position(|n| n.node_id == "node-3")
@@ -1216,7 +1188,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     let node3_port = dead_node3.grpc_port;
     let node3_path = dead_node3.db_path.clone();
     dead_node3.kill_and_release().await;
-
     let leader_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < leader_deadline {
         if nodes
@@ -1228,12 +1199,10 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
-
     assert!(
         leader_coord.remove_drained_member("node-3").await.is_err(),
         "planned removal of crashed node-3 must refuse fail-closed"
     );
-
     let blank_err = leader_coord
         .force_remove_member("node-3", "ops:oncall", "   ")
         .await
@@ -1243,7 +1212,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         "unexpected blank reason error: {blank_err}"
     );
     assert!(leader_coord.peer_info("node-3").is_some());
-
     let audit = leader_coord
         .force_remove_member("node-3", "ops:oncall", "node-3 unrecoverable disk failure")
         .await
@@ -1264,7 +1232,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     assert!(audit_line.contains("FORCE remove"));
     assert!(audit_line.contains("ops:oncall"));
     assert!(audit_line.contains("unrecoverable disk failure"));
-
     let sync_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < sync_deadline {
         if nodes.iter().all(|n| {
@@ -1296,7 +1263,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
             }
         }
     }
-
     for id in 101..=106i64 {
         expected_rows.insert(id, format!("post-force-{id}"));
     }
@@ -1312,7 +1278,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
     })
     .await
     .expect("join post-force writes");
-
     let listener3 = bind_tcp_with_retry(node3_port).await;
     let restarted_node3 = boot_single_node(NodeBootParams {
         cluster_id: "step2-force-remove-cluster".to_owned(),
@@ -1331,7 +1296,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         lease_safety_margin_ms: 2_200,
     })
     .await;
-
     let stale_reply = nodes[0]
         .coordinator
         .handle_replicate_range_batch(ClusterRangeBatchRequest {
@@ -1351,7 +1315,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         "unexpected fencing error: {}",
         stale_reply.error
     );
-
     let rt_zombie = restarted_node3.runtime.clone();
     let zombie_res = tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1365,7 +1328,6 @@ async fn step2_crash_member_force_remove_audit_and_fencing() {
         zombie_res.is_err(),
         "restarted force-removed node-3 must be fenced from committing writes on its old epoch"
     );
-
     let rt_read = nodes[0].runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_orders(&rt_read, "orders"))
         .await

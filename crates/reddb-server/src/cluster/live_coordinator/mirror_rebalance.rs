@@ -11,24 +11,99 @@ fn same_grpc_authority(left: &str, right: &str) -> bool {
 #[derive(Default)]
 pub(super) struct RangeWriteState {
     awaiting_acks: Arc<AtomicU64>,
+    ack_drained: Arc<tokio::sync::Notify>,
     rollbacks: u64,
     replacement: Arc<tokio::sync::Mutex<()>>,
     pending: Option<(u64, String)>,
+    transfer_draining: Option<u64>,
     handoff: Option<(u64, Instant)>,
 }
 
-pub(super) struct PendingRangeAck(Arc<AtomicU64>);
+pub(super) struct PendingRangeAck {
+    awaiting_acks: Arc<AtomicU64>,
+    ack_drained: Arc<tokio::sync::Notify>,
+}
 
 impl Drop for PendingRangeAck {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        if self.awaiting_acks.fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            self.ack_drained.notify_waiters();
+        }
+    }
+}
+
+pub(super) struct TransferDrainGuard {
+    state: Arc<Mutex<RangeWriteState>>,
+    version: u64,
+    disarmed: bool,
+}
+
+impl TransferDrainGuard {
+    pub(super) fn disarm(&mut self) {
+        if !self.disarmed {
+            let mut state = self.state.lock();
+            if state.transfer_draining == Some(self.version) {
+                state.transfer_draining = None;
+            }
+            self.disarmed = true;
+        }
+    }
+}
+
+impl Drop for TransferDrainGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut state = self.state.lock();
+            if state.transfer_draining == Some(self.version) {
+                state.transfer_draining = None;
+            }
+        }
     }
 }
 
 impl RangeWriteState {
     pub(super) fn await_ack(&self) -> PendingRangeAck {
         self.awaiting_acks.fetch_add(1, Ordering::Relaxed);
-        PendingRangeAck(Arc::clone(&self.awaiting_acks))
+        PendingRangeAck {
+            awaiting_acks: Arc::clone(&self.awaiting_acks),
+            ack_drained: Arc::clone(&self.ack_drained),
+        }
+    }
+
+    pub(super) fn ack_drained_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.ack_drained)
+    }
+
+    pub(super) fn awaiting_acks_count(&self) -> usize {
+        usize::try_from(self.awaiting_acks.load(Ordering::SeqCst)).unwrap_or(usize::MAX)
+    }
+
+    pub(super) fn begin_transfer_drain(
+        state: &Arc<Mutex<Self>>,
+        version: u64,
+    ) -> RedDBResult<TransferDrainGuard> {
+        let mut guard = state.lock();
+        if guard
+            .handoff
+            .is_some_and(|(fenced_version, _)| fenced_version >= version)
+        {
+            return Err(RedDBError::InvalidOperation(
+                "range already fenced for handoff".into(),
+            ));
+        }
+        if guard.transfer_draining.is_some_and(|v| v >= version) {
+            return Err(RedDBError::InvalidOperation(
+                "range transfer drain already active".into(),
+            ));
+        }
+        guard.transfer_draining = Some(version);
+        drop(guard);
+        Ok(TransferDrainGuard {
+            state: Arc::clone(state),
+            version,
+            disarmed: false,
+        })
     }
 
     pub(super) fn note_rollback(&mut self) {
@@ -36,7 +111,7 @@ impl RangeWriteState {
     }
 
     pub(super) fn handoff_revision(&self) -> RedDBResult<u64> {
-        if self.awaiting_acks.load(Ordering::Acquire) != 0 {
+        if self.awaiting_acks_count() != 0 {
             return Err(RedDBError::InvalidOperation(
                 "range writes awaiting mirror acknowledgement".into(),
             ));
@@ -93,6 +168,15 @@ impl RangeWriteState {
                 ));
             }
             self.handoff = None;
+            let _ = coord.prune_superseded_handoff_fence(range);
+        }
+        if let Some(version) = self.transfer_draining {
+            if range.version().value() <= version {
+                return Err(RedDBError::ReadOnly(
+                    "stale ownership epoch during range transfer".into(),
+                ));
+            }
+            self.transfer_draining = None;
         }
         let peers = coord.peers.read();
         let mut addrs: Vec<String> = Vec::with_capacity(range.hot_mirror_replicas().len());
@@ -240,6 +324,10 @@ fn next_mirror_move(
     }
     best
 }
+
+pub(super) const PRE_CUTOVER_MAX_ROUNDS: usize = 6;
+pub(super) const PRE_CUTOVER_CONVERGENCE_LAG: u64 = 64;
+const PRE_CUTOVER_MAX_TRANSIENT_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeltaBatchAwait {
@@ -429,6 +517,128 @@ impl LiveClusterCoordinator {
             })
     }
 
+    pub(super) async fn catch_up_target_via_recovery_wal(
+        &self,
+        range: &RangeOwnership,
+        target_node_id: &str,
+        target_grpc_addr: &str,
+        term: u64,
+        mut synced_lsn: u64,
+        convergence_lag: u64,
+    ) -> RedDBResult<(u64, u64)> {
+        let coll = range.collection();
+        let collection = coll.as_str();
+        let id = range.range_id();
+        let range_id = id.value();
+        let epoch = range.epoch().value();
+        let write_term = term.max(1);
+        let stale =
+            || RedDBError::InvalidOperation("mirror placement or owner watermark changed".into());
+        let mut sent_records = 0u64;
+        let mut transient_retries = 0usize;
+        let mut round = 0usize;
+        while round < PRE_CUTOVER_MAX_ROUNDS {
+            #[cfg(test)]
+            {
+                let _ = self.sim_arrive(super::deterministic_sim::Point::ProofReady);
+            }
+            self.sync_from_supervisor_log();
+            let cur_lsn = self.local_range_applied_lsn(collection, range_id);
+            if self.catalog.read().range(coll, id) != Some(range)
+                || term != self.supervisor.current_term()
+                || !self.supervisor.has_valid_cluster_lease()
+                || self.supervisor.is_stopped()
+                || cur_lsn < synced_lsn
+            {
+                return Err(stale());
+            }
+            if cur_lsn <= synced_lsn.saturating_add(convergence_lag) {
+                break;
+            }
+            let Some(delta_batches) = self
+                .recovery_wal
+                .lock()
+                .delta_after(collection, range_id, epoch, write_term, synced_lsn, cur_lsn)
+            else {
+                tracing::warn!(
+                    target: "reddb::cluster",
+                    collection = %collection,
+                    range_id,
+                    target = %target_node_id,
+                    round,
+                    synced_lsn,
+                    cur_lsn,
+                    lag = cur_lsn.saturating_sub(synced_lsn),
+                    "pre-cutover WAL delta unavailable in RecoveryWal"
+                );
+                return Err(stale());
+            };
+            let mut round_records = 0u64;
+            let mut round_rxs = Vec::with_capacity(delta_batches.len());
+            for (batch_records, fragments) in delta_batches {
+                round_records = round_records.saturating_add(u64::from(batch_records));
+                let Some(rx) = self.enqueue_mirror_batch(
+                    collection,
+                    range_id,
+                    target_grpc_addr,
+                    write_term,
+                    epoch,
+                    batch_records,
+                    fragments,
+                    true,
+                ) else {
+                    return Err(stale());
+                };
+                round_rxs.push(rx);
+            }
+            if round_rxs.is_empty() {
+                return Err(stale());
+            }
+            match await_all_mirror_batches(round_rxs, MIRROR_DELIVERY_TIMEOUT).await {
+                DeltaBatchAwait::Accepted => {
+                    sent_records = sent_records.saturating_add(round_records);
+                    synced_lsn = cur_lsn;
+                    transient_retries = 0;
+                    round += 1;
+                }
+                DeltaBatchAwait::Fenced(reason) => {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %collection,
+                        range_id,
+                        target = %target_node_id,
+                        round,
+                        synced_lsn,
+                        cur_lsn,
+                        %reason,
+                        "pre-cutover WAL delta fenced"
+                    );
+                    return Err(stale());
+                }
+                DeltaBatchAwait::Transient(reason) => {
+                    transient_retries += 1;
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %collection,
+                        range_id,
+                        target = %target_node_id,
+                        round,
+                        transient_retries,
+                        synced_lsn,
+                        cur_lsn,
+                        %reason,
+                        "pre-cutover WAL delta delivery failed; preserving snapshot for retry"
+                    );
+                    if transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES {
+                        return Err(stale());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Ok((sent_records, synced_lsn))
+    }
+
     pub(super) async fn replace_hot_mirror(
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
@@ -514,112 +724,18 @@ impl LiveClusterCoordinator {
             }
         };
         if !resuming_pending {
-            const PRE_CUTOVER_MAX_ROUNDS: usize = 6;
-            const PRE_CUTOVER_CONVERGENCE_LAG: u64 = 64;
-            const PRE_CUTOVER_MAX_TRANSIENT_RETRIES: usize = 3;
-            let mut transient_retries = 0usize;
-            let mut round = 0usize;
-            while round < PRE_CUTOVER_MAX_ROUNDS {
-                #[cfg(test)]
-                {
-                    let _ = self.sim_arrive(super::deterministic_sim::Point::ProofReady);
-                }
-                self.sync_from_supervisor_log();
-                let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
-                if cur_lsn <= synced_lsn.saturating_add(PRE_CUTOVER_CONVERGENCE_LAG) {
-                    break;
-                }
-                if self.catalog.read().range(&coll, id) != Some(&range)
-                    || term != self.supervisor.current_term()
-                    || !self.supervisor.has_valid_cluster_lease()
-                    || cur_lsn < synced_lsn
-                {
-                    return Err(stale());
-                }
-                let Some(delta_batches) = self.recovery_wal.lock().delta_after(
-                    &req.collection,
-                    req.range_id,
-                    range.epoch().value(),
-                    write_term,
+            let (delta_sent, next_synced_lsn) = self
+                .catch_up_target_via_recovery_wal(
+                    &range,
+                    &target.node_id,
+                    &target.grpc_addr,
+                    term,
                     synced_lsn,
-                    cur_lsn,
-                ) else {
-                    tracing::warn!(
-                        target: "reddb::cluster",
-                        collection = %req.collection,
-                        range_id = req.range_id,
-                        target = %target.node_id,
-                        round,
-                        synced_lsn,
-                        cur_lsn,
-                        lag = cur_lsn.saturating_sub(synced_lsn),
-                        "mirror pre-cutover WAL delta unavailable in RecoveryWal"
-                    );
-                    return Err(stale());
-                };
-                let mut round_records = 0u64;
-                let mut round_rxs = Vec::with_capacity(delta_batches.len());
-                for (batch_records, fragments) in delta_batches {
-                    round_records = round_records.saturating_add(u64::from(batch_records));
-                    let Some(rx) = self.enqueue_mirror_batch(
-                        &req.collection,
-                        req.range_id,
-                        &target.grpc_addr,
-                        write_term,
-                        range.epoch().value(),
-                        batch_records,
-                        fragments,
-                        true,
-                    ) else {
-                        return Err(stale());
-                    };
-                    round_rxs.push(rx);
-                }
-                if round_rxs.is_empty() {
-                    return Err(stale());
-                }
-                match await_all_mirror_batches(round_rxs, MIRROR_DELIVERY_TIMEOUT).await {
-                    DeltaBatchAwait::Accepted => {
-                        synced_sent = synced_sent.saturating_add(round_records);
-                        synced_lsn = cur_lsn;
-                        transient_retries = 0;
-                        round += 1;
-                    }
-                    DeltaBatchAwait::Fenced(reason) => {
-                        tracing::warn!(
-                            target: "reddb::cluster",
-                            collection = %req.collection,
-                            range_id = req.range_id,
-                            target = %target.node_id,
-                            round,
-                            synced_lsn,
-                            cur_lsn,
-                            %reason,
-                            "mirror pre-cutover WAL delta fenced"
-                        );
-                        return Err(stale());
-                    }
-                    DeltaBatchAwait::Transient(reason) => {
-                        transient_retries += 1;
-                        tracing::warn!(
-                            target: "reddb::cluster",
-                            collection = %req.collection,
-                            range_id = req.range_id,
-                            target = %target.node_id,
-                            round,
-                            transient_retries,
-                            synced_lsn,
-                            cur_lsn,
-                            %reason,
-                            "mirror pre-cutover WAL delta delivery failed; preserving snapshot for retry"
-                        );
-                        if transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES {
-                            return Err(stale());
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-            }
+                    PRE_CUTOVER_CONVERGENCE_LAG,
+                )
+                .await?;
+            synced_sent = synced_sent.saturating_add(delta_sent);
+            synced_lsn = next_synced_lsn;
         }
         #[cfg(test)]
         if !matches!(
@@ -762,6 +878,63 @@ impl LiveClusterCoordinator {
             .map_err(|e| RedDBError::Internal(format!("persist owner fence: {e}")))
     }
 
+    pub(super) fn clear_handoff_fence_if_superseded(
+        &self,
+        path: &std::path::Path,
+        collection: &str,
+        range_id: u64,
+        current_version: u64,
+    ) -> RedDBResult<bool> {
+        let mut fences = self.handoff_fences.lock();
+        let superseded = fences
+            .get(collection)
+            .and_then(|entries| entries.get(&range_id))
+            .is_some_and(|&fenced_version| current_version > fenced_version);
+        if !superseded {
+            return Ok(false);
+        }
+        let mut next = fences.clone();
+        if let Some(entries) = next.get_mut(collection) {
+            entries.remove(&range_id);
+            if entries.is_empty() {
+                next.remove(collection);
+            }
+        }
+        reddb_file::control_store::persist_range_handoffs(path, &next)
+            .map_err(|e| RedDBError::Internal(format!("prune owner fence: {e}")))?;
+        *fences = next;
+        Ok(true)
+    }
+
+    fn prune_superseded_handoff_fence(&self, range: &RangeOwnership) -> bool {
+        let Some(path) = self
+            .runtime
+            .get()
+            .and_then(|rt| rt.db().options().data_path.clone())
+        else {
+            return false;
+        };
+        match self.clear_handoff_fence_if_superseded(
+            &path,
+            range.collection().as_str(),
+            range.range_id().value(),
+            range.version().value(),
+        ) {
+            Ok(pruned) => pruned,
+            Err(err) => {
+                tracing::warn!(
+                    target: "reddb::cluster",
+                    collection = %range.collection(),
+                    range_id = range.range_id().value(),
+                    version = range.version().value(),
+                    %err,
+                    "failed to prune superseded owner handoff fence"
+                );
+                false
+            }
+        }
+    }
+
     pub(super) fn restore_handoff_fences(&self, path: &std::path::Path) -> Result<(), String> {
         let fences =
             reddb_file::control_store::load_range_handoffs(path).map_err(|e| e.to_string())?;
@@ -776,6 +949,9 @@ impl LiveClusterCoordinator {
     }
 
     fn resolve_handoff(&self, range: &RangeOwnership) {
+        if self.prune_superseded_handoff_fence(range) {
+            return;
+        }
         let Some(handle) = self.tokio_handle.get() else {
             return;
         };
@@ -1666,5 +1842,484 @@ mod tests {
             await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
             DeltaBatchAwait::Fenced("stale epoch".into())
         );
+    }
+
+    #[test]
+    fn transfer_drain_guard_aborts_cleanly_before_cutover_without_on_disk_fence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.rdb");
+        let coord = coordinator();
+        let current = range(3, &["b", "c"]);
+        let name = current.collection().as_str();
+        let id = current.range_id().value();
+        let version = current.version().value();
+        let lock = coord.range_write_lock(name, id);
+
+        assert!(lock
+            .lock()
+            .targets(&coord, &current, CommitPolicy::Quorum)
+            .is_ok());
+
+        let drain_guard =
+            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin transfer drain");
+        assert!(RangeWriteState::begin_transfer_drain(&lock, version).is_err());
+
+        {
+            let mut state = lock.lock();
+            assert_eq!(state.transfer_draining, Some(version));
+            assert!(state.handoff.is_none());
+            for policy in [CommitPolicy::Quorum, CommitPolicy::Local] {
+                let err = state
+                    .targets(&coord, &current, policy)
+                    .expect_err("draining range must reject writes");
+                assert!(matches!(
+                    err,
+                    RedDBError::ReadOnly(ref msg)
+                        if msg == "stale ownership epoch during range transfer"
+                ));
+                assert!(is_transient_epoch_transition_error(&err));
+            }
+        }
+        assert!(coord.handoff_fences.lock().is_empty());
+        assert!(reddb_file::control_store::load_range_handoffs(&path)
+            .expect("load empty handoffs")
+            .is_empty());
+
+        drop(drain_guard);
+        {
+            let mut state = lock.lock();
+            assert!(state.transfer_draining.is_none());
+            assert!(state.handoff.is_none());
+            assert!(state
+                .targets(&coord, &current, CommitPolicy::Quorum)
+                .is_ok());
+            assert!(state.targets(&coord, &current, CommitPolicy::Local).is_ok());
+        }
+        assert!(coord.handoff_fences.lock().is_empty());
+        assert!(reddb_file::control_store::load_range_handoffs(&path)
+            .expect("load empty handoffs after abort")
+            .is_empty());
+
+        let stale_guard =
+            RangeWriteState::begin_transfer_drain(&lock, version).expect("re-begin drain");
+        let newer = current.update_replicas(current.hot_mirror_replicas().to_vec());
+        let newer_version = newer.version().value();
+        assert!(newer_version > version);
+        {
+            let mut state = lock.lock();
+            assert!(state.targets(&coord, &newer, CommitPolicy::Quorum).is_ok());
+            assert!(state.transfer_draining.is_none());
+        }
+        let newer_guard =
+            RangeWriteState::begin_transfer_drain(&lock, newer_version).expect("newer drain");
+        drop(stale_guard);
+        assert_eq!(lock.lock().transfer_draining, Some(newer_version));
+        drop(newer_guard);
+        assert!(lock.lock().transfer_draining.is_none());
+    }
+
+    #[test]
+    fn handoff_fence_survives_crash_and_prunes_when_superseded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("owner.rdb");
+        let old = range(3, &["b", "c"]);
+        let name = old.collection().as_str();
+        let id = old.range_id().value();
+        let version = old.version().value();
+
+        let source = coordinator();
+        let lock = source.range_write_lock(name, id);
+        let mut drain_guard =
+            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin drain");
+        {
+            let mut state = lock.lock();
+            let revision = state.handoff_revision().expect("no pending acks");
+            state
+                .fence_handoff(version, revision, 42, 42)
+                .expect("fence handoff");
+            source
+                .persist_handoff_fence(&path, name, id, version)
+                .expect("persist handoff fence");
+        }
+        drain_guard.disarm();
+        assert!(lock.lock().transfer_draining.is_none());
+        assert!(lock.lock().handoff.is_some());
+        drop(drain_guard);
+        assert!(lock.lock().handoff.is_some());
+        assert!(RangeWriteState::begin_transfer_drain(&lock, version).is_err());
+        {
+            let mut state = lock.lock();
+            let err = state
+                .targets(&source, &old, CommitPolicy::Quorum)
+                .expect_err("durable handoff must stay fenced after disarm");
+            assert!(is_transient_epoch_transition_error(&err));
+        }
+        drop(lock);
+        drop(source);
+
+        let recovered = coordinator();
+        recovered
+            .restore_handoff_fences(&path)
+            .expect("restore handoff fences");
+        assert!(!recovered
+            .clear_handoff_fence_if_superseded(&path, name, id, version)
+            .expect("equal version must not prune"));
+        if version > 0 {
+            assert!(!recovered
+                .clear_handoff_fence_if_superseded(&path, name, id, version - 1)
+                .expect("older version must not prune"));
+        }
+        {
+            let lock = recovered.range_write_lock(name, id);
+            let mut state = lock.lock();
+            for policy in [CommitPolicy::Quorum, CommitPolicy::Local] {
+                let err = state
+                    .targets(&recovered, &old, policy)
+                    .expect_err("recovered fence must reject old version");
+                assert!(is_transient_epoch_transition_error(&err));
+            }
+        }
+
+        let on_b = old.transfer_to(
+            node_identity_for_id("b"),
+            [node_identity_for_id("a"), node_identity_for_id("c")],
+        );
+        let back_on_a = on_b.transfer_to(
+            node_identity_for_id("a"),
+            [node_identity_for_id("b"), node_identity_for_id("c")],
+        );
+        assert!(back_on_a.version().value() > version);
+        assert!(recovered
+            .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
+            .expect("superseded fence must prune"));
+        assert!(!recovered
+            .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
+            .expect("repeat prune is idempotent"));
+        assert!(recovered.handoff_fences.lock().is_empty());
+        assert!(reddb_file::control_store::load_range_handoffs(&path)
+            .expect("load pruned handoffs")
+            .is_empty());
+        assert!(recovered
+            .range_write_lock(name, id)
+            .lock()
+            .targets(&recovered, &back_on_a, CommitPolicy::Quorum)
+            .is_ok());
+        drop(recovered);
+
+        let reopened = coordinator();
+        reopened
+            .restore_handoff_fences(&path)
+            .expect("restore pruned handoffs");
+        assert!(reopened.handoff_fences.lock().is_empty());
+        assert!(reopened.range_write_lock(name, id).lock().handoff.is_none());
+        drop(reopened);
+
+        {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path))
+                .expect("persistent runtime");
+            let wired = coordinator();
+            let _ = wired.runtime.set(rt);
+            wired
+                .persist_handoff_fence(&path, name, id, version)
+                .expect("persist active fence");
+            wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
+            wired.resolve_handoff(&old);
+            assert_eq!(
+                reddb_file::control_store::load_range_handoffs(&path)
+                    .expect("load active fence")
+                    .get(name)
+                    .and_then(|entries| entries.get(&id))
+                    .copied(),
+                Some(version)
+            );
+            wired.resolve_handoff(&back_on_a);
+            assert!(reddb_file::control_store::load_range_handoffs(&path)
+                .expect("load fence pruned by resolve_handoff")
+                .is_empty());
+
+            wired
+                .persist_handoff_fence(&path, name, id, version)
+                .expect("re-persist fence");
+            wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
+            assert!(wired
+                .range_write_lock(name, id)
+                .lock()
+                .targets(&wired, &back_on_a, CommitPolicy::Quorum)
+                .is_ok());
+            assert!(reddb_file::control_store::load_range_handoffs(&path)
+                .expect("load fence pruned by targets")
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_drained_notify_fires_deterministically_when_final_pending_ack_drops() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let state = RangeWriteState::default();
+        assert_eq!(state.awaiting_acks_count(), 0);
+        let notify = state.ack_drained_notifier();
+
+        let ack1 = state.await_ack();
+        let ack2 = state.await_ack();
+        assert_eq!(state.awaiting_acks_count(), 2);
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut drained = std::pin::pin!(notify.notified());
+        assert!(
+            drained.as_mut().poll(&mut cx).is_pending(),
+            "ack_drained must remain pending while 2 acks are in flight"
+        );
+
+        drop(ack1);
+        assert_eq!(state.awaiting_acks_count(), 1);
+        assert!(
+            drained.as_mut().poll(&mut cx).is_pending(),
+            "ack_drained must remain pending while 1 ack is still in flight"
+        );
+
+        drop(ack2);
+        assert_eq!(state.awaiting_acks_count(), 0);
+        assert!(
+            drained.as_mut().poll(&mut cx).is_ready(),
+            "ack_drained must fire immediately when final PendingRangeAck drops"
+        );
+
+        let ack3 = state.await_ack();
+        assert_eq!(state.awaiting_acks_count(), 1);
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        assert!(
+            !notified.as_mut().enable(),
+            "previous drain must not leave a stale permit"
+        );
+        let releaser = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            drop(ack3);
+        });
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("ack_drained must wake waiter when final ack drops");
+        releaser.await.expect("releaser task");
+        assert_eq!(state.awaiting_acks_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn catch_up_target_via_recovery_wal_converges_and_aborts_on_mismatch() {
+        let coord = coordinator();
+        let current = range(3, &["b"]);
+        coord
+            .catalog
+            .write()
+            .apply_update(current.clone())
+            .expect("install range");
+        let term = coord.supervisor.current_term();
+        let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
+
+        let (sent, synced_lsn) = coord
+            .catch_up_target_via_recovery_wal(&current, "c", &target_addr, term, 0, 0)
+            .await
+            .expect("already converged");
+        assert_eq!((sent, synced_lsn), (0, 0));
+
+        assert!(coord
+            .catch_up_target_via_recovery_wal(
+                &current,
+                "c",
+                &target_addr,
+                term + 1,
+                0,
+                PRE_CUTOVER_CONVERGENCE_LAG,
+            )
+            .await
+            .is_err());
+
+        assert!(coord
+            .catch_up_target_via_recovery_wal(
+                &current,
+                "c",
+                &target_addr,
+                term,
+                5,
+                PRE_CUTOVER_CONVERGENCE_LAG,
+            )
+            .await
+            .is_err());
+
+        let bumped = current.update_replicas(current.hot_mirror_replicas().to_vec());
+        coord
+            .catalog
+            .write()
+            .apply_update(bumped)
+            .expect("bump catalog");
+        assert!(coord
+            .catch_up_target_via_recovery_wal(
+                &current,
+                "c",
+                &target_addr,
+                term,
+                0,
+                PRE_CUTOVER_CONVERGENCE_LAG,
+            )
+            .await
+            .is_err());
+    }
+
+    fn run_transfer_drain_two_actor_sim(
+        ctrl: &mut super::deterministic_sim::ChannelSimController,
+        drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
+    ) -> Result<(bool, bool, bool), String> {
+        use super::deterministic_sim::{Decision, Point};
+
+        let coord = coordinator();
+        let initial = range(3, &["b", "c"]);
+        let version = initial.version().value();
+        let lock = coord.range_write_lock("orders", 1);
+        let post_admitted = Arc::new(AtomicBool::new(false));
+
+        let a_transfer = ctrl.actor(0);
+        let a_writer = ctrl.actor(1);
+
+        let lock0 = Arc::clone(&lock);
+        let h0 = std::thread::spawn(move || -> Result<(), String> {
+            let _ = a_transfer.arrive(Point::BeforeCutover)?;
+            let mut drain_guard = RangeWriteState::begin_transfer_drain(&lock0, version)
+                .map_err(|err| format!("begin_transfer_drain failed: {err}"))?;
+            if lock0.lock().awaiting_acks_count() != 1 {
+                return Err("expected 1 in-flight ack when transfer drain began".into());
+            }
+            let decision = a_transfer.arrive(Point::PendingInstalled)?;
+            if lock0.lock().awaiting_acks_count() != 0 {
+                return Err(
+                    "expected 0 in-flight acks after writer dropped PendingRangeAck".into(),
+                );
+            }
+            if decision == Decision::FailIo {
+                drop(drain_guard);
+            } else {
+                {
+                    let mut state = lock0.lock();
+                    let rev = state
+                        .handoff_revision()
+                        .map_err(|err| format!("handoff_revision failed: {err}"))?;
+                    state
+                        .fence_handoff(version, rev, 10, 10)
+                        .map_err(|err| format!("fence_handoff failed: {err}"))?;
+                }
+                drain_guard.disarm();
+                drop(drain_guard);
+            }
+            let _ = a_transfer.arrive(Point::BeforeVisibility)?;
+            Ok(())
+        });
+
+        let coord1 = Arc::clone(&coord);
+        let lock1 = Arc::clone(&lock);
+        let initial1 = initial.clone();
+        let post1 = Arc::clone(&post_admitted);
+        let h1 = std::thread::spawn(move || -> Result<(), String> {
+            let _ = a_writer.arrive(Point::BeforeRemember)?;
+            let pending_ack = {
+                let mut state = lock1.lock();
+                state
+                    .targets(&coord1, &initial1, CommitPolicy::Quorum)
+                    .map_err(|err| format!("initial write unexpectedly rejected: {err}"))?;
+                state.await_ack()
+            };
+            let _ = a_writer.arrive(Point::BeforeSync)?;
+            drop(pending_ack);
+            let _ = a_writer.arrive(Point::BeforeRemember)?;
+            {
+                let mut state = lock1.lock();
+                match state.targets(&coord1, &initial1, CommitPolicy::Quorum) {
+                    Err(err) if is_transient_epoch_transition_error(&err) => {}
+                    other => {
+                        return Err(format!(
+                            "write during transfer drain must fail transiently, got {other:?}"
+                        ));
+                    }
+                }
+            }
+            let _ = a_writer.arrive(Point::BeforeVisibility)?;
+            let admitted = lock1
+                .lock()
+                .targets(&coord1, &initial1, CommitPolicy::Quorum)
+                .is_ok();
+            post1.store(admitted, Ordering::Release);
+            Ok(())
+        });
+
+        let drive_res = drive(ctrl);
+        if drive_res.is_err() {
+            ctrl.release_all();
+        }
+        let r0 = h0.join().map_err(|_| "actor 0 panicked".to_string())?;
+        let r1 = h1.join().map_err(|_| "actor 1 panicked".to_string())?;
+        drive_res?;
+        r0?;
+        r1?;
+
+        let state = lock.lock();
+        Ok((
+            post_admitted.load(Ordering::Acquire),
+            state.handoff.is_some(),
+            state.transfer_draining.is_some(),
+        ))
+    }
+
+    #[test]
+    fn m18_transfer_drain_abort_and_cutover_deterministic_sim() {
+        use super::deterministic_sim::{ChannelSimController, Decision, Point, SimConfig, Step};
+
+        let script = |c: &mut ChannelSimController, cutover: Decision| -> Result<(), String> {
+            c.expect_and_decide(Step::new(1, Point::BeforeRemember, 0), Decision::Continue)?;
+            c.wait_for_parked(Step::new(1, Point::BeforeSync, 0))?;
+            c.expect_and_decide(Step::new(0, Point::BeforeCutover, 0), Decision::Continue)?;
+            c.wait_for_parked(Step::new(0, Point::PendingInstalled, 0))?;
+            c.expect_and_decide(Step::new(1, Point::BeforeSync, 0), Decision::Continue)?;
+            c.wait_for_parked(Step::new(1, Point::BeforeRemember, 1))?;
+            c.expect_and_decide(Step::new(1, Point::BeforeRemember, 1), Decision::Continue)?;
+            c.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))?;
+            c.expect_and_decide(Step::new(0, Point::PendingInstalled, 0), cutover)?;
+            c.wait_for_parked(Step::new(0, Point::BeforeVisibility, 0))?;
+            c.expect_and_decide(Step::new(1, Point::BeforeVisibility, 0), Decision::Continue)?;
+            c.expect_and_decide(Step::new(0, Point::BeforeVisibility, 0), Decision::Continue)?;
+            Ok(())
+        };
+
+        let mut abort_ctrl = ChannelSimController::new(SimConfig::new(
+            "transfer_drain_abort",
+            7001,
+            "abort-before-cutover",
+        ));
+        let (admitted, has_handoff, has_drain) =
+            run_transfer_drain_two_actor_sim(&mut abort_ctrl, |c| script(c, Decision::FailIo))
+                .expect("abort sim");
+        assert!(admitted, "writer admission must recover after drain abort");
+        assert!(!has_handoff, "abort must not install durable handoff");
+        assert!(!has_drain, "abort must clear transfer_draining");
+
+        let abort_trace = abort_ctrl.trace("transfer_drain_abort_ok");
+        let mut abort_replay = ChannelSimController::new(abort_trace.config.clone());
+        assert_eq!(
+            run_transfer_drain_two_actor_sim(&mut abort_replay, |c| {
+                c.replay_recorded(&abort_trace.decisions)
+            })
+            .expect("abort replay"),
+            (true, false, false)
+        );
+
+        let mut cutover_ctrl = ChannelSimController::new(SimConfig::new(
+            "transfer_drain_cutover",
+            7002,
+            "disarm-into-handoff",
+        ));
+        let (admitted, has_handoff, has_drain) =
+            run_transfer_drain_two_actor_sim(&mut cutover_ctrl, |c| script(c, Decision::Continue))
+                .expect("cutover sim");
+        assert!(!admitted, "durable handoff must continue rejecting writes");
+        assert!(has_handoff, "cutover must retain durable handoff fence");
+        assert!(!has_drain, "disarm must clear transfer_draining");
     }
 }

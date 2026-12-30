@@ -77,6 +77,7 @@ jobs:
       docker_platforms: ${{ steps.select.outputs.docker_platforms }}
       matrix_build: ${{ steps.select.outputs.matrix_build }}
       matrix_native: ${{ steps.select.outputs.matrix_native }}
+      matrix_trial: ${{ steps.select.outputs.matrix_trial }}
       matrix_static: ${{ steps.select.outputs.matrix_static }}
       enabled_build: ${{ steps.select.outputs.enabled_build }}
       enabled_static: ${{ steps.select.outputs.enabled_static }}
@@ -210,6 +211,8 @@ jobs:
                   static = [row for row in selected if row["cross"]]
                   fallback_static = next(e["row"] for e in entries if e["row"]["cross"])
                   output["matrix_native"] = json.dumps({"include": native or [entries[0]["row"]]}, separators=(",", ":"))
+                  trial = [dict(row, part=part) for row in native for part in ("server", "ffi")]
+                  output["matrix_trial"] = json.dumps({"include": trial or [entries[0]["row"]]}, separators=(",", ":"))
                   output["matrix_static"] = json.dumps({"include": static or [fallback_static]}, separators=(",", ":"))
                   output["enabled_static"] = str(bool(static)).lower()
           docker = [target for key, target in (("linux_x64", "linux/amd64"), ("linux_arm64", "linux/arm64")) if enabled[key]]
@@ -401,21 +404,21 @@ jobs:
         run: python3 scripts/release_artifacts.py record
 
   build:
-    name: Build ${{ matrix.asset_name }}
+    name: Build ${{ matrix.asset_name }}${{ matrix.part == 'ffi' && ' (FFI)' || '' }}
     needs:
       - plan
       - platforms
     if: |-
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
     runs-on: >-
-      ${{ needs.plan.outputs.native_trial == 'true' && matrix.target == 'x86_64-unknown-linux-gnu' &&
+      ${{ needs.plan.outputs.native_trial == 'true' && matrix.part == 'server' && matrix.target == 'x86_64-unknown-linux-gnu' &&
           'reddb-release-linux-x64' || matrix.os }}
     permissions: {contents: read, actions: read}
     timeout-minutes: 90
     continue-on-error: ${{ matrix.optional == true && needs.plan.outputs.archives == '' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.native_trial == 'true' && needs.platforms.outputs.matrix_trial || needs.platforms.outputs.matrix_native) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -478,7 +481,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.plan.outputs.archives == ''
         with:
-          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ runner.environment == 'self-hosted' && '-trial' || '' }}
+          shared-key: release-${{ runner.os }}-${{ matrix.target }}${{ matrix.part == 'server' && '-trial-server' || matrix.part == 'ffi' && '-trial-ffi' || '' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
@@ -491,12 +495,10 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           set -euo pipefail
-          if [[ "${{ needs.plan.outputs.native_trial }}" == "true" && "${{ matrix.target }}" == "x86_64-pc-windows-msvc" ]]; then
-            cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi -p reddb-io
-            cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
-            exit 0
+          if [[ "${{ matrix.part }}" != "server" ]]; then
+            cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi
+            if [[ "${{ matrix.part }}" == "ffi" ]]; then exit 0; fi
           fi
-          cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi
           cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
 
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" || "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
@@ -539,14 +541,25 @@ jobs:
             cargo build --locked --release --target ${{ matrix.target }} -p reddb-io
           fi
 
+      - name: Check trial server before stripping
+        if: runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'
+        shell: bash
+        run: |
+          uname -srm
+          strip --version
+          cd target/${{ matrix.target }}
+          cmp release-pgo/red release/red
+          readelf -W -h -l release-pgo/red
+          release-pgo/red version
+
       - name: Strip (Linux native)
-        if: needs.plan.outputs.archives == '' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
+        if: needs.plan.outputs.archives == '' && matrix.part != 'ffi' && (matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu')
         run: |
           strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red
           strip --strip-all -R .comment -R '.note*' target/${{ matrix.target }}/release/red_client
 
       - name: Package assets
-        if: needs.plan.outputs.archives == ''
+        if: needs.plan.outputs.archives == '' && matrix.part != 'ffi'
         shell: bash
         run: |
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
@@ -556,8 +569,17 @@ jobs:
             shasum -a 256 "${ASSET}" > "${ASSET}.sha256" 2>/dev/null || certutil -hashfile "${ASSET}" SHA256 > "${ASSET}.sha256"
           done
 
+      - name: Check packaged trial server
+        if: runner.environment == 'self-hosted' && needs.plan.outputs.native_trial == 'true'
+        shell: bash
+        run: |
+          binary=target/${{ matrix.target }}/release/red
+          cmp "$binary" red-${{ matrix.asset_name }}
+          readelf -W -h -l "$binary"
+          "$binary" version
+
       - name: Package shared embedded ABI
-        if: needs.plan.outputs.archives == ''
+        if: needs.plan.outputs.archives == '' && matrix.part != 'server'
         shell: bash
         run: |
           set -euo pipefail
@@ -621,6 +643,7 @@ jobs:
             certutil -hashfile "${PACKAGE}.tar.gz" SHA256 > "${PACKAGE}.tar.gz.sha256"
 
       - name: Smoke test
+        if: matrix.part != 'ffi'
         shell: bash
         run: |
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
@@ -637,7 +660,8 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ matrix.asset_name }}
+          name: ${{ matrix.part == 'ffi' && 'ffi-' || '' }}${{ matrix.asset_name }}
+          if-no-files-found: error
           path: |
             red-${{ matrix.asset_name }}*
             red_client-${{ matrix.asset_name }}*
@@ -676,6 +700,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: ${{ env.CACHE_PGO_DEPS == 'true' && 'trial-pgo-musl' || 'release-musl' }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |
             . -> target
@@ -867,6 +892,7 @@ jobs:
         if: needs.plan.outputs.archives == ''
         with:
           shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: drivers/node -> target
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -1050,6 +1076,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: release-cargo-package
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: "true"
           workspaces: |
             . -> target
