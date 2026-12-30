@@ -6450,9 +6450,9 @@ mod tests {
             manager.count() as u64,
         );
         let mut mismatches = Vec::new();
-        for (sql, expected) in queries.iter().zip(expected) {
+        for (sql, expected) in queries.iter().zip(&expected) {
             let actual = observe(sql);
-            if actual != expected {
+            if &actual != expected {
                 mismatches.push(format!(
                     "{sql}: expected {} rows, got {}; expected prefix {:?}, actual prefix {:?}",
                     expected.len(),
@@ -6466,6 +6466,8 @@ mod tests {
             mismatches.is_empty(),
             "cold SQL paths differ: {mismatches:#?}"
         );
+        let wide = "SELECT id, payload FROM cold_rows WHERE cohort >= 0 ORDER BY id";
+        assert_eq!(observe(wide).len(), 4096);
         let (base, _) = manager.current_backing_overlay().expect("cold generation");
         manager.install_backing(
             base,
@@ -6474,13 +6476,14 @@ mod tests {
             4096,
             manager.count() as u64,
         );
+        // The last row's 32 KiB payload is compressed on disk. A narrow read
+        // can skip it, but a query requesting it must fail without a prefix.
+        assert!(observe(queries[1]) == expected[1], "narrow read lost rows");
         runtime.invalidate_result_cache();
-        assert!(
-            runtime
-                .execute_query("SELECT id FROM cold_rows WHERE cohort >= 0 ORDER BY id")
-                .is_err(),
-            "a late disk decode error must not publish the successful prefix"
-        );
+        let error = runtime
+            .execute_query(wide)
+            .expect_err("a late disk decode error must not publish the successful prefix");
+        assert!(error.to_string().contains("read memory limit"), "{error}");
     }
 
     #[test]
