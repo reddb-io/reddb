@@ -2343,6 +2343,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "reddb-io",
+ "reddb-io-types",
 ]
 
 [[package]]

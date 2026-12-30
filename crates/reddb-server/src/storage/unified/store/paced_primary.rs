@@ -4,6 +4,7 @@ use super::super::secondary_index::{
     SECONDARY_KEY_BYTES_MAX,
 };
 use super::*;
+use crate::storage::engine::BTreeCursor;
 use reddb_engine::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
 use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,6 +27,24 @@ const STAGED_INDEX_BATCH_POSTINGS: usize = 8_192;
 const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 32_768;
 const STAGED_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const STAGED_INDEX_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
+/// Unpublished primary + spill bytes streamed inside one `publish_staged()`
+/// ownership epoch when no concurrent foreground writers are active (such as
+/// `db.close()` or quiescent bulk-load checkpoints). Individual
+/// `bulk_insert_sorted` chunks stay bounded by `batch_byte_limit` (`<= 8 MiB`),
+/// and `Pager` evicts dirty unpublished pages straight home without DWB frames.
+const STAGED_WAVE_BYTES_QUIET: usize = 256 * 1024 * 1024;
+const STAGED_WAVE_ROWS_QUIET: usize = 524_288;
+/// Shorter staging wave ceiling used when concurrent writers are observed so
+/// foreground OLTP latency stays bounded between waves.
+const STAGED_WAVE_BYTES_CONTENDED: usize = 32 * 1024 * 1024;
+const STAGED_WAVE_ROWS_CONTENDED: usize = 65_536;
+const STAGED_WAVE_TIME_CONTENDED: std::time::Duration = std::time::Duration::from_millis(200);
+/// Coalesced index posting wave ceilings per `publish_staged()` ownership epoch
+/// (RAM per `fill_staged_tree` chunk stays bounded by `IndexBatch`).
+const STAGED_INDEX_WAVE_POSTINGS_QUIET: usize = 2_097_152;
+const STAGED_INDEX_WAVE_BYTES_QUIET: usize = 128 * 1024 * 1024;
+const STAGED_INDEX_WAVE_POSTINGS_CONTENDED: usize = 262_144;
+const STAGED_INDEX_WAVE_BYTES_CONTENDED: usize = 16 * 1024 * 1024;
 /// Memory a buffered row or posting takes besides its own bytes.
 const STAGED_ENTRY_OVERHEAD_BYTES: usize = 80;
 /// Matches `CheckpointVersion::remember_deferred_row`.
@@ -180,15 +199,53 @@ impl PreparedPrimary {
     }
 }
 
-/// What one publication of staged index postings may carry.
+/// RAM chunk limits and coalesced publication-wave limits for staged index
+/// postings.
 #[derive(Clone, Copy)]
 struct IndexBatch {
+    /// Per-`fill_staged_tree` chunk limits (keeps RAM bounded).
     postings: usize,
     bytes: usize,
+    /// Per-`publish_staged` ownership-epoch wave limits (amortizes catalog/DWB
+    /// fsync barriers across many chunks).
+    wave_postings: usize,
+    wave_bytes: usize,
+}
+
+impl IndexBatch {
+    fn with_contention(self, writers_active: bool) -> Self {
+        if writers_active {
+            Self {
+                postings: self.postings,
+                bytes: self.bytes,
+                wave_postings: self.wave_postings.min(STAGED_INDEX_WAVE_POSTINGS_CONTENDED),
+                wave_bytes: self.wave_bytes.min(STAGED_INDEX_WAVE_BYTES_CONTENDED),
+            }
+        } else {
+            self
+        }
+    }
+}
+
+/// Lightweight write-activity snapshot used to distinguish quiescent bulk
+/// closes from live concurrent OLTP traffic between staging waves.
+#[derive(Clone, PartialEq, Eq)]
+struct WriteActivityWatermark {
+    next_entity_id: u64,
+    collection_revisions: Vec<(u64, u64)>,
+}
+
+impl WriteActivityWatermark {
+    fn capture(store: &UnifiedStore, manager: &SegmentManager) -> Self {
+        Self {
+            next_entity_id: store.resident.next_entity_id.load(Ordering::Relaxed),
+            collection_revisions: manager.checkpoint_revisions(),
+        }
+    }
 }
 
 /// Off-lock posting run collector that spills to crash-safe retired B-trees
-/// when a single index exceeds its staging memory slice.
+/// when index staging exceeds its memory slice.
 #[derive(Default)]
 struct StagedPostingRun {
     bytes: Vec<u8>,
@@ -197,10 +254,11 @@ struct StagedPostingRun {
 }
 
 impl StagedPostingRun {
-    fn push(&mut self, posting: &[u8]) {
+    fn push(&mut self, posting: &[u8]) -> usize {
         self.spans
             .push((self.bytes.len() as u32, posting.len() as u16));
         self.bytes.extend_from_slice(posting);
+        posting.len() + std::mem::size_of::<(u32, u16)>()
     }
 
     fn bytes(&self) -> usize {
@@ -211,6 +269,21 @@ impl StagedPostingRun {
         self.spans.is_empty() && self.spilled.is_empty()
     }
 
+    fn sort_spans(&mut self) {
+        let bytes = &self.bytes;
+        self.spans.sort_unstable_by(|a, b| {
+            let left = &bytes[a.0 as usize..a.0 as usize + usize::from(a.1)];
+            let right = &bytes[b.0 as usize..b.0 as usize + usize::from(b.1)];
+            left.cmp(right)
+        });
+    }
+
+    fn clear_buffered(&mut self) {
+        self.spans.clear();
+        self.bytes.clear();
+    }
+
+    #[cfg(test)]
     fn spill(
         &mut self,
         store: &UnifiedStore,
@@ -226,130 +299,285 @@ impl StagedPostingRun {
         Ok(())
     }
 
-    fn take_sorted_entries(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let bytes = &self.bytes;
-        let posting = |&(start, length): &(u32, u16)| {
-            &bytes[start as usize..start as usize + usize::from(length)]
-        };
-        self.spans
-            .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
-        let mut entries = Vec::with_capacity(self.spans.len());
-        for span in &self.spans {
-            entries.push((posting(span).to_vec(), Vec::new()));
+    /// Spill buffered postings into a temporary retired B-tree inside the
+    /// caller's already-active `publish_staged()` ownership epoch (zero extra
+    /// catalog/DWB sync barriers).
+    fn spill_in_epoch(
+        &mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        chunk_postings: usize,
+        chunk_bytes: usize,
+    ) -> Result<usize, StoreError> {
+        if self.spans.is_empty() {
+            return Ok(0);
         }
-        self.spans.clear();
-        self.bytes.clear();
-        entries
+        let temp = UnifiedStore::new_derived_btree(pager)?;
+        let written_bytes =
+            self.write_sorted_in_epoch(store, &temp, chunk_postings, chunk_bytes)?;
+        self.spilled.push(temp);
+        Ok(written_bytes)
     }
 
-    /// Write the buffered postings into `tree` in key order. A publication
-    /// carries a whole `batch`, copied in smaller parts: its memory stays the
-    /// run's own.
+    fn write_sorted_in_epoch(
+        &mut self,
+        store: &UnifiedStore,
+        tree: &Arc<BTree>,
+        chunk_postings: usize,
+        chunk_bytes: usize,
+    ) -> Result<usize, StoreError> {
+        self.sort_spans();
+        let max_postings = chunk_postings.max(1);
+        let max_bytes = chunk_bytes.max(1);
+        let mut part = Vec::with_capacity(self.spans.len().min(max_postings));
+        let mut part_bytes = 0usize;
+        let mut written_bytes = 0usize;
+        for &(start, length) in &self.spans {
+            let entry_bytes = usize::from(length) + 8;
+            if !part.is_empty()
+                && (part.len() >= max_postings
+                    || part_bytes.saturating_add(entry_bytes) > max_bytes)
+            {
+                store.fill_staged_tree(tree, &part)?;
+                part.clear();
+                part_bytes = 0;
+            }
+            let slice = &self.bytes[start as usize..start as usize + usize::from(length)];
+            part.push((slice.to_vec(), Vec::new()));
+            part_bytes = part_bytes.saturating_add(entry_bytes);
+            written_bytes = written_bytes.saturating_add(entry_bytes);
+        }
+        if !part.is_empty() {
+            store.fill_staged_tree(tree, &part)?;
+        }
+        self.clear_buffered();
+        Ok(written_bytes)
+    }
+
+    /// Write the buffered postings into `tree` in key order. Each
+    /// `publish_staged()` epoch carries up to one full wave (`wave_postings`,
+    /// `wave_bytes`), fed to `fill_staged_tree` in RAM-bounded chunks
+    /// (`postings`, `bytes`).
+    #[cfg(test)]
     fn write_sorted(
         &mut self,
         store: &UnifiedStore,
         tree: &Arc<BTree>,
         batch: IndexBatch,
     ) -> Result<(), StoreError> {
+        self.sort_spans();
         let bytes = &self.bytes;
         let posting = |&(start, length): &(u32, u16)| {
             &bytes[start as usize..start as usize + usize::from(length)]
         };
-        self.spans
-            .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
+        let chunk_postings = batch.postings.max(1);
+        let chunk_bytes = batch.bytes.max(1);
+        let wave_postings = batch.wave_postings.max(chunk_postings);
+        let wave_bytes = batch.wave_bytes.max(chunk_bytes);
         let mut rest = self.spans.as_slice();
         while !rest.is_empty() {
-            let mut batch_bytes = 0usize;
+            let mut acc_bytes = 0usize;
             let fitting = rest
                 .iter()
-                .take(batch.postings)
+                .take(wave_postings)
                 .take_while(|(_, length)| {
-                    batch_bytes += usize::from(*length) + 8;
-                    batch_bytes <= batch.bytes
+                    acc_bytes = acc_bytes.saturating_add(usize::from(*length) + 8);
+                    acc_bytes <= wave_bytes
                 })
                 .count()
                 .max(1);
             let (now, later) = rest.split_at(fitting);
             store.publish_staged(|| {
-                let mut part = Vec::with_capacity(now.len().min(STAGED_INDEX_BATCH_POSTINGS));
-                for spans in now.chunks(STAGED_INDEX_BATCH_POSTINGS) {
-                    part.clear();
-                    part.extend(
-                        spans
-                            .iter()
-                            .map(|span| (posting(span).to_vec(), Vec::new())),
-                    );
+                let mut part = Vec::with_capacity(now.len().min(chunk_postings));
+                let mut part_bytes = 0usize;
+                for span in now {
+                    let entry_bytes = usize::from(span.1) + 8;
+                    if !part.is_empty()
+                        && (part.len() >= chunk_postings
+                            || part_bytes.saturating_add(entry_bytes) > chunk_bytes)
+                    {
+                        store.fill_staged_tree(tree, &part)?;
+                        part.clear();
+                        part_bytes = 0;
+                    }
+                    part.push((posting(span).to_vec(), Vec::new()));
+                    part_bytes = part_bytes.saturating_add(entry_bytes);
+                }
+                if !part.is_empty() {
                     store.fill_staged_tree(tree, &part)?;
                 }
                 Ok(())
             })?;
             rest = later;
         }
-        self.spans.clear();
-        self.bytes.clear();
+        self.clear_buffered();
         Ok(())
     }
 
+    #[cfg(test)]
     fn finish_into(
-        mut self,
+        self,
         store: &UnifiedStore,
-        pager: &Arc<Pager>,
+        _pager: &Arc<Pager>,
         target: &Arc<BTree>,
         limit: IndexBatch,
     ) -> Result<(), StoreError> {
         if self.spilled.is_empty() {
-            return self.write_sorted(store, target, limit);
+            let mut run = self;
+            return run.write_sorted(store, target, limit);
         }
-        self.spill(store, pager, limit)?;
-        // The merge below needs this memory for its batches.
-        self.bytes = Vec::new();
-        self.spans = Vec::new();
-        let failed = |error: BTreeError| StoreError::Io(std::io::Error::other(error.to_string()));
-        let mut cursors = Vec::with_capacity(self.spilled.len());
-        let mut heads = std::collections::BinaryHeap::with_capacity(self.spilled.len());
-        for (run, spilled) in self.spilled.iter().enumerate() {
-            let mut cursor = spilled.cursor_first_frozen().map_err(failed)?;
-            if let Some((posting, _)) = cursor.next().map_err(failed)? {
-                heads.push(std::cmp::Reverse((posting, run)));
-            }
-            cursors.push(cursor);
+        let mut merger = SpilledRunMerger::open(Arc::clone(target), self, false)?;
+        let mut chunk = Vec::with_capacity(limit.postings.min(STAGED_INDEX_BATCH_POSTINGS));
+        while !merger.is_exhausted() {
+            store.publish_staged(|| {
+                let mut wave_postings = 0usize;
+                let mut wave_bytes = 0usize;
+                let _ = merger.drain_into_wave(
+                    store,
+                    limit,
+                    &mut chunk,
+                    &mut wave_postings,
+                    &mut wave_bytes,
+                )?;
+                Ok(())
+            })?;
         }
-        let mut batch = Vec::with_capacity(STAGED_INDEX_BATCH_POSTINGS);
-        let mut batch_bytes = 0usize;
-        while let Some(std::cmp::Reverse((posting, run))) = heads.pop() {
-            let entry_bytes = posting.len() + 8;
-            if !batch.is_empty()
-                && (batch.len() >= limit.postings
-                    || batch_bytes.saturating_add(entry_bytes) > limit.bytes)
-            {
-                store.write_staged_trees_batch(&[(target, &batch)])?;
-                batch.clear();
-                batch_bytes = 0;
-            }
-            batch_bytes = batch_bytes.saturating_add(entry_bytes);
-            batch.push((posting, Vec::new()));
-            if let Some((next_posting, _)) = cursors[run].next().map_err(failed)? {
-                heads.push(std::cmp::Reverse((next_posting, run)));
-            }
-        }
-        if !batch.is_empty() {
-            store.write_staged_trees_batch(&[(target, &batch)])?;
-        }
-        drop(cursors);
+        drop(merger);
         // Spilled temp trees were already added to `retired_btrees` when written.
         Ok(())
     }
 }
 
+/// Streaming k-way merger combining any spilled temp B-trees with the final
+/// sorted in-memory tail run without paying an extra disk spill for the tail.
+struct SpilledRunMerger {
+    target: Arc<BTree>,
+    cursors: Vec<BTreeCursor>,
+    in_memory_bytes: Vec<u8>,
+    in_memory_spans: Vec<(u32, u16)>,
+    in_memory_index: usize,
+    heads: std::collections::BinaryHeap<std::cmp::Reverse<(Vec<u8>, usize)>>,
+}
+
+impl SpilledRunMerger {
+    fn open(
+        target: Arc<BTree>,
+        mut run: StagedPostingRun,
+        presorted: bool,
+    ) -> Result<Self, StoreError> {
+        let failed = |error: BTreeError| StoreError::Io(std::io::Error::other(error.to_string()));
+        if !presorted && !run.spans.is_empty() {
+            run.sort_spans();
+        }
+        let mut cursors = Vec::with_capacity(run.spilled.len());
+        let mut heads = std::collections::BinaryHeap::with_capacity(run.spilled.len() + 1);
+        for (idx, spilled) in run.spilled.iter().enumerate() {
+            let mut cursor = spilled.cursor_first_frozen().map_err(failed)?;
+            if let Some((posting, _)) = cursor.next().map_err(failed)? {
+                heads.push(std::cmp::Reverse((posting, idx)));
+            }
+            cursors.push(cursor);
+        }
+        let mut in_memory_index = 0usize;
+        if !run.spans.is_empty() {
+            let (start, length) = run.spans[0];
+            let first = run.bytes[start as usize..start as usize + usize::from(length)].to_vec();
+            in_memory_index = 1;
+            heads.push(std::cmp::Reverse((first, cursors.len())));
+        }
+        Ok(Self {
+            target,
+            cursors,
+            in_memory_bytes: run.bytes,
+            in_memory_spans: run.spans,
+            in_memory_index,
+            heads,
+        })
+    }
+
+    #[cfg(test)]
+    fn is_exhausted(&self) -> bool {
+        self.heads.is_empty()
+    }
+
+    /// Merge into `self.target` inside an active `publish_staged()` ownership
+    /// epoch until either this index finishes (`Ok(true)`) or the wave ceiling
+    /// is reached (`Ok(false)`).
+    fn drain_into_wave(
+        &mut self,
+        store: &UnifiedStore,
+        limit: IndexBatch,
+        chunk: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        wave_postings: &mut usize,
+        wave_bytes: &mut usize,
+    ) -> Result<bool, StoreError> {
+        let failed = |error: BTreeError| StoreError::Io(std::io::Error::other(error.to_string()));
+        let chunk_postings = limit.postings.max(1);
+        let chunk_bytes_cap = limit.bytes.max(1);
+        let wave_postings_cap = limit.wave_postings.max(chunk_postings);
+        let wave_bytes_cap = limit.wave_bytes.max(chunk_bytes_cap);
+        let mut chunk_bytes = 0usize;
+        chunk.clear();
+        while let Some(std::cmp::Reverse((posting, _))) = self.heads.peek() {
+            let entry_bytes = posting.len() + 8;
+            if *wave_postings > 0
+                && (*wave_postings >= wave_postings_cap
+                    || wave_bytes.saturating_add(entry_bytes) > wave_bytes_cap)
+            {
+                if !chunk.is_empty() {
+                    store.fill_staged_tree(&self.target, chunk)?;
+                    chunk.clear();
+                }
+                return Ok(false);
+            }
+            let std::cmp::Reverse((posting, run_idx)) = self
+                .heads
+                .pop()
+                .expect("invariant: peeked merge-heap head must pop");
+            if !chunk.is_empty()
+                && (chunk.len() >= chunk_postings
+                    || chunk_bytes.saturating_add(entry_bytes) > chunk_bytes_cap)
+            {
+                store.fill_staged_tree(&self.target, chunk)?;
+                chunk.clear();
+                chunk_bytes = 0;
+            }
+            chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+            *wave_bytes = wave_bytes.saturating_add(entry_bytes);
+            *wave_postings = wave_postings.saturating_add(1);
+            chunk.push((posting, Vec::new()));
+
+            if run_idx < self.cursors.len() {
+                if let Some((next_posting, _)) = self.cursors[run_idx].next().map_err(failed)? {
+                    self.heads.push(std::cmp::Reverse((next_posting, run_idx)));
+                }
+            } else if self.in_memory_index < self.in_memory_spans.len() {
+                let (start, length) = self.in_memory_spans[self.in_memory_index];
+                self.in_memory_index += 1;
+                let next_posting = self.in_memory_bytes
+                    [start as usize..start as usize + usize::from(length)]
+                    .to_vec();
+                self.heads.push(std::cmp::Reverse((next_posting, run_idx)));
+            }
+        }
+        if !chunk.is_empty() {
+            store.fill_staged_tree(&self.target, chunk)?;
+            chunk.clear();
+        }
+        Ok(true)
+    }
+}
+
 /// Single-pass off-lock index posting collector fed directly from Phase 2a's
 /// in-memory normalized entities (`M-14` Stage 1B), eliminating the redundant
-/// Phase 2b B-tree scan and record decode while coalescing all non-spilled
-/// index writes into minimal joint multi-tree ownership epochs.
+/// Phase 2b B-tree scan and record decode while coalescing spills and index
+/// builds into large multi-tree ownership waves.
 struct StagedIndexCollector {
     indexed: bool,
     key_run: StagedPostingRun,
     sec_builds: Vec<(String, SecondaryIndexSpec, StagedPostingRun)>,
-    per_run_bytes: usize,
+    total_budget_bytes: usize,
+    total_buffered_bytes: usize,
     key_buf: [u8; SECONDARY_KEY_BYTES_MAX],
 }
 
@@ -358,8 +586,6 @@ impl StagedIndexCollector {
         secondary_specs: &BTreeMap<String, SecondaryIndexSpec>,
         index_run_budget: usize,
     ) -> Self {
-        let num_runs = 1 + secondary_specs.len();
-        let per_run_bytes = (index_run_budget / num_runs).max(128 * 1024);
         let sec_builds = secondary_specs
             .iter()
             .map(|(name, spec)| (name.clone(), spec.clone(), StagedPostingRun::default()))
@@ -368,9 +594,14 @@ impl StagedIndexCollector {
             indexed: true,
             key_run: StagedPostingRun::default(),
             sec_builds,
-            per_run_bytes,
+            total_budget_bytes: index_run_budget.max(256 * 1024),
+            total_buffered_bytes: 0,
             key_buf: [0u8; SECONDARY_KEY_BYTES_MAX],
         }
+    }
+
+    fn needs_spill(&self) -> bool {
+        self.total_buffered_bytes >= self.total_budget_bytes
     }
 
     /// Pure in-memory posting projection (zero locks, zero I/O) safe to run
@@ -381,12 +612,16 @@ impl StagedIndexCollector {
                 && row.schema.is_none() && !row.columns.is_empty())
             {
                 self.indexed = false;
+                self.total_buffered_bytes = self
+                    .total_buffered_bytes
+                    .saturating_sub(self.key_run.bytes());
                 self.key_run = StagedPostingRun::default();
             } else if let Some(key) = SegmentKeyLookup::key(entity) {
                 let fingerprint = reddb_file::native_key_index::fingerprint(key);
                 let candidate =
                     reddb_file::native_key_index::encode_candidate(&fingerprint, entity.id.raw());
-                self.key_run.push(&candidate);
+                let added = self.key_run.push(&candidate);
+                self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(added);
             }
         }
         for (_, spec, run) in &mut self.sec_builds {
@@ -401,34 +636,93 @@ impl StagedIndexCollector {
             let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX + 8];
             posting[..length].copy_from_slice(&self.key_buf[..length]);
             posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
-            run.push(&posting[..length + 8]);
+            let added = run.push(&posting[..length + 8]);
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_add(added);
         }
         Ok(())
     }
 
-    /// Spill oversized runs strictly outside any segment shard lock.
-    fn maybe_spill(
+    /// Spill oversized buffered runs into temporary retired B-trees inside the
+    /// caller's already-active `publish_staged()` ownership epoch so spills
+    /// never pay separate catalog/DWB sync barriers.
+    fn maybe_spill_in_epoch(
         &mut self,
         store: &UnifiedStore,
         pager: &Arc<Pager>,
         batch: IndexBatch,
-    ) -> Result<(), StoreError> {
-        if self.indexed && self.key_run.bytes() >= self.per_run_bytes {
-            self.key_run.spill(store, pager, batch)?;
+    ) -> Result<usize, StoreError> {
+        if !self.needs_spill() {
+            return Ok(0);
+        }
+        let num_runs = 1 + self.sec_builds.len();
+        let spill_floor = (self.total_budget_bytes / (num_runs * 2)).clamp(64 * 1024, 512 * 1024);
+        let mut spilled_bytes = 0usize;
+
+        // First spill every run above `spill_floor` so tiny/nullable indexes do
+        // not spawn redundant temp B-trees.
+        if self.indexed && self.key_run.bytes() >= spill_floor {
+            let before = self.key_run.bytes();
+            spilled_bytes = spilled_bytes.saturating_add(self.key_run.spill_in_epoch(
+                store,
+                pager,
+                batch.postings,
+                batch.bytes,
+            )?);
+            self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(before);
         }
         for (_, _, run) in &mut self.sec_builds {
-            if run.bytes() >= self.per_run_bytes {
-                run.spill(store, pager, batch)?;
+            if run.bytes() >= spill_floor {
+                let before = run.bytes();
+                spilled_bytes = spilled_bytes.saturating_add(run.spill_in_epoch(
+                    store,
+                    pager,
+                    batch.postings,
+                    batch.bytes,
+                )?);
+                self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(before);
             }
         }
-        Ok(())
+
+        // If many small runs still keep buffered memory above half the budget,
+        // flush remaining non-empty runs so memory stays strictly bounded.
+        let target_remaining = self.total_budget_bytes / 2;
+        if self.total_buffered_bytes > target_remaining {
+            if self.indexed && !self.key_run.spans.is_empty() {
+                let before = self.key_run.bytes();
+                spilled_bytes = spilled_bytes.saturating_add(self.key_run.spill_in_epoch(
+                    store,
+                    pager,
+                    batch.postings,
+                    batch.bytes,
+                )?);
+                self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(before);
+            }
+            for (_, _, run) in &mut self.sec_builds {
+                if self.total_buffered_bytes <= target_remaining {
+                    break;
+                }
+                if !run.spans.is_empty() {
+                    let before = run.bytes();
+                    spilled_bytes = spilled_bytes.saturating_add(run.spill_in_epoch(
+                        store,
+                        pager,
+                        batch.postings,
+                        batch.bytes,
+                    )?);
+                    self.total_buffered_bytes = self.total_buffered_bytes.saturating_sub(before);
+                }
+            }
+        }
+        Ok(spilled_bytes)
     }
 
     fn finish(
-        mut self,
+        self,
         store: &UnifiedStore,
         pager: &Arc<Pager>,
         batch: IndexBatch,
+        manager: &SegmentManager,
+        watermark: &mut WriteActivityWatermark,
     ) -> Result<PreparedKeyIndex, StoreError> {
         let key_tree = UnifiedStore::new_derived_btree(pager)?;
         let mut sec_trees: Vec<(String, SecondaryIndexSpec, Arc<BTree>, StagedPostingRun)> =
@@ -437,16 +731,18 @@ impl StagedIndexCollector {
             sec_trees.push((name, spec, UnifiedStore::new_derived_btree(pager)?, run));
         }
 
-        // Sort every non-spilled run completely off-lock and pack slices across
-        // key + secondary trees into joint multi-tree ownership epochs.
-        let mut sorted_runs: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        // Partition runs and pre-sort all buffered spans off-lock without
+        // duplicating posting bytes into an extra `Vec<(Vec<u8>, Vec<u8>)>`.
+        let mut non_spilled: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
         let mut spilled_runs: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
 
         if self.indexed && !self.key_run.is_empty() {
-            if self.key_run.spilled.is_empty() {
-                sorted_runs.push((Arc::clone(&key_tree), self.key_run.take_sorted_entries()));
+            let mut key_run = self.key_run;
+            key_run.sort_spans();
+            if key_run.spilled.is_empty() {
+                non_spilled.push((Arc::clone(&key_tree), key_run));
             } else {
-                spilled_runs.push((Arc::clone(&key_tree), self.key_run));
+                spilled_runs.push((Arc::clone(&key_tree), key_run));
             }
         }
         for (_, _, tree, run) in &mut sec_trees {
@@ -454,62 +750,126 @@ impl StagedIndexCollector {
             if run.is_empty() {
                 continue;
             }
+            run.sort_spans();
             if run.spilled.is_empty() {
-                sorted_runs.push((Arc::clone(tree), run.take_sorted_entries()));
+                non_spilled.push((Arc::clone(tree), run));
             } else {
                 spilled_runs.push((Arc::clone(tree), run));
             }
         }
 
-        if !sorted_runs.is_empty() {
-            let mut pending: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
-            let mut pending_postings = 0usize;
-            let mut pending_bytes = 0usize;
-            let flush_joint = |pending: &mut Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)>,
-                               pending_postings: &mut usize,
-                               pending_bytes: &mut usize|
-             -> Result<(), StoreError> {
-                if pending.is_empty() {
-                    return Ok(());
-                }
-                let refs: Vec<(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])> = pending
-                    .iter()
-                    .map(|(tree, entries)| (tree, entries.as_slice()))
-                    .collect();
-                store.write_staged_trees_batch(&refs)?;
-                pending.clear();
-                *pending_postings = 0;
-                *pending_bytes = 0;
-                Ok(())
-            };
+        // Stream all non-spilled runs across key + secondary trees in large
+        // coalesced waves while keeping per-`fill_staged_tree` chunk RAM bounded.
+        if !non_spilled.is_empty() {
+            let chunk_postings = batch.postings.max(1);
+            let chunk_bytes_cap = batch.bytes.max(1);
+            let mut run_idx = 0usize;
+            let mut span_idx = 0usize;
+            let mut part = Vec::with_capacity(chunk_postings.min(STAGED_INDEX_BATCH_POSTINGS));
 
-            for (tree, entries) in sorted_runs {
-                let mut current_chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                for entry in entries {
-                    let entry_bytes = entry.0.len() + 8;
-                    if (pending_postings > 0 || !current_chunk.is_empty())
-                        && (pending_postings.saturating_add(current_chunk.len()) >= batch.postings
-                            || pending_bytes.saturating_add(entry_bytes) > batch.bytes)
-                    {
-                        if !current_chunk.is_empty() {
-                            pending_postings = pending_postings.saturating_add(current_chunk.len());
-                            pending.push((Arc::clone(&tree), std::mem::take(&mut current_chunk)));
+            while run_idx < non_spilled.len() {
+                let current_mark = WriteActivityWatermark::capture(store, manager);
+                let effective = batch.with_contention(current_mark != *watermark);
+                let wave_postings_cap = effective.wave_postings.max(chunk_postings);
+                let wave_bytes_cap = effective.wave_bytes.max(chunk_bytes_cap);
+                store.publish_staged(|| {
+                    let mut wave_postings = 0usize;
+                    let mut wave_bytes = 0usize;
+                    while run_idx < non_spilled.len() {
+                        let (tree, run) = &mut non_spilled[run_idx];
+                        let mut part_bytes = 0usize;
+                        part.clear();
+                        let mut wave_full = false;
+                        while span_idx < run.spans.len() {
+                            let (start, length) = run.spans[span_idx];
+                            let entry_bytes = usize::from(length) + 8;
+                            if wave_postings > 0
+                                && (wave_postings >= wave_postings_cap
+                                    || wave_bytes.saturating_add(entry_bytes) > wave_bytes_cap)
+                            {
+                                wave_full = true;
+                                break;
+                            }
+                            if !part.is_empty()
+                                && (part.len() >= chunk_postings
+                                    || part_bytes.saturating_add(entry_bytes) > chunk_bytes_cap)
+                            {
+                                store.fill_staged_tree(tree, &part)?;
+                                part.clear();
+                                part_bytes = 0;
+                            }
+                            let slice =
+                                &run.bytes[start as usize..start as usize + usize::from(length)];
+                            part.push((slice.to_vec(), Vec::new()));
+                            part_bytes = part_bytes.saturating_add(entry_bytes);
+                            wave_bytes = wave_bytes.saturating_add(entry_bytes);
+                            wave_postings = wave_postings.saturating_add(1);
+                            span_idx += 1;
                         }
-                        flush_joint(&mut pending, &mut pending_postings, &mut pending_bytes)?;
+                        if !part.is_empty() {
+                            store.fill_staged_tree(tree, &part)?;
+                            part.clear();
+                        }
+                        if span_idx >= run.spans.len() {
+                            // Release finished run's posting buffer immediately.
+                            run.clear_buffered();
+                            run_idx += 1;
+                            span_idx = 0;
+                        }
+                        if wave_full {
+                            break;
+                        }
                     }
-                    pending_bytes = pending_bytes.saturating_add(entry_bytes);
-                    current_chunk.push(entry);
-                }
-                if !current_chunk.is_empty() {
-                    pending_postings = pending_postings.saturating_add(current_chunk.len());
-                    pending.push((tree, current_chunk));
-                }
+                    Ok(())
+                })?;
+                *watermark = WriteActivityWatermark::capture(store, manager);
             }
-            flush_joint(&mut pending, &mut pending_postings, &mut pending_bytes)?;
         }
 
-        for (tree, run) in spilled_runs {
-            run.finish_into(store, pager, &tree, batch)?;
+        // Coalesce k-way merges across spilled runs into large waves while
+        // holding at most one index's spilled cursors open at a time.
+        if !spilled_runs.is_empty() {
+            let mut remaining = spilled_runs.into_iter();
+            let mut active_merger: Option<SpilledRunMerger> = None;
+            let mut chunk = Vec::with_capacity(batch.postings.min(STAGED_INDEX_BATCH_POSTINGS));
+
+            loop {
+                if active_merger.is_none() {
+                    let Some((tree, run)) = remaining.next() else {
+                        break;
+                    };
+                    active_merger = Some(SpilledRunMerger::open(tree, run, true)?);
+                }
+                let current_mark = WriteActivityWatermark::capture(store, manager);
+                let effective = batch.with_contention(current_mark != *watermark);
+                store.publish_staged(|| {
+                    let mut wave_postings = 0usize;
+                    let mut wave_bytes = 0usize;
+                    loop {
+                        let Some(merger) = active_merger.as_mut() else {
+                            let Some((tree, run)) = remaining.next() else {
+                                break;
+                            };
+                            active_merger = Some(SpilledRunMerger::open(tree, run, true)?);
+                            continue;
+                        };
+                        let finished = merger.drain_into_wave(
+                            store,
+                            effective,
+                            &mut chunk,
+                            &mut wave_postings,
+                            &mut wave_bytes,
+                        )?;
+                        if finished {
+                            active_merger = None;
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(())
+                })?;
+                *watermark = WriteActivityWatermark::capture(store, manager);
+            }
         }
 
         let secondary = sec_trees
@@ -1451,9 +1811,17 @@ impl UnifiedStore {
                 STAGED_INDEX_BATCH_BYTES
             },
         );
+        let wave_bytes_quiet = budget
+            .saturating_mul(16)
+            .clamp(16 * 1024 * 1024, STAGED_WAVE_BYTES_QUIET);
+        let index_wave_bytes_quiet = budget
+            .saturating_mul(8)
+            .clamp(16 * 1024 * 1024, STAGED_INDEX_WAVE_BYTES_QUIET);
         let index_batch = IndexBatch {
             postings: index_batch_postings,
             bytes: index_batch_byte_limit,
+            wave_postings: STAGED_INDEX_WAVE_POSTINGS_QUIET,
+            wave_bytes: index_wave_bytes_quiet,
         };
         let index_run_budget = (budget / 2).clamp(512 * 1024, POSTING_RUNS_BYTES_MAX);
         let read_limit = self
@@ -1645,6 +2013,7 @@ impl UnifiedStore {
                 t0_untracked_visibility_revision,
                 primary_batch_rows,
                 batch_byte_limit,
+                wave_bytes_quiet,
                 index_batch,
                 index_run_budget,
                 read_limit,
@@ -1683,12 +2052,15 @@ impl UnifiedStore {
         t0_untracked_visibility_revision: u64,
         primary_batch_rows: usize,
         batch_byte_limit: usize,
+        wave_bytes_quiet: usize,
         index_batch: IndexBatch,
         index_run_budget: usize,
         read_limit: usize,
     ) -> Result<Option<PreparedCollection>, StoreError> {
         #[cfg(test)]
         super::impl_pages::note_staged_copy(&candidate.collection);
+
+        let mut watermark = WriteActivityWatermark::capture(self, &candidate.manager);
 
         // Collect only resident EntityIds off-lock (8 bytes per dirty row)
         // instead of buffering all serialized row payloads in RAM.
@@ -1704,6 +2076,7 @@ impl UnifiedStore {
         let format_version = candidate.format_version;
         let mut snapshot_deferred_rows: Vec<EntityId> = Vec::new();
         let mut deferred_overflow = false;
+        let mut read_limit_aborted = false;
         let mut staged_entity_count: u64 = 0;
 
         // Single-pass fused Phase 2a + 2b (`M-14` Stage 1B): collect key and
@@ -1715,27 +2088,6 @@ impl UnifiedStore {
             .resident_memory_bytes_max
             .is_some()
             .then(|| StagedIndexCollector::new(&candidate.secondary_specs, index_run_budget));
-
-        let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut batch_bytes = 0usize;
-        let mut flush_record = |id: EntityId, value: Vec<u8>| -> Result<(), StoreError> {
-            let entry_bytes = value.len() + 8;
-            if !records.is_empty()
-                && (records.len() >= primary_batch_rows
-                    || batch_bytes.saturating_add(entry_bytes) > batch_byte_limit)
-            {
-                self.write_staged_primary_batch(&candidate.tree, &records)?;
-                if let Some(guard) = &candidate._staging_first_pub_guard {
-                    guard.drain_if_needed();
-                }
-                records.clear();
-                batch_bytes = 0;
-            }
-            batch_bytes = batch_bytes.saturating_add(entry_bytes);
-            records.push((id.raw().to_be_bytes().to_vec(), value));
-            staged_entity_count += 1;
-            Ok(())
-        };
 
         let encode_resident = |id: EntityId,
                                deferred_rows: &mut Vec<EntityId>,
@@ -1791,113 +2143,252 @@ impl UnifiedStore {
             }
         };
 
-        // Stream merged ascending EntityIds from `base` + `resident_ids`.
-        let base = candidate.base.take();
-        if let Some(base) = base {
-            let mut cursor = base.cursor()?;
+        // Stream merged ascending EntityIds from `base` + `resident_ids` in
+        // coalesced `publish_staged()` waves. Each wave buffers at most one
+        // RAM-bounded chunk (`<= batch_byte_limit`) at a time, runs any
+        // triggered index spills inside the same ownership epoch, and yields
+        // `vault_publication_lock` between waves.
+        {
+            let base = candidate.base.take();
+            let mut base_cursor = base.as_ref().map(|source| source.cursor()).transpose()?;
             let mut resident_iter = resident_ids.into_iter().peekable();
-            loop {
-                if deferred_overflow {
-                    break;
-                }
-                let base_id = cursor.peek_id()?;
-                let res_id = resident_iter.peek().copied();
-                match (base_id, res_id) {
-                    (Some(b), Some(r)) if r <= b => {
-                        if r == b {
-                            cursor.skip_record()?;
-                        }
-                        resident_iter.next();
-                        if let Some(bytes) = encode_resident(
-                            r,
-                            &mut snapshot_deferred_rows,
-                            &mut deferred_overflow,
-                            &mut index_collector,
-                        )? {
-                            if let Some(col) = index_collector.as_mut() {
-                                col.maybe_spill(self, pager, index_batch)?;
+            let mut stream_exhausted = false;
+
+            {
+                let mut pull_next_record =
+                    |deferred_rows: &mut Vec<EntityId>,
+                     overflow: &mut bool,
+                     read_aborted: &mut bool,
+                     collector: &mut Option<StagedIndexCollector>|
+                     -> Result<Option<(EntityId, Vec<u8>)>, StoreError> {
+                        loop {
+                            if *overflow || *read_aborted {
+                                return Ok(None);
                             }
-                            flush_record(r, bytes)?;
-                        }
-                    }
-                    (None, Some(r)) => {
-                        resident_iter.next();
-                        if let Some(bytes) = encode_resident(
-                            r,
-                            &mut snapshot_deferred_rows,
-                            &mut deferred_overflow,
-                            &mut index_collector,
-                        )? {
-                            if let Some(col) = index_collector.as_mut() {
-                                col.maybe_spill(self, pager, index_batch)?;
-                            }
-                            flush_record(r, bytes)?;
-                        }
-                    }
-                    (Some(b), _) => {
-                        if candidate.snapshot_removed.contains(&b) {
-                            cursor.skip_record()?;
-                            continue;
-                        }
-                        match cursor.next_record(read_limit) {
-                            Ok(Some(record)) => {
-                                if let Some(col) = index_collector.as_mut() {
-                                    match record.decode_with_budget(format_version, read_limit) {
-                                        Ok((entity, _)) => {
-                                            col.record_entity(&entity)?;
-                                            col.maybe_spill(self, pager, index_batch)?;
+                            if let Some(cursor) = base_cursor.as_mut() {
+                                let base_id = cursor.peek_id()?;
+                                let res_id = resident_iter.peek().copied();
+                                match (base_id, res_id) {
+                                    (Some(b), Some(r)) if r <= b => {
+                                        if r == b {
+                                            cursor.skip_record()?;
                                         }
-                                        Err(StoreError::ReadLimitExceeded { .. }) => {
-                                            index_collector = None;
+                                        resident_iter.next();
+                                        if let Some(bytes) =
+                                            encode_resident(r, deferred_rows, overflow, collector)?
+                                        {
+                                            return Ok(Some((r, bytes)));
                                         }
-                                        Err(error) => return Err(error),
                                     }
+                                    (None, Some(r)) => {
+                                        resident_iter.next();
+                                        if let Some(bytes) =
+                                            encode_resident(r, deferred_rows, overflow, collector)?
+                                        {
+                                            return Ok(Some((r, bytes)));
+                                        }
+                                    }
+                                    (Some(b), _) => {
+                                        if candidate.snapshot_removed.contains(&b) {
+                                            cursor.skip_record()?;
+                                            continue;
+                                        }
+                                        match cursor.next_record(read_limit) {
+                                            Ok(Some(record)) => {
+                                                if let Some(col) = collector.as_mut() {
+                                                    match record.decode_with_budget(
+                                                        format_version,
+                                                        read_limit,
+                                                    ) {
+                                                        Ok((entity, _)) => {
+                                                            col.record_entity(&entity)?;
+                                                        }
+                                                        Err(StoreError::ReadLimitExceeded {
+                                                            ..
+                                                        }) => {
+                                                            *collector = None;
+                                                        }
+                                                        Err(error) => return Err(error),
+                                                    }
+                                                }
+                                                return Ok(Some((record.id, record.bytes)));
+                                            }
+                                            Ok(None) => return Ok(None),
+                                            Err(StoreError::ReadLimitExceeded { .. }) => {
+                                                *read_aborted = true;
+                                                return Ok(None);
+                                            }
+                                            Err(error) => return Err(error),
+                                        }
+                                    }
+                                    (None, None) => return Ok(None),
                                 }
-                                flush_record(record.id, record.bytes)?;
+                            } else if let Some(r) = resident_iter.next() {
+                                if let Some(bytes) =
+                                    encode_resident(r, deferred_rows, overflow, collector)?
+                                {
+                                    return Ok(Some((r, bytes)));
+                                }
+                            } else {
+                                return Ok(None);
                             }
-                            Ok(None) => break,
-                            Err(StoreError::ReadLimitExceeded { .. }) => return Ok(None),
-                            Err(error) => return Err(error),
+                        }
+                    };
+
+                let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                while !stream_exhausted && !deferred_overflow && !read_limit_aborted {
+                    // Pre-encode the wave's first RAM-bounded chunk completely
+                    // off-lock so small/medium tables pay zero row serialization
+                    // inside `vault_publication_lock`, and aborted/empty streams
+                    // never open an ownership epoch.
+                    records.clear();
+                    let mut initial_chunk_bytes = 0usize;
+                    while records.len() < primary_batch_rows
+                        && initial_chunk_bytes < batch_byte_limit
+                    {
+                        let Some((id, value)) = pull_next_record(
+                            &mut snapshot_deferred_rows,
+                            &mut deferred_overflow,
+                            &mut read_limit_aborted,
+                            &mut index_collector,
+                        )?
+                        else {
+                            stream_exhausted = true;
+                            break;
+                        };
+                        let entry_bytes = value.len() + 8;
+                        initial_chunk_bytes = initial_chunk_bytes.saturating_add(entry_bytes);
+                        records.push((id.raw().to_be_bytes().to_vec(), value));
+                        staged_entity_count += 1;
+                        if index_collector
+                            .as_ref()
+                            .is_some_and(StagedIndexCollector::needs_spill)
+                        {
+                            break;
                         }
                     }
-                    (None, None) => break,
-                }
-            }
-            // `cursor` and `base` drop right here so `backing_is_free()` is
-            // immediately true before building indexes or entering checkpoint!
-        } else {
-            for r in resident_ids {
-                if deferred_overflow {
-                    break;
-                }
-                if let Some(bytes) = encode_resident(
-                    r,
-                    &mut snapshot_deferred_rows,
-                    &mut deferred_overflow,
-                    &mut index_collector,
-                )? {
-                    if let Some(col) = index_collector.as_mut() {
-                        col.maybe_spill(self, pager, index_batch)?;
+                    if deferred_overflow || read_limit_aborted || records.is_empty() {
+                        break;
                     }
-                    flush_record(r, bytes)?;
+
+                    #[cfg(test)]
+                    let wave_sample = records.first().cloned().into_iter().collect::<Vec<_>>();
+
+                    let current_mark = WriteActivityWatermark::capture(self, &candidate.manager);
+                    let writers_active = current_mark != watermark;
+                    let wave_bytes_cap = if writers_active {
+                        wave_bytes_quiet.min(STAGED_WAVE_BYTES_CONTENDED)
+                    } else {
+                        wave_bytes_quiet
+                    };
+                    let wave_rows_cap = if writers_active {
+                        STAGED_WAVE_ROWS_CONTENDED
+                    } else {
+                        STAGED_WAVE_ROWS_QUIET
+                    };
+                    let wave_started = std::time::Instant::now();
+
+                    self.publish_staged(|| {
+                        let mut wave_bytes = initial_chunk_bytes;
+                        let mut wave_rows = records.len();
+                        let mut chunk_bytes = 0usize;
+                        self.fill_staged_tree(&candidate.tree, &records)?;
+                        records.clear();
+                        if let Some(col) = index_collector.as_mut() {
+                            let spilled = col.maybe_spill_in_epoch(self, pager, index_batch)?;
+                            wave_bytes = wave_bytes.saturating_add(spilled);
+                        }
+
+                        while !stream_exhausted
+                            && !deferred_overflow
+                            && !read_limit_aborted
+                            && wave_bytes < wave_bytes_cap
+                            && wave_rows < wave_rows_cap
+                            && (!writers_active
+                                || wave_started.elapsed() < STAGED_WAVE_TIME_CONTENDED)
+                        {
+                            let Some((id, value)) = pull_next_record(
+                                &mut snapshot_deferred_rows,
+                                &mut deferred_overflow,
+                                &mut read_limit_aborted,
+                                &mut index_collector,
+                            )?
+                            else {
+                                stream_exhausted = true;
+                                break;
+                            };
+                            let entry_bytes = value.len() + 8;
+                            if !records.is_empty()
+                                && (records.len() >= primary_batch_rows
+                                    || chunk_bytes.saturating_add(entry_bytes) > batch_byte_limit)
+                            {
+                                self.fill_staged_tree(&candidate.tree, &records)?;
+                                records.clear();
+                                chunk_bytes = 0;
+                            }
+                            chunk_bytes = chunk_bytes.saturating_add(entry_bytes);
+                            wave_bytes = wave_bytes.saturating_add(entry_bytes);
+                            wave_rows = wave_rows.saturating_add(1);
+                            records.push((id.raw().to_be_bytes().to_vec(), value));
+                            staged_entity_count += 1;
+
+                            if index_collector
+                                .as_ref()
+                                .is_some_and(StagedIndexCollector::needs_spill)
+                            {
+                                if !records.is_empty() {
+                                    self.fill_staged_tree(&candidate.tree, &records)?;
+                                    records.clear();
+                                    chunk_bytes = 0;
+                                }
+                                if let Some(col) = index_collector.as_mut() {
+                                    let spilled =
+                                        col.maybe_spill_in_epoch(self, pager, index_batch)?;
+                                    wave_bytes = wave_bytes.saturating_add(spilled);
+                                }
+                            }
+                        }
+
+                        if !records.is_empty() {
+                            self.fill_staged_tree(&candidate.tree, &records)?;
+                            records.clear();
+                        }
+                        if let Some(col) = index_collector.as_mut() {
+                            let _ = col.maybe_spill_in_epoch(self, pager, index_batch)?;
+                        }
+                        Ok(())
+                    })?;
+
+                    watermark = WriteActivityWatermark::capture(self, &candidate.manager);
+                    if let Some(guard) = &candidate._staging_first_pub_guard {
+                        guard.drain_if_needed();
+                    }
+                    #[cfg(test)]
+                    if !wave_sample.is_empty() {
+                        super::checkpoint_overlap::after_primary_batch(&wave_sample);
+                    }
                 }
             }
+            // `base_cursor` and `base` drop right here so `backing_is_free()`
+            // is immediately true before building indexes or entering checkpoint!
+            drop(base_cursor);
+            drop(base);
         }
 
-        if deferred_overflow || staged_entity_count == 0 {
+        if deferred_overflow || read_limit_aborted || staged_entity_count == 0 {
             return Ok(None);
-        }
-        if !records.is_empty() {
-            self.write_staged_primary_batch(&candidate.tree, &records)?;
-            if let Some(guard) = &candidate._staging_first_pub_guard {
-                guard.drain_if_needed();
-            }
         }
 
         // Flush all key + secondary index postings collected in-pass into
-        // minimal joint multi-tree ownership epochs (zero disk re-scan!).
+        // minimal joint multi-tree ownership waves (zero disk re-scan!).
         let key_index = match index_collector {
-            Some(collector) => Some(collector.finish(self, pager, index_batch)?),
+            Some(collector) => Some(collector.finish(
+                self,
+                pager,
+                index_batch,
+                &candidate.manager,
+                &mut watermark,
+            )?),
             None => None,
         };
 
@@ -1933,29 +2424,6 @@ impl UnifiedStore {
         }
 
         Ok(Some(prepared))
-    }
-
-    fn write_staged_primary_batch(
-        &self,
-        tree: &Arc<BTree>,
-        records: &[(Vec<u8>, Vec<u8>)],
-    ) -> Result<(), StoreError> {
-        self.write_staged_trees_batch(&[(tree, records)])?;
-        #[cfg(test)]
-        super::checkpoint_overlap::after_primary_batch(records);
-        Ok(())
-    }
-
-    fn write_staged_trees_batch(
-        &self,
-        batches: &[(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])],
-    ) -> Result<(), StoreError> {
-        self.publish_staged(|| {
-            for &(tree, records) in batches {
-                self.fill_staged_tree(tree, records)?;
-            }
-            Ok(())
-        })
     }
 
     /// Append sorted records to a staged tree, inside `publish_staged`.
@@ -3228,6 +3696,8 @@ mod tests {
         let batch = IndexBatch {
             postings: STAGED_INDEX_BATCH_POSTINGS_SERVER,
             bytes: STAGED_INDEX_BATCH_BYTES_SERVER,
+            wave_postings: STAGED_INDEX_WAVE_POSTINGS_QUIET,
+            wave_bytes: STAGED_INDEX_WAVE_BYTES_QUIET,
         };
         let mut run = StagedPostingRun::default();
         STAGED_PUBLICATIONS.with(|count| count.set(0));
@@ -3244,7 +3714,10 @@ mod tests {
         let tree = UnifiedStore::new_derived_btree(pager).expect("tree");
         run.finish_into(&store, pager, &tree, batch).expect("merge");
         let published = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
-        assert_eq!(published, 8, "two for each run, four for the merged index");
+        assert_eq!(
+            published, 2,
+            "one publication for the spilled run, one for the merged index (tail merged in-memory)"
+        );
 
         let mut cursor = tree.cursor_first().expect("cursor");
         for key in 0..POSTINGS {
@@ -3458,6 +3931,201 @@ mod tests {
             drop(reopened);
 
             assert_scrub_clean(&path, "m14 stage1 overflow fallback reclamation");
+        });
+    }
+
+    #[test]
+    fn staged_bulk_checkpoint_coalesces_publications_and_scrubs_clean() {
+        run_with_server_stack(|| {
+            let dir = tempfile::tempdir().expect("invariant: create temp dir");
+            let path = dir.path().join("coalesced_bulk.rdb");
+            // Stay below the 32,768-row / 32 MiB volume-delta auto-flush
+            // threshold while keeping ~20 MiB of primary + index payload so
+            // `prepare_paced_primary` exercises first-publication staging.
+            let total_rows = 24_576i64; // Exact multiple of 32, 64, and 512.
+            let pad = "p".repeat(800);
+
+            {
+                let rt = open_disk_runtime(&path);
+                rt.execute_query(
+                    "CREATE TABLE bulk_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, payload TEXT)",
+                )
+                .expect("invariant: create bulk_stage");
+                rt.execute_query("CREATE INDEX idx_bulk_grp ON bulk_stage (grp)")
+                    .expect("invariant: create grp index");
+                rt.execute_query("CREATE INDEX idx_bulk_bucket ON bulk_stage (bucket)")
+                    .expect("invariant: create bucket index");
+
+                let ids: Vec<i64> = (0..total_rows).collect();
+                for chunk in ids.chunks(512) {
+                    let values = chunk
+                        .iter()
+                        .map(|id| format!("({id}, {}, {}, '{pad}-{id}')", id % 32, id % 64))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    rt.execute_query(&format!(
+                        "INSERT INTO bulk_stage (id, grp, bucket, payload) VALUES {values}"
+                    ))
+                    .expect("invariant: seed bulk_stage chunk");
+                }
+
+                let store = rt.db().store();
+                assert!(
+                    !store
+                        .get_collection("bulk_stage")
+                        .expect("invariant: bulk_stage exists")
+                        .has_backing(),
+                    "bulk_stage should still be uncheckpointed before prepare_paced_primary"
+                );
+                STAGED_PUBLICATIONS.with(|count| count.set(0));
+                let prepared = store
+                    .prepare_paced_primary(16 * 1024 * 1024)
+                    .expect("invariant: prepare_paced_primary")
+                    .expect("invariant: bulk_stage staged");
+                let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
+                assert!(
+                    (1..=3).contains(&publications),
+                    "expected ~22 MiB primary + indexes to coalesce into <= 3 publish_staged waves, got {publications}"
+                );
+                assert!(prepared.get("bulk_stage").is_some());
+
+                store
+                    .persist_checkpoint(
+                        false,
+                        Some(&prepared),
+                        super::super::checkpoint_delta::ReaderDeferral::Never,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .expect("invariant: persist_checkpoint with coalesced staged tree");
+                rt.graceful_shutdown(false)
+                    .expect("invariant: graceful shutdown");
+            }
+
+            {
+                let reopened = open_disk_runtime(&path);
+                let cnt = reopened
+                    .execute_query("SELECT COUNT(*) AS c FROM bulk_stage")
+                    .expect("invariant: count after reopen");
+                assert_eq!(
+                    cnt.result.records[0].get("c"),
+                    Some(&Value::Integer(total_rows))
+                );
+                let grp_rows = reopened
+                    .execute_query("SELECT id FROM bulk_stage WHERE grp = 7")
+                    .expect("invariant: grp secondary index query");
+                assert_eq!(grp_rows.result.records.len(), (total_rows / 32) as usize);
+                let bucket_rows = reopened
+                    .execute_query("SELECT id FROM bulk_stage WHERE bucket = 13")
+                    .expect("invariant: bucket secondary index query");
+                assert_eq!(bucket_rows.result.records.len(), (total_rows / 64) as usize);
+                let findings = reopened
+                    .verify_persisted_indexes("bulk_stage")
+                    .expect("invariant: verify persisted indexes");
+                assert!(findings.is_empty(), "index parity findings: {findings:?}");
+                reopened
+                    .graceful_shutdown(false)
+                    .expect("invariant: shutdown reopened");
+            }
+            assert_scrub_clean(&path, "coalesced staged bulk checkpoint");
+        });
+    }
+
+    #[test]
+    fn staged_index_spill_coalesces_inside_primary_wave_and_reopens_clean() {
+        run_with_server_stack(|| {
+            let dir = tempfile::tempdir().expect("invariant: create temp dir");
+            let path = dir.path().join("coalesced_spill.rdb");
+            let total_rows = 25_000i64;
+
+            {
+                let rt = open_disk_runtime(&path);
+                rt.execute_query(
+                    "CREATE TABLE spill_stage (id INTEGER PRIMARY KEY, grp INTEGER, bucket INTEGER, tag TEXT)",
+                )
+                .expect("invariant: create spill_stage");
+                rt.execute_query("CREATE INDEX idx_spill_grp ON spill_stage (grp)")
+                    .expect("invariant: create grp index");
+                rt.execute_query("CREATE INDEX idx_spill_bucket ON spill_stage (bucket)")
+                    .expect("invariant: create bucket index");
+                rt.execute_query("CREATE INDEX idx_spill_tag ON spill_stage (tag)")
+                    .expect("invariant: create tag index");
+
+                let ids: Vec<i64> = (0..total_rows).collect();
+                for chunk in ids.chunks(512) {
+                    let values = chunk
+                        .iter()
+                        .map(|id| {
+                            format!(
+                                "({id}, {}, {}, 'tag-{:06}')",
+                                (id * 7) % 50,
+                                (id * 13) % 100,
+                                id
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    rt.execute_query(&format!(
+                        "INSERT INTO spill_stage (id, grp, bucket, tag) VALUES {values}"
+                    ))
+                    .expect("invariant: seed spill_stage chunk");
+                }
+
+                // 2 MiB budget -> 1 MiB total index-run buffer, forcing multiple
+                // spills across 5 runs that all coalesce inside the primary wave
+                // epoch and merge in a single coalesced finish wave.
+                let store = rt.db().store();
+                STAGED_PUBLICATIONS.with(|count| count.set(0));
+                let prepared = store
+                    .prepare_paced_primary(2 * 1024 * 1024)
+                    .expect("invariant: prepare_paced_primary with tight spill budget")
+                    .expect("invariant: spill_stage staged");
+                let publications = STAGED_PUBLICATIONS.with(std::cell::Cell::get);
+                assert!(
+                    (1..=4).contains(&publications),
+                    "expected tight-budget spilled index staging to coalesce into <= 4 publications, got {publications}"
+                );
+                assert!(prepared.get("spill_stage").is_some());
+
+                store
+                    .persist_checkpoint(
+                        false,
+                        Some(&prepared),
+                        super::super::checkpoint_delta::ReaderDeferral::Never,
+                        None,
+                        &HashMap::new(),
+                    )
+                    .expect("invariant: persist_checkpoint with spilled indexes");
+                rt.graceful_shutdown(false)
+                    .expect("invariant: graceful shutdown");
+            }
+
+            {
+                let reopened = open_disk_runtime(&path);
+                let cnt = reopened
+                    .execute_query("SELECT COUNT(*) AS c FROM spill_stage")
+                    .expect("invariant: count spill_stage");
+                assert_eq!(
+                    cnt.result.records[0].get("c"),
+                    Some(&Value::Integer(total_rows))
+                );
+                let by_tag = reopened
+                    .execute_query("SELECT id FROM spill_stage WHERE tag = 'tag-012345'")
+                    .expect("invariant: tag index lookup");
+                assert_eq!(by_tag.result.records.len(), 1);
+                assert_eq!(
+                    by_tag.result.records[0].get("id"),
+                    Some(&Value::Integer(12_345))
+                );
+                let findings = reopened
+                    .verify_persisted_indexes("spill_stage")
+                    .expect("invariant: verify spilled persisted indexes");
+                assert!(findings.is_empty(), "spilled index findings: {findings:?}");
+                reopened
+                    .graceful_shutdown(false)
+                    .expect("invariant: shutdown reopened");
+            }
+            assert_scrub_clean(&path, "coalesced spilled index staging");
         });
     }
 }

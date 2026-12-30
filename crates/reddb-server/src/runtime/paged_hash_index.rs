@@ -804,6 +804,27 @@ pub(super) struct HashProjection {
 }
 
 impl HashProjection {
+    fn projected_probe_columns<'a>(
+        &'a self,
+        manager: &crate::storage::unified::SegmentManager,
+    ) -> Option<Vec<&'a str>> {
+        if self.is_document
+            || self.columns.is_empty()
+            || self.columns.iter().any(|c| c.contains('.'))
+        {
+            return None;
+        }
+        // Fail closed when the table declares a `body` column because
+        // `index_field_value_from` consults `body` for JSON document paths.
+        if manager
+            .column_schema()
+            .is_some_and(|schema| schema.iter().any(|col| col.eq_ignore_ascii_case("body")))
+        {
+            return None;
+        }
+        Some(self.columns.iter().map(String::as_str).collect())
+    }
+
     fn digest(&self, key: &[u8]) -> [u8; 32] {
         #[cfg(test)]
         if let Some(digest) = self.forced_digest {
@@ -1831,66 +1852,80 @@ impl RuntimeHashIndex {
         if self.generation.0.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
+        let needed_cols = self
+            .projection
+            .projected_probe_columns(manager)
+            .unwrap_or_default();
         let mut ids = Vec::new();
-        for (position, id) in candidates.iter().enumerate() {
-            // Borrow resident entities zero-copy via `get_with`; fall back to
-            // `try_get` only when the row is cold on disk.
-            enum ProbeOutcome {
-                Fenced,
-                Matched(EntityId),
-                Skipped,
+        for (slice, is_published) in [
+            (&candidates[..untouched_published], true),
+            (&candidates[untouched_published..], false),
+        ] {
+            if slice.is_empty() {
+                continue;
             }
-            let resident = manager.get_with(*id, |entity| {
-                if position < untouched_published
-                    && super::closed_rows::stamp_leaves_index_behind(entity.xmax)
-                {
-                    Ok(ProbeOutcome::Fenced)
-                } else if matches(entity)? {
-                    Ok(ProbeOutcome::Matched(entity.id))
+            let mut hash_err: Option<HashIndexError> = None;
+            let mut fenced_id: Option<EntityId> = None;
+            let mut missing_id: Option<(EntityId, bool)> = None;
+            manager
+                .try_visit_ids_projected(
+                    slice,
+                    read_bytes_max,
+                    &needed_cols,
+                    |position, entity_opt| {
+                        let id = slice[position];
+                        match entity_opt {
+                            Some(entity)
+                                if is_published
+                                    && super::closed_rows::stamp_leaves_index_behind(
+                                        entity.xmax,
+                                    ) =>
+                            {
+                                fenced_id = Some(id);
+                                Ok(false)
+                            }
+                            Some(entity) => match matches(&entity) {
+                                Ok(true) => {
+                                    if let Err(err) = ids.try_reserve(1) {
+                                        hash_err = Some(read_error(err));
+                                        return Ok(false);
+                                    }
+                                    ids.push(entity.id);
+                                    Ok(true)
+                                }
+                                Ok(false) => Ok(true),
+                                Err(err) => {
+                                    hash_err = Some(err);
+                                    Ok(false)
+                                }
+                            },
+                            None if is_published && retired.contains(&id) => Ok(true),
+                            None => {
+                                missing_id = Some((id, is_published));
+                                Ok(false)
+                            }
+                        }
+                    },
+                )
+                .map_err(storage_error)?;
+            if let Some(err) = hash_err {
+                return Err(err);
+            }
+            if let Some(id) = fenced_id {
+                return Ok(if self.overlay.is_touched(id) {
+                    Unfenced::Retry
                 } else {
-                    Ok(ProbeOutcome::Skipped)
-                }
-            });
-            match resident {
-                Some(Ok(ProbeOutcome::Fenced)) if self.overlay.is_touched(*id) => {
+                    Unfenced::Fenced
+                });
+            }
+            if let Some((id, was_published)) = missing_id {
+                if !was_published
+                    || (self.retired_count.0.load(Ordering::Acquire) > 0
+                        && self.retired.read().contains(&id))
+                {
                     return Ok(Unfenced::Retry);
                 }
-                Some(Ok(ProbeOutcome::Fenced)) => return Ok(Unfenced::Fenced),
-                Some(Ok(ProbeOutcome::Matched(matched_id))) => {
-                    ids.try_reserve(1).map_err(read_error)?;
-                    ids.push(matched_id);
-                }
-                Some(Ok(ProbeOutcome::Skipped)) => {}
-                Some(Err(err)) => return Err(err),
-                None => match manager
-                    .try_get(*id, read_bytes_max)
-                    .map_err(storage_error)?
-                {
-                    Some(entity)
-                        if position < untouched_published
-                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
-                    {
-                        return Ok(if self.overlay.is_touched(*id) {
-                            Unfenced::Retry
-                        } else {
-                            Unfenced::Fenced
-                        });
-                    }
-                    Some(entity) => {
-                        if matches(&entity)? {
-                            ids.try_reserve(1).map_err(read_error)?;
-                            ids.push(entity.id);
-                        }
-                    }
-                    None if position < untouched_published && retired.contains(id) => {}
-                    None if position >= untouched_published
-                        || (self.retired_count.0.load(Ordering::Acquire) > 0
-                            && self.retired.read().contains(id)) =>
-                    {
-                        return Ok(Unfenced::Retry);
-                    }
-                    None => return Ok(Unfenced::Fenced),
-                },
+                return Ok(Unfenced::Fenced);
             }
         }
         Ok(Unfenced::Found(ids))
@@ -2312,33 +2347,66 @@ impl RuntimeHashIndex {
             } else {
                 false
             };
+            let needed_cols = self
+                .projection
+                .projected_probe_columns(&manager)
+                .unwrap_or_default();
             let mut ids = Vec::new();
-            for (position, id) in candidates.iter().enumerate() {
-                if !authoritative {
-                    break;
+            for (slice, is_published) in [
+                (&candidates[..untouched_published], true),
+                (&candidates[untouched_published..], false),
+            ] {
+                if !authoritative || slice.is_empty() {
+                    continue;
                 }
-                match manager
-                    .try_get(*id, read_bytes_max)
-                    .map_err(storage_error)?
-                {
-                    // WAL recovery may retire a published row before its
-                    // replacement reaches the overlay; that posting cannot
-                    // speak for the key (same rule as the paged BTREE).
-                    Some(entity)
-                        if position < untouched_published
-                            && super::closed_rows::stamp_leaves_index_behind(entity.xmax) =>
-                    {
-                        authoritative = false;
-                    }
-                    Some(entity) => {
-                        if matches(&entity)? {
-                            ids.try_reserve(1).map_err(read_error)?;
-                            ids.push(entity.id);
-                        }
-                    }
-                    // A row this index saw retired is expected to be gone.
-                    None if self.retired.read().contains(id) => {}
-                    None => authoritative = false,
+                let mut hash_err: Option<HashIndexError> = None;
+                manager
+                    .try_visit_ids_projected(
+                        slice,
+                        read_bytes_max,
+                        &needed_cols,
+                        |position, entity_opt| {
+                            let id = slice[position];
+                            match entity_opt {
+                                // WAL recovery may retire a published row before its
+                                // replacement reaches the overlay; that posting cannot
+                                // speak for the key (same rule as the paged BTREE).
+                                Some(entity)
+                                    if is_published
+                                        && super::closed_rows::stamp_leaves_index_behind(
+                                            entity.xmax,
+                                        ) =>
+                                {
+                                    authoritative = false;
+                                    Ok(false)
+                                }
+                                Some(entity) => match matches(&entity) {
+                                    Ok(true) => {
+                                        if let Err(err) = ids.try_reserve(1) {
+                                            hash_err = Some(read_error(err));
+                                            return Ok(false);
+                                        }
+                                        ids.push(entity.id);
+                                        Ok(true)
+                                    }
+                                    Ok(false) => Ok(true),
+                                    Err(err) => {
+                                        hash_err = Some(err);
+                                        Ok(false)
+                                    }
+                                },
+                                // A row this index saw retired is expected to be gone.
+                                None if self.retired.read().contains(&id) => Ok(true),
+                                None => {
+                                    authoritative = false;
+                                    Ok(false)
+                                }
+                            }
+                        },
+                    )
+                    .map_err(storage_error)?;
+                if let Some(err) = hash_err {
+                    return Err(err);
                 }
             }
             if authoritative {

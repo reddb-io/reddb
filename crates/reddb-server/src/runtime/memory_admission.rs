@@ -286,6 +286,7 @@ pub(super) struct OwnedMemoryReservation {
 /// Unlike mutation reservations, these bytes have exactly one owned allocation
 /// and can be returned immediately after that allocation is freed. Keep only
 /// the accounting Arc: a queued response must not retain the entire runtime.
+#[derive(Debug)]
 pub(crate) struct QueryBufferReservation {
     accounting: std::sync::Arc<crate::storage::memory_pools::MemoryAccounting>,
     bytes: u64,

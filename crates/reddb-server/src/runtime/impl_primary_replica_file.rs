@@ -2541,20 +2541,29 @@ mod tests {
         use crate::runtime::MutationTestPhase;
         use std::sync::{mpsc, Mutex};
         let wait = Duration::from_secs(60);
-        let (logged, is_logged) = mpsc::channel();
+        let (logged, is_logged) = mpsc::channel::<Result<(), String>>();
         let (go_on, may_go_on) = mpsc::channel::<()>();
         let may_go_on = Mutex::new(may_go_on);
+        let hook_logged = logged.clone();
         let hooks = runtime.index_store_ref();
         hooks.set_mutation_test_hook(Some(Arc::new(move |_, phase| {
             if phase == MutationTestPhase::LoggedBeforeCommit {
-                logged.send(()).expect("test waits");
+                let _ = hook_logged.send(Ok(()));
                 let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
             }
         })));
         std::thread::scope(|scope| {
-            let writer = scope
-                .spawn(|| runtime.execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'"));
-            is_logged.recv_timeout(wait).expect("the update is logged");
+            let writer = scope.spawn(move || {
+                let res = runtime.execute_query("UPDATE logged SET n = n + 1 WHERE val = 'v-8'");
+                let _ = logged.send(Err(format!(
+                    "writer finished without LoggedBeforeCommit: {res:?}"
+                )));
+                res
+            });
+            is_logged
+                .recv_timeout(wait)
+                .expect("the update is logged")
+                .expect("update reached LoggedBeforeCommit");
             during();
             go_on.send(()).expect("writer waits");
             let result = writer.join().expect("writer").expect("update");
@@ -2810,6 +2819,9 @@ mod tests {
         let snapshots = format!("{}/", remote.join("snapshots").display());
         let wal = format!("{}/", remote.join("wal").display());
         let options = RedDBOptions::persistent(folder("source").join("data.rdb"))
+            // Exercise the window that would otherwise queue this update and
+            // commit it without reaching LoggedBeforeCommit.
+            .with_group_commit_window_ms(1)
             .with_remote_backend(
                 Arc::new(LocalBackend),
                 remote.join("head.rdb").to_string_lossy(),

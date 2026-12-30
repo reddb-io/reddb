@@ -687,6 +687,12 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
+        if let Some(inner) = strip_explain_analyze_prefix(query) {
+            return self.explain_analyze_with_params_as_rows(query, inner, params);
+        }
+        if let Some(inner) = strip_explain_prefix(query) {
+            return self.explain_with_params_as_rows(query, inner, params);
+        }
         if params.is_empty() {
             if let Some(checked) = self.checked_entity_lookup(query) {
                 return self.execute_query_with_params_inner(&checked, params);
@@ -3251,6 +3257,17 @@ impl RedDBRuntime {
             QueryExpr::ApplyMigration(ref q) => self.execute_apply_migration(query, q),
             QueryExpr::RollbackMigration(ref q) => self.execute_rollback_migration(query, q),
             QueryExpr::ExplainMigration(ref q) => self.execute_explain_migration(query, q),
+            QueryExpr::Explain(ref explain) => {
+                let inner_sql = strip_explain_prefix(query).unwrap_or(query);
+                let inner_mode = detect_mode(inner_sql);
+                let explained = self.explain_query_expr(
+                    inner_sql,
+                    inner_mode,
+                    explain.inner.as_ref().clone(),
+                    Vec::new(),
+                )?;
+                self.explain_as_rows_from_explain(query, explained)
+            }
             _ => Err(RedDBError::Query(
                 "unsupported command in runtime dispatcher".to_string(),
             )),
@@ -4580,6 +4597,17 @@ impl RedDBRuntime {
             }
             QueryExpr::SearchCommand(ref cmd) => self.execute_search_command(query_str, cmd),
             QueryExpr::Ask(ref ask) => self.execute_ask(query_str, ask),
+            QueryExpr::Explain(ref explain) => {
+                let inner_sql = strip_explain_prefix(query_str).unwrap_or(query_str);
+                let inner_mode = detect_mode(inner_sql);
+                let explained = self.explain_query_expr(
+                    inner_sql,
+                    inner_mode,
+                    explain.inner.as_ref().clone(),
+                    Vec::new(),
+                )?;
+                self.explain_as_rows_from_explain(query_str, explained)
+            }
             _ => Err(RedDBError::Query(format!(
                 "prepared-statement execution does not support {statement} statements"
             ))),
@@ -4692,7 +4720,24 @@ impl RedDBRuntime {
     /// root so a text renderer can indent without re-walking.
     fn explain_as_rows(&self, raw_query: &str, inner_sql: &str) -> RedDBResult<RuntimeQueryResult> {
         let explain = self.explain_query(inner_sql)?;
+        self.explain_as_rows_from_explain(raw_query, explain)
+    }
 
+    fn explain_with_params_as_rows(
+        &self,
+        raw_query: &str,
+        inner_sql: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
+        let explain = self.explain_query_with_params(inner_sql, params)?;
+        self.explain_as_rows_from_explain(raw_query, explain)
+    }
+
+    fn explain_as_rows_from_explain(
+        &self,
+        raw_query: &str,
+        explain: RuntimeQueryExplain,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let mut columns = vec![
             "op".to_string(),
             "source".to_string(),
@@ -4700,6 +4745,14 @@ impl RedDBRuntime {
             "estimated_cost".to_string(),
             "depth".to_string(),
         ];
+
+        let vector_details = explain.statement == "vector";
+        let include_index = !vector_details && plan_node_has_index(&explain.logical_plan.root);
+        if vector_details {
+            columns.extend(["access_path_reason".to_string(), "index_hint".to_string()]);
+        } else if include_index {
+            columns.push("index".to_string());
+        }
 
         let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
 
@@ -4716,14 +4769,19 @@ impl RedDBRuntime {
             rec.set_arc(Arc::from("estimated_rows"), Value::Float(0.0));
             rec.set_arc(Arc::from("estimated_cost"), Value::Float(0.0));
             rec.set_arc(Arc::from("depth"), Value::Integer(0));
+            if include_index {
+                rec.set_arc(Arc::from("index"), Value::Null);
+            }
             records.push(rec);
         }
 
-        let vector_details = explain.statement == "vector";
-        if vector_details {
-            columns.extend(["access_path_reason".to_string(), "index_hint".to_string()]);
-        }
-        walk_plan_node(&explain.logical_plan.root, 0, &mut records, vector_details);
+        walk_plan_node(
+            &explain.logical_plan.root,
+            0,
+            &mut records,
+            vector_details,
+            include_index,
+        );
 
         let result = crate::storage::query::unified::UnifiedResult {
             columns,
@@ -4978,6 +5036,15 @@ impl RedDBRuntime {
         expr: QueryExpr,
     ) -> RedDBResult<RuntimeQueryResult> {
         let explain = self.explain_query(inner_sql)?;
+        self.explain_analyze_select_with_explain_as_rows(raw_query, explain, expr)
+    }
+
+    fn explain_analyze_select_with_explain_as_rows(
+        &self,
+        raw_query: &str,
+        explain: RuntimeQueryExplain,
+        expr: QueryExpr,
+    ) -> RedDBResult<RuntimeQueryResult> {
         let source = match &expr {
             QueryExpr::Table(t) => Some(t.table.as_str()),
             _ => None,
@@ -5081,6 +5148,52 @@ impl RedDBRuntime {
             bookmark: None,
             notice: None,
         })
+    }
+
+    fn explain_analyze_with_params_as_rows(
+        &self,
+        raw_query: &str,
+        inner_sql: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
+        if params.is_empty() {
+            return self.explain_analyze_as_rows(raw_query, inner_sql);
+        }
+        if strip_keyword_ci(inner_sql.trim_start(), "SELECT").is_some() {
+            let (parsed, vectors) = self.parameterized_query_ast(inner_sql)?;
+            let bound =
+                crate::storage::query::user_params::bind_with_vectors(&parsed, &vectors, params)
+                    .map_err(|err| RedDBError::Validation {
+                        message: err.to_string(),
+                        validation: crate::json!({
+                            "code": "INVALID_PARAMS",
+                            "surface": "query.params",
+                        }),
+                    })?;
+            if let QueryExpr::Table(table) = bound {
+                if super::query_exec::table_scan::explainable(&table) {
+                    return self.explain_analyze_count_as_rows(raw_query, table);
+                }
+                let bound = QueryExpr::Table(table);
+                let explain = self.explain_query_expr(
+                    inner_sql,
+                    detect_mode(inner_sql),
+                    bound.clone(),
+                    Vec::new(),
+                )?;
+                return self.explain_analyze_select_with_explain_as_rows(raw_query, explain, bound);
+            }
+            let explain = self.explain_query_expr(
+                inner_sql,
+                detect_mode(inner_sql),
+                bound.clone(),
+                Vec::new(),
+            )?;
+            return self.explain_analyze_select_with_explain_as_rows(raw_query, explain, bound);
+        }
+        Err(RedDBError::Query(
+            "EXPLAIN ANALYZE with parameters currently supports SELECT".to_string(),
+        ))
     }
 
     fn explain_analyze_as_rows(
@@ -5293,11 +5406,25 @@ fn estimate_value(estimate: f64) -> Value {
     Value::Float(estimate)
 }
 
+fn plan_node_index_name(
+    node: &crate::storage::query::planner::CanonicalLogicalNode,
+) -> Option<&str> {
+    node.details
+        .get("index")
+        .or_else(|| node.details.get("index_hint"))
+        .map(String::as_str)
+}
+
+fn plan_node_has_index(node: &crate::storage::query::planner::CanonicalLogicalNode) -> bool {
+    plan_node_index_name(node).is_some() || node.children.iter().any(plan_node_has_index)
+}
+
 fn walk_plan_node(
     node: &crate::storage::query::planner::CanonicalLogicalNode,
     depth: usize,
     out: &mut Vec<crate::storage::query::unified::UnifiedRecord>,
     vector_details: bool,
+    include_index: bool,
 ) {
     use std::sync::Arc;
     let mut rec = crate::storage::query::unified::UnifiedRecord::default();
@@ -5326,10 +5453,17 @@ fn walk_plan_node(
                     .unwrap_or(Value::Null),
             );
         }
+    } else if include_index {
+        rec.set_arc(
+            Arc::from("index"),
+            plan_node_index_name(node)
+                .map(|name| Value::text(name.to_string()))
+                .unwrap_or(Value::Null),
+        );
     }
     out.push(rec);
     for child in &node.children {
-        walk_plan_node(child, depth + 1, out, vector_details);
+        walk_plan_node(child, depth + 1, out, vector_details, include_index);
     }
 }
 

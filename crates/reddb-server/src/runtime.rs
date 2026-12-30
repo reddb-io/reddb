@@ -2396,7 +2396,7 @@ mod spatial_read;
 mod spatial_read_tests;
 #[cfg(test)]
 mod unique_update_tests;
-pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow};
+pub(crate) use index_store::{index_fields_snapshot, value_to_bytes_cow, IndexMethodKind};
 mod not_null_rows;
 mod old_index_entries;
 mod paged_btree_index;

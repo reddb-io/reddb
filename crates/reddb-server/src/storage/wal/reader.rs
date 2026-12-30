@@ -124,6 +124,12 @@ impl WalIterator {
         self.frames.records_end()
     }
 
+    /// Physical start of the next frame, past any complete wave marks.
+    #[cfg(test)]
+    pub(crate) fn frame_position_for_test(&self) -> u64 {
+        self.frames.position()
+    }
+
     /// Inspect the frame that failed to decode at EOF, on this same WAL handle.
     /// Whether the frame the file ends inside is one that nothing acts on
     /// before it is durable: a commit batch, a checkpoint's page image, or an
@@ -294,6 +300,31 @@ mod tests {
         assert_eq!(records[0].as_ref().unwrap().0, lsn1);
         assert_eq!(records[1].as_ref().unwrap().0, lsn2);
         assert_eq!(records[2].as_ref().unwrap().0, lsn3);
+    }
+
+    #[test]
+    fn a_torn_first_image_is_after_the_wave_mark() {
+        let (_guard, path) = temp_wal("torn-first-image");
+        let mut log = reddb_file::encode_marked_wal_file_header().to_vec();
+        let mark = log.len();
+        log.resize(mark + reddb_file::WAL_WAVE_MARK_BYTES, 0);
+        let image = log.len();
+        WalRecord::FullPageImage {
+            tx_id: 0,
+            page_id: 42,
+            ckpt_epoch: 1,
+            data: vec![1; 4096],
+        }
+        .encode_into(&mut log);
+        reddb_file::complete_wal_wave_mark(&mut log[mark..], mark as u64).unwrap();
+        // The first block reached disk. The rest is still preallocated zeros.
+        log[512..].fill(0);
+        std::fs::write(&path, &log).unwrap();
+
+        let mut records = WalReader::open(&path).unwrap().iter();
+        assert!(records.next().unwrap().is_err());
+        assert_eq!(records.next_record_lsn() as usize, mark);
+        assert_eq!(records.frame_position_for_test() as usize, image);
     }
 
     #[test]
