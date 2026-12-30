@@ -479,6 +479,8 @@ pub enum ApplyMode {
 #[derive(Debug, Default)]
 pub struct ReplicaApplyMetrics {
     #[cfg(test)]
+    bulk_insert_waves: AtomicU64,
+    #[cfg(test)]
     transaction_member_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     pub gap_total: std::sync::atomic::AtomicU64,
     pub divergence_total: std::sync::atomic::AtomicU64,
@@ -1295,6 +1297,21 @@ impl LogicalChangeApplier {
                 }
             }
             let apply_res = (|| -> Result<(), LogicalApplyError> {
+                if let (Some(_), Some(rt), [(_, has_indexes)]) = (
+                    publish_progress.as_ref(),
+                    runtime.as_ref(),
+                    indexed_collections.as_slice(),
+                ) {
+                    if self
+                        .try_apply_replica_inserts(db, rt, &to_apply, *has_indexes, &mut undo)
+                        .map_err(|source| LogicalApplyError::Apply {
+                            lsn: last_rec.lsn,
+                            source,
+                        })?
+                    {
+                        return Ok(());
+                    }
+                }
                 let mut ts_interner = crate::runtime::TimeseriesBatchInterner::default();
                 for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
                     if let Some(members) = tx_members {
@@ -1546,6 +1563,128 @@ impl LogicalChangeApplier {
             ));
         }
         Self::apply_member_inner(db, record, metrics, None, None, None, None)
+    }
+
+    fn try_apply_replica_inserts(
+        &self,
+        db: &RedDB,
+        runtime: &crate::RedDBRuntime,
+        records: &[&ChangeRecord],
+        has_indexes: bool,
+        undo: &mut ReplayUndo,
+    ) -> RedDBResult<bool> {
+        let [first, _, ..] = records else {
+            return Ok(false);
+        };
+        let collection = first.collection.as_str();
+        if !undo.track_insertions
+            || db.options().read_only
+            || collection.starts_with("red.")
+            || collection.starts_with("red_")
+            || UnifiedStore::canonical_collection(collection) != collection
+            || records.iter().any(|record| {
+                record.operation != ChangeOperation::Insert
+                    || record.entity_kind != "row"
+                    || record.collection != collection
+                    || record.range_id.is_some()
+                    || record.metadata.is_some()
+                    || record.entity_id == 0
+            })
+            || db.hypertables().get(collection).is_some()
+        {
+            return Ok(false);
+        }
+
+        let store = db.store();
+        let Some(manager) = store.get_collection(collection) else {
+            return Ok(false);
+        };
+        let Some(schema) = manager.column_schema() else {
+            return Ok(false);
+        };
+        if store.context_index().is_collection_enabled(collection) {
+            return Ok(false);
+        }
+        let mut ids: Vec<_> = records.iter().map(|r| EntityId::new(r.entity_id)).collect();
+        ids.sort_unstable_by_key(|id| id.raw());
+        if ids.windows(2).any(|pair| pair[0] == pair[1])
+            || manager.has_deleted_rows()
+            || (manager.has_backing() && ids.iter().any(|&id| manager.backing_row_is_removed(id)))
+        {
+            return Ok(false);
+        }
+        let mut existing = false;
+        manager.try_for_each_sorted_id(&ids, usize::MAX, |_, _| {
+            existing = true;
+            false
+        })?;
+        if existing {
+            return Ok(false);
+        }
+
+        let mut rows = Vec::with_capacity(records.len());
+        let mut payload_bytes = 0;
+        for record in records {
+            let Some(bytes) = &record.entity_bytes else {
+                return Ok(false);
+            };
+            let Ok(row) = UnifiedStore::deserialize_entity(bytes, store.format_version()) else {
+                return Ok(false);
+            };
+            let EntityKind::TableRow { table, row_id } = &row.kind else {
+                return Ok(false);
+            };
+            let Some(fields) = row.data.as_row().and_then(|row| row.named.as_ref()) else {
+                return Ok(false);
+            };
+            if table.as_ref() != collection
+                || *row_id == 0
+                || row.id.raw() != record.entity_id
+                || row.logical_id() != row.id
+                || row.xmax != 0
+                || row.branch_version().is_some()
+                || !row.cross_refs().is_empty()
+                || fields.len() != schema.len()
+                || !schema.iter().all(|column| fields.contains_key(column))
+            {
+                return Ok(false);
+            }
+            payload_bytes += bytes.len() as u64;
+            rows.push(row);
+        }
+
+        let snapshots = runtime.snapshot_manager();
+        for row in &mut rows {
+            row.set_xmin(row.xmin.max(snapshots.allocate_replayed_xid()));
+            snapshots.observe_committed_xid(row.max_transaction_id());
+        }
+        let indexed = has_indexes.then(|| rows.clone());
+        store.bulk_insert(collection, rows)?;
+        if let Some(rows) = indexed {
+            let entries: Vec<_> = rows
+                .iter()
+                .map(|row| (row.id, crate::runtime::index_fields_snapshot(row)))
+                .collect();
+            let indexes = runtime.index_store_ref();
+            if let Err(error) = indexes.index_entity_insert_batch(collection, &entries) {
+                for index in indexes.list_indices(collection) {
+                    indexes.drop_index(&index.name, collection);
+                }
+                return Err(RedDBError::Internal(error));
+            }
+            undo.indexes.push((collection.to_owned(), Vec::new(), rows));
+        }
+        #[cfg(test)]
+        self.metrics
+            .bulk_insert_waves
+            .fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .bytes_applied_total
+            .fetch_add(payload_bytes, Ordering::Relaxed);
+        self.metrics
+            .records_applied_total
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
+        Ok(true)
     }
 
     fn apply_member_inner(
@@ -2691,6 +2830,147 @@ mod tests {
         assert_eq!(live(&db), expected);
         drop(db);
         let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
+    }
+
+    #[test]
+    fn replica_inserts_publish_indexed_rows_and_progress_together_after_retry() {
+        use crate::replication::ReplicationConfig;
+        use crate::{RedDBOptions, RedDBRuntime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("replica.rdb"))
+            .with_storage_profile(
+                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .unwrap()
+            .with_background_work(false)
+            .with_replica_loop_enabled(false)
+            .with_auto_checkpoint(0);
+        let seed = RedDBRuntime::with_options(options.clone()).unwrap();
+        seed.exec("CREATE TABLE users (id INT)");
+        seed.exec("CREATE INDEX users_id ON users (id) USING HASH");
+        seed.checkpoint().unwrap();
+        drop(seed);
+
+        let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+        let open = || RedDBRuntime::with_options(options.clone()).unwrap();
+        let receiver = open();
+        let db = receiver.db();
+        let store = db.store();
+        let start = store.next_entity_id_snapshot();
+        let wave: Vec<_> = [3, 1, 2, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let mut row = table_row_entity(start + id);
+                row.data = EntityData::Row(RowData::with_names(
+                    vec![Value::Integer(id as i64)],
+                    vec!["id".to_owned()],
+                ));
+                change_record_from_entity(
+                    i as u64 + 1,
+                    100,
+                    ChangeOperation::Insert,
+                    "users",
+                    "row",
+                    &row,
+                    store.format_version(),
+                    None,
+                )
+            })
+            .collect();
+        let check = |rt: &RedDBRuntime, rows: usize| {
+            assert_eq!(rt.exec("SELECT id FROM users").result.records.len(), rows);
+            assert_eq!(
+                rt.exec("SELECT id FROM users WHERE id = 2")
+                    .result
+                    .records
+                    .len(),
+                usize::from(rows > 0)
+            );
+            assert!(rt
+                .index_store_ref()
+                .list_indices("users")
+                .iter()
+                .any(|idx| idx.name == "users_id"));
+        };
+        let applier = LogicalChangeApplier::new(0);
+        let mut publish = |actions| {
+            store
+                .publish_replica_control_with_wal(
+                    &[],
+                    &crate::json!({"last_applied_lsn": 4}),
+                    actions,
+                )
+                .map_err(RedDBError::from)
+        };
+        let before = receiver.current_durable_logical_lsn();
+        store
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+        applier
+            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+            .expect_err("refuse cursor publication");
+        assert!(!store.test_fail_deferred_wal_append.load(Ordering::Acquire));
+        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 1);
+        assert_eq!(applier.last_applied_lsn(), 0);
+        assert_eq!(receiver.current_durable_logical_lsn(), before);
+        check(&receiver, 0);
+        assert_eq!(
+            applier
+                .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+                .unwrap(),
+            4
+        );
+        assert_eq!(applier.last_applied_lsn(), 4);
+        check(&receiver, 4);
+        drop(store);
+        drop(db);
+        drop(receiver);
+        let receiver = open();
+        assert_eq!(receiver.current_durable_logical_lsn(), 4);
+        check(&receiver, 4);
+    }
+
+    #[test]
+    fn replica_inserts_with_repeated_or_existing_ids_keep_replacement_order() {
+        let rt = crate::RedDBRuntime::in_memory().unwrap();
+        rt.exec("CREATE TABLE users (id INT)");
+        rt.exec("CREATE INDEX users_id ON users (id) USING HASH");
+        let db = rt.db();
+        let applier = LogicalChangeApplier::new(0);
+        let insert = |lsn, id, value| {
+            let mut row = table_row_entity(id);
+            row.data = EntityData::Row(RowData::with_names(
+                vec![Value::Integer(value)],
+                vec!["id".to_owned()],
+            ));
+            change_record_from_entity(
+                lsn,
+                100,
+                ChangeOperation::Insert,
+                "users",
+                "row",
+                &row,
+                db.store().format_version(),
+                None,
+            )
+        };
+        let mut publish = |_| Ok(());
+        for wave in [
+            [insert(1, 10, 1), insert(2, 10, 2)],
+            [insert(3, 11, 3), insert(4, 10, 4)],
+        ] {
+            applier
+                .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
+                .unwrap();
+        }
+        assert_eq!(applier.metrics.bulk_insert_waves.load(Ordering::Relaxed), 0);
+        assert_eq!(applier.last_applied_lsn(), 4);
+        for id in 1..=4 {
+            let result = rt.exec(&format!("SELECT id FROM users WHERE id = {id}"));
+            assert_eq!(result.result.records.len(), usize::from(id >= 3));
+        }
     }
 
     #[test]
