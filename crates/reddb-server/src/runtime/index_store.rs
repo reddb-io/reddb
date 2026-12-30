@@ -2718,6 +2718,10 @@ pub struct IndexStore {
     // indexes are only published by mutations of that collection, so target
     // selection on one table must not lose its indexes to writes on another.
     collection_mutations: RwLock<HashMap<String, std::sync::Arc<CollectionMutationState>>>,
+    /// Monotonic per-collection secondary-index WAL LSN watermarks and
+    /// event-driven wakeups for causal read-your-writes waits (ADR 0089 Step 6).
+    collection_indexed_watermarks:
+        RwLock<HashMap<String, std::sync::Arc<CollectionIndexedWatermark>>>,
     checkpoint_gate: std::sync::Arc<CheckpointGate>,
     /// Versions that an open UPDATE gave another unique key, with their fields.
     /// Their old key stays in the unique indexes until the UPDATE has
@@ -2899,6 +2903,20 @@ const INSERT_PUBLICATION_WAIT: std::time::Duration = std::time::Duration::from_m
 /// Not a valid collection name; see `begin_unscoped_indexed_mutation`.
 const UNSCOPED_MUTATION: &str = "\0unscoped";
 
+struct CollectionIndexedWatermark {
+    indexed_lsn: AtomicU64,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for CollectionIndexedWatermark {
+    fn default() -> Self {
+        Self {
+            indexed_lsn: AtomicU64::new(0),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CollectionMutationState {
     active: AtomicUsize,
@@ -3031,6 +3049,7 @@ impl IndexStore {
             indexed_mutations_active: AtomicUsize::new(0),
             indexed_mutation_generation: AtomicU64::new(0),
             collection_mutations: RwLock::new(HashMap::new()),
+            collection_indexed_watermarks: RwLock::new(HashMap::new()),
             checkpoint_gate: std::sync::Arc::default(),
             moved_keys: Mutex::new(HashMap::new()),
             moved_key_count: AtomicUsize::new(0),
@@ -3059,6 +3078,96 @@ impl IndexStore {
         self.non_queryable_count.store(0, Ordering::Release);
         self.topology.write().clear();
         self.collection_mutations.write().clear();
+        let watermarks: Vec<std::sync::Arc<CollectionIndexedWatermark>> = {
+            let mut guard = self.collection_indexed_watermarks.write();
+            let drained: Vec<_> = guard.values().cloned().collect();
+            guard.clear();
+            drained
+        };
+        drop(_guard);
+        for watermark in watermarks {
+            watermark.indexed_lsn.store(0, Ordering::Release);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            watermark.notify.notify_waiters();
+        }
+    }
+
+    fn collection_indexed_watermark(
+        &self,
+        collection: &str,
+    ) -> std::sync::Arc<CollectionIndexedWatermark> {
+        if let Some(watermark) = self.collection_indexed_watermarks.read().get(collection) {
+            return std::sync::Arc::clone(watermark);
+        }
+        std::sync::Arc::clone(
+            self.collection_indexed_watermarks
+                .write()
+                .entry(collection.to_string())
+                .or_default(),
+        )
+    }
+
+    /// Monotonically advance `collection`'s secondary-index WAL LSN watermark
+    /// via `fetch_max` and immediately wake any causal readers waiting on it.
+    pub fn record_collection_indexed_lsn(&self, collection: &str, lsn: u64) {
+        let watermark = self.collection_indexed_watermark(collection);
+        let prev = watermark.indexed_lsn.fetch_max(lsn, Ordering::Release);
+        if lsn > prev {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            watermark.notify.notify_waiters();
+        }
+    }
+
+    /// Return the highest WAL LSN currently reflected in `collection`'s
+    /// secondary indexes (`0` if unseen).
+    pub fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        self.collection_indexed_watermarks
+            .read()
+            .get(collection)
+            .map_or(0, |watermark| watermark.indexed_lsn.load(Ordering::Acquire))
+    }
+
+    /// Return the event-driven notifier signaled whenever `collection`'s
+    /// secondary-index LSN advances.
+    pub fn collection_indexed_notify(
+        &self,
+        collection: &str,
+    ) -> std::sync::Arc<tokio::sync::Notify> {
+        std::sync::Arc::clone(&self.collection_indexed_watermark(collection).notify)
+    }
+
+    /// Asynchronously wait up to `timeout` for `collection`'s secondary-index
+    /// LSN watermark to reach at least `min_lsn`, waking immediately without
+    /// polling whenever `record_collection_indexed_lsn` advances it.
+    pub async fn wait_for_collection_indexed_lsn(
+        &self,
+        collection: &str,
+        min_lsn: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        if self.collection_indexed_lsn(collection) >= min_lsn {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let watermark = self.collection_indexed_watermark(collection);
+        let wait_fut = async {
+            loop {
+                let notified = watermark.notify.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn {
+                    return true;
+                }
+                notified.await;
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(reached) => reached,
+            Err(_) => watermark.indexed_lsn.load(Ordering::Acquire) >= min_lsn,
+        }
     }
 
     pub(super) fn bind_uuid_columns(&self, collection: &str, db: &crate::storage::RedDB) {
@@ -3382,6 +3491,7 @@ impl IndexStore {
     /// the collection topology fence. Other names on the table stay intact.
     pub(super) fn publish_concurrent_btree(&self, table: &str, prepared: Self) {
         let _publication = self.begin_indexed_mutation(table);
+        let prepared_lsn = prepared.collection_indexed_lsn(table);
         let mut registry = self.registry.write();
         {
             let mut docs = self.document_collections.write();
@@ -3399,12 +3509,18 @@ impl IndexStore {
             .write()
             .extend(prepared.sorted.composite.into_inner());
         registry.extend(prepared.registry.into_inner());
+        drop(registry);
+        drop(_publication);
+        if prepared_lsn > 0 {
+            self.record_collection_indexed_lsn(table, prepared_lsn);
+        }
     }
 
     /// The caller exclusively fences collection topology until publication.
     /// No live backing is changed until the complete replacement is ready.
     pub(crate) fn replace_collection_from(&self, collection: &str, prepared: Self) {
         let _indexed_mutation = self.begin_indexed_mutation(collection);
+        let prepared_lsn = prepared.collection_indexed_lsn(collection);
         let mut registry = self.registry.write();
         {
             let mut columns = self.uuid_columns.write();
@@ -3441,6 +3557,14 @@ impl IndexStore {
             .store(!paged.is_empty(), Ordering::Release);
         registry.retain(|(table, _), _| table != collection);
         registry.extend(prepared.registry.into_inner());
+        drop(paged);
+        drop(composite);
+        drop(sorted);
+        drop(registry);
+        drop(_indexed_mutation);
+        if prepared_lsn > 0 {
+            self.record_collection_indexed_lsn(collection, prepared_lsn);
+        }
     }
 
     #[cfg(test)]
@@ -6545,6 +6669,16 @@ impl Default for IndexStore {
     }
 }
 
+impl crate::cluster::range_causal_wait::IndexedWatermarkProvider for IndexStore {
+    fn collection_indexed_lsn(&self, collection: &str) -> u64 {
+        IndexStore::collection_indexed_lsn(self, collection)
+    }
+
+    fn collection_indexed_notify(&self, collection: &str) -> std::sync::Arc<tokio::sync::Notify> {
+        IndexStore::collection_indexed_notify(self, collection)
+    }
+}
+
 impl IndexStore {
     /// Resolve the value an index on `column` would store for a row, including a
     /// bare/dotted document field offset-read from the `body` container when the
@@ -8629,5 +8763,68 @@ mod skip_scan_tests {
             .is_none(),
             "mixed non-NULL families on seek column must fail closed"
         );
+    }
+}
+
+#[cfg(test)]
+mod indexed_lsn_tests {
+    use super::*;
+    use crate::cluster::range_causal_wait::IndexedWatermarkProvider;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn collection_indexed_lsn_is_monotonic_per_collection_and_propagates_on_replace() {
+        let store = IndexStore::new();
+        assert_eq!(store.collection_indexed_lsn("orders"), 0);
+        assert_eq!(store.collection_indexed_lsn("users"), 0);
+
+        store.record_collection_indexed_lsn("orders", 7);
+        assert_eq!(store.collection_indexed_lsn("orders"), 7);
+        assert_eq!(store.collection_indexed_lsn("users"), 0);
+
+        // Lower LSN never regresses the watermark.
+        store.record_collection_indexed_lsn("orders", 5);
+        assert_eq!(store.collection_indexed_lsn("orders"), 7);
+
+        // Rebuilt replacement index propagates its watermark into the live store.
+        let prepared = IndexStore::new();
+        prepared.record_collection_indexed_lsn("orders", 14);
+        store.replace_collection_from("orders", prepared);
+        assert_eq!(store.collection_indexed_lsn("orders"), 14);
+
+        // Trait delegation returns the identical watermark.
+        let provider: &dyn IndexedWatermarkProvider = &store;
+        assert_eq!(provider.collection_indexed_lsn("orders"), 14);
+        assert_eq!(provider.collection_indexed_lsn("users"), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_collection_indexed_lsn_wakes_immediately_without_polling() {
+        let store = Arc::new(IndexStore::new());
+        store.record_collection_indexed_lsn("orders", 7);
+
+        assert!(
+            store
+                .wait_for_collection_indexed_lsn("orders", 7, Duration::ZERO)
+                .await
+        );
+        assert!(
+            !store
+                .wait_for_collection_indexed_lsn("orders", 10, Duration::from_millis(20))
+                .await
+        );
+
+        let writer = Arc::clone(&store);
+        let updater = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            writer.record_collection_indexed_lsn("orders", 10);
+        });
+        assert!(
+            store
+                .wait_for_collection_indexed_lsn("orders", 10, Duration::from_secs(2))
+                .await
+        );
+        updater.await.expect("invariant: updater task completed");
     }
 }
