@@ -20,6 +20,15 @@ ROOT = Path(__file__).resolve().parents[2]
 RELEASE = yaml.safe_load((ROOT / '.github/workflows/release.yml').read_text())
 
 class RunnerPolicy(unittest.TestCase):
+    def test_nightly_clippy_precedes_native_and_feature_tests(self):
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        steps = ci['jobs']['quality']['steps']
+        commands = [step.get('run', '') for step in steps]
+        lint = 'cargo clippy --locked --all -- -D warnings'
+        self.assertEqual(commands.count(lint), 1)
+        first_test = next(i for i, command in enumerate(commands) if 'cargo test ' in command)
+        self.assertLess(commands.index(lint), first_test)
+
     def check_workflow(self, workflow, name='fixture.yml'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -161,6 +170,28 @@ for (const trial of ['true', 'false']) {
 }
 """
         subprocess.run(['node', '-e', script], input=json.dumps(jobs), text=True, check=True)
+
+    def test_only_arm_static_trial_keeps_pgo_dependencies(self):
+        job = RELEASE['jobs']['build-static']
+        cache = next(s['with'] for s in job['steps'] if 'Swatinem/rust-cache@' in s.get('uses', ''))
+        self.assertNotIn('cache-workspace-crates', cache)
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const [job, cache] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+for (const trial of ['true', 'false', '']) {
+  for (const target of ['aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl']) {
+    const ctx = {matrix:{target}, needs:{plan:{outputs:{native_trial:trial}}}};
+    const render = text => text.replace(/\$\{\{(.*?)\}\}/g, (_, expr) => vm.runInNewContext(expr, ctx));
+    ctx.env = {CACHE_PGO_DEPS:render(job.env.CACHE_PGO_DEPS)};
+    const enabled = trial === 'true' && target.startsWith('aarch64');
+    assert.equal(ctx.env.CACHE_PGO_DEPS, String(enabled));
+    assert.equal(render(cache['shared-key']), (enabled ? 'trial-pgo-musl-' : 'release-musl-') + target);
+    assert.equal(render(cache['cache-on-failure']), String(!enabled));
+  }
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps([job, cache]), text=True, check=True)
 
     def test_parallel_native_builds_and_async_docs(self):
         jobs = RELEASE['jobs']

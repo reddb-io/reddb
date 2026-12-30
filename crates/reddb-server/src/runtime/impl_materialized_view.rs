@@ -337,6 +337,12 @@ impl RedDBRuntime {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
+                if contract.declared_model == crate::catalog::CollectionModel::Stream
+                    && self.owns_collection_range_for_sweep(name)
+                {
+                    let cfg = contract.effective_stream_config();
+                    self.sweep_stream_policies(name, &cfg);
+                }
                 if db.hypertables().get(name).is_some()
                     && self.owns_collection_range_for_sweep(name)
                 {
@@ -351,6 +357,12 @@ impl RedDBRuntime {
                 }
                 continue;
             };
+            if contract.declared_model == crate::catalog::CollectionModel::Stream
+                && self.owns_collection_range_for_sweep(name)
+            {
+                let cfg = contract.effective_stream_config();
+                self.sweep_stream_policies(name, &cfg);
+            }
             let Some(ts_column) =
                 crate::runtime::retention_filter::resolve_timestamp_column(&contract)
             else {

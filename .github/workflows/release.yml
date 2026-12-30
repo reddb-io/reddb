@@ -658,6 +658,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_static) }}
+    env:
+      CACHE_PGO_DEPS: ${{ needs.plan.outputs.native_trial == 'true' && matrix.target == 'aarch64-unknown-linux-musl' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - *sync-release-version
@@ -673,8 +675,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.plan.outputs.archives == ''
         with:
-          shared-key: release-musl-${{ matrix.target }}
-          cache-on-failure: "true"
+          shared-key: ${{ env.CACHE_PGO_DEPS == 'true' && 'trial-pgo-musl' || 'release-musl' }}-${{ matrix.target }}
+          cache-on-failure: ${{ env.CACHE_PGO_DEPS != 'true' }}
           workspaces: |
             . -> target
 
@@ -687,15 +689,6 @@ jobs:
 
       - name: Build (musl, static + Clean-Room PGO + fat LTO)
         if: needs.plan.outputs.archives == ''
-        # Keep the pinned messense musl-cross Docker images so C/C++ crypto and
-        # compression crates (aws-lc-sys, ring, zstd-sys) link strictly against
-        # musl without glibc leaks. Mount only registry/ and git/ into the
-        # container's /root/.cargo (preserving the image's /root/.cargo/bin and
-        # /root/.cargo/config.toml cross-linker config), run PGO Pass 1 into a
-        # disposable target dir outside the cache, train cleanly on the host
-        # (natively for x86_64, via qemu-aarch64-static for aarch64), then
-        # compile Pass 2 with `--profile release-pgo` (`opt-level=3`, `lto=fat`,
-        # `codegen-units=1`, `strip=symbols`) and `-Cprofile-use`.
         env:
           MUSL_IMAGE: >-
             ${{ matrix.target == 'aarch64-unknown-linux-musl'
@@ -707,6 +700,9 @@ jobs:
           PGO_DIR="$RUNNER_TEMP/pgo-musl-${{ matrix.asset_name }}"
           PGO_GEN_TARGET="$RUNNER_TEMP/pgo-musl-gen-${{ matrix.asset_name }}"
           rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
+          if [[ "$CACHE_PGO_DEPS" == true ]]; then
+            PGO_GEN_TARGET="$PWD/target/pgo-gen"
+          fi
           mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git" "$PGO_DIR" "$PGO_GEN_TARGET"
           cp rust-toolchain.toml "$RUNNER_TEMP/rust-toolchain.toml"
           trap 'mv -f "$RUNNER_TEMP/rust-toolchain.toml" rust-toolchain.toml 2>/dev/null || true' EXIT
@@ -753,7 +749,9 @@ jobs:
               echo "::warning::ARM64 QEMU PGO training failed; falling back to release-pgo fat-LTO without profile-use"
             fi
           fi
-          rm -rf "$PGO_GEN_TARGET"
+          if [[ "$CACHE_PGO_DEPS" != true ]]; then
+            rm -rf "$PGO_GEN_TARGET"
+          fi
 
           echo "=== Static Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, PGO=${PGO_READY}) ==="
           docker run --rm \

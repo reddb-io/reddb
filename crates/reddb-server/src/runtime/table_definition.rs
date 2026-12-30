@@ -75,6 +75,26 @@ impl RedDBRuntime {
             match contract.declared_model {
                 CollectionModel::Document => statements.push(format!("CREATE DOCUMENT {name}")),
                 CollectionModel::KV => statements.push(format!("CREATE KV {name}")),
+                CollectionModel::Stream => {
+                    let cfg = contract.effective_stream_config();
+                    let mut create = format!("CREATE STREAM {name} PARTITIONS {}", cfg.partitions);
+                    if let Some(max_events) = cfg.max_events {
+                        create.push_str(&format!(" MAX_EVENTS {max_events}"));
+                    }
+                    if let Some(max_bytes) = cfg.max_bytes {
+                        create.push_str(&format!(" MAX_BYTES {max_bytes}"));
+                    }
+                    if cfg.cleanup_policy != crate::catalog::StreamCleanupPolicy::Delete {
+                        create.push_str(&format!(
+                            " CLEANUP {}",
+                            cfg.cleanup_policy.as_str().to_ascii_uppercase()
+                        ));
+                    }
+                    if let Some(dedup_ms) = cfg.dedup_window_ms {
+                        create.push_str(&format!(" DEDUP_WINDOW {dedup_ms} ms"));
+                    }
+                    statements.push(create);
+                }
                 _ => {
                     if let Some(spec) = &hypertable {
                         statements.push(create_hypertable(&name, spec, contract));
@@ -91,7 +111,9 @@ impl RedDBRuntime {
                         .map(|column| format!("ALTER TABLE {name} ADD COLUMN {column}")),
                 );
             }
-            if contract.append_only != hypertable.is_some() {
+            if contract.append_only
+                != (hypertable.is_some() || contract.declared_model == CollectionModel::Stream)
+            {
                 statements.push(format!(
                     "ALTER TABLE {name} SET APPEND_ONLY = {}",
                     contract.append_only

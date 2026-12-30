@@ -953,6 +953,12 @@ fn subscription_descriptor_json_value(
         "target_queue".to_string(),
         serde_json::Value::String(subscription.target_queue.clone()),
     );
+    if let Some(target_kind) = &subscription.target_kind {
+        object.insert(
+            "target_kind".to_string(),
+            serde_json::Value::String(target_kind.clone()),
+        );
+    }
     object.insert(
         "ops_filter".to_string(),
         string_array_json(&subscription.ops_filter),
@@ -992,6 +998,7 @@ fn subscription_descriptor_from_json_value(
             .to_string(),
         source: json_string_required(object, "source")?,
         target_queue: json_string_required(object, "target_queue")?,
+        target_kind: optional_string_field(object, "target_kind")?,
         ops_filter: string_array_from_json(object.get("ops_filter")).unwrap_or_default(),
         where_filter: match object.get("where_filter") {
             Some(serde_json::Value::String(value)) => Some(value.clone()),
@@ -1327,6 +1334,13 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
             .map(ai_policy_json_value)
             .unwrap_or(serde_json::Value::Null),
     );
+    if let Some(stream_config) = &contract.stream_config {
+        object.insert(
+            "stream_config".to_string(),
+            serde_json::to_value(stream_config)
+                .expect("stream config consists of JSON-compatible fields"),
+        );
+    }
     object.insert(
         "table_def".to_string(),
         optional_string_json(contract.table_def_hex.as_ref()),
@@ -1422,6 +1436,13 @@ fn collection_contract_from_json_value(
         ai_policy: match object.get("ai_policy") {
             Some(serde_json::Value::Null) | None => None,
             Some(value) => Some(ai_policy_from_json_value(value)?),
+        },
+        stream_config: match object.get("stream_config") {
+            Some(serde_json::Value::Null) | None => None,
+            Some(value) => Some(
+                serde_json::from_value(value.clone())
+                    .map_err(|error| invalid(format!("invalid stream config: {error}")))?,
+            ),
         },
     })
 }

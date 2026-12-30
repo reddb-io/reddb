@@ -95,9 +95,13 @@ pub struct CollectionContract {
     pub analytical_storage: Option<crate::catalog::AnalyticalStorageConfig>,
     pub graph_contract: Option<super::GraphContract>,
     pub ai_policy: Option<crate::catalog::AiPolicy>,
+    pub stream_config: Option<crate::catalog::StreamConfig>,
 }
 
 impl CollectionContract {
+    pub fn effective_stream_config(&self) -> crate::catalog::StreamConfig {
+        self.stream_config.clone().unwrap_or_default()
+    }
     pub fn profile_name(&self) -> &'static str {
         self.declared_model.profile_name()
     }
@@ -136,8 +140,23 @@ impl CollectionContract {
         if self.analytical_storage.is_some() {
             traits.push("hypertable");
         }
-        if self.retention_duration_ms.is_some() || self.metrics_raw_retention_ms.is_some() {
+        if self.retention_duration_ms.is_some()
+            || self.metrics_raw_retention_ms.is_some()
+            || self
+                .stream_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.max_events.is_some() || cfg.max_bytes.is_some())
+        {
             traits.push("retention");
+        }
+        if self.stream_config.as_ref().is_some_and(|cfg| {
+            matches!(
+                cfg.cleanup_policy,
+                crate::catalog::StreamCleanupPolicy::Compact
+                    | crate::catalog::StreamCleanupPolicy::CompactDelete
+            )
+        }) {
+            traits.push("compaction");
         }
         if self.default_ttl_ms.is_some() {
             traits.push("ttl");

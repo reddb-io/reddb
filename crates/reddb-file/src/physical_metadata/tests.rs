@@ -293,6 +293,7 @@ fn physical_subscription_descriptor_round_trips() {
         name: "audit".to_string(),
         source: "events".to_string(),
         target_queue: "audit_queue".to_string(),
+        target_kind: None,
         ops_filter: vec!["insert".to_string(), "delete".to_string()],
         where_filter: Some("tenant_id = current_tenant()".to_string()),
         redact_fields: vec!["secret".to_string()],
@@ -402,6 +403,7 @@ fn physical_collection_contract_round_trips() {
             name: "audit".to_string(),
             source: "orders".to_string(),
             target_queue: "audit_queue".to_string(),
+            target_kind: None,
             ops_filter: vec!["insert".to_string()],
             enabled: true,
             ..Default::default()

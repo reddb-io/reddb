@@ -84,7 +84,14 @@ impl RedDBRuntime {
         entities.sort_by_key(|entity| entity.id.raw());
 
         let effective_queue = crate::runtime::mutation::effective_queue_name(&subscription);
-        let mut existing_event_ids = queue_event_ids(store.as_ref(), &effective_queue)?;
+        let mut existing_event_ids = match subscription.target_kind {
+            crate::catalog::SubscriptionTargetKind::Queue => {
+                queue_event_ids(store.as_ref(), &effective_queue)?
+            }
+            crate::catalog::SubscriptionTargetKind::Stream => {
+                stream_event_ids(store.as_ref(), Some(&snap_ctx), &effective_queue)?
+            }
+        };
         let subscription_id = subscription_identity(&subscription);
         let mut matched = 0u64;
         let mut enqueued = 0u64;
@@ -126,7 +133,14 @@ impl RedDBRuntime {
                 continue;
             }
 
-            self.enqueue_event_payload(&effective_queue, Value::Json(payload))?;
+            crate::runtime::mutation::emit_subscription_event(
+                self,
+                &subscription,
+                &query.collection,
+                "backfill",
+                Some(format!("{}:{}", query.collection, entity.id.raw())),
+                Value::Json(payload),
+            )?;
             existing_event_ids.insert(event_id);
             enqueued += 1;
         }
@@ -212,6 +226,40 @@ fn queue_event_ids(store: &UnifiedStore, queue: &str) -> RedDBResult<HashSet<Str
             ids.insert(event_id.to_string());
         }
     }
+    Ok(ids)
+}
+
+fn stream_event_ids(
+    store: &UnifiedStore,
+    snap_ctx: Option<&crate::runtime::impl_core::SnapshotContext>,
+    stream: &str,
+) -> RedDBResult<HashSet<String>> {
+    let Some(manager) = store.get_collection(stream) else {
+        return Ok(HashSet::new());
+    };
+    let shared_schema = manager.column_schema();
+    let shared_slice = shared_schema.as_deref().map(Vec::as_slice);
+    let mut ids = HashSet::new();
+    manager.try_scan_for_each(
+        snap_ctx,
+        manager.backing_read_bytes_max().unwrap_or(usize::MAX),
+        |entity| {
+            let Some(event) =
+                crate::runtime::stream_storage_index::decode_stream_entity(entity, shared_slice)
+            else {
+                return true;
+            };
+            let Value::Json(bytes) = &event.payload else {
+                return true;
+            };
+            if let Ok(json) = crate::json::from_slice::<crate::json::Value>(bytes) {
+                if let Some(event_id) = json.get("event_id").and_then(|value| value.as_str()) {
+                    ids.insert(event_id.to_string());
+                }
+            }
+            true
+        },
+    )?;
     Ok(ids)
 }
 

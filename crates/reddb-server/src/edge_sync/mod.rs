@@ -1,4 +1,5 @@
 pub mod custody;
+pub mod durable_store;
 pub mod receiver;
 pub mod uploader;
 
@@ -7,6 +8,9 @@ mod tests;
 
 pub use custody::{
     CustodyAuthority, CustodyTrustPolicy, EdgeCustodyError, ED25519_SIGNATURE_BYTES,
+};
+pub use durable_store::{
+    RedDbEdgeStore, EDGE_AUTHORITY_COLLECTION, EDGE_SAMPLES_COLLECTION, EDGE_STREAM_META_COLLECTION,
 };
 pub use receiver::{
     CommitBatchOutcome, EdgeReceiver, EdgeReceiverError, EdgeStreamStore, InMemoryEdgeStore,

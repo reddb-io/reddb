@@ -656,6 +656,7 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_queue.rs",
         "insert_moved_queue_message_payload",
     ),
+    ("runtime/impl_stream.rs", "stream_append_direct"),
     (
         "server/handlers_metrics.rs",
         "insert_prepared_metrics_samples",
@@ -711,6 +712,9 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/impl_timeseries.rs", "save_timeseries_metadata"),
     ("runtime/mvcc_lifecycle.rs", "insert_vcs_state_version"),
     ("runtime/query_audit.rs", "emit"),
+    ("runtime/stream_storage_index.rs", "meta_ensure_group"),
+    ("runtime/stream_storage_index.rs", "meta_record_dedup"),
+    ("runtime/stream_storage_index.rs", "meta_upsert_offset"),
 ];
 
 #[test]

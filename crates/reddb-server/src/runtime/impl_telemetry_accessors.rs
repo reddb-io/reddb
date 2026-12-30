@@ -275,6 +275,7 @@ impl RedDBRuntime {
             ..Default::default()
         };
         self.inner.queue_wait_registry.cancel_all();
+        self.inner.stream_coordinator.wait_registry.cancel_all();
         let stop_started = std::time::Instant::now();
         tracing::info!(target: "reddb::lifecycle", phase = "stop_workers", "shutdown phase started");
         self.stop_replica_loop();

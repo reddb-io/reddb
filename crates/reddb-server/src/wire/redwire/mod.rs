@@ -5,6 +5,7 @@ pub mod output_stream;
 pub(crate) mod queue_stream;
 pub mod queue_wait;
 pub mod session;
+pub(crate) mod stream_binary;
 
 #[cfg(unix)]
 pub use listener::start_redwire_unix_listener;

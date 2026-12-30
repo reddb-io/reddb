@@ -52,6 +52,10 @@ pub enum QueryExpr {
     DropQueue(DropQueueQuery),
     QueueSelect(QueueSelectQuery),
     QueueCommand(QueueCommand),
+    CreateStream(CreateStreamQuery),
+    AlterStream(AlterStreamQuery),
+    DropStream(DropStreamQuery),
+    StreamCommand(StreamCommand),
     KvCommand(KvCommand),
     ConfigCommand(ConfigCommand),
     CreateTree(CreateTreeQuery),
@@ -2186,6 +2190,137 @@ pub enum QueueGroupSeekTarget {
     Latest,
     Offset(u64),
     Position(u64),
+}
+
+pub use reddb_types::catalog::{
+    StreamCleanupPolicy, StreamConfig, SubscriptionTargetKind, STREAM_PARTITIONS_DEFAULT,
+    STREAM_PARTITIONS_MAX,
+};
+
+pub const STREAM_READ_LIMIT_DEFAULT: usize = 100;
+
+pub const STREAM_READ_LIMIT_MAX: usize = 100_000;
+
+pub const STREAM_BATCH_ENTRIES_MAX: usize = 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateStreamQuery {
+    pub name: String,
+    pub partitions: u32,
+    pub retention_ms: Option<u64>,
+    pub max_events: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub cleanup_policy: StreamCleanupPolicy,
+    pub dedup_window_ms: Option<u64>,
+    pub description: Option<String>,
+    pub if_not_exists: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlterStreamQuery {
+    pub name: String,
+    pub partitions: Option<u32>,
+    pub retention_ms: Option<Option<u64>>,
+    pub max_events: Option<Option<u64>>,
+    pub max_bytes: Option<Option<u64>>,
+    pub cleanup_policy: Option<StreamCleanupPolicy>,
+    pub dedup_window_ms: Option<Option<u64>>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropStreamQuery {
+    pub name: String,
+    pub if_exists: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamOffsetSpec {
+    Offset(u64),
+    Earliest,
+    Latest,
+    TimestampMs(u64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamAppendEntry {
+    pub partition: Option<u32>,
+    pub key: Option<String>,
+    pub headers: Option<Value>,
+    pub dedup_key: Option<String>,
+    pub timestamp_ms: Option<u64>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamTrimMode {
+    MinOffset(u64),
+    MaxEvents(u64),
+    MaxBytes(u64),
+    Compact,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamCommand {
+    Append {
+        stream: String,
+        partition: Option<u32>,
+        key: Option<String>,
+        headers: Option<Value>,
+        dedup_key: Option<String>,
+        timestamp_ms: Option<u64>,
+        payload: Value,
+    },
+    AppendBatch {
+        stream: String,
+        entries: Vec<StreamAppendEntry>,
+    },
+    Read {
+        stream: String,
+        partition: Option<u32>,
+        from: Option<StreamOffsetSpec>,
+        group: Option<String>,
+        consumer: Option<String>,
+        limit: usize,
+        max_bytes: Option<u64>,
+        wait_ms: Option<u64>,
+        auto_commit: bool,
+    },
+    CommitOffset {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+        offset: u64,
+    },
+    GetOffset {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+    },
+    Seek {
+        stream: String,
+        group: String,
+        partition: Option<u32>,
+        target: StreamOffsetSpec,
+    },
+    GroupCreate {
+        stream: String,
+        group: String,
+        from: StreamOffsetSpec,
+    },
+    GroupDrop {
+        stream: String,
+        group: String,
+    },
+    Trim {
+        stream: String,
+        partition: Option<u32>,
+        mode: StreamTrimMode,
+    },
+    Len {
+        stream: String,
+        partition: Option<u32>,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]

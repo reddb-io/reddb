@@ -745,6 +745,7 @@ mod tests {
             analytical_storage: None,
             graph_contract: None,
             ai_policy: None,
+            stream_config: None,
         };
         let aux = crate::catalog::codec::serialize_collection_contracts(&[contract]);
         store.set_aux_metadata(aux);

@@ -1112,6 +1112,14 @@ fn is_read_only_query_expr(expr: &QueryExpr) -> bool {
             cmd,
             QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
         ),
+        QueryExpr::StreamCommand(cmd) => matches!(
+            cmd,
+            reddb_rql::ast::StreamCommand::Read {
+                auto_commit: false,
+                ..
+            } | reddb_rql::ast::StreamCommand::GetOffset { .. }
+                | reddb_rql::ast::StreamCommand::Len { .. }
+        ),
         _ => false,
     }
 }

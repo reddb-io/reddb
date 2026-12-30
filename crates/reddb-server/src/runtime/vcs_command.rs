@@ -286,6 +286,21 @@ pub(crate) fn walk_collections(expr: &QueryExpr, out: &mut Vec<String>) {
         QueryExpr::CreateQueue(q) => out.push(q.name.clone()),
         QueryExpr::AlterQueue(q) => out.push(q.name.clone()),
         QueryExpr::DropQueue(q) => out.push(q.name.clone()),
+        QueryExpr::CreateStream(s) => out.push(s.name.clone()),
+        QueryExpr::AlterStream(s) => out.push(s.name.clone()),
+        QueryExpr::DropStream(s) => out.push(s.name.clone()),
+        QueryExpr::StreamCommand(cmd) => match cmd {
+            reddb_rql::ast::StreamCommand::Append { stream, .. }
+            | reddb_rql::ast::StreamCommand::AppendBatch { stream, .. }
+            | reddb_rql::ast::StreamCommand::Read { stream, .. }
+            | reddb_rql::ast::StreamCommand::CommitOffset { stream, .. }
+            | reddb_rql::ast::StreamCommand::GetOffset { stream, .. }
+            | reddb_rql::ast::StreamCommand::Seek { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupCreate { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupDrop { stream, .. }
+            | reddb_rql::ast::StreamCommand::Trim { stream, .. }
+            | reddb_rql::ast::StreamCommand::Len { stream, .. } => out.push(stream.clone()),
+        },
         QueryExpr::QueueCommand(QueueCommand::Move {
             source,
             destination,

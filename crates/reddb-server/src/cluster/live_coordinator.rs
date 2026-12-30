@@ -17274,6 +17274,101 @@ where
                 }
             }
         }
+        QueryExpr::CreateStream(s) => {
+            if is_system_collection(&s.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: s.name.clone(),
+                    shard_column: "stream".into(),
+                    time_bucket_ns: None,
+                    is_create: true,
+                    strict_peers: false,
+                }
+            }
+        }
+        QueryExpr::AlterStream(s) => {
+            if is_system_collection(&s.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: s.name.clone(),
+                    shard_column: String::new(),
+                    time_bucket_ns: None,
+                    is_create: false,
+                    strict_peers: true,
+                }
+            }
+        }
+        QueryExpr::DropStream(s) => {
+            if is_system_collection(&s.name) {
+                ClusterStatement::LocalOnly
+            } else {
+                ClusterStatement::Ddl {
+                    collection: s.name.clone(),
+                    shard_column: String::new(),
+                    time_bucket_ns: None,
+                    is_create: false,
+                    strict_peers: true,
+                }
+            }
+        }
+        QueryExpr::StreamCommand(cmd) => {
+            use reddb_rql::ast::StreamCommand;
+            match cmd {
+                StreamCommand::GroupCreate { stream, .. }
+                | StreamCommand::GroupDrop { stream, .. } => {
+                    if is_system_collection(stream) {
+                        ClusterStatement::LocalOnly
+                    } else {
+                        ClusterStatement::Ddl {
+                            collection: stream.clone(),
+                            shard_column: String::new(),
+                            time_bucket_ns: None,
+                            is_create: false,
+                            strict_peers: true,
+                        }
+                    }
+                }
+                StreamCommand::Append { stream, .. }
+                | StreamCommand::AppendBatch { stream, .. }
+                | StreamCommand::CommitOffset { stream, .. }
+                | StreamCommand::Seek { stream, .. }
+                | StreamCommand::Trim { stream, .. }
+                | StreamCommand::Read {
+                    stream,
+                    auto_commit: true,
+                    ..
+                } => {
+                    if is_system_collection(stream) {
+                        ClusterStatement::LocalOnly
+                    } else {
+                        ClusterStatement::SingleKeyOp {
+                            collection: stream.clone(),
+                            shard_key: stream.as_bytes().to_vec(),
+                            is_write: true,
+                        }
+                    }
+                }
+                StreamCommand::Read {
+                    stream,
+                    auto_commit: false,
+                    ..
+                }
+                | StreamCommand::GetOffset { stream, .. }
+                | StreamCommand::Len { stream, .. } => {
+                    if is_system_collection(stream) {
+                        ClusterStatement::LocalOnly
+                    } else {
+                        ClusterStatement::SingleKeyOp {
+                            collection: stream.clone(),
+                            shard_key: stream.as_bytes().to_vec(),
+                            is_write: false,
+                        }
+                    }
+                }
+            }
+        }
         QueryExpr::QueueSelect(q) => {
             if is_system_collection(&q.queue) {
                 ClusterStatement::LocalOnly

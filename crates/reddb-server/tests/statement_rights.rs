@@ -31,6 +31,9 @@ const SETUP: &[&str] = &[
     "QUEUE GROUP CREATE jobs workers",
     "QUEUE PUSH jobs 'hidden-4711'",
     "CREATE QUEUE failed",
+    "CREATE STREAM events",
+    "STREAM GROUP CREATE events workers",
+    "STREAM APPEND events 'hidden-4711'",
     "CREATE KV cache",
     "KV PUT cache.key = 'hidden-4711' TAGS [shared]",
     "CREATE CONFIG app",
@@ -216,6 +219,7 @@ impl Server {
             "QUEUE LEN jobs",
             "QUEUE PENDING jobs GROUP workers",
             "QUEUE LEN failed",
+            "STREAM LEN events",
             "KV GET cache.key",
             "KV GET plain.key",
             "GET CONFIG app pin",
@@ -499,6 +503,8 @@ const COLLECTIONS: &[&str] = &[
     "CREATE GRAPH web",
     "CREATE QUEUE jobs",
     "QUEUE GROUP CREATE jobs workers",
+    "CREATE STREAM events",
+    "STREAM GROUP CREATE events workers",
     "CREATE RANKING best ON kept (id DESC) TOP 10",
 ];
 
@@ -514,6 +520,7 @@ const ROWS: &[&str] = &[
     "QUEUE PUSH jobs 'hidden'",
     "QUEUE PUSH jobs 'hidden too'",
     "QUEUE READ jobs GROUP workers CONSUMER c COUNT 1",
+    "STREAM APPEND events 'hidden'",
 ];
 
 const HIDDEN_BY_POLICY: &[&str] = &[
@@ -523,11 +530,13 @@ const HIDDEN_BY_POLICY: &[&str] = &[
     "CREATE POLICY nodes ON NODES OF web USING (label = 'nobody')",
     "CREATE POLICY edges ON EDGES OF web USING (false)",
     "CREATE POLICY own ON MESSAGES OF jobs USING (payload = 'nobody')",
+    "CREATE POLICY own ON events USING (payload = 'nobody')",
     "ALTER TABLE kept ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE papers ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE marks ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE web ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE events ENABLE ROW LEVEL SECURITY",
 ];
 
 const HIDDEN_BY_TENANT: &[&str] = &[
@@ -537,9 +546,11 @@ const HIDDEN_BY_TENANT: &[&str] = &[
     "CREATE POLICY nodes ON NODES OF web USING (CURRENT_TENANT() = 'acme')",
     "CREATE POLICY edges ON EDGES OF web USING (CURRENT_TENANT() = 'acme')",
     "CREATE POLICY own ON MESSAGES OF jobs USING (CURRENT_TENANT() = 'acme')",
+    "CREATE POLICY own ON events USING (CURRENT_TENANT() = 'acme')",
     "ALTER TABLE marks ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE web ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE events ENABLE ROW LEVEL SECURITY",
 ];
 
 const SAY_NOTHING_ABOUT_ROWS: &[&str] = &[

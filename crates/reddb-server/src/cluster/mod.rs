@@ -3,6 +3,7 @@ pub mod bootstrap_authority;
 pub mod commit_resolution;
 pub mod control_plane;
 pub mod cross_range;
+pub mod demand_telemetry;
 pub mod drain;
 pub mod erasure;
 pub mod failure_domain;
@@ -21,15 +22,20 @@ pub mod ownership_lease;
 pub mod ownership_transition;
 pub mod partitioning;
 pub mod placement;
+pub mod placement_advisor;
 pub mod placement_policy;
+pub mod range_causal_wait;
 pub mod range_trace;
+pub mod regional_failover;
 pub mod routing;
+pub mod scatter_partial;
 pub mod slot;
 #[cfg(not(target_family = "wasm"))]
 pub mod stateless_router;
 pub mod strict_durability;
 pub mod supervisor;
 pub mod topology;
+pub mod voter_reconfig;
 
 pub use archive_recovery::{
     recover_archive_replica, ArchiveRecoveryError, ArchiveRecoveryMode, ArchiveRecoveryOutcome,

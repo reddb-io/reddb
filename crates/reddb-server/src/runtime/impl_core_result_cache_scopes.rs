@@ -139,6 +139,23 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::CreateQueue(query) => cache_scope_insert(scopes, &query.name),
         QueryExpr::AlterQueue(query) => cache_scope_insert(scopes, &query.name),
         QueryExpr::DropQueue(query) => cache_scope_insert(scopes, &query.name),
+        QueryExpr::CreateStream(query) => cache_scope_insert(scopes, &query.name),
+        QueryExpr::AlterStream(query) => cache_scope_insert(scopes, &query.name),
+        QueryExpr::DropStream(query) => cache_scope_insert(scopes, &query.name),
+        QueryExpr::StreamCommand(query) => match query {
+            reddb_rql::ast::StreamCommand::Append { stream, .. }
+            | reddb_rql::ast::StreamCommand::AppendBatch { stream, .. }
+            | reddb_rql::ast::StreamCommand::Read { stream, .. }
+            | reddb_rql::ast::StreamCommand::CommitOffset { stream, .. }
+            | reddb_rql::ast::StreamCommand::GetOffset { stream, .. }
+            | reddb_rql::ast::StreamCommand::Seek { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupCreate { stream, .. }
+            | reddb_rql::ast::StreamCommand::GroupDrop { stream, .. }
+            | reddb_rql::ast::StreamCommand::Trim { stream, .. }
+            | reddb_rql::ast::StreamCommand::Len { stream, .. } => {
+                cache_scope_insert(scopes, stream)
+            }
+        },
         QueryExpr::QueueSelect(query) => cache_scope_insert(scopes, &query.queue),
         QueryExpr::QueueCommand(query) => match query {
             QueueCommand::Push { queue, .. }

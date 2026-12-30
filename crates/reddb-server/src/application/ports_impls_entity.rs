@@ -4285,6 +4285,15 @@ impl RedDBRuntime {
         Ok(count)
     }
 
+    pub(crate) fn create_rows_batch_ids(
+        &self,
+        input: CreateRowsBatchInput,
+    ) -> RedDBResult<Vec<crate::storage::EntityId>> {
+        let (_, outputs, pending) = self.create_rows_batch_internal(input, false, false)?;
+        debug_assert!(pending.is_none());
+        Ok(outputs.into_iter().map(|o| o.id).collect())
+    }
+
     pub(crate) fn create_rows_batch_count_deferred(
         &self,
         input: CreateRowsBatchInput,

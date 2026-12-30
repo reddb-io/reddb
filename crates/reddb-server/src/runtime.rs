@@ -45,16 +45,16 @@ use crate::storage::{
     UnifiedStore,
 };
 use reddb_rql::ast::{
-    AlterOperation, AlterQueueQuery, AlterTableQuery, CompareOp, CreateCollectionQuery,
-    CreateIndexQuery, CreateQueueQuery, CreateTableQuery, CreateTimeSeriesQuery, CreateTreeQuery,
-    CreateVectorQuery, DeleteQuery, DropCollectionQuery, DropDocumentQuery, DropForkQuery,
-    DropGraphQuery, DropIndexQuery, DropKvQuery, DropQueueQuery, DropTableQuery,
-    DropTimeSeriesQuery, DropTreeQuery, DropVectorQuery, EventsBackfillQuery, ExplainAlterQuery,
-    ExplainFormat, FieldRef, Filter, ForkStoreQuery, FusionStrategy, GraphCommand, HybridQuery,
-    IndexMethod, InsertEntityType, InsertQuery, JoinQuery, JoinType, OrderByClause,
-    ProbabilisticCommand, Projection, PromoteForkQuery, QueryExpr, QueueCommand, QueueSelectQuery,
-    QueueSide, SearchCommand, TableQuery, TreeCommand, TruncateQuery, UpdateQuery, VectorQuery,
-    VectorSource,
+    AlterOperation, AlterQueueQuery, AlterStreamQuery, AlterTableQuery, CompareOp,
+    CreateCollectionQuery, CreateIndexQuery, CreateQueueQuery, CreateStreamQuery, CreateTableQuery,
+    CreateTimeSeriesQuery, CreateTreeQuery, CreateVectorQuery, DeleteQuery, DropCollectionQuery,
+    DropDocumentQuery, DropForkQuery, DropGraphQuery, DropIndexQuery, DropKvQuery, DropQueueQuery,
+    DropStreamQuery, DropTableQuery, DropTimeSeriesQuery, DropTreeQuery, DropVectorQuery,
+    EventsBackfillQuery, ExplainAlterQuery, ExplainFormat, FieldRef, Filter, ForkStoreQuery,
+    FusionStrategy, GraphCommand, HybridQuery, IndexMethod, InsertEntityType, InsertQuery,
+    JoinQuery, JoinType, OrderByClause, ProbabilisticCommand, Projection, PromoteForkQuery,
+    QueryExpr, QueueCommand, QueueSelectQuery, QueueSide, SearchCommand, StreamCommand, TableQuery,
+    TreeCommand, TruncateQuery, UpdateQuery, VectorQuery, VectorSource,
 };
 use reddb_rql::modes::{detect_mode, parse_multi, QueryMode};
 use reddb_types::Value;
@@ -1492,6 +1492,7 @@ struct RuntimeInner {
     vector_introspection:
         std::sync::Arc<crate::storage::vector::introspection::VectorIntrospectionRegistry>,
     queue_wait_registry: std::sync::Arc<queue_wait_registry::QueueWaitRegistry>,
+    stream_coordinator: std::sync::Arc<stream_coordinator::StreamCoordinator>,
     queue_hot_index: std::sync::Arc<queue_hot_index::QueueHotIndex>,
     pending_queue_wakes: parking_lot::RwLock<HashMap<u64, Vec<(String, String)>>>,
     kv_tag_index: KvTagIndex,
@@ -1958,11 +1959,14 @@ mod impl_replication_commit;
 mod impl_routing_topology;
 mod impl_runtime_index_registry;
 mod impl_sql_joined_dml;
+pub mod impl_stream;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
 #[cfg(not(target_family = "wasm"))]
 mod impl_volume_topology;
 mod store_forks;
+pub(crate) mod stream_coordinator;
+pub(crate) mod stream_storage_index;
 pub(crate) mod temporary_tables;
 mod transaction_changes;
 #[cfg(test)]

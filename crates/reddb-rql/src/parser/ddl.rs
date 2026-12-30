@@ -8,7 +8,9 @@ use crate::ast::{
     TruncateQuery, VcsRefKind,
 };
 use crate::lexer::Token;
-use reddb_types::catalog::{CollectionModel, SubscriptionDescriptor, SubscriptionOperation};
+use reddb_types::catalog::{
+    CollectionModel, SubscriptionDescriptor, SubscriptionOperation, SubscriptionTargetKind,
+};
 use reddb_types::types::{SqlTypeName, TypeModifier, Value};
 
 impl<'a> Parser<'a> {
@@ -1312,11 +1314,30 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
         }
         let mut target_queue = None;
+        let mut target_kind = SubscriptionTargetKind::Queue;
         let mut redact_fields = Vec::new();
         let mut where_filter = None;
         loop {
             if target_queue.is_none() && self.consume(&Token::To)? {
-                target_queue = Some(self.expect_ident()?);
+                if self.consume_ident_ci("STREAM")? {
+                    target_kind = SubscriptionTargetKind::Stream;
+                } else {
+                    let _ = self.consume(&Token::Queue)?;
+                }
+                target_queue = Some(self.parse_collection_name()?);
+            } else if target_queue.is_none() && self.consume_ident_ci("TARGET")? {
+                if self.consume_ident_ci("STREAM")? {
+                    target_kind = SubscriptionTargetKind::Stream;
+                } else if self.consume(&Token::Queue)? {
+                    target_kind = SubscriptionTargetKind::Queue;
+                } else {
+                    return Err(ParseError::expected(
+                        vec!["STREAM", "QUEUE"],
+                        self.peek(),
+                        self.position(),
+                    ));
+                }
+                target_queue = Some(self.parse_collection_name()?);
             } else if redact_fields.is_empty() && self.consume_ident_ci("REDACT")? {
                 self.expect(Token::LParen)?;
                 loop {
@@ -1355,6 +1376,7 @@ impl<'a> Parser<'a> {
             name: String::new(),
             source,
             target_queue,
+            target_kind,
             ops_filter,
             where_filter,
             redact_fields,

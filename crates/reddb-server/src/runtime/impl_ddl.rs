@@ -246,7 +246,7 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         for subscription in &contract.subscriptions {
-            ensure_event_target_queue(self, &subscription.target_queue)?;
+            ensure_event_target(self, subscription)?;
         }
         let pk_columns = contract
             .table_def
@@ -1127,13 +1127,17 @@ impl RedDBRuntime {
                 CollectionModel::METRICS,
                 "metrics",
             ),
-            CollectionModel::Stream => self.execute_drop_typed_collection(
-                raw_query,
-                &query.name,
-                query.if_exists,
-                CollectionModel::Stream,
-                "stream",
-            ),
+            CollectionModel::Stream => {
+                let res = self.execute_drop_typed_collection(
+                    raw_query,
+                    &query.name,
+                    query.if_exists,
+                    CollectionModel::Stream,
+                    "stream",
+                )?;
+                self.cleanup_dropped_stream_state(&query.name);
+                Ok(res)
+            }
         }
     }
 
@@ -1548,6 +1552,17 @@ impl RedDBRuntime {
                     messages.push(format!("tenancy disabled on '{}'", query.name));
                 }
                 AlterOperation::SetAppendOnly(on) => {
+                    if !*on
+                        && self
+                            .db()
+                            .collection_contract_arc(&query.name)
+                            .is_some_and(|c| c.declared_model == CollectionModel::Stream)
+                    {
+                        return Err(RedDBError::InvalidOperation(format!(
+                            "stream collection '{}' is unconditionally append-only and cannot disable append_only",
+                            query.name
+                        )));
+                    }
                     messages.push(format!(
                         "append_only {} on '{}'",
                         if *on { "enabled" } else { "disabled" },
@@ -1579,7 +1594,7 @@ impl RedDBRuntime {
                         &query.name,
                         std::slice::from_ref(&subscription),
                     )?;
-                    ensure_event_target_queue(self, &subscription.target_queue)?;
+                    ensure_event_target(self, &subscription)?;
                     messages.push(format!(
                         "events enabled on '{}' to '{}'",
                         query.name, subscription.target_queue
@@ -1593,7 +1608,7 @@ impl RedDBRuntime {
                     sub.name = name.clone();
                     sub.source = query.name.clone();
                     validate_event_subscriptions(self, &query.name, std::slice::from_ref(&sub))?;
-                    ensure_event_target_queue(self, &sub.target_queue)?;
+                    ensure_event_target(self, &sub)?;
                     messages.push(format!(
                         "subscription '{}' added on '{}' to '{}'",
                         name, query.name, sub.target_queue
@@ -2817,7 +2832,7 @@ impl RedDBRuntime {
         ))
     }
 
-    fn execute_drop_typed_collection(
+    pub(super) fn execute_drop_typed_collection(
         &self,
         raw_query: &str,
         name: &str,
@@ -2964,6 +2979,9 @@ impl RedDBRuntime {
         } else {
             self.truncate_collection_entities(&query.name)?
         };
+        if actual == CollectionModel::Stream {
+            self.inner.stream_coordinator.drop_stream(&query.name);
+        }
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
         self.inner
             .db
@@ -3217,6 +3235,8 @@ fn keyed_collection_contract(
         append_only: model == crate::catalog::CollectionModel::Stream,
         analytics_config,
 
+        stream_config: (model == crate::catalog::CollectionModel::Stream)
+            .then(crate::catalog::StreamConfig::default),
         ..Default::default()
     }
 }
@@ -3525,7 +3545,9 @@ fn apply_alter_operations_to_contract(
             AlterOperation::EnableRowLevelSecurity | AlterOperation::DisableRowLevelSecurity => {}
             AlterOperation::EnableTenancy { .. } | AlterOperation::DisableTenancy => {}
             AlterOperation::SetAppendOnly(on) => {
-                contract.append_only = *on;
+                if contract.declared_model != crate::catalog::CollectionModel::Stream {
+                    contract.append_only = *on;
+                }
             }
             AlterOperation::SetSchemaMode(mode) => {
                 contract.schema_mode = *mode;
@@ -3698,8 +3720,12 @@ fn validate_subscription_auth(
             )));
         }
 
+        let target_kind = match subscription.target_kind {
+            crate::catalog::SubscriptionTargetKind::Queue => "queue",
+            crate::catalog::SubscriptionTargetKind::Stream => "stream",
+        };
         let mut target_resource =
-            crate::auth::policies::ResourceRef::new("queue", subscription.target_queue.clone());
+            crate::auth::policies::ResourceRef::new(target_kind, subscription.target_queue.clone());
         if let Some(t) = tenant.as_deref() {
             target_resource = target_resource.with_tenant(t.to_string());
         }
@@ -3888,6 +3914,54 @@ pub(crate) fn ensure_event_target_queue_pub(
     queue: &str,
 ) -> RedDBResult<()> {
     ensure_event_target_queue(runtime, queue)
+}
+
+fn ensure_event_target(
+    runtime: &RedDBRuntime,
+    subscription: &crate::catalog::SubscriptionDescriptor,
+) -> RedDBResult<()> {
+    match subscription.target_kind {
+        crate::catalog::SubscriptionTargetKind::Queue => {
+            ensure_event_target_queue(runtime, &subscription.target_queue)
+        }
+        crate::catalog::SubscriptionTargetKind::Stream => {
+            ensure_event_target_stream(runtime, &subscription.target_queue)
+        }
+    }
+}
+
+fn ensure_event_target_stream(runtime: &RedDBRuntime, stream: &str) -> RedDBResult<()> {
+    let store = runtime.inner.db.snapshot().store();
+    if store.get_collection(stream).is_some() {
+        if let Some(contract) = runtime.inner.db.snapshot().collection_contract_arc(stream) {
+            if contract.declared_model != CollectionModel::Stream {
+                return Err(RedDBError::Query(format!(
+                    "event subscription target '{stream}' exists with model '{}', expected 'stream'",
+                    contract.declared_model.core_name()
+                )));
+            }
+        }
+        return Ok(());
+    }
+    let db = runtime.inner.db.snapshot();
+    if !polymorphic_resolver::create_if_missing(&db, stream, CollectionModel::Stream)? {
+        return Ok(());
+    }
+    crate::runtime::stream_storage_index::prepare_stream_store(store.as_ref(), stream)?;
+    let mut contract = crate::runtime::impl_stream::stream_collection_contract(
+        stream,
+        None,
+        None,
+        crate::catalog::StreamConfig::default(),
+    );
+    contract.origin = crate::physical::ContractOrigin::Implicit;
+    runtime
+        .inner
+        .db
+        .snapshot()
+        .save_collection_contract(contract)
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    Ok(())
 }
 
 fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult<()> {
@@ -5270,7 +5344,6 @@ mod tests {
                 amount INT CHECK (amount > 0)\
             ) STRICT",
         );
-
         assert_eq!(
             rt.db().collection_contract("orders").unwrap().schema_mode,
             crate::catalog::SchemaMode::Strict
@@ -5371,7 +5444,6 @@ mod tests {
                     double_total INT GENERATED ALWAYS AS (total * 2) VIRTUAL\
                 ) FLEXIBLE",
             );
-
             assert_eq!(
                 rt.db().collection_contract("products").unwrap().schema_mode,
                 crate::catalog::SchemaMode::SemiStructured

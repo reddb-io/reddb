@@ -4,6 +4,7 @@ pub mod basebackup;
 pub mod bookmark;
 pub mod catchup;
 pub mod change_record;
+pub mod range_bookmark;
 pub mod range_stream;
 pub mod timeline;
 pub mod wal_stream;
@@ -21,6 +22,11 @@ pub use change_record::{
     public_item_kind, ChangeOperation, ChangeRecord, ChangeRecordJsonValue, RangeAdmitError,
     RangeAuthority, CHANGE_BATCH_CODEC_RAW, CHANGE_BATCH_CODEC_ZSTD, CHANGE_BATCH_MAGIC,
     CHANGE_BATCH_VERSION, DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD, DEFAULT_REPLICATION_TERM,
+};
+pub use range_bookmark::{
+    collection_bookmark_hash, RangeBookmarkEntry, RangeBookmarkError, RangeCausalBookmark,
+    RANGE_BOOKMARK_BINARY_MAGIC, RANGE_BOOKMARK_BINARY_VERSION, RANGE_BOOKMARK_ENTRIES_MAX,
+    RANGE_BOOKMARK_PREFIX,
 };
 pub use range_stream::{
     classify_range_record, plan_range_catchup, RangeCatchupPlan, RangeProgressTracker,

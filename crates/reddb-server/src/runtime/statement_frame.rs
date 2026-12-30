@@ -118,6 +118,16 @@ fn statement_kind(query: &str) -> &'static str {
         }
         return "write";
     }
+    if first.eq_ignore_ascii_case("STREAM") {
+        let (second, _) = split_command_word(rest);
+        if second.eq_ignore_ascii_case("READ")
+            || second.eq_ignore_ascii_case("GET")
+            || second.eq_ignore_ascii_case("LEN")
+        {
+            return "read";
+        }
+        return "write";
+    }
     let mut buf = [0u8; 16];
     let bytes = first.as_bytes();
     let n = bytes.len().min(buf.len());
@@ -526,6 +536,7 @@ impl StatementExecutionFrame {
             && result.engine != "runtime-rank"
             && result.engine != "runtime-probabilistic"
             && result.statement != "queue_group_read"
+            && result.engine != "runtime-stream"
             && result.engine != "runtime-scrub"
             && result.result.pre_serialized_json.is_none()
             && (is_graph_tvf_engine(result.engine) || result.result.records.len() <= 5)

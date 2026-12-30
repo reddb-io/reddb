@@ -90,6 +90,7 @@ fn ensure_collection_model_contract(
         analytical_storage: None,
 
         ai_policy: None,
+        stream_config: None,
     })
     .map(|_| ())
     .map_err(|err| crate::RedDBError::Internal(err.to_string()))

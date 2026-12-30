@@ -116,6 +116,7 @@ mod handlers_cache;
 mod handlers_capabilities;
 mod handlers_collection_policy;
 mod handlers_ec;
+mod handlers_edge_sync;
 pub(crate) mod handlers_entity;
 mod handlers_failover;
 mod handlers_geo;
@@ -255,6 +256,11 @@ pub struct RedDBServer {
     pub(crate) lease_registry: Arc<output_stream::LeaseRegistry>,
     pub(crate) cursor_registry: Arc<output_stream::CursorRegistry>,
     pub(crate) http_prepared_cache: Arc<handlers_query::HttpPreparedPlanCache>,
+    edge_custody_authority: Arc<
+        std::sync::Mutex<
+            Option<Arc<crate::edge_sync::EdgeReceiver<crate::edge_sync::RedDbEdgeStore>>>,
+        >,
+    >,
 }
 
 const DEFAULT_HANDLER_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -350,6 +356,7 @@ impl RedDBServer {
             lease_registry: output_stream::LeaseRegistry::new(),
             cursor_registry: output_stream::CursorRegistry::new(),
             http_prepared_cache: handlers_query::HttpPreparedPlanCache::new(),
+            edge_custody_authority: Arc::new(std::sync::Mutex::new(None)),
         }
     }
     #[doc(hidden)]
@@ -536,6 +543,28 @@ impl RedDBServer {
 
     pub(crate) fn auth_store(&self) -> Option<&Arc<AuthStore>> {
         self.auth_store.as_ref()
+    }
+
+    pub(crate) fn edge_custody_authority(
+        &self,
+    ) -> Result<
+        Arc<crate::edge_sync::EdgeReceiver<crate::edge_sync::RedDbEdgeStore>>,
+        crate::edge_sync::EdgeReceiverError,
+    > {
+        let mut guard = self.edge_custody_authority.lock().map_err(|_| {
+            crate::edge_sync::EdgeReceiverError::StoreUnavailable {
+                reason: "edge custody authority mutex poisoned".to_string(),
+            }
+        })?;
+        if let Some(receiver) = guard.as_ref() {
+            return Ok(Arc::clone(receiver));
+        }
+        let authority =
+            crate::edge_sync::RedDbEdgeStore::load_or_init_cloud_authority(&self.runtime)?;
+        let store = crate::edge_sync::RedDbEdgeStore::new(Arc::new(self.runtime.clone()));
+        let receiver = Arc::new(crate::edge_sync::EdgeReceiver::new(store, authority, 1)?);
+        *guard = Some(Arc::clone(&receiver));
+        Ok(receiver)
     }
 
     fn admin_use_cases(&self) -> AdminUseCases<'_, RedDBRuntime> {

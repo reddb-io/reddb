@@ -644,6 +644,9 @@ impl RedDBRuntime {
                 queue_wait_registry: std::sync::Arc::new(
                     crate::runtime::queue_wait_registry::QueueWaitRegistry::new(),
                 ),
+                stream_coordinator: std::sync::Arc::new(
+                    crate::runtime::stream_coordinator::StreamCoordinator::new(),
+                ),
                 queue_hot_index: std::sync::Arc::new(
                     crate::runtime::queue_hot_index::QueueHotIndex::new(
                         memory_budget.resolved_bytes,
@@ -907,6 +910,7 @@ impl RedDBRuntime {
         runtime.rehydrate_declared_column_schemas();
         super::control_event_index::prepare(&runtime)?;
         super::queue_storage_index::prepare(&runtime)?;
+        super::stream_storage_index::prepare(&runtime)?;
         runtime.rehydrate_runtime_index_registry()?;
         if runtime
             .db()

@@ -96,6 +96,11 @@ pub enum MessageKind {
     QueueSubscribe = 0x34,
     QueueAck = 0x35,
     QueuePush = 0x36,
+    StreamAppend = 0x37,
+    StreamFetch = 0x38,
+    StreamCommitOffset = 0x39,
+    StreamSubscribe = 0x3A,
+    StreamEventPush = 0x3B,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,7 +135,9 @@ impl MessageKind {
             | Self::QueueWaitOpen
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
-            | Self::QueueSubscribe => MessageClass::Streamed,
+            | Self::QueueSubscribe
+            | Self::StreamSubscribe
+            | Self::StreamEventPush => MessageClass::Streamed,
             Self::Hello
             | Self::HelloAck
             | Self::AuthRequest
@@ -184,6 +191,7 @@ impl MessageKind {
             | Self::StreamError
             | Self::QueueEventPush
             | Self::QueueWaitTimeout
+            | Self::StreamEventPush
             | Self::MovedRedirect => MessageDirection::ServerToClient,
             _ => MessageDirection::ClientToServer,
         }
@@ -241,6 +249,11 @@ impl MessageKind {
             0x34 => Some(Self::QueueSubscribe),
             0x35 => Some(Self::QueueAck),
             0x36 => Some(Self::QueuePush),
+            0x37 => Some(Self::StreamAppend),
+            0x38 => Some(Self::StreamFetch),
+            0x39 => Some(Self::StreamCommitOffset),
+            0x3A => Some(Self::StreamSubscribe),
+            0x3B => Some(Self::StreamEventPush),
             _ => None,
         }
     }
@@ -335,6 +348,11 @@ mod catalog_tests {
         MessageKind::QueueSubscribe,
         MessageKind::QueueAck,
         MessageKind::QueuePush,
+        MessageKind::StreamAppend,
+        MessageKind::StreamFetch,
+        MessageKind::StreamCommitOffset,
+        MessageKind::StreamSubscribe,
+        MessageKind::StreamEventPush,
     ];
 
     #[test]
@@ -363,6 +381,12 @@ mod catalog_tests {
         assert_eq!(MessageKind::TypedInsert.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::QueueAck.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::QueuePush.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::StreamAppend.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::StreamFetch.class(), MessageClass::DataPlane);
+        assert_eq!(
+            MessageKind::StreamCommitOffset.class(),
+            MessageClass::DataPlane
+        );
         assert_eq!(MessageKind::MovedRedirect.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::BulkStreamStart.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::BulkStreamRows.class(), MessageClass::Streamed);
@@ -385,6 +409,8 @@ mod catalog_tests {
             MessageClass::Streamed
         );
         assert_eq!(MessageKind::QueueSubscribe.class(), MessageClass::Streamed);
+        assert_eq!(MessageKind::StreamSubscribe.class(), MessageClass::Streamed);
+        assert_eq!(MessageKind::StreamEventPush.class(), MessageClass::Streamed);
         assert_eq!(MessageKind::Cancel.class(), MessageClass::ControlPlane);
         assert_eq!(MessageKind::Compress.class(), MessageClass::ControlPlane);
         assert_eq!(MessageKind::SetSession.class(), MessageClass::ControlPlane);
@@ -499,6 +525,10 @@ mod catalog_tests {
             MessageKind::QueueSubscribe,
             MessageKind::QueueAck,
             MessageKind::QueuePush,
+            MessageKind::StreamAppend,
+            MessageKind::StreamFetch,
+            MessageKind::StreamCommitOffset,
+            MessageKind::StreamSubscribe,
         ] {
             assert_eq!(
                 k.direction(),
@@ -524,6 +554,7 @@ mod catalog_tests {
             MessageKind::StreamError,
             MessageKind::QueueEventPush,
             MessageKind::QueueWaitTimeout,
+            MessageKind::StreamEventPush,
         ] {
             assert_eq!(
                 k.direction(),

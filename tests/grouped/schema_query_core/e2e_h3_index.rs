@@ -817,7 +817,6 @@ fn spatial_full_scan_skips_non_geo_named_document_values() {
         ({"gpsLocation":{"type":"Polygon","coordinates":[[[-77.15,38.76]]]}}),
         ({"gpsLocation":{"type":"Point","coordinates":[-77.15]}})"#,
     );
-
     let hits = spatial_rows(
         &rt,
         "SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION events COLUMN gpsLocation",

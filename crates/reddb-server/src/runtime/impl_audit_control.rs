@@ -193,6 +193,9 @@ pub(crate) fn query_control_event_specs(expr: &QueryExpr) -> Vec<QueryControlEve
         QueryExpr::CreateQueue(q) => schema("create_queue", Some(format!("queue:{}", q.name))),
         QueryExpr::AlterQueue(q) => schema("alter_queue", Some(format!("queue:{}", q.name))),
         QueryExpr::DropQueue(q) => schema("drop_queue", Some(format!("queue:{}", q.name))),
+        QueryExpr::CreateStream(s) => schema("create_stream", Some(format!("stream:{}", s.name))),
+        QueryExpr::AlterStream(s) => schema("alter_stream", Some(format!("stream:{}", s.name))),
+        QueryExpr::DropStream(s) => schema("drop_stream", Some(format!("stream:{}", s.name))),
         QueryExpr::CreateTree(q) => {
             schema(
                 "create_tree",

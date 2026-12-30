@@ -247,11 +247,90 @@ impl SubscriptionOperation {
     }
 }
 
+pub const STREAM_PARTITIONS_DEFAULT: u32 = 1;
+
+pub const STREAM_PARTITIONS_MAX: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StreamCleanupPolicy {
+    #[default]
+    Delete,
+    Compact,
+    CompactDelete,
+}
+
+impl StreamCleanupPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::Compact => "compact",
+            Self::CompactDelete => "compact_delete",
+        }
+    }
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "delete" => Some(Self::Delete),
+            "compact" => Some(Self::Compact),
+            "compact_delete" | "compact,delete" | "delete,compact" | "compact+delete" => {
+                Some(Self::CompactDelete)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub partitions: u32,
+    pub max_events: Option<u64>,
+    pub max_bytes: Option<u64>,
+    pub cleanup_policy: StreamCleanupPolicy,
+    pub dedup_window_ms: Option<u64>,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            partitions: STREAM_PARTITIONS_DEFAULT,
+            max_events: None,
+            max_bytes: None,
+            cleanup_policy: StreamCleanupPolicy::Delete,
+            dedup_window_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SubscriptionTargetKind {
+    #[default]
+    Queue,
+    Stream,
+}
+
+impl SubscriptionTargetKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Stream => "stream",
+        }
+    }
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "queue" => Some(Self::Queue),
+            "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionDescriptor {
     pub name: String,
     pub source: String,
     pub target_queue: String,
+    pub target_kind: SubscriptionTargetKind,
     pub ops_filter: Vec<SubscriptionOperation>,
     pub where_filter: Option<String>,
     pub redact_fields: Vec<String>,
@@ -886,6 +965,7 @@ mod tests {
             name: "audit".to_string(),
             source: "orders".to_string(),
             target_queue: "events".to_string(),
+            target_kind: SubscriptionTargetKind::Queue,
             ops_filter: vec![SubscriptionOperation::Insert, SubscriptionOperation::Delete],
             where_filter: Some("amount > 0".to_string()),
             redact_fields: vec!["secret".to_string()],

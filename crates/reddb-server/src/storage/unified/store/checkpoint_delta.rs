@@ -3294,7 +3294,7 @@ impl UnifiedStore {
                 || !inserts_only
                 || !deferred.is_empty()
                 || !logged_removals.is_empty()
-                || !base_max_id.is_some_and(|max| ids.first().is_some_and(|id| id.raw() > max)))
+                || base_max_id.is_none_or(|max| ids.first().is_none_or(|id| id.raw() <= max)))
         {
             return declined("points must append above the published IDs");
         }

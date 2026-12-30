@@ -19,6 +19,7 @@ mod path;
 mod probabilistic_commands;
 mod queue;
 mod search_commands;
+mod stream;
 mod table;
 pub(crate) use table::is_aggregate_function;
 pub use table::{for_each_column, is_computed_array_aggregate};

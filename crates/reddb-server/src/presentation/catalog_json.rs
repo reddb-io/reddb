@@ -892,7 +892,15 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
             "drop_collection",
         ],
         CollectionModel::METRICS => vec!["query", "describe", "drop_collection"],
-        CollectionModel::Stream => vec!["append", "read", "describe", "drop_collection"],
+        CollectionModel::Stream => vec![
+            "append",
+            "read",
+            "commit_offset",
+            "seek",
+            "trim",
+            "describe",
+            "drop_collection",
+        ],
         CollectionModel::CONFIG | CollectionModel::VAULT => vec!["describe", "drop_collection"],
     }
 }

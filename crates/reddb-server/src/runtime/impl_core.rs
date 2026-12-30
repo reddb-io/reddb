@@ -259,6 +259,14 @@ pub(super) fn intent_lock_modes_for(
             Some((IntentExclusive, IntentExclusive))
         }
         QueryExpr::QueueCommand(_) => Some((IntentShared, IntentShared)),
+        QueryExpr::StreamCommand(
+            StreamCommand::Read {
+                auto_commit: false, ..
+            }
+            | StreamCommand::GetOffset { .. }
+            | StreamCommand::Len { .. },
+        ) => Some((IntentShared, IntentShared)),
+        QueryExpr::StreamCommand(_) => Some((IntentExclusive, IntentExclusive)),
 
         QueryExpr::CreateIndex(q) if q.concurrently => Some((IntentExclusive, IntentExclusive)),
         QueryExpr::CreateTable(_)
@@ -282,6 +290,9 @@ pub(super) fn intent_lock_modes_for(
         | QueryExpr::CreateQueue(_)
         | QueryExpr::AlterQueue(_)
         | QueryExpr::DropQueue(_)
+        | QueryExpr::CreateStream(_)
+        | QueryExpr::AlterStream(_)
+        | QueryExpr::DropStream(_)
         | QueryExpr::CreateTree(_)
         | QueryExpr::DropTree(_)
         | QueryExpr::CreatePolicy(_)
@@ -1350,6 +1361,11 @@ impl RedDBRuntime {
             QueryExpr::QueueSelect(ref q) => self.execute_queue_select(query, q),
             QueryExpr::QueueCommand(ref cmd) => self
                 .with_deferred_store_wal_if_transaction(|| self.execute_queue_command(query, cmd)),
+            QueryExpr::CreateStream(ref s) => self.execute_create_stream(query, s),
+            QueryExpr::AlterStream(ref s) => self.execute_alter_stream(query, s),
+            QueryExpr::DropStream(ref s) => self.execute_drop_stream(query, s),
+            QueryExpr::StreamCommand(ref cmd) => self
+                .with_deferred_store_wal_if_transaction(|| self.execute_stream_command(query, cmd)),
             QueryExpr::EventsBackfill(ref backfill) => {
                 self.execute_events_backfill(query, backfill)
             }
@@ -3948,6 +3964,11 @@ impl RedDBRuntime {
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),
+            QueryExpr::StreamCommand(ref cmd) => {
+                self.with_deferred_store_wal_if_transaction(|| {
+                    self.execute_stream_command(query_str, cmd)
+                })
+            }
             QueryExpr::QueueSelect(ref q) => self.execute_queue_select(query_str, q),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query_str, cmd),
             QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query_str, cmd),

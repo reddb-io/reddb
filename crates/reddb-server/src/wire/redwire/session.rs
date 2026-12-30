@@ -26,7 +26,8 @@ use reddb_wire::redwire::operations::{
 };
 use reddb_wire::redwire::scram::{ScramServerHandshake, ScramServerInput, ScramServerOutput};
 use reddb_wire::redwire::{
-    decode_typed_insert, FEATURE_QUEUE_STREAM, FEATURE_READ_ONLY, FEATURE_TYPED_MUTATIONS,
+    decode_typed_insert, FEATURE_DURABLE_STREAM, FEATURE_QUEUE_STREAM, FEATURE_READ_ONLY,
+    FEATURE_TYPED_MUTATIONS,
 };
 
 use super::auth::{build_auth_ok, pick_auth_method, validate_auth_response, AuthOutcome};
@@ -87,7 +88,13 @@ fn redwire_frame_rejected_in_read_only(frame: &Frame) -> Option<&'static str> {
         | MessageKind::QueueAck
         | MessageKind::QueueWaitOpen
         | MessageKind::QueueSubscribe
+        | MessageKind::StreamAppend
+        | MessageKind::StreamCommitOffset
         | MessageKind::StreamChunk => true,
+        MessageKind::StreamFetch => super::stream_binary::stream_fetch_is_mutating(&frame.payload),
+        MessageKind::StreamSubscribe => {
+            super::stream_binary::stream_subscribe_is_mutating(&frame.payload)
+        }
         MessageKind::OpenStream => super::input_stream::open_stream_is_input(&frame.payload),
         _ => false,
     };
@@ -277,6 +284,11 @@ pub(crate) const fn redwire_command_id(kind: MessageKind) -> Option<&'static str
         | MessageKind::QueuePush
         | MessageKind::QueueEventPush
         | MessageKind::QueueWaitTimeout
+        | MessageKind::StreamAppend
+        | MessageKind::StreamFetch
+        | MessageKind::StreamCommitOffset
+        | MessageKind::StreamSubscribe
+        | MessageKind::StreamEventPush
         | MessageKind::MovedRedirect
         | MessageKind::Compress => Some("query.execute"),
 
@@ -588,7 +600,11 @@ fn redwire_frame_counts(frame: &Frame) -> bool {
         | MessageKind::QueueWaitOpen
         | MessageKind::QueueSubscribe
         | MessageKind::QueuePush
-        | MessageKind::QueueAck => true,
+        | MessageKind::QueueAck
+        | MessageKind::StreamAppend
+        | MessageKind::StreamFetch
+        | MessageKind::StreamCommitOffset
+        | MessageKind::StreamSubscribe => true,
         _ => false,
     }
 }
@@ -604,6 +620,8 @@ fn redwire_frame_uses_transaction_gate(kind: MessageKind) -> bool {
             | MessageKind::TypedInsert
             | MessageKind::QueuePush
             | MessageKind::QueueAck
+            | MessageKind::StreamAppend
+            | MessageKind::StreamCommitOffset
             | MessageKind::BulkInsertBinary
             | MessageKind::BulkInsertPrevalidated
             | MessageKind::BulkStreamRows
@@ -830,6 +848,8 @@ fn redwire_frame_is_latency_sensitive(
         MessageKind::TypedInsert
         | MessageKind::QueuePush
         | MessageKind::QueueAck
+        | MessageKind::StreamAppend
+        | MessageKind::StreamCommitOffset
         | MessageKind::Get
         | MessageKind::Delete => true,
         _ => false,
@@ -1503,6 +1523,7 @@ where
     let mut input_registry = super::input_stream::InputStreamRegistry::new();
     let mut queue_wait_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let queue_subs = Arc::new(super::queue_stream::QueueSubscriptionRegistry::new());
+    let stream_subs = Arc::new(super::stream_binary::StreamSubscriptionRegistry::new());
     let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
         None;
 
@@ -1988,6 +2009,98 @@ where
                     }
                 }
             }
+            MessageKind::StreamAppend => {
+                let role = session.role;
+                let correlation_id = frame.correlation_id;
+                if can_run_redwire_inline(runtime.as_ref()) {
+                    let permit = match redwire_execution_permit(runtime.as_ref(), true).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            send_execution_error(&out_tx, correlation_id, error).await?;
+                            continue;
+                        }
+                    };
+                    let response = tokio::task::block_in_place(|| {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::stream_binary::run_stream_append(runtime.as_ref(), &frame)
+                        })
+                    });
+                    queue_send(&out_tx, response).await?;
+                } else {
+                    let task_runtime = Arc::clone(&runtime);
+                    let result =
+                        redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
+                            execute_with_redwire_context(&operation_context, role, || {
+                                super::stream_binary::run_stream_append(&task_runtime, &frame)
+                            })
+                        })
+                        .await;
+                    match result {
+                        Ok(response) => queue_send(&out_tx, response).await?,
+                        Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    }
+                }
+            }
+            MessageKind::StreamFetch => {
+                let role = session.role;
+                let correlation_id = frame.correlation_id;
+                let task_runtime = Arc::clone(&runtime);
+                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                    execute_with_redwire_context(&operation_context, role, || {
+                        super::stream_binary::run_stream_fetch(&task_runtime, &frame)
+                    })
+                })
+                .await;
+                match result {
+                    Ok(response) => queue_send(&out_tx, response).await?,
+                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                }
+            }
+            MessageKind::StreamCommitOffset => {
+                let role = session.role;
+                let correlation_id = frame.correlation_id;
+                let subs = Arc::clone(&stream_subs);
+                if can_run_redwire_inline(runtime.as_ref()) {
+                    let permit = match redwire_execution_permit(runtime.as_ref(), true).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            send_execution_error(&out_tx, correlation_id, error).await?;
+                            continue;
+                        }
+                    };
+                    let response = tokio::task::block_in_place(|| {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::stream_binary::run_stream_commit_offset(
+                                runtime.as_ref(),
+                                &frame,
+                                &subs,
+                            )
+                        })
+                    });
+                    queue_send(&out_tx, response).await?;
+                } else {
+                    let task_runtime = Arc::clone(&runtime);
+                    let result =
+                        redwire_spawn_blocking_classified(runtime.as_ref(), true, move || {
+                            execute_with_redwire_context(&operation_context, role, || {
+                                super::stream_binary::run_stream_commit_offset(
+                                    &task_runtime,
+                                    &frame,
+                                    &subs,
+                                )
+                            })
+                        })
+                        .await;
+                    match result {
+                        Ok(response) => queue_send(&out_tx, response).await?,
+                        Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    }
+                }
+            }
             MessageKind::BulkInsertBinary => {
                 let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
@@ -2402,6 +2515,20 @@ where
                     caller,
                 ));
             }
+            MessageKind::StreamSubscribe => {
+                let runtime_ref = Arc::clone(&runtime);
+                let out = out_tx.clone();
+                let subs = Arc::clone(&stream_subs);
+                let role = session.role;
+                queue_wait_tasks.spawn(super::stream_binary::run_stream_subscribe_task(
+                    runtime_ref,
+                    out,
+                    subs,
+                    frame,
+                    operation_context,
+                    role,
+                ));
+            }
             MessageKind::StreamChunk => {
                 use super::input_stream as is;
                 use crate::server::output_stream::{Clock, SystemClock};
@@ -2528,6 +2655,7 @@ where
                 let sid = frame.stream_id;
                 if stream_registry.cancel(sid).await {
                 } else if queue_subs.cancel(sid) {
+                } else if stream_subs.cancel(sid) {
                 } else if let Some(state) = input_registry.remove(sid) {
                     let end = is::build_input_stream_end_frame(
                         frame.correlation_id,
@@ -2651,6 +2779,7 @@ where
         | FEATURE_TYPED_MUTATIONS
         | FEATURE_BINARY_RESULTS
         | FEATURE_QUEUE_STREAM
+        | FEATURE_DURABLE_STREAM
         | FEATURE_READ_ONLY;
     let topology = build_topology_for_hello_ack(runtime);
     let ack_frame = build_hello_ack_frame(

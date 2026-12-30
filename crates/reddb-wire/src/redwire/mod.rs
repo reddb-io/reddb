@@ -13,6 +13,7 @@ pub mod queue;
 pub mod queue_binary;
 pub mod scram;
 pub mod stream;
+pub mod stream_binary;
 pub mod typed_insert;
 pub mod ws_gate;
 
@@ -106,6 +107,18 @@ pub use stream::{
     parse_open_stream, parse_stream_cancel, ChunkParseError, InputChunk, InputChunkJson,
     OpenInputParseError, OpenInputRequest, OpenStreamParseError, OpenStreamRequest,
     StreamCancelRequest,
+};
+pub use stream_binary::{
+    decode_stream_append, decode_stream_append_ok, decode_stream_commit_offset,
+    decode_stream_commit_offset_ok, decode_stream_event_push_batch, decode_stream_fetch,
+    decode_stream_fetch_response, decode_stream_subscribe, encode_stream_append,
+    encode_stream_append_ok, encode_stream_commit_offset, encode_stream_commit_offset_ok,
+    encode_stream_event_push_batch, encode_stream_fetch, encode_stream_fetch_response,
+    encode_stream_subscribe, BinaryStreamEvent, BinaryStreamPayload, StreamAppendEntryWire,
+    StreamAppendReceiptWire, StreamAppendRequest, StreamBinaryError, StreamCommitOffsetRequest,
+    StreamCommitOffsetResponse, StreamEventPushBatch, StreamFetchRequest, StreamFetchResponse,
+    StreamStartPosition, StreamSubscribeRequest, FEATURE_DURABLE_STREAM, STREAM_BINARY_MAX_BATCH,
+    STREAM_BINARY_MAX_FETCH_LIMIT, STREAM_BINARY_VERSION, STREAM_SUBSCRIBE_MAX_PREFETCH,
 };
 pub use typed_insert::{
     decode_typed_insert, encode_typed_insert, TypedInsertError, TypedInsertField,
