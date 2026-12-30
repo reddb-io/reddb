@@ -777,6 +777,9 @@ pub enum RedDBError {
     Internal(String),
 }
 
+pub(crate) const LOCAL_COMMIT_UNCERTAIN: &str =
+    "local WAL recovery is required to determine the outcome";
+
 pub fn client_facing_message(err: &RedDBError) -> String {
     client_facing_message_with_log(err, |err| {
         tracing::error!(target: "reddb::wire", detail = %err, "internal error");
@@ -809,6 +812,8 @@ impl fmt::Display for RedDBError {
             Self::FeatureNotEnabled(msg) => write!(f, "feature disabled: {msg}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
             Self::ReadOnly(msg) => write!(f, "read-only violation: {msg}"),
+            Self::CommitUncertain { lsn, detail } if detail == LOCAL_COMMIT_UNCERTAIN => write!(f,
+                "commit_uncertain: the write at lsn {lsn} may have been stored. Verify the result after recovery before retrying"),
             Self::CommitUncertain { lsn, detail } => write!(f,
                 "commit_uncertain: the write at lsn {lsn} is stored on this server, but not confirmed for replicas: {detail}; do not simply repeat it"),
             Self::MovedRedirect(moved) => write!(

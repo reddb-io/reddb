@@ -1068,6 +1068,12 @@ impl RedDBRuntime {
         self.capture_publication(&mut record);
         (cdc_lsn, record)
     }
+    fn can_pipeline_strict_insert(&self, collection: &str) -> bool {
+        use crate::application::collection_contract_enforcer::row_constraint_lock;
+        self.db().store().effective_durability_mode() == crate::api::DurabilityMode::Strict
+            && row_constraint_lock(self, collection).is_none()
+            && !self.needs_constraint_publication(collection)
+    }
     pub(crate) fn enqueue_autocommit_primary_outbox_with_actions(
         &self,
         collection: &str,
@@ -1078,7 +1084,12 @@ impl RedDBRuntime {
     ) -> RedDBResult<StagedPrimaryOutbox> {
         let (cdc_lsn, record) =
             self.begin_autocommit_insert(collection, entity_id, entity_kind, entity_bytes, None);
-        self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
+        self.enqueue_staged_single_primary_record(
+            cdc_lsn,
+            record,
+            row_action.into_iter().collect(),
+            entity_kind == "row" && self.can_pipeline_strict_insert(collection),
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_autocommit_primary_keyed_outbox_with_actions(
@@ -1114,7 +1125,7 @@ impl RedDBRuntime {
         } else {
             insert_record
         };
-        self.enqueue_staged_single_primary_record(cdc_lsn, record, staged_actions)
+        self.enqueue_staged_single_primary_record(cdc_lsn, record, staged_actions, false)
     }
     fn sync_coalesce_target(&self, staged_count: usize) -> u8 {
         self.primary_replication().map_or(0u8, |primary| {
@@ -1127,6 +1138,7 @@ impl RedDBRuntime {
         outboxes: &[LoggedOutbox],
         xid: u64,
         mut actions: DeferredStoreWalActions,
+        pipeline_strict_insert: bool,
     ) -> RedDBResult<(
         Vec<StoreWalAction>,
         Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>,
@@ -1143,6 +1155,7 @@ impl RedDBRuntime {
         let pending_wal = match store.enqueue_deferred_store_wal_actions_with_sync_target(
             actions,
             self.sync_coalesce_target(staged_count),
+            pipeline_strict_insert,
         ) {
             Ok(pending) => pending,
             Err(error) => {
@@ -1170,8 +1183,17 @@ impl RedDBRuntime {
                 let _ = store.apply_replayed_action(&removal, true);
             }
         }
+        let mut last_lsns = last_lsns.into_iter().peekable();
+        let lsn = last_lsns.peek().copied().unwrap_or_default();
         self.forget_pending_outboxes(last_lsns);
         let _ = self.publish_ready_outboxes_fast();
+        if store.failed_wave_may_replay() {
+            tracing::error!(%error, lsn, "could not discard a failed WAL batch");
+            return RedDBError::CommitUncertain {
+                lsn,
+                detail: crate::api::LOCAL_COMMIT_UNCERTAIN.into(),
+            };
+        }
         RedDBError::Internal(error.to_string())
     }
     fn apply_retired_under_fence(&self, store: &UnifiedStore, retired_deletes: &[StoreWalAction]) {
@@ -1186,6 +1208,7 @@ impl RedDBRuntime {
         cdc_lsn: u64,
         records: Vec<DurableLogicalRecord>,
         staged_actions: Vec<StoreWalAction>,
+        pipeline_strict_insert: bool,
     ) -> RedDBResult<StagedPrimaryOutbox> {
         let logged = LoggedOutbox::new(store.next_entity_id(), records);
         let last_lsn = logged.last_lsn;
@@ -1193,8 +1216,13 @@ impl RedDBRuntime {
         for action in staged_actions {
             actions.push(action);
         }
-        let (retired_deletes, pending_wal) =
-            self.enqueue_outboxes_to_wal(store, std::slice::from_ref(&logged), 0, actions)?;
+        let (retired_deletes, pending_wal) = self.enqueue_outboxes_to_wal(
+            store,
+            std::slice::from_ref(&logged),
+            0,
+            actions,
+            pipeline_strict_insert,
+        )?;
         match pending_wal {
             Some((wal_pending, wal_actions)) => {
                 let wal_coords = wal_pending.paged_wal_coords();
@@ -1230,13 +1258,20 @@ impl RedDBRuntime {
         cdc_lsn: u64,
         mut record: ChangeRecord,
         staged_actions: Vec<StoreWalAction>,
+        pipeline_strict_insert: bool,
     ) -> RedDBResult<StagedPrimaryOutbox> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
         record.lsn = self.alloc_lsn_range(1)?.0;
         let recs = vec![DurableLogicalRecord::from_record(&record)];
-        self.enqueue_staged_primary_outbox(&store, cdc_lsn, recs, staged_actions)
+        self.enqueue_staged_primary_outbox(
+            &store,
+            cdc_lsn,
+            recs,
+            staged_actions,
+            pipeline_strict_insert,
+        )
     }
     pub(crate) fn enqueue_autocommit_primary_batch_outbox_with_actions(
         &self,
@@ -1299,6 +1334,7 @@ impl RedDBRuntime {
             last_cdc,
             recs,
             row_action.into_iter().collect(),
+            kind == "row" && self.can_pipeline_strict_insert(col),
         )?;
         Ok((cdc_lsns, staged))
     }
@@ -1441,6 +1477,33 @@ impl RedDBRuntime {
     pub(crate) fn has_inflight_primary_outboxes(&self) -> bool {
         !self.inner.pending_outbox_lsns.lock().is_empty()
     }
+    pub(crate) fn lock_replication_snapshot<'a>(
+        &self,
+        store: &'a UnifiedStore,
+    ) -> RedDBResult<PublicationFenceGuard<'a>> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let publication = store.vault_publication_lock.lock();
+            if let Some(error) = store.write_failure() {
+                return Err(RedDBError::Internal(error));
+            }
+            let mut pending = self.inner.pending_outbox_lsns.lock();
+            if pending.is_empty() {
+                return Ok(publication);
+            }
+            drop(publication);
+            if self
+                .inner
+                .pending_outbox_cv
+                .wait_until(&mut pending, deadline)
+                .timed_out()
+            {
+                return Err(RedDBError::invalid_op(
+                    "timed out waiting for pending replication writes",
+                ));
+            }
+        }
+    }
     fn wait_for_prior_outboxes_durable(&self, target_lsn: u64) {
         if target_lsn == 0 {
             return;
@@ -1477,7 +1540,7 @@ impl RedDBRuntime {
         let actions = capture.finish();
         let changed = changed?;
         let logged = records(&changed)
-            .and_then(|records| self.log_rows_and_records(actions, records, 0))
+            .and_then(|records| self.log_changed_rows(actions, records, 0, xid == 0))
             .inspect(|_| {
                 if xid != 0 {
                     self.snapshot_manager().note_logged(xid);
@@ -1522,9 +1585,18 @@ impl RedDBRuntime {
     }
     pub(super) fn log_rows_and_records(
         &self,
+        actions: DeferredStoreWalActions,
+        records: Vec<ChangeRecord>,
+        outbox_xid: u64,
+    ) -> RedDBResult<LoggedRecords> {
+        self.log_changed_rows(actions, records, outbox_xid, false)
+    }
+    fn log_changed_rows(
+        &self,
         mut actions: DeferredStoreWalActions,
         mut records: Vec<ChangeRecord>,
         outbox_xid: u64,
+        autocommit_rows: bool,
     ) -> RedDBResult<LoggedRecords> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
@@ -1535,14 +1607,26 @@ impl RedDBRuntime {
             Self::append_wal(&store, actions)?;
             return Ok(LoggedRecords::default());
         }
+        let pipeline_strict_insert = autocommit_rows
+            && records.iter().all(|record| {
+                record.operation == ChangeOperation::Insert
+                    && record.entity_kind == "row"
+                    && record.collection == records[0].collection
+            })
+            && self.can_pipeline_strict_insert(&records[0].collection);
         let _publication = self.inner.logical_publication.lock();
         let (last_lsn, recs) = self.prepare_durable_outbox_records(records, outbox_xid, true)?;
         let outboxes: Vec<_> = split_outbox(recs)
             .into_iter()
             .map(|r| LoggedOutbox::new(store.next_entity_id(), r))
             .collect();
-        let (retired_deletes, pending_wal) =
-            self.enqueue_outboxes_to_wal(&store, &outboxes, outbox_xid, actions)?;
+        let (retired_deletes, pending_wal) = self.enqueue_outboxes_to_wal(
+            &store,
+            &outboxes,
+            outbox_xid,
+            actions,
+            pipeline_strict_insert,
+        )?;
         let mut logged = LoggedRecords {
             last_lsn,
             outboxes,
@@ -3029,6 +3113,208 @@ mod receipt_tests {
             rt.exec(&format!("INSERT INTO t (id, v) VALUES ({i}, {i})"));
         }
         assert!(count_outbox(&rt) <= 40 && rt.head() >= 51);
+    }
+    fn strict_primary() -> (tempfile::TempDir, RedDBRuntime) {
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("strict.rdb"))
+            .with_storage_profile(Dev.selection())
+            .unwrap()
+            .with_durability_mode(DurabilityMode::Strict)
+            .with_replication(ReplicationConfig::primary());
+        let rt = RedDBRuntime::with_options(options).unwrap();
+        rt.exec("CREATE TABLE items (id INT)");
+        (dir, rt)
+    }
+    fn enqueue_strict_item(rt: &RedDBRuntime, value: i64) -> LoggedRecords {
+        let store = rt.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        let id = store.next_entity_id();
+        let row = UnifiedEntity::table_row(id, "items", id.raw(), vec![vi(value)]);
+        let record = ChangeRecord {
+            operation: Op::Insert,
+            collection: "items".into(),
+            entity_kind: "row".into(),
+            entity_id: id.raw(),
+            entity_bytes: Some(UnifiedStore::serialize_entity(&row, store.format_version())),
+            ..Default::default()
+        };
+        let capture = StoreWalCaptureGuard::begin(None);
+        store.insert("items", row).unwrap();
+        rt.log_changed_rows(capture.finish(), vec![record], 0, true)
+            .unwrap()
+    }
+    #[test]
+    fn strict_unique_inserts_are_durable_before_releasing_the_key() {
+        let (_dir, rt) = strict_primary();
+        rt.run(&[
+            "CREATE TABLE keyed (id INT PRIMARY KEY)",
+            "CREATE TABLE indexed (id INT)",
+            "CREATE UNIQUE INDEX indexed_id ON indexed (id)",
+        ]);
+        let store = rt.db().store();
+        for collection in ["keyed", "indexed"] {
+            let row = UnifiedEntity::table_row(EntityId::new(0), collection, 0, vec![vi(1)]);
+            let (id, action, bytes) = store.insert_auto_staged(collection, row).unwrap();
+            let before = rt.fsyncs();
+            let staged = rt
+                .enqueue_autocommit_primary_outbox_with_actions(
+                    collection, id, "row", bytes, action,
+                )
+                .unwrap();
+            assert!(matches!(staged, StagedPrimaryOutbox::AlreadyDurable { .. }));
+            assert!(rt.fsyncs() > before);
+            rt.complete_staged_primary_outbox_with_rollback(staged, || {
+                panic!("unexpected rollback")
+            })
+            .unwrap();
+        }
+    }
+    #[test]
+    fn strict_primary_later_failure_does_not_reject_a_durable_insert() {
+        let (_dir, rt) = strict_primary();
+        let base = rt.lsn();
+        let first = enqueue_strict_item(&rt, 1);
+        let second = enqueue_strict_item(&rt, 2);
+        let last = rt.finish_logged_records(second).unwrap();
+        let third = enqueue_strict_item(&rt, 3);
+        rt.db().store().test_fail_wal_flush_after(1);
+        assert!(rt.finish_logged_records(third).is_err());
+        rt.finish_logged_records(first).unwrap();
+        rt.send_logged_records(last).unwrap();
+        assert_eq!(rt.lsn(), base + 2);
+        assert!(!rt.has_inflight_primary_outboxes());
+    }
+    #[test]
+    fn strict_primary_disk_full_discards_the_complete_prefix_on_reopen() {
+        let (dir, rt) = strict_primary();
+        rt.exec("INSERT INTO items (id) VALUES (0)");
+        let base = rt.lsn();
+        let first = enqueue_strict_item(&rt, 1);
+        let second = enqueue_strict_item(&rt, 2);
+        let (lane, generation, first_end) = first
+            .pending_wal
+            .as_ref()
+            .unwrap()
+            .0
+            .paged_wal_coords()
+            .unwrap();
+        let store = rt.db().store();
+        let start = store.paged_wal_durable_lsn(lane, generation).unwrap();
+        store.test_fail_wal_flush_after((first_end - start) as usize + 1);
+        assert!(rt.finish_logged_records(second).is_err());
+        assert!(rt.finish_logged_records(first).is_err());
+        assert_eq!(rt.lsn(), base);
+        drop(store);
+        drop(rt);
+        let reopened = b91_open_primary(&dir.path().join("strict.rdb"));
+        assert_eq!(reopened.rows("SELECT id FROM items").len(), 1);
+        let after_recovery = reopened.lsn();
+        for (_, raw) in spool_since(&reopened, base, 32) {
+            let record = ChangeRecord::decode(&raw).unwrap();
+            assert_ne!(record.collection, "items", "{record:?}");
+        }
+        reopened.exec("INSERT INTO items (id) VALUES (3)");
+        assert_eq!(reopened.lsn(), after_recovery + 1);
+    }
+    #[test]
+    fn strict_primary_inserts_share_a_flush_before_publication() {
+        let (_dir, rt) = strict_primary();
+        let store = rt.db().store();
+        let (base, before) = (rt.lsn(), rt.fsyncs());
+        let first = enqueue_strict_item(&rt, 1);
+        let second = enqueue_strict_item(&rt, 2);
+        let (lane, generation, target) = second
+            .pending_wal
+            .as_ref()
+            .unwrap()
+            .0
+            .paged_wal_coords()
+            .unwrap();
+        assert_eq!(
+            (rt.fsyncs(), rt.lsn(), rt.alloc_lsn()),
+            (before, base, base + 2)
+        );
+        assert!(rt.has_inflight_primary_outboxes());
+
+        let scope = store.begin_deferred_fsync_scope();
+        store
+            .set_live_durability(DurabilityMode::Async, Some(1000))
+            .unwrap();
+        let last = rt.finish_logged_records(second).unwrap();
+        assert!(store.paged_wal_durable_lsn(lane, generation).unwrap() >= target);
+        assert_eq!(rt.lsn(), base);
+        rt.finish_logged_records(first).unwrap();
+        assert_eq!(scope.finish().len(), 0);
+        rt.send_logged_records(last).unwrap();
+        assert_eq!((rt.fsyncs(), rt.lsn()), (before + 1, base + 2));
+        assert!(!rt.has_inflight_primary_outboxes());
+    }
+    #[test]
+    fn strict_primary_snapshot_waits_for_queued_inserts() {
+        let (_dir, rt) = strict_primary();
+        let base = rt.lsn();
+        let insert = enqueue_strict_item(&rt, 1);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rt = &rt;
+            let snapshot = scope.spawn(move || {
+                let store = rt.db().store();
+                tx.send(()).unwrap();
+                let _guard = rt.lock_replication_snapshot(&store).unwrap();
+                rt.recover_transactional_replication().unwrap();
+                rt.lsn()
+            });
+            rx.recv().unwrap();
+            let last = rt.finish_logged_records(insert).unwrap();
+            rt.send_logged_records(last).unwrap();
+            assert_eq!(snapshot.join().unwrap(), base + 1);
+        });
+    }
+    #[test]
+    fn strict_primary_concurrent_indexed_inserts_reopen_without_a_gap() {
+        let (dir, rt) = strict_primary();
+        rt.exec("CREATE INDEX items_id ON items USING HASH (id)");
+        let base = rt.lsn();
+        let primary = rt.primary_replication().unwrap();
+        let stream = primary.register_active_wal_stream();
+        run_workers(8, |worker| {
+            for i in 0..16 {
+                rt.exec(&format!(
+                    "INSERT INTO items (id) VALUES ({})",
+                    worker * 16 + i
+                ));
+            }
+        });
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert_eq!(rt.lsn(), base + 128);
+        assert_eq!(
+            spool_since(&rt, base, 256)
+                .into_iter()
+                .map(|(lsn, _)| lsn)
+                .collect::<Vec<_>>(),
+            (base + 1..=base + 128).collect::<Vec<_>>()
+        );
+        drop(stream);
+        drop(primary);
+        drop(rt);
+        let reopened = b91_open_primary(&dir.path().join("strict.rdb"));
+        assert_eq!(reopened.rows("SELECT id FROM items").len(), 128);
+        assert_eq!(
+            reopened.rows("SELECT id FROM items WHERE id = 127").len(),
+            1
+        );
+    }
+    #[test]
+    fn strict_primary_insert_flush_failure_never_publishes() {
+        let (_dir, rt) = strict_primary();
+        let base = rt.lsn();
+        rt.db().store().test_fail_wal_flush_after(1);
+        assert!(rt
+            .execute_query("INSERT INTO items (id) VALUES (1), (2)")
+            .is_err());
+        assert_eq!(rt.lsn(), base);
+        assert!(!rt.has_inflight_primary_outboxes());
+        assert!(rt.rows("SELECT id FROM items").is_empty());
     }
     #[test]
     fn primary_autocommit_single_row_insert_uses_single_wal_fsync() {

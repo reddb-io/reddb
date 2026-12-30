@@ -1374,7 +1374,8 @@ impl StoreCommitCoordinator {
         window_ms: Option<u64>,
     ) -> io::Result<()> {
         let prev = self.effective_mode();
-        if (matches!(prev, DurabilityMode::Async) && !matches!(mode, DurabilityMode::Async))
+        if (prev == DurabilityMode::Strict && mode == DurabilityMode::Async)
+            || (matches!(prev, DurabilityMode::Async) && !matches!(mode, DurabilityMode::Async))
             || (matches!(prev, DurabilityMode::WalDurableGrouped)
                 && matches!(mode, DurabilityMode::Strict))
         {
@@ -3545,14 +3546,27 @@ impl StoreCommitCoordinator {
             return Ok(wal.durable_lsn());
         }
         let DrainedWalWave {
-            bytes, max_tx_id, ..
+            bytes,
+            max_tx_id,
+            batch_count,
+            ..
         } = wave;
         let result = {
             let mut wal = wal_mutex.lock();
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
+            let start = wal.current_lsn();
             if let Err(error) = wal.append_bytes_and_sync(&bytes) {
                 wal.refuse_writes(&error);
+                // Checkpoint images and ownership records also count as batches.
+                // Only a wave containing a transaction can replay a rejected commit.
+                if batch_count > 1 && max_tx_id > 0 {
+                    wal.discard_failed_wave(start).map_err(|discard| {
+                        io::Error::other(format!(
+                            "commit outcome unknown: {error}; failed to remove partial WAL batch: {discard}"
+                        ))
+                    })?;
+                }
                 return Err(error);
             }
             #[cfg(test)]
@@ -4256,10 +4270,47 @@ struct PagedWalTicket {
     async_override_ms: Option<u64>,
 }
 
+impl PagedWalTicket {
+    fn wait_strict(&self, writers: u8) -> io::Result<()> {
+        let lane = &self.commit.lanes[self.lane_id];
+        let grouped = DurabilityMode::WalDurableGrouped;
+        let result = if writers >= 2
+            && !StoreCommitCoordinator::needs_background_flusher(grouped, self.commit.window)
+        {
+            self.commit.wait_on_lane_in_mode(
+                self.lane_id,
+                self.target_lsn,
+                self.wal_bytes,
+                false,
+                grouped,
+                usize::from(writers),
+            )
+        } else {
+            self.commit
+                .flush_lane_queue_inline(lane, self.target_lsn, self.wal_generation)
+        };
+        result.or_else(|error| {
+            let state = lane.state.0.lock();
+            if state.durable_lsn >= self.target_lsn
+                && self.wal_generation == self.commit.wal_generation.load(Ordering::Acquire)
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+}
+
+enum PagedWait {
+    Strict(u8),
+    Configured(u8),
+}
+
 struct PendingPagedAppend {
     ticket: PagedWalTicket,
     _epoch: WalEpochGuard,
-    sync_coalesce_target: u8,
+    wait: PagedWait,
 }
 
 enum PendingGroupedBackend {
@@ -4278,7 +4329,7 @@ impl PendingResultCacheAppend {
         room: Option<super::disk_room::RoomTaken>,
         commit: &Arc<StoreCommitCoordinator>,
         enqueued: (WalEpochGuard, usize, u64, u64, u64, Option<u64>),
-        sync_coalesce_target: u8,
+        wait: PagedWait,
         epoch_guard: Option<ResultCacheEpochGuard>,
     ) -> Self {
         let (_epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms) = enqueued;
@@ -4294,7 +4345,7 @@ impl PendingResultCacheAppend {
                     async_override_ms,
                 },
                 _epoch,
-                sync_coalesce_target,
+                wait,
             })),
             epoch_guard,
         }
@@ -4407,6 +4458,14 @@ impl Drop for DeferredFsyncScope<'_> {
 impl UnifiedStore {
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
+    }
+    pub(crate) fn failed_wave_may_replay(&self) -> bool {
+        self.commit.as_ref().is_some_and(|commit| {
+            commit
+                .lanes
+                .iter()
+                .any(|lane| lane.wal.lock().failed_wave_may_replay)
+        })
     }
     pub(crate) fn write_failure(&self) -> Option<String> {
         let pages = self.ensure_pager_writeback_available().err();
@@ -4831,7 +4890,7 @@ impl UnifiedStore {
         forced_lane: Option<usize>,
         forced_async_ms: Option<u64>,
         track: bool,
-        sync_target: u8,
+        wait: PagedWait,
         mark_epoch_active: bool,
     ) -> Result<PendingResultCacheAppend, StoreError> {
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
@@ -4849,7 +4908,7 @@ impl UnifiedStore {
             room,
             commit,
             (epoch, lane_id, wal_gen, target, bytes, async_ms),
-            sync_target,
+            wait,
             epoch_guard,
         ))
     }
@@ -4865,7 +4924,7 @@ impl UnifiedStore {
         &self,
         actions: DeferredStoreWalActions,
     ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
-        self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
+        self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0, false)
     }
     pub(crate) fn enqueue_deferred_store_wal_actions_for_collection(
         &self,
@@ -4924,7 +4983,7 @@ impl UnifiedStore {
                     preferred_lane,
                     owner_async_ms,
                     true,
-                    0,
+                    PagedWait::Configured(0),
                     false,
                 )?;
                 return Ok(Some((pending, Vec::new())));
@@ -4934,8 +4993,9 @@ impl UnifiedStore {
     }
     pub(crate) fn enqueue_deferred_store_wal_actions_with_sync_target(
         &self,
-        actions: DeferredStoreWalActions,
+        mut actions: DeferredStoreWalActions,
         sync_coalesce_target: u8,
+        pipeline_strict_insert: bool,
     ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
         if actions.actions.is_empty() {
             return Ok(None);
@@ -4944,10 +5004,7 @@ impl UnifiedStore {
         let room = self.take_disk_room(&actions.actions)?;
         self.check_deferred_wal_test_faults()?;
         let mode = self.effective_durability_mode();
-        if matches!(
-            mode,
-            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
-        ) {
+        if mode != DurabilityMode::Strict || pipeline_strict_insert {
             if self.config.embedded_wal_path.is_some() {
                 if matches!(mode, DurabilityMode::WalDurableGrouped) {
                     if let Some(pending) =
@@ -4958,6 +5015,15 @@ impl UnifiedStore {
                 }
             } else if let Some(commit) = &self.commit {
                 let _publication = self.vault_publication_lock.lock();
+                let wait = if mode == DurabilityMode::Strict {
+                    actions.leave_out_rows_that_are_gone(self);
+                    if actions.is_empty() {
+                        return Ok(None);
+                    }
+                    PagedWait::Strict(sync_coalesce_target)
+                } else {
+                    PagedWait::Configured(sync_coalesce_target)
+                };
                 let pending = self.enqueue_paged_under_lock(
                     commit,
                     room,
@@ -4965,7 +5031,7 @@ impl UnifiedStore {
                     None,
                     None,
                     true,
-                    sync_coalesce_target,
+                    wait,
                     false,
                 )?;
                 return Ok(Some((pending, Vec::new())));
@@ -5366,8 +5432,17 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let room = self.take_disk_room(actions)?;
         let _publication = self.lock_publication_for_actions(actions);
-        self.enqueue_paged_under_lock(commit, room, actions.to_vec(), None, None, track, 0, true)
-            .map(Some)
+        self.enqueue_paged_under_lock(
+            commit,
+            room,
+            actions.to_vec(),
+            None,
+            None,
+            track,
+            PagedWait::Configured(0),
+            true,
+        )
+        .map(Some)
     }
     fn prepare_preframed_epoch(
         &self,
@@ -5428,7 +5503,7 @@ impl UnifiedStore {
             room,
             commit,
             (epoch, lane_id, wal_gen, target, bytes, async_ms),
-            0,
+            PagedWait::Configured(0),
             epoch_guard,
         )))
     }
@@ -5631,6 +5706,12 @@ impl UnifiedStore {
                     }
                 }
                 PendingGroupedBackend::Paged(slot) => {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|p| matches!(p.wait, PagedWait::Strict(_)))
+                    {
+                        return false;
+                    }
                     let Some(p) = slot.take() else {
                         return true;
                     };
@@ -5664,14 +5745,19 @@ impl UnifiedStore {
                     return Ok(());
                 };
                 let t = p.ticket;
-                let wait_res = t.commit.wait_until_durable_on_lane_with_sync_target(
-                    t.lane_id,
-                    t.target_lsn,
-                    t.wal_bytes,
-                    false,
-                    t.async_override_ms,
-                    usize::from(p.sync_coalesce_target),
-                );
+                let wait_res = match p.wait {
+                    PagedWait::Strict(writers) => t.wait_strict(writers),
+                    PagedWait::Configured(sync_coalesce_target) => {
+                        t.commit.wait_until_durable_on_lane_with_sync_target(
+                            t.lane_id,
+                            t.target_lsn,
+                            t.wal_bytes,
+                            false,
+                            t.async_override_ms,
+                            usize::from(sync_coalesce_target),
+                        )
+                    }
+                };
                 drop(p._epoch);
                 wait_res.map_err(StoreError::Io)
             }
@@ -6265,6 +6351,26 @@ mod tests {
         assert!(wait(third).is_err());
         assert_eq!(c.primary().state.0.lock().durable_lsn, third);
         assert_eq!(c.fsync_count(), 3);
+    }
+    #[test]
+    fn strict_failed_commit_before_torn_page_ownership_is_not_replayed() {
+        let (_dir, path) = tmp_path("mixed.wal");
+        let c = open_coord(&path, Strict);
+        c.append_durable_page_ownership(po_begin(7)).unwrap();
+        let lane = c.primary();
+        let generation = c.wal_generation.load(Ordering::Acquire);
+        let start = lane.wal.lock().current_lsn();
+        let (end, _, _) = lane
+            .enqueue_actions(&[create_col("rejected")], false, generation)
+            .unwrap();
+        c.append_deferred_page_ownership_batch(&[po_reserve(7, FIRST_ALLOCATABLE_PAGE)])
+            .unwrap();
+        lane.wal
+            .lock()
+            .test_fail_flush_after((end - start) as usize + 1);
+        assert!(c.flush_lane_queue_inline(lane, end, generation).is_err());
+        drop(c);
+        assert_eq!(read_wal(&path), vec![po(po_begin(7))]);
     }
     #[test]
     fn failed_checkpoint_truncate_blocks_async_acknowledgements() {

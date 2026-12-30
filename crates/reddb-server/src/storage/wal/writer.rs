@@ -331,6 +331,7 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     io_uring: Option<reddb_file::IoUringWalHandle>,
     buffered_async: Option<V::File>,
     has_unsynced_buffered_writes: bool,
+    pub(crate) failed_wave_may_replay: bool,
     #[cfg(target_os = "linux")]
     direct_dsync: Option<std::fs::File>,
     #[cfg(target_os = "linux")]
@@ -571,6 +572,7 @@ impl<V: Vfs> WalWriter<V> {
             io_uring,
             buffered_async: None,
             has_unsynced_buffered_writes: false,
+            failed_wave_may_replay: false,
             #[cfg(target_os = "linux")]
             direct_dsync,
             #[cfg(target_os = "linux")]
@@ -964,6 +966,16 @@ impl<V: Vfs> WalWriter<V> {
         if self.file.write_error.is_none() {
             self.file.write_error = Some(io::Error::new(error.kind(), error.to_string()));
         }
+    }
+    pub(crate) fn discard_failed_wave(&mut self, start: u64) -> io::Result<()> {
+        debug_assert!(self.file.write_error.is_some());
+        self.failed_wave_may_replay = true;
+        let raw = self.file.get_ref();
+        raw.set_len(start)?;
+        raw.sync_all()?;
+        self.current_lsn = start;
+        self.failed_wave_may_replay = false;
+        Ok(())
     }
     pub fn set_current_lsn(&mut self, lsn: u64) {
         self.current_lsn = lsn;
